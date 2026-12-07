@@ -1,0 +1,72 @@
+# Releasing FastCompute
+
+## How versions work
+
+- A version has four numbers, like `0.0.1.4`. Its GitHub tag is `V` + the version: `V0.0.1.4`.
+- The hub supports two app versions: the newest (`latest_app`) and the one before it (`min_app`). Both keep
+  working. Anything older is out of support: it asks people to update before they can use FastCompute.
+- So every hub change in `supabase/setup.sql` must only add things. Never remove or rename a function, a
+  parameter or a returned field that the previous app uses, and give every new parameter a default.
+
+## Release steps
+
+1. Bump the version in `package.json` (`"version"`) and in `android/app/build.gradle.kts` (`appVersion`).
+2. Bump the Release block near the end of `supabase/setup.sql`: `latest_app` = the new version, `min_app` = the
+   previous version (and `hub_version` + 1 when the hub changed).
+3. Write `release-notes/V<version>.txt`: short lines, simple words.
+4. Build the installer: `node scripts\dev.mjs node scripts\build-installer.js`
+   (makes `%LOCALAPPDATA%\FastCompute\installer\output\FastCompute-Setup-V<version>.exe`).
+5. Build the signed APK: in `android`, `.\gradlew.bat assembleRelease` (needs
+   `release-keys\android-signing.properties`; makes `FastCompute-V<version>.apk` under
+   `%LOCALAPPDATA%\FastCompute\android-build\app\outputs\apk\release`).
+6. Commit and push everything. The release tag is made from `main`, and the hub update runs the tag's `setup.sql`.
+7. `node scripts\dev.mjs node scripts\release.js`. It checks the Release block, copies the files to
+   `%LOCALAPPDATA%\FastCompute\release\V<version>`, writes and signs `latest.json`, writes `SHA256SUMS.txt` and
+   prints a `gh release create ...` command.
+   Optional but recommended: test the real update path first (about 25 minutes). Build a pretend next version and let the
+   new installer update itself to it: `node scripts\dev.mjs node scripts\build-installer.js --version <next> --out <folder>`
+   then `node scripts\dev.mjs node scripts\update-e2e.js <new setup.exe> <folder>\FastCompute-Setup-V<next>.exe`
+   (installs into a temp folder, keeps your own install's registration, and checks download, signature, setup, reopen,
+   sign-in kept and "What's new").
+8. Run that command with your own GitHub account (`gh auth login` once first).
+9. Publishing the release starts the **Update the hub** workflow (Actions tab). It runs `supabase/setup.sql` on the
+   live hub and checks that `hub_info()` now says the new version. Then the apps see the update.
+
+## One-time setup: the hub secret
+
+1. Supabase: open the project, press **Connect** (top of the page), choose **Session pooler** and copy the URI
+   (`postgresql://postgres.<project>:[YOUR-PASSWORD]@aws-0-<region>.pooler.supabase.com:5432/postgres`). Put the
+   database password in place of `[YOUR-PASSWORD]`.
+2. GitHub: the repository's **Settings > Secrets and variables > Actions > New repository secret**. Name:
+   `SUPABASE_DB_URL`, value: that URI.
+3. Optional: `SUPABASE_TEST_DB_URL` with the URI of a second (test) Supabase project. The workflow tries the change
+   there first.
+
+If the workflow fails, the live hub is unchanged (`setup.sql` is one transaction). Fix the problem, then use
+**Run workflow** on the Actions tab (choose the release tag under "Use workflow from").
+
+## Back up the keys
+
+`%LOCALAPPDATA%\FastCompute\release-keys` holds the update key (`update-signing-private.pem` signs `latest.json`;
+the app only accepts updates signed with it), the Android key and its `android-signing.properties`, and
+`windows-signing.json`. **Back up this folder** (for example on an encrypted USB drive) and never commit or share it.
+If you lose the update key or the Android key, every user has to reinstall FastCompute by hand.
+
+## Windows code signing
+
+Without it, Windows SmartScreen warns people when they open the installer. You need a code-signing certificate.
+For an individual in India, a normal OV code-signing certificate works, for example from Certum, SSL.com or
+Sectigo. Put its details in `release-keys\windows-signing.json`:
+
+- Certificate installed in Windows (most new ones come on a USB token or a cloud service with its own app):
+  `{ "mode": "store", "thumbprint": "<thumbprint>", "timestampUrl": "http://timestamp.digicert.com" }`
+- A `.pfx` file: `{ "mode": "pfx", "pfxFile": "C:\\keys\\codesign.pfx", "passwordEnv": "FC_SIGN_PASSWORD",
+  "timestampUrl": "http://timestamp.digicert.com" }`, and set `FC_SIGN_PASSWORD` before building.
+
+Check it with `node scripts\dev.mjs node scripts\sign-windows.js --status` (and `--self-test` to test signing with a
+throwaway certificate). `build-installer.js` then signs `FastCompute.exe`, Setup and the uninstaller by itself.
+
+## Android
+
+Phones with the old debug test app must uninstall it once before installing the release APK (it was signed with a
+different key, so Android refuses to update it).

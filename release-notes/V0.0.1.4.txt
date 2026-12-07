@@ -1,0 +1,23 @@
+FastCompute V0.0.1.4
+
+What is new:
+
+- FastCompute now updates itself. When a new version is out, it gets it for you.
+- There is a new Help button. It has answers to common questions.
+- In Help you can press Report a problem to tell us when something goes wrong.
+- You can now report a user who breaks the rules.
+- A status light at the top shows if FastCompute is working well right now.
+- FastCompute has a new logo.
+- Before you share your PC, you now read and agree to the host promise.
+- New rules against ad farming. Using bots, tricks or lots of phones or accounts
+  to get free credits from ads is not allowed.
+- Ads: one every 5 minutes, up to 35 in 3 hours. The phone shows a timer.
+  Ads that look like a bot or auto-clicker pause ads for 6 hours. Doing it
+  again blocks the account for 90 days, and after that for good.
+- Phone app: signing in with Google works again, even when it takes a while.
+- Phone app: Help has a new Check my connection button. It shows what is not
+  working when the app can't connect.
+- If your PC goes offline while someone is using it, you now lose 5 Trust Score.
+- A new Licenses page shows the free software that FastCompute is built with.
+
+Your sign-in, settings and mini-PCs stay safe when you update.

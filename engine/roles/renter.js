@@ -1,0 +1,966 @@
+'use strict';
+// Renter side: reaches the mini-PCs, storage and GPUs this user rents through encrypted tunnels (Tor or
+// direct), unlocks the mini-PC's private disk with a key that only this PC knows, and runs terminals.
+const { EventEmitter } = require('node:events');
+const { spawn } = require('node:child_process');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const net = require('node:net');
+const os = require('node:os');
+const path = require('node:path');
+const { StringDecoder } = require('node:string_decoder');
+const { Client } = require('ssh2');
+const { every, newId, sleep, toCredits, clamp } = require('../util');
+const { ENDED, uiSpec, friendly, openTunnel } = require('./common');
+
+const END_TEXT = {
+  renter_stopped: 'You stopped it.',
+  renter_canceled: 'You canceled the request.',
+  host_lost: 'The host went offline for too long.',
+  host_stopped: 'The host stopped sharing.',
+  host_left: 'The host stopped sharing (they told you before).',
+  out_of_credit: 'Stopped: out of credits.',
+  host_denied: 'The host said no. Try another host.',
+  request_expired: 'The host did not answer in time. Try another host.',
+  cash_removed: 'Stopped: it was paid with Cash credits, and Cash credits were removed.',
+};
+
+// What a renter sees when their host gave notice.
+function leavingText(r) {
+  const at = new Date(r.quit_at);
+  const time = Number.isNaN(at.getTime()) ? 'soon' : `at ${at.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
+  if (r.has_standby) return `The host is leaving ${time}. Your mini-PC will move to another PC by itself. Save your work before then.`;
+  if (r.kind === 'storage') return `The host is leaving ${time}. Download the files you want to keep before then.`;
+  return `The host is leaving ${time}. This rental ends then.`;
+}
+
+// Most a rental can cost per hour (if it used everything it reserved), in credits.
+function maxRatePerHour(r) {
+  const p = r.prices || {};
+  const s = r.spec || {};
+  let micro = 0;
+  if (r.kind === 'minipc') {
+    micro = (Number(s.cores) || 0) * (Number(p.cpu_core_h) || 0) + (Number(s.ram_gb) || 0) * (Number(p.ram_gb_h) || 0)
+      + ((Number(s.disk_gb) || 0) * (Number(p.disk_gb_day) || 0)) / 24;
+  } else if (r.kind === 'storage') {
+    micro = ((Number(s.gb) || 0) * (Number(p.gb_day) || 0)) / 24;
+  } else if (r.kind === 'gpu') {
+    micro = (Number(p.gpu_min) || 0) * 60;
+  }
+  if (r.backup && r.has_standby) micro *= 1.25; // (a PC that only waits for a move costs nothing extra)
+  return toCredits(micro);
+}
+
+function execWithInput(conn, command, input, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    conn.exec(command, (err, ch) => {
+      if (err) {
+        reject(err);
+        return;
+      }
+      let out = '';
+      let code = null;
+      const timer = setTimeout(() => {
+        ch.close();
+        reject(new Error(`${command} timed out`));
+      }, timeoutMs);
+      ch.on('data', (d) => { out += d; });
+      ch.stderr.on('data', (d) => { out += d; });
+      ch.on('exit', (c) => { code = c; });
+      ch.on('close', () => {
+        clearTimeout(timer);
+        resolve({ code, out });
+      });
+      ch.end(input);
+    });
+  });
+}
+
+// One renter's live connection to one rented mini-PC. Reconnects by itself.
+class MiniPcSession extends EventEmitter {
+  constructor(role, rental) {
+    super();
+    this.role = role;
+    this.rental = rental;
+    this.id = rental.rental_id;
+    this.epoch = rental.epoch;
+    this.state = 'connecting';
+    this.message = 'Starting your mini-PC…';
+    this.conn = null;
+    this.closed = false;
+    this.attempt = 0;
+    this.running = false;
+    this.run();
+  }
+
+  set(state, message) {
+    this.state = state;
+    this.message = message;
+    this.emit('state');
+    this.role.emit('changed');
+  }
+
+  async run() {
+    if (this.running) return;
+    this.running = true;
+    try {
+      while (!this.closed) {
+        try {
+          await this.connectOnce();
+          return;
+        } catch (e) {
+          if (this.closed) return;
+          this.role.log(`ssh ${this.id.slice(0, 8)}: ${e.message}`);
+          if (e.fatal) {
+            this.set('error', e.message);
+            return;
+          }
+          this.attempt += 1;
+          this.set('connecting', e.retry ? e.message : friendly(e));
+          await sleep(Math.min(30000, 1500 * this.attempt));
+        }
+      }
+    } finally {
+      this.running = false;
+    }
+  }
+
+  async connectOnce() {
+    const role = this.role;
+    const identity = role.engine.identity;
+    const stream = await role.openTunnel(this.rental, role.sshPurpose(this.rental), 150000);
+    const conn = new Client();
+    await new Promise((resolve, reject) => {
+      const fail = (err) => {
+        conn.removeAllListeners('ready');
+        stream.destroy();
+        reject(err);
+      };
+      conn.once('ready', () => {
+        conn.off('error', fail);
+        resolve();
+      });
+      conn.once('error', fail);
+      conn.connect({
+        sock: stream,
+        username: 'fc',
+        privateKey: identity.renterSsh.private,
+        hostVerifier: (key) => role.checkHostKey(this.rental, key),
+        readyTimeout: 90000,
+        keepaliveInterval: 20000,
+        keepaliveCountMax: 6,
+      });
+    });
+    conn.on('error', (e) => role.log(`ssh ${this.id.slice(0, 8)}: ${e.message}`));
+    // A host that shuts down cleanly half-closes the tunnel: ssh2 then emits 'end' but never 'close' (and treats the
+    // connection as unusable), so close the tunnel to get 'close' and reconnect.
+    conn.on('end', () => stream.destroy());
+    conn.on('close', () => {
+      if (this.conn === conn) this.conn = null;
+      if (!this.closed) {
+        this.set('connecting', 'Reconnecting…');
+        setTimeout(() => this.run(), 2000);
+      }
+    });
+    this.conn = conn;
+    this.set('unlocking', 'Unlocking your private disk…');
+    const pass = role.passphrase(this.rental);
+    const { code, out } = await execWithInput(conn, 'sudo -n /usr/local/sbin/fc-unlock', `${pass}\n`, 180000);
+    if (code === 2) {
+      const e = new Error('Your private disk did not accept the key saved on this PC.');
+      e.fatal = true;
+      throw e;
+    }
+    if (code !== 0) throw new Error(`Could not unlock your private disk (${String(out).trim().slice(0, 160) || code})`);
+    role.afterUnlock(this.rental, String(out));
+    this.attempt = 0;
+    this.set('ready', 'Ready');
+    this.startInternet();
+  }
+
+  // The mini-PC's internet is MY internet: its only way out (127.0.0.1:3128 inside it) is a reverse forward over
+  // a second SSH login (user fcnet: that forward and nothing else) to the filtering proxy on this PC. The host
+  // only passes encrypted bytes along: its own internet is never used and it can't see where the traffic goes.
+  startInternet() {
+    if (this.inet || this.closed) return;
+    const role = this.role;
+    const identity = role.engine.identity;
+    const inet = { client: null, timer: null, attempt: 0, sockets: new Set(), stopped: false };
+    this.inet = inet;
+    const again = () => {
+      if (inet.stopped || this.closed) return;
+      const delay = Math.min(30000, 2000 * 2 ** Math.min(inet.attempt++, 4));
+      inet.timer = setTimeout(connect, delay);
+    };
+    const connect = async () => {
+      if (inet.stopped || this.closed) return;
+      let port;
+      let stream;
+      try {
+        port = await role.ensureProxy();
+        stream = await role.openTunnel(this.rental, role.sshPurpose(this.rental), 60000);
+      } catch (e) {
+        role.log(`internet ${this.id.slice(0, 8)}: ${e.message}`);
+        again();
+        return;
+      }
+      if (inet.stopped || this.closed) {
+        stream.destroy();
+        return;
+      }
+      const client = new Client();
+      inet.client = client;
+      let noLogin = false;
+      client.on('ready', () => {
+        client.forwardIn('127.0.0.1', 3128, (err) => {
+          if (err) {
+            role.log(`internet ${this.id.slice(0, 8)}: the mini-PC refused the internet pipe (${err.message})`);
+            client.end();
+            return;
+          }
+          inet.attempt = 0;
+          role.log(`internet ${this.id.slice(0, 8)}: on (through this PC)`);
+        });
+      });
+      client.on('tcp connection', (info, accept, reject) => {
+        if (inet.stopped || info.destPort !== 3128) {
+          reject();
+          return;
+        }
+        const ch = accept();
+        const sock = net.connect({ host: '127.0.0.1', port });
+        inet.sockets.add(sock);
+        sock.on('error', () => ch.destroy());
+        ch.on('error', () => sock.destroy());
+        sock.on('close', () => {
+          inet.sockets.delete(sock);
+          ch.end();
+        });
+        ch.on('close', () => sock.destroy());
+        ch.pipe(sock);
+        sock.pipe(ch);
+      });
+      client.on('error', (e) => {
+        // A host app from before renter-only internet keeps that login for itself: no internet pipe there.
+        if (e.level === 'client-authentication') noLogin = true;
+        else role.log(`internet ${this.id.slice(0, 8)}: ${e.message}`);
+      });
+      client.on('end', () => stream.destroy());
+      client.on('close', () => {
+        if (inet.client === client) inet.client = null;
+        if (noLogin) {
+          role.log(`internet ${this.id.slice(0, 8)}: this host's mini-PC has no internet pipe for renters`);
+          return;
+        }
+        again();
+      });
+      client.connect({
+        sock: stream,
+        username: 'fcnet',
+        privateKey: identity.renterSsh.private,
+        hostVerifier: (key) => role.checkHostKey(this.rental, key),
+        readyTimeout: 60000,
+        keepaliveInterval: 20000,
+        keepaliveCountMax: 6,
+      });
+    };
+    connect();
+  }
+
+  stopInternet() {
+    const inet = this.inet;
+    if (!inet) return;
+    this.inet = null;
+    inet.stopped = true;
+    clearTimeout(inet.timer);
+    for (const s of inet.sockets) s.destroy();
+    inet.sockets.clear();
+    try {
+      inet.client?.end();
+    } catch {
+      // already closed
+    }
+  }
+
+  shell(cols, rows) {
+    return new Promise((resolve, reject) => {
+      if (!this.conn) {
+        reject(new Error('Your mini-PC is not connected yet.'));
+        return;
+      }
+      this.conn.shell({ term: 'xterm-256color', cols, rows }, (err, ch) => (err ? reject(err) : resolve(ch)));
+    });
+  }
+
+  waitReady(ms) {
+    if (this.state === 'ready') return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      const done = (err) => {
+        clearTimeout(timer);
+        this.off('state', onState);
+        if (err) reject(err);
+        else resolve();
+      };
+      const onState = () => {
+        if (this.state === 'ready') done();
+        else if (this.state === 'error') done(new Error(this.message));
+      };
+      const timer = setTimeout(() => done(new Error(`Your mini-PC is not ready yet. ${this.message}`)), ms);
+      this.on('state', onState);
+    });
+  }
+
+  close() {
+    this.closed = true;
+    this.stopInternet();
+    try {
+      this.conn?.end();
+    } catch {
+      // already closed
+    }
+    this.conn = null;
+  }
+}
+
+class RenterRole extends EventEmitter {
+  constructor(engine) {
+    super();
+    this.engine = engine;
+    this.renting = [];
+    this.sessions = new Map(); // rentalId -> MiniPcSession
+    this.terms = new Map(); // termId -> { ch, rentalId }
+    this.bridges = new Map(); // rentalId -> { server, port }
+    this.desktops = new Map(); // rentalId -> { wss, token, port } (Ubuntu desktop screens)
+    this.osCache = new Map(); // rentalId -> 'terminal' | 'ubuntu'
+    this.storage = null;
+    this.gpuClient = null;
+    this.turbo = null;
+    this.cliPath = null;
+    this.started = false;
+  }
+
+  log(msg) {
+    this.engine.log(`renter: ${msg}`);
+  }
+
+  start() {
+    if (this.started) return;
+    this.started = true;
+    this.stopFailover = every(30000, () => this.checkFailovers());
+    this.initStorage();
+    try {
+      this.initTurbo();
+    } catch (e) {
+      this.log(`turbo: ${e.message}`);
+    }
+  }
+
+  async stop() {
+    this.started = false;
+    this.stopFailover?.();
+    this.stopRepair?.();
+    this.stopFailover = null;
+    this.stopRepair = null;
+    this.turbo?.close();
+    this.turbo = null;
+    for (const t of this.terms.values()) {
+      try {
+        t.ch.close();
+      } catch {
+        // already closed
+      }
+    }
+    this.terms.clear();
+    for (const s of this.sessions.values()) s.close();
+    this.sessions.clear();
+    for (const b of this.bridges.values()) b.server.close();
+    this.bridges.clear();
+    for (const id of [...this.desktops.keys()]) this.closeDesktop({ rentalId: id });
+    const proxy = this.proxy;
+    this.proxy = null;
+    this.proxyPort = null;
+    await proxy?.close().catch(() => {});
+    try {
+      this.storage?.close();
+    } catch {
+      // already closed
+    }
+    this.storage = null;
+    this.gpuClient = null;
+  }
+
+  onSync(s) {
+    this.renting = s.renting || [];
+    const active = new Map();
+    for (const r of this.renting) if (r.kind === 'minipc' && !ENDED.has(r.state)) active.set(r.rental_id, r);
+    for (const [id, sess] of this.sessions) {
+      const r = active.get(id);
+      if (!r || r.epoch !== sess.epoch) {
+        sess.close();
+        this.sessions.delete(id);
+        this.closeTerminalsOf(id);
+        this.closeDesktop({ rentalId: id });
+      } else {
+        sess.rental = r; // the host's address may have changed
+      }
+    }
+    if (this.started) {
+      for (const [id, r] of active) if (!this.sessions.has(id)) this.sessions.set(id, new MiniPcSession(this, r));
+    }
+    this.emit('changed');
+  }
+
+  // Opens an encrypted tunnel to the host of a rental; resolves once the host said "ok".
+  openTunnel(rental, purpose, statusTimeoutMs = 120000) {
+    return openTunnel(this.engine, rental.host, { ...purpose, rental: rental.rental_id, epoch: rental.epoch }, statusTimeoutMs);
+  }
+
+  // The filtering proxy my mini-PCs use as their internet (on this PC, 127.0.0.1 only). It refuses this PC's own
+  // network (LAN, router) and e-mail sending. In private mode it goes through Tor, so websites never see my IP.
+  async ensureProxy() {
+    if (!this.proxyPort) {
+      if (!this.proxyStart) {
+        this.proxyStart = (async () => {
+          const { NetProxy } = require('../vm/netproxy');
+          const proxy = new NetProxy({
+            allow: () => this.started && (this.engine.transportMode !== 'tor' || !!this.engine.tor?.socksPort),
+            upstream: () => (this.engine.transportMode === 'tor'
+              ? { type: 'socks5', host: '127.0.0.1', port: this.engine.tor?.socksPort }
+              : { type: 'direct' }),
+            log: (l) => this.log(`internet: ${l}`),
+          });
+          const port = await proxy.listen();
+          this.proxy = proxy;
+          this.proxyPort = port;
+          return port;
+        })().finally(() => {
+          this.proxyStart = null;
+        });
+      }
+      return this.proxyStart;
+    }
+    return this.proxyPort;
+  }
+
+  vaultRecord(rental) {
+    return this.engine.profile.readSecret(`rental-${rental.rental_id}`, {}) || {};
+  }
+
+  // Which kind of PC I picked when renting it: 'terminal' (the small Linux) or 'ubuntu' (the Ubuntu desktop).
+  // Kept only on this PC; the host learns it when the mini-PC is first made.
+  osOf(rental) {
+    const id = rental.rental_id;
+    if (!this.osCache.has(id)) this.osCache.set(id, this.vaultRecord(rental).os || 'terminal');
+    return this.osCache.get(id);
+  }
+
+  setOs(rentalId, os) {
+    const name = `rental-${rentalId}`;
+    const rec = this.engine.profile.readSecret(name, {}) || {};
+    rec.os = os;
+    this.engine.profile.writeSecret(name, rec);
+    this.osCache.set(rentalId, os);
+  }
+
+  sshPurpose(rental) {
+    return { kind: 'ssh', sshKey: this.engine.identity.renterSsh.public, os: this.osOf(rental) };
+  }
+
+  // The mini-PC's own key is trusted the first time we see it (per host move) and must never change after.
+  checkHostKey(rental, key) {
+    const name = `rental-${rental.rental_id}`;
+    const rec = this.vaultRecord(rental);
+    const fp = crypto.createHash('sha256').update(key).digest('hex');
+    rec.hostKeys = rec.hostKeys || {};
+    const known = rec.hostKeys[rental.epoch];
+    if (!known) {
+      rec.hostKeys[rental.epoch] = fp;
+      this.engine.profile.writeSecret(name, rec);
+      return true;
+    }
+    return known === fp;
+  }
+
+  // The private disk's key: random, made on this PC, never sent to the hub.
+  passphrase(rental) {
+    const name = `rental-${rental.rental_id}`;
+    const rec = this.vaultRecord(rental);
+    if (!rec.passphrase) {
+      rec.passphrase = crypto.randomBytes(32).toString('base64url');
+      this.engine.profile.writeSecret(name, rec);
+    }
+    return rec.passphrase;
+  }
+
+  // After a move to the backup host, tell the renter whether their files came along.
+  afterUnlock(rental, out) {
+    const name = `rental-${rental.rental_id}`;
+    const rec = this.vaultRecord(rental);
+    const moved = rec.lastEpoch !== undefined && rec.lastEpoch !== rental.epoch;
+    if (moved && /formatted/.test(out)) {
+      this.engine.toast('warn', 'Your mini-PC moved to another PC, but your old files could not come along this time. Sorry!');
+    } else if (moved) {
+      this.engine.toast('success', 'Your mini-PC moved to another PC. Your files came along!');
+    }
+    if (rec.lastEpoch !== rental.epoch) {
+      rec.lastEpoch = rental.epoch;
+      this.engine.profile.writeSecret(name, rec);
+    }
+  }
+
+  async checkFailovers() {
+    for (const r of this.renting) {
+      if (r.kind !== 'minipc' || ENDED.has(r.state) || r.host?.online !== false) continue;
+      try {
+        const res = await this.engine.hub.rpc('check_failover', { p_rental: r.rental_id });
+        if (res.epoch !== r.epoch || res.state !== r.state) this.engine.syncNow();
+      } catch (e) {
+        this.log(`check_failover: ${e.message}`);
+      }
+    }
+  }
+
+  // ------------------------------------------------------------------ terminals
+
+  async openTerminal(rentalId) {
+    const s = this.sessions.get(rentalId);
+    if (!s) throw new Error('That mini-PC is not running.');
+    await s.waitReady(180000);
+    const ch = await s.shell(100, 30);
+    const termId = newId();
+    const decoder = new StringDecoder('utf8');
+    const emitData = (d) => {
+      const data = decoder.write(d);
+      if (data) this.engine.emit('terminal.data', { termId, data });
+    };
+    ch.on('data', emitData);
+    ch.stderr.on('data', emitData);
+    let code = 0;
+    ch.on('exit', (c) => { code = c ?? 0; });
+    ch.on('close', () => {
+      this.terms.delete(termId);
+      this.engine.emit('terminal.exit', { termId, code });
+    });
+    this.terms.set(termId, { ch, rentalId });
+    return { termId };
+  }
+
+  writeTerminal(termId, data) {
+    const t = this.terms.get(termId);
+    if (!t) throw new Error('This terminal is closed.');
+    t.ch.write(String(data ?? ''));
+    return {};
+  }
+
+  resizeTerminal(termId, cols, rows) {
+    const t = this.terms.get(termId);
+    if (t) t.ch.setWindow(clamp(Math.round(rows) || 24, 2, 500), clamp(Math.round(cols) || 80, 10, 1000), 0, 0);
+    return {};
+  }
+
+  closeTerminal(termId) {
+    const t = this.terms.get(termId);
+    if (t) t.ch.close();
+    return {};
+  }
+
+  closeTerminalsOf(rentalId) {
+    for (const t of this.terms.values()) {
+      if (t.rentalId === rentalId) {
+        try {
+          t.ch.close();
+        } catch {
+          // already closed
+        }
+      }
+    }
+  }
+
+  // ------------------------------------------------------------------ storage
+
+  initStorage() {
+    if (this.storage || !this.engine.user) return;
+    try {
+      const { StorageClient } = require('../storage/client');
+      this.storage = new StorageClient({
+        profile: this.engine.profile,
+        userId: this.engine.user.id,
+        openTunnel: (rental, purpose) => this.openTunnel(rental, purpose),
+        getRentals: () => this.renting.filter((r) => r.kind === 'storage' && !ENDED.has(r.state)),
+        log: (l) => this.log(`storage: ${l}`),
+        onChange: () => this.emit('changed'),
+      });
+      this.storageError = null;
+      this.stopRepair = every(5 * 60 * 1000, () => this.storage?.repair());
+    } catch (e) {
+      this.storageError = e.message;
+      this.log(`storage unavailable: ${e.message}`);
+    }
+  }
+
+  storageState() {
+    if (!this.storage) return { files: [], usedGb: 0, quotaGb: 0 };
+    return this.storage.state();
+  }
+
+  requireStorage() {
+    if (!this.storage) throw new Error(`Storage is not ready yet${this.storageError ? `: ${this.storageError}` : '.'}`);
+    if (!this.renting.some((r) => r.kind === 'storage' && !ENDED.has(r.state))) {
+      throw new Error('Get some storage space first, then add files.');
+    }
+  }
+
+  async uploadFiles(paths) {
+    this.requireStorage();
+    let list = Array.isArray(paths) ? paths.filter((p) => typeof p === 'string' && p) : [];
+    if (!list.length) list = (await this.engine.bridge.pickFiles({ title: 'Pick files to lock away' })) || [];
+    if (!list.length) return { started: 0 };
+    return this.storage.upload(list);
+  }
+
+  async downloadFile(fileId) {
+    if (!this.storage) throw new Error('Storage is not ready yet.');
+    const f = this.storage.state().files.find((x) => x.id === fileId);
+    if (!f) throw new Error('That file is not in your storage.');
+    const dest = await this.engine.bridge.pickSaveFile({ title: 'Save your file', defaultPath: f.name });
+    if (!dest) return { savedTo: null };
+    await this.storage.download(fileId, dest);
+    return { savedTo: dest };
+  }
+
+  async deleteFile(fileId) {
+    if (!this.storage) throw new Error('Storage is not ready yet.');
+    await this.storage.delete(fileId);
+    return {};
+  }
+
+  // ------------------------------------------------------------------ GPU
+
+  async waitForRental(id, ms) {
+    const until = Date.now() + ms;
+    while (Date.now() < until) {
+      await this.engine.freshSync();
+      const r = this.renting.find((x) => x.rental_id === id);
+      if (r && r.host?.address) return r;
+      await sleep(1000);
+    }
+    throw new Error('The GPU host did not answer in time.');
+  }
+
+  async runGpuDemo(demo) {
+    if (!['fractal', 'speedtest'].includes(demo)) throw new Error('Unknown GPU demo.');
+    if (!this.gpuClient) {
+      const { GpuClient } = require('../gpu/client');
+      this.gpuClient = new GpuClient({ openTunnel: (r, p) => this.openTunnel(r, p), log: (l) => this.log(`gpu: ${l}`) });
+    }
+    let rental = this.renting.find((r) => r.kind === 'gpu' && !ENDED.has(r.state) && r.host?.online !== false);
+    if (!rental) {
+      const { rentalId } = await this.engine.rentGpu({});
+      rental = await this.waitForRental(rentalId, 30000);
+    }
+    const res = await this.gpuClient.run(rental, demo);
+    const gpuSeconds = Number(res.gpuSeconds) || 0;
+    const credits = toCredits((gpuSeconds / 60) * Number(rental.prices?.gpu_min || 0));
+    return { image: res.image, text: res.text, gpuSeconds, credits };
+  }
+
+  // ------------------------------------------------------------------ Turbo (see ../turbo.js)
+
+  readySession() {
+    for (const s of this.sessions.values()) if (s.state === 'ready' && s.conn) return s;
+    return null;
+  }
+
+  initTurbo() {
+    if (this.turbo) return;
+    const { TurboCenter } = require('../turbo');
+    this.turbo = new TurboCenter({
+      profile: this.engine.profile,
+      bridge: this.engine.bridge,
+      getSession: () => this.readySession(),
+      emit: (name, data) => this.engine.emit(name, data),
+      log: (l) => this.log(l),
+      onChange: () => this.emit('changed'),
+    });
+    this.turbo.watch(!!this.engine.profile.settings.turbo?.folderEnabled);
+    this.writeCliShim();
+  }
+
+  // %LOCALAPPDATA%\FastCompute\bin\fc.cmd runs bin/fc.js with this app's own Node (or Electron as Node).
+  writeCliShim() {
+    try {
+      const dir = path.join(this.engine.profile.root, 'bin');
+      fs.mkdirSync(dir, { recursive: true });
+      const script = path.join(__dirname, '..', '..', 'bin', 'fc.js');
+      const profileName = this.engine.profile.name;
+      const body = ['@echo off', 'setlocal', 'set ELECTRON_RUN_AS_NODE=1',
+        profileName !== 'default' ? `if not defined FC_PROFILE set FC_PROFILE=${profileName}` : '',
+        `"${process.execPath}" "${script}" %*`, ''].filter((l) => l !== '').join('\r\n');
+      fs.writeFileSync(path.join(dir, 'fc.cmd'), body);
+      this.cliPath = path.join(dir, 'fc.cmd');
+    } catch (e) {
+      this.log(`fc shim: ${e.message}`);
+    }
+  }
+
+  turboFolder() {
+    return path.join(os.homedir(), 'FastCompute Turbo');
+  }
+
+  turboState() {
+    const t = this.engine.profile.settings.turbo || {};
+    const onPath = String(process.env.PATH || '').toLowerCase().includes(path.join(this.engine.profile.root, 'bin').toLowerCase());
+    return {
+      folder: this.turboFolder(),
+      folderEnabled: !!t.folderEnabled,
+      rightClick: !!t.rightClick,
+      cliCommand: onPath || !this.cliPath ? 'fc' : `"${this.cliPath}"`,
+      jobs: this.turbo ? this.turbo.state() : [],
+    };
+  }
+
+  async openTurboFolder() {
+    this.initTurbo();
+    this.turbo.ensureFolders();
+    await this.engine.bridge.openPath(this.turboFolder());
+    return {};
+  }
+
+  setTurboFolder(enabled) {
+    this.engine.profile.updateSettings({ turbo: { folderEnabled: enabled } });
+    this.turbo?.watch(enabled);
+    this.emit('changed');
+    return {};
+  }
+
+  async setRightClick(enabled) {
+    if (!process.versions.electron) throw new Error('Right-click works when FastCompute runs as the app.');
+    this.initTurbo();
+    const dev = path.basename(process.execPath).toLowerCase() === 'electron.exe';
+    await this.turbo.setRightClick(enabled, {
+      exe: process.execPath,
+      appArgs: dev ? [path.join(__dirname, '..', '..')] : [],
+      profileName: this.engine.profile.name,
+    });
+    this.engine.profile.updateSettings({ turbo: { rightClick: enabled } });
+    this.emit('changed');
+    return {};
+  }
+
+  async sendJob(p) {
+    this.initTurbo();
+    return this.turbo.send(p);
+  }
+
+  async openJobResult(jobId) {
+    this.initTurbo();
+    await this.turbo.openResult(jobId);
+    return {};
+  }
+
+  // ------------------------------------------------------------------ connect apps (SSH bridge, VS Code)
+
+  async keyFile() {
+    const file = this.engine.profile.path('keys', `renter-${this.engine.user.id}`);
+    if (!fs.existsSync(file)) {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, this.engine.identity.renterSsh.private, { mode: 0o600 });
+      // only this Windows user may read the key (OpenSSH refuses keys others can read)
+      await new Promise((resolve) => {
+        const p = spawn('icacls.exe', [file, '/inheritance:r', '/grant:r', `${os.userInfo().username}:F`], { windowsHide: true });
+        p.on('error', resolve);
+        p.on('exit', resolve);
+      });
+    }
+    return file;
+  }
+
+  async openBridge(rentalId) {
+    const s = this.sessions.get(rentalId);
+    if (!s) throw new Error('That mini-PC is not running.');
+    let b = this.bridges.get(rentalId);
+    if (!b) {
+      const server = net.createServer({ pauseOnConnect: true }, (sock) => {
+        sock.on('error', () => {});
+        const rental = this.sessions.get(rentalId)?.rental;
+        if (!rental) {
+          sock.destroy();
+          return;
+        }
+        this.openTunnel(rental, this.sshPurpose(rental), 150000).then((stream) => {
+          const close = () => {
+            sock.destroy();
+            stream.destroy();
+          };
+          stream.on('error', close);
+          stream.on('close', close);
+          sock.on('close', close);
+          sock.pipe(stream);
+          stream.pipe(sock);
+          sock.resume();
+        }).catch(() => sock.destroy());
+      });
+      await new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(0, '127.0.0.1', resolve);
+      });
+      b = { server, port: server.address().port };
+      this.bridges.set(rentalId, b);
+    }
+    const keyPath = await this.keyFile();
+    return {
+      host: '127.0.0.1', port: b.port, user: 'fc', keyPath,
+      sshCommand: `ssh -i "${keyPath}" -p ${b.port} -o StrictHostKeyChecking=accept-new fc@127.0.0.1`,
+    };
+  }
+
+  async openVSCode(rentalId) {
+    const b = await this.openBridge(rentalId);
+    const name = `fastcompute-${rentalId.slice(0, 8)}`;
+    const dir = path.join(os.homedir(), '.ssh');
+    const file = path.join(dir, 'config');
+    const begin = `# >>> ${name} (added by FastCompute)`;
+    const end = `# <<< ${name}`;
+    const block = [begin, `Host ${name}`, '  HostName 127.0.0.1', `  Port ${b.port}`, '  User fc',
+      `  IdentityFile "${b.keyPath}"`, '  IdentitiesOnly yes', '  StrictHostKeyChecking accept-new', end, ''].join('\n');
+    fs.mkdirSync(dir, { recursive: true });
+    let text = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
+    const re = new RegExp(`${begin.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[\\s\\S]*?${end}\\r?\\n?`);
+    text = re.test(text) ? text.replace(re, block) : `${text}${text && !text.endsWith('\n') ? '\n' : ''}${block}`;
+    fs.writeFileSync(file, text);
+    const child = spawn('code', ['--remote', `ssh-remote+${name}`, '/home/fc/data'], { shell: true, detached: true, windowsHide: true, stdio: 'ignore' });
+    child.on('error', () => {});
+    child.unref();
+    return {};
+  }
+
+  // ------------------------------------------------------------------ Ubuntu desktop screen
+
+  // Starts the desktop inside an Ubuntu PC (fc-desktop) and gives the app a private address for its screen: a
+  // WebSocket on 127.0.0.1 with a secret path. The screen (VNC) travels inside SSH, inside the encrypted tunnel;
+  // inside the mini-PC it only exists on 127.0.0.1, so nobody else can reach it.
+  async openDesktop({ rentalId, width, height } = {}) {
+    const s = this.sessions.get(rentalId);
+    if (!s) throw new Error('That PC is not running.');
+    if (this.osOf(s.rental) !== 'ubuntu') throw new Error('This PC has no desktop. Use its terminal instead.');
+    await s.waitReady(120000);
+    const w = clamp(Math.round(Number(width) || 1600), 800, 3840);
+    const h = clamp(Math.round(Number(height) || 900), 600, 2160);
+    const { code, out } = await execWithInput(s.conn, `/usr/local/bin/fc-desktop start ${w}x${h}`, '', 90000);
+    if (code !== 0 || !/ready 5901/.test(out)) throw new Error(`The desktop did not start (${String(out).trim().slice(-160) || code}).`);
+    let d = this.desktops.get(rentalId);
+    if (!d) {
+      const token = crypto.randomBytes(24).toString('base64url');
+      const { WebSocketServer } = require('ws');
+      const wss = new WebSocketServer({ host: '127.0.0.1', port: 0, path: `/${token}`, maxPayload: 4 << 20 });
+      await new Promise((resolve, reject) => {
+        wss.once('listening', resolve);
+        wss.once('error', reject);
+      });
+      wss.on('error', (e) => this.log(`desktop: ${e.message}`));
+      wss.on('connection', (ws) => this.pipeDesktop(rentalId, ws));
+      d = { wss, token, port: wss.address().port };
+      this.desktops.set(rentalId, d);
+    }
+    return { url: `ws://127.0.0.1:${d.port}/${d.token}`, width: w, height: h };
+  }
+
+  pipeDesktop(rentalId, ws) {
+    const conn = this.sessions.get(rentalId)?.conn;
+    if (!conn) {
+      ws.close(1011, 'not connected');
+      return;
+    }
+    conn.forwardOut('127.0.0.1', 0, '127.0.0.1', 5901, (err, ch) => {
+      if (err) {
+        ws.close(1011, 'no screen');
+        return;
+      }
+      ch.on('data', (data) => {
+        if (ws.readyState === 1) ws.send(data);
+      });
+      ch.on('close', () => ws.close());
+      ch.on('error', () => ws.close());
+      ws.on('message', (data) => ch.write(data));
+      ws.on('close', () => ch.close());
+      ws.on('error', () => ch.close());
+    });
+  }
+
+  closeDesktop({ rentalId } = {}) {
+    const d = this.desktops.get(rentalId);
+    if (!d) return {};
+    this.desktops.delete(rentalId);
+    for (const c of d.wss.clients) c.terminate();
+    d.wss.close();
+    return {};
+  }
+
+  // ------------------------------------------------------------------ UI state
+
+  rentalsState(list) {
+    return list.map((r) => {
+      let state = r.state;
+      let message = '';
+      const hours = r.pay_with === 'cash_hours';
+      // after a move the hub says 'failover' until the new host's first report (up to a minute): once this PC is
+      // connected to the new host, it is simply ready
+      const live = r.kind === 'minipc' ? this.sessions.get(r.rental_id) : null;
+      const movedIn = r.state === 'failover' && live?.state === 'ready' && live.epoch === r.epoch;
+      if (r.state === 'out_of_credit') message = hours ? 'Stopped: out of Bonus hours.' : END_TEXT.out_of_credit;
+      else if (r.state === 'ended' || r.state === 'denied') message = END_TEXT[r.end_reason] || 'Ended.';
+      else if (r.state === 'requested') message = 'Waiting for the host to say yes (you pay with Bonus hours)…';
+      else if (r.state === 'failover' && !movedIn) message = 'Moving your mini-PC to another PC…';
+      else if (r.kind === 'minipc') {
+        const s = this.sessions.get(r.rental_id);
+        if (!s) {
+          state = 'starting';
+          message = 'Starting…';
+        } else if (s.state === 'ready') {
+          state = 'active';
+          message = 'Ready';
+        } else if (s.state === 'unlocking') {
+          state = 'booting';
+          message = s.message;
+        } else if (s.state === 'error') {
+          state = 'error';
+          message = s.message;
+        } else {
+          state = r.host?.online === false ? 'starting' : 'booting';
+          message = r.host?.online === false ? 'Waiting for the host to come online…' : s.message;
+        }
+      } else if (r.kind === 'storage') {
+        state = 'active';
+        message = r.host?.online === false ? 'Host offline (your other copy is safe)' : 'Keeping your locked files';
+      } else if (r.kind === 'gpu') {
+        state = 'active';
+        message = r.host?.online === false ? 'Host offline' : 'Ready for GPU jobs';
+      }
+      return {
+        id: r.rental_id,
+        kind: r.kind,
+        state,
+        host: `Host #${r.host?.alias || '…'}`,
+        spec: uiSpec(r.spec),
+        backup: !!r.backup,
+        usage: {},
+        spentCredits: toCredits(r.charged_micro),
+        ratePerHour: hours ? 0 : maxRatePerHour(r),
+        startedAt: r.created_at,
+        message,
+        purpose: r.purpose || r.kind,
+        hostTrust: Number(r.host_trust) || 0,
+        payWith: hours ? 'cash_hours' : 'platform',
+        hoursUsed: Number(r.hours_used) || 0,
+        requestExpiresAt: r.state === 'requested' ? r.request_expires_at || null : null,
+        os: r.kind === 'minipc' ? this.osOf(r) : null,
+        // the host said it is leaving: at this time the mini-PC moves to another PC (moving) or the rental ends
+        quitAt: ENDED.has(r.state) ? null : r.quit_at || null,
+        moving: !!r.quit_at && !!r.has_standby,
+        notice: ENDED.has(r.state) || !r.quit_at ? null : leavingText(r),
+      };
+    });
+  }
+}
+
+module.exports = { RenterRole };

@@ -1,0 +1,15 @@
+[Unit]
+Description=FastCompute encrypted swap (new random key on every boot)
+DefaultDependencies=no
+After=systemd-modules-load.service systemd-udev-settle.service
+Before=swap.target
+Wants=swap.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/fc-swap start
+ExecStop=/usr/local/sbin/fc-swap stop
+
+[Install]
+WantedBy=swap.target

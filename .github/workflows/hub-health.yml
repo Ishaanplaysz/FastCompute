@@ -1,0 +1,47 @@
+name: Check the hub
+
+# Once a day: asks the live hub for hub_info. If it does not answer, this run fails and GitHub emails the owner.
+# (A daily call also counts as activity, so a quiet free Supabase project is not paused after a week without use.
+# For launch, Supabase Pro never pauses and keeps daily backups.)
+# Uses the public hub address and publishable key from engine/defaults.js (they ship inside the apps anyway).
+# Note: GitHub turns off scheduled workflows in public repos after 60 days without new commits; any commit turns
+# it back on (or press "Enable workflow" in the Actions tab).
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check-hub:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Ask the hub
+        run: |
+          url="$(grep -oE "https://[a-z0-9]+\.supabase\.co" engine/defaults.js | head -n 1)"
+          key="$(grep -oE "sb_publishable_[A-Za-z0-9_-]+" engine/defaults.js | head -n 1)"
+          if [ -z "$url" ] || [ -z "$key" ]; then
+            echo "::error::Could not find the hub address or key in engine/defaults.js"
+            exit 1
+          fi
+          for try in 1 2 3; do
+            if info="$(curl -fsS --max-time 30 -X POST "$url/rest/v1/rpc/hub_info" \
+                 -H "apikey: $key" -H "content-type: application/json" -d '{}')"; then
+              echo "hub_info: $info"
+              if printf '%s' "$info" | jq -e '.hub and .latest' > /dev/null; then
+                echo "The hub is online."
+                exit 0
+              fi
+            fi
+            echo "Try $try failed, waiting 60 s..."
+            sleep 60
+          done
+          echo "::error::The FastCompute hub did not answer. Check the Supabase dashboard (is the project paused or over a limit?)."
+          exit 1

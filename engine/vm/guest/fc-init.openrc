@@ -1,0 +1,20 @@
+#!/sbin/openrc-run
+description="FastCompute per-boot setup (SSH keys, hostname)"
+
+depend() {
+	need localmount
+	after hostname modules
+	before sshd
+}
+
+start() {
+	ebegin "Applying the FastCompute seed"
+	/usr/local/sbin/fc-seed-apply
+	eend $?
+}
+
+stop() {
+	ebegin "Locking the FastCompute data disk"
+	/usr/local/sbin/fc-lock >/dev/null 2>&1
+	eend 0
+}

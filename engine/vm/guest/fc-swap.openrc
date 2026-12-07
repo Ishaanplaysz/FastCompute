@@ -1,0 +1,31 @@
+#!/sbin/openrc-run
+description="FastCompute encrypted swap (new random key on every boot)"
+
+depend() {
+	need dev
+	after modules hwdrivers
+}
+
+start() {
+	ebegin "Enabling encrypted swap"
+	dev=""
+	for b in /sys/block/vd*; do
+		if [ "$(cat "$b/serial" 2>/dev/null)" = fcswap ]; then dev="/dev/${b##*/}"; break; fi
+	done
+	if [ -z "$dev" ]; then
+		eend 0 "no swap disk"
+		return 0
+	fi
+	modprobe -q dm_crypt 2>/dev/null
+	cryptsetup open --type plain --batch-mode --cipher aes-xts-plain64 --key-size 512 \
+		--key-file /dev/urandom --keyfile-size 64 "$dev" fcswap &&
+		mkswap /dev/mapper/fcswap >/dev/null &&
+		swapon /dev/mapper/fcswap
+	eend $?
+}
+
+stop() {
+	swapoff /dev/mapper/fcswap 2>/dev/null
+	cryptsetup close fcswap 2>/dev/null
+	return 0
+}

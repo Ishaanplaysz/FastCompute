@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="fc_background">#0D1117</color>
+    <color name="fc_surface">#161B22</color>
+    <color name="fc_accent">#2F81F7</color>
+</resources>

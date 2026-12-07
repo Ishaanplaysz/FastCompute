@@ -1,0 +1,77 @@
+FastCompute — Terms and Conditions, Acceptable Use Policy & Privacy Notice
+Version 0.1.1 (Testing / Pre-Release) | Effective Date: December 2026 | Plain-English User Agreement (Draft template — review with a parent/guardian and a qualified lawyer before public launch)
+
+Summary:
+  - Peer-to-Peer Model
+  - No Real Money Value
+  - Strict Prohibitions
+  - Network & Isolation
+  - Hardware Responsibility
+
+1. What FastCompute Is & Acceptance of Terms
+FastCompute is an open peer-to-peer compute and storage coordination system. The platform consists of a desktop client, an Android client, and an orchestration hub running on Supabase.
+
+  - Hosts: Users who allocate unused hardware resources (CPU cores, RAM, GPU power, and disk capacity) to the network.
+  - Renters: Users who reserve these shared resources to execute workloads inside isolated QEMU virtual machines ("mini-PCs") using end-to-end encrypted task containers.
+
+By creating an account, authenticating via Google Sign-In, opening, installing, or operating FastCompute applications, you unconditionally agree to this agreement.
+Age Requirement and Parental Consent
+FastCompute is intended for general audiences. If you are under 18 years of age, you may only access FastCompute under the direct supervision and express consent of a parent or legal guardian who accepts these Terms on your behalf.
+
+2. Credits, Bonus Hours & Trust Score (No Real-Money Value)
+Platform Credits and Bonus Hours exist solely as functional counters within the FastCompute ecosystem to fairly allocate physical compute capacity.
+
+  - Zero Monetary Equivalent: Platform Credits and Bonus Hours carry no monetary value, do not constitute currency, property, or legal tender, cannot be bought with fiat or cryptocurrency, cannot be redeemed or cashed out, and are non-transferable across accounts.
+  - Platform Fees & Balances: FastCompute deducts an automated 50% platform coordination fee on credit transfers during active rental sessions to support hub matchmaking and network reliability.
+  - Earning Bonus Hours: Bonus Hours are awarded organically through verified hosting (e.g., 500 earned sharing credits yields 1 Bonus Hour; maintaining active standby as a designated backup host grants +0.25 Bonus Hours per completed hour). Balances may be re-indexed or reset during pre-release testing updates.
+  - Mobile Ads: Optional rewarded video advertisements served within the Android application are non-personalized, testing-stage placements used exclusively to grant basic in-app Platform Credits.
+  - Trust Score: The platform maintains an algorithmic Trust Score assessing node uptime, completed tasks, and proper session teardowns. FastCompute makes no guarantee of persistent network availability, sustained bandwidth, or continuous host connectivity.
+
+3. Acceptable Use Policy (Strictly Prohibited Activities)
+Every user remains strictly accountable for their behavior, code execution, and transferred files. FastCompute complies with applicable Indian legal standards, including the Information Technology Act, 2000, the Information Technology (Intermediary Guidelines and Digital Media Ethics Code) Amendment Rules, 2026, and the Bharatiya Nyaya Sanhita, 2023.
+Prohibited Conduct
+  - Unlawful Material & Synthetic Media Abuse: You may not process, host, generate, transfer, or coordinate content deemed illegal under Indian or local jurisdictions, including child sexual abuse material (CSAM/CSEAM), non-consensual intimate imagery, copyrighted data without explicit authorization, malicious payload distributions, or deceptive synthetic media (such as malicious deepfakes or non-consensual identity alterations).
+  - Virtualization Escapes & Intrusion: Any effort to exploit QEMU, bypass hypervisor containment, access a Host machine's native operating system, scan host local area networks (LAN), intercept neighboring memory sectors, or deploy denial-of-service (DDoS) tooling is strictly prohibited.
+  - Unauthorized Devices & Workplaces: You must never run FastCompute host daemons or renter workloads on machines owned by schools, universities, employers, enterprise organizations, or third parties without written authorization from the system administrator.
+  - System Manipulation: Sybil attacks, synthetic Trust Score manipulation, ad-network botting, multi-accounting exploits, and coordination hub tampering will trigger immediate blacklisting.
+  - Ad Farming: Using bots, emulators, scripts, click farms, or many accounts or devices ("ad farms") to collect Platform Credits from rewarded ads is strictly prohibited. Ad farming leads to a permanent ban of the Google account used from FastCompute. If ad farming happens again from the same internet connection (IP address), that IP address is blocked from all of FastCompute for 90 days; if it happens again after that, the IP address is blocked permanently.
+
+Violations result in permanent account bans, client device fingerprint blocks, and preservation of relevant hub transaction metadata for submission to law enforcement when mandated by legal directives.
+
+4. Network Routing, Security & Honest Technical Limits
+FastCompute employs strong architectural boundaries, but peer-to-peer compute carries inherent physical realities:
+
+  - Egress Traffic Routing: Outbound internet traffic originating inside a Renter's virtual machine is tunneled through the Renter's local internet connection (or Tor when Private Mode is engaged). A Host's local residential or commercial internet connection is never exposed to the Renter's external network traffic. Renters remain exclusively liable for all traffic, ports, and connections established by their mini-PC.
+  - Cryptographic Tunnels: Traffic between nodes travels over peer-to-peer encrypted tunnels (X25519 key exchange, Ed25519 signatures, and AES-256-GCM session ciphers), reinforced with SSH connections and local LUKS disk volume encryption where master keys are held exclusively on the Renter's local storage.
+  - Physical Hardware Limits: Because guest virtual machine instructions execute on a Host's physical CPU and GPU hardware, software virtualization cannot entirely prevent a sophisticated Host with physical root access from inspecting active host RAM. Never process unencrypted passwords, personal financial credentials, sensitive identity records, or private master keys on untrusted host hardware.
+
+5. Operating Systems & Third-Party Software
+FastCompute integrates specialized third-party components to deliver isolated virtualization:
+
+  - Open-Source Infrastructure: FastCompute bundles distributions of QEMU, Alpine Linux, the Tor client, and Electron, and compiles local guest templates using Ubuntu. All bundled components remain subject to their respective open-source licenses (GPL, MIT, BSD), available inside the client application's licenses registry. Source code for the GPL components (such as QEMU and the Linux system inside the mini-PCs) is available on request for at least three years from Support.FastCompute@gmail.com.
+  - Microsoft Windows: FastCompute does not offer Windows mini-PCs. Microsoft's Windows license does not allow renting Windows out to other people over a network, so FastCompute offers Linux only (Alpine Linux and Ubuntu). FastCompute does not host, mirror, crack, or distribute Microsoft Windows installation media, and activation cracking scripts, KMS emulators, or license circumvention mechanisms are barred on FastCompute nodes.
+
+6. Hardware Safety, Disclaimers & Limitation of Liability
+  - As-Is Provision: FastCompute is distributed on an "as-is" and "as-available" basis without representations or warranties regarding stability, fault tolerance, merchantability, or continuous uptime.
+  - Host Thermal & Power Safeguards: High-throughput compute tasks demand significant electrical draw and generate heat. Hosts must confirm their equipment possesses adequate cooling, power supply overhead, and ventilation. FastCompute is not liable for thermal degradation, power supply tripping, hardware failure, corrupted local sectors, interrupted rendering jobs, or lost processing time.
+
+7. Privacy Notice (Minimal Data & Encryption)
+FastCompute minimizes centralized identity retention by relying on peer-to-peer execution pathways.
+
+  - Data Retained on Supabase Hub:
+      - Google OAuth profile basics: display name, verified email address, and avatar URL.
+      - System identifiers: anonymous Host ID, Renter ID, and device session keys.
+      - Operational metadata: Platform Credit ledger, Bonus Hour tallies, Trust Score metrics, and active listing availability.
+      - Device information: CPU model, number of cores, RAM size, GPU name, and whether the Ubuntu desktop is ready on a shared device (used to match renters with hosts).
+      - Connection details of shared devices: a Tor onion address, or in Direct mode the device's IP address and port, shown only to the other side of a rental.
+      - Usage and billing records: what each rental used (CPU, RAM, disk, GPU time, storage), when, and the credits or Bonus Hours charged. For "Add to My Computer" work packages only sizes, times, and tool names are kept, never their contents.
+      - Agreement records: which version of these Terms and of the FastCompute rules you agreed to and when, and whether you said you are 18 or older or under 18 with a parent's or guardian's consent.
+      - Ad-farming checks: the IP address used when a rewarded-ad reward is claimed, kept for 90 days. Banned accounts and banned IP addresses stay on the ban list for as long as the ban lasts.
+  - Data FastCompute Never Sees: FastCompute central servers never intercept, read, or store virtual machine file systems, terminal logs, keystrokes, unencrypted network streams, or task payload bundles. Communication occurs directly between node IP addresses or onion circuits.
+  - Advertising & Marketing Data: We do not market your personal data, construct advertising profiles, or provide access to data brokers.
+  - Local Session Storage: Auth tokens and cryptographic keyrings are stored in your operating system's local application data folder. Always sign out before leaving a shared or public computer.
+  - Data Erasure & Contact: To delete your FastCompute hub profile, clear historical records, or raise platform compliance concerns, contact the development and support desk at Support.FastCompute@gmail.com.
+
+8. Governing Law & Updates
+  - Jurisdiction: These terms are governed by the laws of the Republic of India. In the event of disputes arising from the use of FastCompute, exclusive jurisdiction rests with the courts located in Pune, Maharashtra, India.
+  - Modifications: FastCompute may update these terms to align with protocol revisions, engine upgrades, or legislative changes. Continued participation on the network after revised terms are published constitutes binding acceptance.

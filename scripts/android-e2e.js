@@ -1,0 +1,1985 @@
+'use strict';
+// End-to-end check of the FastCompute Android app on an emulator (or USB phone) against an in-memory local
+// test hub with seeded data (hub v4: Platform credits only). Takes screenshots and prints a pass/fail list
+// (no tokens are printed).
+//
+//   node scripts/dev.mjs node scripts/android-e2e.js --apk <app-debug.apk> --out <folder>
+//        [--serial emulator-5560] [--port 8799] [--device-hub-url http://10.0.2.2:8799]
+//        [--skip-google] [--skip-ad] [--skip-offline]
+//        [--tour]      every screen at normal, small (360 x 640 dp), tablet and big-text sizes, with layout checks
+//                      (48 dp buttons, TalkBack labels, overlapping or cut-off text); then
+//                      python scripts/android-contrast.py <folder> measures the text contrast on the screenshots
+//        [--ads]       hub v9 ad safety on the Wallet, "Check my connection", and sign-in staying awake for 60+ s
+//        [--only-new]  Terms update, licenses, bans, version / Help / Report
+//        [--audit]     the layout checks again on a --tour folder's saved screens (no phone needed)
+//
+// Needs a running emulator/phone with the given serial. Google sign-in is only checked up to Google's own page
+// (it needs a real Google account): the app's loopback answers (wrong state, a code Google refuses, cancel) are
+// tested, and the "You're signed in!" page is checked through the Developer screen's preview.
+// The hub runs in a child process (scripts/android-seed-hub.js --serve): adb calls here are synchronous and
+// would otherwise block the hub while the app is talking to it.
+const { fork } = require('node:child_process');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
+
+const args = process.argv.slice(2);
+const opt = (name, dflt) => {
+  const i = args.indexOf(name);
+  return i >= 0 && args[i + 1] ? args[i + 1] : dflt;
+};
+process.env.ANDROID_SERIAL = opt('--serial', process.env.ANDROID_SERIAL || 'emulator-5560');
+const ui = require('./android-ui');
+const { HubApi, termsVersion } = require('./android-seed-hub');
+
+const PKG = 'com.fastcompute.app';
+const PORT = Number(opt('--port', 8799));
+const DEVICE_HUB_URL = opt('--device-hub-url', `http://10.0.2.2:${PORT}`);
+const APK = opt('--apk', null);
+const OUT = path.resolve(opt('--out', 'android-e2e'));
+const APP_USER = 'Alice Test';
+const SECOND_USER = 'Ben Test';
+// A brand-new account (not seeded): it has not agreed to the Terms yet.
+const NEW_USER = 'Nia New';
+let networkOff = false;
+
+const results = [];
+const check = (name, ok, detail = '') => {
+  results.push({ name, ok: Boolean(ok), detail: String(detail) });
+  console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? ` - ${detail}` : ''}`);
+  return Boolean(ok);
+};
+const emojiSeen = [];
+const cashSeen = [];
+const shot = (file, { audit = true } = {}) => {
+  ui.screenshot(path.join(OUT, file));
+  console.log(`      screenshot ${file}`);
+  if (!audit) return;
+  // The brief: no emojis anywhere in the app, no Cash credits (hub v4), and Cash hours are called Bonus hours.
+  try {
+    for (const n of ui.dump()) {
+      if (n.package && n.package !== PKG) continue;
+      const text = `${n.text || ''} ${n['content-desc'] || ''}`;
+      if (/\p{Extended_Pictographic}/u.test(text)) emojiSeen.push(`${file}: ${text.trim()}`);
+      if (/\bcash\b/i.test(text)) cashSeen.push(`${file}: ${text.trim()}`);
+    }
+  } catch {
+    // ignore
+  }
+};
+const num = (text) => {
+  const m = /-?[\d,]+(\.\d+)?/.exec(text || '');
+  return m ? Number(m[0].replace(/,/g, '')) : NaN;
+};
+const credits = (micro) => Math.floor(Number(micro) / 10_000) / 100;
+const texts = (nodes, re) => ui.findAll(nodes, re).map((n) => n.text || n['content-desc']);
+
+function topActivity() {
+  const out = ui.adb(['shell', 'dumpsys', 'activity', 'activities']);
+  const m = /topResumedActivity=ActivityRecord\{[^}]*?\s(\S+\/\S+)/.exec(out);
+  return m ? m[1] : '';
+}
+
+/** The installed app's versionName (e.g. "0.0.1.4"). */
+function installedVersion() {
+  const m = /versionName=([\d.]+)/.exec(ui.adb(['shell', 'dumpsys', 'package', PKG]));
+  return m ? m[1] : '0.0.0.0';
+}
+
+/** The next version after [v] ("0.0.1.4" -> "0.0.1.5"). */
+function nextVersion(v) {
+  const parts = v.split('.').map(Number);
+  parts[parts.length - 1] += 1;
+  return parts.join('.');
+}
+
+async function waitUntil(label, fn, timeout = 30_000, interval = 800) {
+  const deadline = Date.now() + timeout;
+  let last;
+  while (Date.now() < deadline) {
+    try {
+      last = await fn();
+      if (last) return last;
+    } catch (e) {
+      last = e;
+    }
+    await ui.sleep(interval);
+  }
+  throw new Error(`timed out: ${label}${last instanceof Error ? ` (${last.message})` : ''}`);
+}
+
+/** Taps using a fresh look at the screen (positions move while screens settle). */
+function tapNow(what) {
+  return ui.tap(ui.dump(), what);
+}
+
+/**
+ * Slow emulators can show Android's "isn't responding" dialog (Wait) or the one-time "Viewing full screen"
+ * hint (Got it) over a video ad. Returns true if one was dismissed.
+ */
+async function dismissSystemDialogs(nodes = ui.dump()) {
+  const button = ui.find(nodes, 'aerr_wait') || (ui.find(nodes, 'immersive_cling_title') && ui.find(nodes, 'ok'));
+  if (!button) return false;
+  ui.tapAt(button.x, button.y);
+  await ui.sleep(1500);
+  return true;
+}
+
+/** Long-press on the FastCompute title (signed out) or on a screen title (signed in). */
+async function openDeveloper(title = 'app_title') {
+  for (let i = 0; i < 4; i += 1) {
+    await ui.sleep(1000);
+    ui.longPress(ui.dump(), title);
+    try {
+      return await ui.waitFor('developer_screen', { timeout: 6000 });
+    } catch {
+      // the screen was still settling; try again
+    }
+  }
+  throw new Error('the Developer screen did not open');
+}
+
+/** Test login with a name on the Developer screen (closes by itself when it worked). */
+async function devLogin(name) {
+  tapNow('dev_name');
+  await ui.sleep(600);
+  ui.clearField(40);
+  ui.typeText(name);
+  await ui.sleep(400);
+  ui.key('KEYCODE_ENTER');
+  await waitUntil('the Developer screen closes', () => !ui.find(ui.dump(), 'developer_screen'), 40_000);
+}
+
+/** Signed in already: the Developer screen from a screen title, then Test login (adds the account and uses it). */
+async function devLoginAgain(name) {
+  await openDeveloper('screen_title');
+  await devLogin(name);
+  await ui.waitFor('tab_market', { timeout: 30_000 });
+}
+
+/** The Terms screen (before Google, or blocking): pick who agrees, then "Agree". Returns what was on screen first. */
+async function agreeToTerms(choice = 'terms_adult') {
+  const { nodes: first } = await ui.waitFor('terms_screen', { timeout: 30_000 });
+  tapNow(choice);
+  await ui.waitFor((ns) => ui.find(ns, 'terms_agree')?.enabled === 'true', { timeout: 10_000 });
+  tapNow('terms_agree');
+  return first;
+}
+
+async function scrollTo(what, { maxSwipes = 14, down = true } = {}) {
+  let last = '';
+  for (let i = 0; i <= maxSwipes; i += 1) {
+    const nodes = ui.dump();
+    const hit = ui.find(nodes, what);
+    if (hit && hit.y > 250 && hit.y < 2050) return { nodes, hit };
+    // The list did not move (its end): an item low on the screen is as far up as it gets.
+    const sig = nodes.map((n) => `${n.text || n.id}@${n.y}`).join('|');
+    if (hit && hit.y > 250 && sig === last) return { nodes, hit };
+    last = sig;
+    if (down) ui.swipeUp(1700, 900);
+    else ui.swipeUp(700, 1500);
+    await ui.sleep(700);
+  }
+  throw new Error(`could not scroll to ${what}`);
+}
+
+/** Scrolls (slow drags, no fling) until every one of [whats] is on screen at once. */
+async function scrollToAll(whats, maxSwipes = 14) {
+  for (let i = 0; i <= maxSwipes; i += 1) {
+    const nodes = ui.dump();
+    const hits = whats.map((w) => ui.find(nodes, w));
+    if (hits.every((h) => h && h.y > 250 && h.y < 2050)) return { nodes };
+    // Something is above the top: drag down a little; otherwise drag up.
+    if (hits.some((h) => h && h.y <= 250)) ui.adb(['shell', 'input', 'swipe', '540', '900', '540', '1300', '900']);
+    else ui.adb(['shell', 'input', 'swipe', '540', '1700', '540', '1100', '900']);
+    await ui.sleep(700);
+  }
+  throw new Error(`could not show ${whats.join(' and ')} together`);
+}
+
+async function scrollTop() {
+  for (let i = 0; i < 6; i += 1) {
+    ui.swipeUp(600, 1900);
+    await ui.sleep(300);
+  }
+  await ui.sleep(500);
+}
+
+/** Every screen seen while scrolling a list from top to bottom (one node list per screen). */
+async function collectScreens(maxSwipes = 8) {
+  await scrollTop();
+  const screens = [];
+  let lastSig = '';
+  for (let i = 0; i <= maxSwipes; i += 1) {
+    const nodes = ui.dump();
+    const sig = nodes.map((n) => n.text).join('|');
+    if (sig === lastSig) break;
+    screens.push(nodes);
+    lastSig = sig;
+    ui.swipeUp(1700, 900);
+    await ui.sleep(700);
+  }
+  await scrollTop();
+  return screens;
+}
+
+/** For each fully visible row: its title and whether a "You" badge is inside it. */
+function rowsWithBadges(nodes, rowTag) {
+  const list = ui.find(nodes, 'market_list') || ui.find(nodes, 'history_list') || { y1: 0, y2: 99_999 };
+  return ui.findAll(nodes, rowTag).filter((r) => r.y1 > list.y1 + 4 && r.y2 < list.y2 - 4).map((r) => {
+    const inside = nodes.filter((n) => n !== r && n.x1 >= r.x1 && n.x2 <= r.x2 && n.y1 >= r.y1 && n.y2 <= r.y2);
+    return { title: (inside.find((n) => n.text) || {}).text || '', you: inside.some((n) => n.id === 'you_badge') };
+  });
+}
+
+/** History > Wallet: each fully visible row as { title, amount, when }. */
+function creditRows(nodes) {
+  const list = ui.find(nodes, 'history_list') || { y1: 0, y2: 99_999 };
+  return ui.findAll(nodes, 'credit_row').filter((r) => r.y1 > list.y1 + 4 && r.y2 < list.y2 - 4).map((r) => {
+    const inside = nodes.filter((n) => n !== r && n.x1 >= r.x1 && n.x2 <= r.x2 && n.y1 >= r.y1 && n.y2 <= r.y2);
+    const pick = (id) => (inside.find((n) => n.id === id) || {}).text || '';
+    const when = inside.find((n) => n.text && n.id !== 'credit_title' && n.id !== 'credit_amount');
+    return { title: pick('credit_title'), amount: pick('credit_amount'), when: when ? when.text : '' };
+  });
+}
+
+/** Chrome's first-run and notification prompts (fresh emulators only). */
+async function dismissChromePrompts() {
+  for (let i = 0; i < 6; i += 1) {
+    const nodes = ui.dump();
+    const button = ui.find(nodes, 'signin_fre_dismiss_button') || ui.find(nodes, 'Use without an account')
+      || ui.find(nodes, 'No thanks') || ui.find(nodes, 'terms_accept') || ui.find(nodes, 'Accept & continue');
+    if (!button) return;
+    ui.tapAt(button.x, button.y);
+    await ui.sleep(2500);
+  }
+}
+
+/**
+ * Waits until the app has sent its own sign-in page with this title to the browser. Chrome does not share web page
+ * text with uiautomator on this emulator, so the debug build logs the page it sent; the words are unit-tested.
+ */
+async function waitForPage(title, timeout = 20_000) {
+  try {
+    return await waitUntil(`the "${title}" page`, () => ui.adb(['logcat', '-d', '-s', 'FastCompute:D']).includes(`Sign-in page sent: ${title}`), timeout, 1500);
+  } catch {
+    return null;
+  }
+}
+
+/** The newest "Sign-in helper" port and state the debug build logged. */
+function signInHelper() {
+  const log = ui.adb(['logcat', '-d', '-s', 'FastCompute:D']);
+  const ports = [...log.matchAll(/waiting on 127\.0\.0\.1:(\d+)/g)].map((m) => m[1]);
+  const states = [...log.matchAll(/Sign-in state for tests: (\S+)/g)].map((m) => m[1]);
+  return { port: ports[ports.length - 1], state: states[states.length - 1], ports: ports.map(Number) };
+}
+
+/** Opens an address in Chrome (the loopback helper lives inside the app, on the phone's 127.0.0.1). */
+function openInChrome(url) {
+  ui.adb(['shell', 'am', 'start', '-a', 'android.intent.action.VIEW', '-d', `'${url}'`, 'com.android.chrome']);
+}
+
+function setNetwork(on) {
+  // Each part on its own: right after boot the emulator's "phone" service (mobile data) may not exist yet.
+  for (const cmd of [`svc wifi ${on ? 'enable' : 'disable'}`, `svc data ${on ? 'enable' : 'disable'}`]) {
+    try {
+      ui.adb(['shell', cmd]);
+    } catch (e) {
+      console.log(`      (${cmd}: ${String(e.message).trim().split('\n').pop()})`);
+    }
+  }
+}
+
+/** Starts the seeded local test hub in a child process. Returns { hubUrl, appUid, secondUid, ids, sql(), close() }. */
+async function startSeededHub() {
+  const child = fork(path.join(__dirname, 'android-seed-hub.js'),
+    ['--serve', '--port', String(PORT), '--user', APP_USER, '--second', SECOND_USER], { stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
+  const relay = (stream) => stream.on('data', (d) => String(d).split('\n').filter(Boolean).forEach((l) => console.log(`      hub: ${l}`)));
+  relay(child.stdout);
+  relay(child.stderr);
+  const pending = new Map();
+  let nextId = 0;
+  const ready = await new Promise((resolve, reject) => {
+    child.on('message', (m) => {
+      if (m && m.type === 'ready') resolve(m);
+      else if (m && pending.has(m.id)) {
+        const { ok, fail } = pending.get(m.id);
+        pending.delete(m.id);
+        if (m.error) fail(new Error(m.error));
+        else ok(m.rows);
+      }
+    });
+    child.once('exit', (code) => reject(new Error(`the test hub stopped (exit ${code})`)));
+  });
+  return {
+    ...ready,
+    sql: (text, params = [], { reloadApi = false } = {}) => new Promise((ok, fail) => {
+      nextId += 1;
+      pending.set(nextId, { ok, fail });
+      child.send({ type: 'query', id: nextId, sql: text, params, reloadApi });
+    }),
+    close: () => new Promise((resolve) => {
+      if (child.exitCode !== null) return resolve();
+      child.once('exit', resolve);
+      child.disconnect();
+      setTimeout(() => child.kill(), 5000).unref();
+    }),
+  };
+}
+
+/** The full check: every screen, ads, accounts, offline and the Google sign-in plumbing. */
+async function fullRun(hub, api, hubUrl) {
+  // ------------------------------------------------------------------ start fresh
+  ui.adb(['shell', 'pm', 'clear', PKG]);
+  // Test device setup: free memory (the emulator's Chrome is only needed for the sign-in checks), make sure the
+  // network is on, and turn off Android's one-time "Viewing full screen" hint (it covers the first full-screen ad).
+  ui.adb(['shell', 'am', 'force-stop', 'com.android.chrome']);
+  // A slow emulator's launcher can sit in an invisible "isn't responding" dialog that takes every tap: reset it.
+  ui.adb(['shell', 'am force-stop com.google.android.apps.nexuslauncher; am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS >/dev/null']);
+  setNetwork(true);
+  ui.adb(['shell', 'settings', 'put', 'secure', 'immersive_mode_confirmations', 'confirmed']);
+  ui.adb(['logcat', '-c']);
+  ui.adb(['shell', 'am', 'start', '-n', `${PKG}/.MainActivity`]);
+
+  // ------------------------------------------------------------------ 01 sign-in screen
+  // A freshly booted slow emulator may show "isn't responding" for a system app: tap Wait.
+  let { nodes } = await ui.waitFor((ns) => {
+    if (ui.find(ns, 'aerr_wait')) {
+      ui.tap(ns, 'aerr_wait');
+      return null;
+    }
+    return ui.find(ns, 'signin_google');
+  }, { timeout: 90_000 });
+  check('sign-in screen shows "Sign in with Google"', ui.find(nodes, 'Sign in with Google'));
+  check('a fresh phone has no "Continue as" buttons', !ui.find(nodes, 'continue_as'));
+  check('Google sign-in is set up in this build', !ui.find(nodes, 'google_not_set_up'));
+  shot('01-signin.png');
+
+  // ------------------------------------------------------------------ 02 developer screen + test login
+  ({ nodes } = await openDeveloper());
+  shot('02-developer.png');
+  if (ui.textOf(nodes, 'dev_hub_url') !== DEVICE_HUB_URL) {
+    tapNow('dev_hub_url');
+    await ui.sleep(500);
+    ui.clearField(60);
+    ui.typeText(DEVICE_HUB_URL);
+    await ui.sleep(500);
+  }
+  tapNow('dev_use_local');
+  ({ nodes } = await ui.waitFor((ns) => /Local test hub/.test(ui.textOf(ns, 'dev_hub_now') || '')));
+  check('developer screen switches to the local test hub', true);
+  await devLogin(APP_USER);
+  ({ nodes } = await ui.waitFor('tab_market', { timeout: 40_000 }));
+  check('test login signs in and opens Market', true);
+  check('the bottom bar is Market | History | Wallet | Me',
+    ['tab_market', 'tab_history', 'tab_wallet', 'tab_me'].every((t) => ui.find(nodes, t))
+      && ['tab_market', 'tab_history', 'tab_wallet', 'tab_me'].map((t) => ui.find(nodes, t).x).every((x, i, a) => i === 0 || x > a[i - 1]));
+
+  // ------------------------------------------------------------------ 03 requests for you (Bonus hours): No, then Yes
+  const aliasOf = (rentalId) => crypto.createHash('md5').update(`renter:${rentalId}`).digest('hex').slice(0, 4).toUpperCase();
+  const frankId = hub.ids?.frankRequest?.rental_id;
+  const ginaId = hub.ids?.ginaRequest?.rental_id;
+  ({ nodes } = await ui.waitFor((ns) => ui.findAll(ns, 'request_card').length === 2, { timeout: 40_000 }));
+  check('"Requests for you" is at the top of Market with 2 requests',
+    ui.textOf(nodes, 'requests_title') === 'Requests for you (2)' && ui.find(nodes, 'Someone wants to use your computer with Bonus hours. Say yes or no.')
+      && ui.find(nodes, 'requests_title').y < ui.find(nodes, 'request_card').y,
+    texts(nodes, 'request_title').join(' | '));
+  const timeLeft = texts(nodes, 'request_time_left');
+  check('each request shows the time left to answer', timeLeft.length === 2 && timeLeft.every((t) => /^\d+ min left$/.test(t)), timeLeft.join(' | '));
+  check('each request has Yes and No', ui.findAll(nodes, 'request_yes').length === 2 && ui.findAll(nodes, 'request_no').length === 2);
+  check('requests say who asks, with aliases only',
+    texts(nodes, 'request_title').every((t) => /^Renter #\w{4} wants to use your computer \(Host #\w{4}\)$/.test(t)), texts(nodes, 'request_title').join(' | '));
+  shot('03-market-requests.png');
+  // uiautomator cannot read the number Material draws on a tab badge: look for the badge's amber (#d29922) pixels
+  // on the Market tab in the screenshot instead (0 without a badge).
+  const AMBER = [210, 153, 34];
+  const marketTab = ui.find(nodes, 'tab_market');
+  const badgePixels = marketTab ? ui.countColor(path.join(OUT, '03-market-requests.png'), marketTab, AMBER) : 0;
+  check('the Market tab shows a badge while requests wait', badgePixels > 200, `${badgePixels} badge pixels on the Market tab`);
+  const firstTitle = texts(nodes, 'request_title')[0] || '';
+  const noId = [frankId, ginaId].find((id) => id && firstTitle.includes(`#${aliasOf(id)} `));
+  const yesId = [frankId, ginaId].find((id) => id && id !== noId);
+  tapNow('request_no');
+  ({ nodes } = await ui.waitFor((ns) => ui.findAll(ns, 'request_card').length === 1, { timeout: 30_000 }));
+  let rows = noId ? await hub.sql('select state, end_reason from rentals where id = $1', [noId]) : [];
+  check('No: the request goes away and the hub says "denied"', rows[0]?.state === 'denied' && rows[0]?.end_reason === 'host_denied',
+    `${rows[0]?.state} / ${rows[0]?.end_reason}`);
+  tapNow('request_yes');
+  ({ nodes } = await ui.waitFor((ns) => !ui.find(ns, 'request_card'), { timeout: 30_000 }));
+  rows = yesId ? await hub.sql('select state, pay_with from rentals where id = $1', [yesId]) : [];
+  check('Yes: the request goes away and the rental starts on the hub', ['starting', 'active'].includes(rows[0]?.state) && rows[0]?.pay_with === 'cash_hours',
+    `${rows[0]?.state} / ${rows[0]?.pay_with}`);
+  ({ nodes } = await ui.waitFor((ns) => ui.find(ns, 'sharing_row') && !ui.find(ns, 'requests_title'), { timeout: 30_000 }));
+  shot('03b-market-requests-answered.png');
+  const tabAfter = ui.find(nodes, 'tab_market');
+  const pixelsAfter = tabAfter ? ui.countColor(path.join(OUT, '03b-market-requests-answered.png'), tabAfter, AMBER) : -1;
+  check('no requests left: the badge is gone', pixelsAfter >= 0 && pixelsAfter < 20, `${pixelsAfter} badge pixels on the Market tab`);
+
+  // ------------------------------------------------------------------ 04-06 market: Sharing now / Renting now
+  check('Market has no number boxes or filters', !['stat_hosts', 'stat_cores', 'stat_ram', 'filter_all', 'filter_gpu'].some((t) => ui.find(nodes, t)));
+  check('"Sharing now" lists hosts with what they share', ui.find(nodes, 'sharing_title') && ui.findAll(nodes, /^Host #/).length > 0,
+    texts(nodes, 'sharing_what').slice(0, 4).join(' | '));
+  check('prices are in credits only', ui.findAll(nodes, /credits per (hour|GB per day)$/).length > 0 && !ui.find(nodes, /platform \/|cash \//i),
+    texts(nodes, 'sharing_price').slice(0, 3).join(' | '));
+  const badges = ui.findAll(nodes, 'recommended_badge').length;
+  check('the most trusted rows have a Recommended badge', badges >= 1 && badges <= 3, `${badges} on screen`);
+  shot('04-market-sharing.png');
+  ({ nodes } = await scrollTo(/^RAM part: /));
+  check('parts are listed (RAM part / CPU part / GPU part)', ui.find(nodes, /^RAM part: /) || ui.find(nodes, /^CPU part: /),
+    texts(nodes, /^(RAM|CPU|GPU) part: /).join(' | '));
+  shot('05-market-parts.png');
+  ({ nodes } = await scrollTo('renting_row'));
+  const activity = await api.rpc(APP_USER, 'market_activity', { p_limit: 30 });
+  const renting = texts(nodes, / (is|are) using /);
+  check('"Renting now" shows who rents what from whom', renting.length > 0, `${renting.slice(0, 3).join(' | ')} (hub: ${activity.renting.length})`);
+  const marketScreens = await collectScreens();
+  const market = marketScreens.flat();
+  const rentingAll = [...new Set(texts(market, / (is|are) using | asked to use /))];
+  check('my own rentals read "You are using" and "is using your computer"',
+    rentingAll.some((t) => /^You are using Host #/.test(t)) && rentingAll.some((t) => /^Renter #\w+ is using your computer \(Host #\w+\)$/.test(t)),
+    rentingAll.join(' | '));
+  check('the request I said yes to is now "using your computer"',
+    yesId && rentingAll.some((t) => t.startsWith(`Renter #${aliasOf(yesId)} is using your computer`)), yesId ? `Renter #${aliasOf(yesId)}` : 'no id');
+  check('my own Bonus-hours request says it waits for the host',
+    rentingAll.some((t) => /^You asked to use Host #\w+$/.test(t)) && ui.find(market, /· waiting for the host to say yes$/));
+  check('other people\'s rentals show aliases only', rentingAll.some((t) => /^Renter #\w+ is using Host #\w+$/.test(t)));
+  check('hosts that take Bonus hours say so', ui.find(market, 'takes_cash_hours'), `${ui.findAll(market, 'takes_cash_hours').length} rows`);
+  const rentingBadges = marketScreens.flatMap((s) => rowsWithBadges(s, 'renting_row'));
+  check('rows that involve me have a You badge (and only those)',
+    rentingBadges.some((r) => r.you) && rentingBadges.every((r) => r.you === /^You |your computer/.test(r.title)),
+    rentingBadges.map((r) => `${r.you ? '[You] ' : ''}${r.title}`).join(' | '));
+  check('Market shows only "Sharing now" and "Renting now"',
+    ui.find(market, 'sharing_title') && ui.find(market, 'renting_title') && !ui.find(market, 'history_title') && !ui.find(market, 'history_row'));
+  ({ nodes } = await scrollTo('renting_row'));
+  shot('06-market-renting.png');
+  await scrollTop();
+
+  // ------------------------------------------------------------------ 07-09 history tab
+  tapNow('tab_history');
+  ({ nodes } = await ui.waitFor((ns) => ui.find(ns, 'mine_now_title') || ui.find(ns, 'history_row') || ui.find(ns, 'history_empty'), { timeout: 30_000 }));
+  const mineSeg = ui.find(nodes, 'seg_mine');
+  check('History opens on "My rentals"', mineSeg && mineSeg.selected === 'true' && ui.find(nodes, 'seg_credits') && ui.find(nodes, 'seg_everyone'));
+  check('the History choices are My rentals | Wallet | Everyone', ['My rentals', 'Wallet', 'Everyone'].every((t) => ui.find(nodes, t)));
+  const mineAct = await api.rpc(APP_USER, 'market_activity', { p_limit: 100, p_mine: true });
+  const mineScreens = await collectScreens();
+  const mineNow = [...new Map(mineScreens.flatMap((s) => rowsWithBadges(s, 'renting_row')).map((r) => [r.title, r])).values()];
+  const mineDone = [...new Map(mineScreens.flatMap((s) => rowsWithBadges(s, 'history_row')).map((r) => [r.title, r])).values()];
+  const mineAll = mineScreens.flat();
+  const mineRows = mineDone.length;
+  check('"My rentals" shows my rentals now (waiting and running) and the finished ones (p_mine)',
+    mineNow.length === mineAct.renting.length && mineRows === mineAct.history.length && mineDone.some((r) => /^You used/.test(r.title))
+      && mineDone.some((r) => /used your computer/.test(r.title)),
+    `now ${mineNow.length} (hub ${mineAct.renting.length}), finished ${mineRows} (hub ${mineAct.history.length})`);
+  check('waiting: "waiting for the host to say yes" and "Pays with Bonus hours"',
+    ui.find(mineAll, /^You asked to use Host #\w+$/) && ui.find(mineAll, /· waiting for the host to say yes$/) && ui.find(mineAll, 'Pays with Bonus hours'));
+  check('refused: "the host said no" (and "you said no" for the request I refused)',
+    ui.find(mineAll, /· the host said no$/) && ui.find(mineAll, /· you said no$/), texts(mineAll, /said no$/).join(' | '));
+  const used = mineAct.history.find((r) => r.pay_with === 'cash_hours' && r.state === 'ended');
+  check('paid with Bonus hours: hours used instead of credits', used && ui.find(mineAll, 'Paid with Bonus hours · 0.42 hours used'),
+    texts(mineAll, 'pay_line').join(' | '));
+  const reasons = texts(mineAll, / · (you stopped it|the renter stopped it|the host stopped sharing|you ran out of credits|the host said no|you said no|it ended)$/);
+  check('each finished row says what and why it ended', new Set(reasons).size >= mineRows - 1, [...new Set(reasons)].join(' | '));
+  ({ nodes } = await scrollTo('mine_finished_title'));
+  shot('07-history-mine.png');
+  await scrollTop();
+
+  tapNow('seg_credits');
+  ({ nodes } = await ui.waitFor((ns) => ui.find(ns, 'credit_row'), { timeout: 20_000 }));
+  shot('08-history-wallet.png');
+  const creditList = [...new Map((await collectScreens()).flatMap(creditRows).map((r) => [`${r.title}|${r.amount}|${r.when}`, r])).values()];
+  const creditTitles = creditList.map((r) => r.title);
+  const amounts = creditList.map((r) => r.amount);
+  check('"Wallet" history explains each change in plain words',
+    creditTitles.includes('Welcome gift') && creditTitles.includes('Rented a computer') && creditTitles.includes('Earned from sharing'),
+    creditList.map((r) => `${r.title} ${r.amount}`).join(' | '));
+  check('changes have a sign and a date', amounts.includes('+200') && amounts.some((a) => /^-\d/.test(a)) && ui.find(nodes, /^Today, /));
+  const hourRows = (await api.rpc(APP_USER, 'list_ledger', { p_limit: 500 })).filter((l) => l.currency === 'cash_hours');
+  const rowWith = (amount) => creditList.find((r) => r.amount === amount) || {};
+  check('Bonus hours spent show as hours ("-0.42 Bonus hours")',
+    hourRows.some((l) => l.reason === 'rent' && l.delta_micro < 0) && rowWith('-0.42 Bonus hours').title === 'Rented a RAM part',
+    `${hourRows.map((l) => `${l.reason} ${l.delta_micro}`).join(', ')} (milli-hours on the hub)`);
+  check('a backup bonus shows as "Backup bonus +0.25 Bonus hours"',
+    hourRows.some((l) => l.reason === 'backup_bonus' && l.delta_micro === 250) && rowWith('+0.25 Bonus hours').title === 'Backup bonus',
+    `${rowWith('+0.25 Bonus hours').title || 'no +0.25 row'}`);
+
+  tapNow('seg_everyone');
+  ({ nodes } = await ui.waitFor((ns) => ui.findAll(ns, 'history_row').length > 2, { timeout: 20_000 }));
+  const everyoneScreens = await collectScreens();
+  const everyone = everyoneScreens.flat();
+  const everyoneTitles = [...new Set(texts(everyone, / used | asked to use /))];
+  check('"Everyone" shows all finished rentals of the last 7 days',
+    everyoneTitles.length === activity.history.length && everyoneTitles.some((t) => /^Renter #\w+ used Host #\w+$/.test(t)),
+    `${everyoneTitles.length} rows (hub ${activity.history.length})`);
+  check('end reasons are plain words', ui.find(everyone, /the host stopped sharing$/) && ui.find(everyone, /ran out of credits$/));
+  check('a host who left after giving notice is said in plain words', ui.find(everyone, /· the host stopped sharing \(they told the renter before\)$/),
+    texts(everyone, /they told/).join(' | ') || 'not shown');
+  const historyBadges = everyoneScreens.flatMap((s) => rowsWithBadges(s, 'history_row'));
+  check('"You" badges mark only my rows',
+    historyBadges.some((r) => r.you) && historyBadges.some((r) => !r.you) && historyBadges.every((r) => r.you === /^You |your computer/.test(r.title)),
+    `${historyBadges.filter((r) => r.you).length} of ${historyBadges.length} rows seen`);
+  shot('09-history-everyone.png');
+  tapNow('seg_mine');
+  await ui.sleep(800);
+
+  // ------------------------------------------------------------------ 10-13 wallet
+  tapNow('tab_wallet');
+  ({ nodes } = await ui.waitFor((ns) => /\d/.test(ui.textOf(ns, 'platform_balance') || ''), { timeout: 30_000 }));
+  let overview = await api.rpc(APP_USER, 'account_overview');
+  const before = credits(overview.profile.credits_micro);
+  check('Wallet shows my credits from the hub', num(ui.textOf(nodes, 'platform_balance')) === before,
+    `${ui.textOf(nodes, 'platform_balance')} (hub: ${before})`);
+  check('ad area says no fee', /^\+50 credits - you keep all 50, no fee$/.test(ui.textOf(nodes, 'ad_no_fee') || ''), ui.textOf(nodes, 'ad_no_fee'));
+  const block = ui.find(nodes, 'platform_block');
+  const feeTexts = nodes.filter((n) => /\d+(\.\d+)?% fee/.test(n.text || '') && block && n.y >= block.y1 && n.y <= block.y2);
+  check('no "% fee" text near the ad button', feeTexts.length === 0, feeTexts.map((n) => n.text).join(' | '));
+  shot('10-wallet.png');
+  ({ nodes } = await scrollTo('fee_note'));
+  const prof = overview.profile;
+  check('Wallet shows my Bonus hours from the hub', num(ui.textOf(nodes, 'cash_hours')) === Math.floor(Number(prof.cash_hours) * 100) / 100,
+    `${ui.textOf(nodes, 'cash_hours')} (hub: ${prof.cash_hours})`);
+  const meter = `${credits(prof.cash_progress_micro)} of ${credits(prof.cash_hour_micro)} credits to your next free Bonus hour`;
+  check('a meter shows the credits to the next free Bonus hour', ui.find(nodes, 'cash_hour_meter') && ui.textOf(nodes, 'cash_hour_progress') === meter,
+    ui.textOf(nodes, 'cash_hour_progress'));
+  check('one simple line explains Bonus hours', ui.textOf(nodes, 'cash_hours_rule') === 'Every 500 credits you earn by sharing = 1 free Bonus hour.',
+    ui.textOf(nodes, 'cash_hours_rule'));
+  check('one fee line at the bottom', ui.textOf(nodes, 'fee_note') === 'When someone rents, the host gets 50% of the credits.', ui.textOf(nodes, 'fee_note'));
+  check('no Cash credits or test-buy buttons', !['cash_block', 'buy_100', 'buy_500', 'buy_1000'].some((t) => ui.find(nodes, t)));
+  shot('11-wallet-cash-hours.png');
+  await scrollTop();
+
+  let adDone = false;
+  if (!args.includes('--skip-ad')) {
+    ({ nodes } = await ui.waitFor((ns) => {
+      const b = ui.find(ns, 'watch_ad');
+      return b && b.enabled !== 'false' && /Watch a short ad/.test(ui.textOf(ns, 'ad_status') || '');
+    }, { timeout: 90_000 }));
+    check('a test ad is loaded in advance', true, ui.textOf(nodes, 'ad_status'));
+    tapNow('watch_ad');
+    await waitUntil('the ad opens', () => /AdActivity/.test(topActivity()), 30_000);
+    await ui.sleep(4000);
+    shot('10-test-ad.png', { audit: false });
+    await waitUntil('AdMob grants the reward', () => /reward earned/.test(ui.adb(['logcat', '-d', '-s', 'FastComputeAds:D'])), 150_000, 2000);
+    check('AdMob test ad played and granted the reward', true);
+    await waitUntil('the ad closes', async () => {
+      if (!/AdActivity/.test(topActivity())) return true;
+      await dismissSystemDialogs();
+      ui.key('KEYCODE_BACK');
+      await ui.sleep(2500);
+      return !/AdActivity/.test(topActivity());
+    }, 120_000, 500);
+    await ui.sleep(1500);
+    await dismissSystemDialogs();
+    ({ nodes } = await ui.waitFor((ns) => num(ui.textOf(ns, 'platform_balance')) === before + 50, { timeout: 30_000 }));
+    check('the full +50 credits were added (no fee)', true, `${before} -> ${ui.textOf(nodes, 'platform_balance')}`);
+    check('the ad asks AdMob for non-personalized ads (npa=1), as the Terms say',
+      /non-personalized test ad \(npa=1\)/.test(ui.adb(['logcat', '-d', '-s', 'FastComputeAds:D'])));
+    ({ nodes } = await ui.waitFor((ns) => /^Next ad in [1-5]:\d\d$/.test(ui.textOf(ns, 'ad_status') || '')));
+    check('countdown "Next ad in" appears', true, ui.textOf(nodes, 'ad_status'));
+    check('Watch an ad button is disabled during the wait', ui.find(nodes, 'watch_ad').enabled === 'false');
+    shot('11-wallet-after-ad.png');
+    adDone = true;
+
+    // A second claim (as the same user, straight to the hub) is refused until the wait is over.
+    const again = new HubApi(hubUrl);
+    const second = await again.rpc(APP_USER, 'claim_ad_reward');
+    const waitMs = Date.parse(second.next_ad_at) - Date.now();
+    check('hub refuses a second claim during the 5 minute wait',
+      second.ok === false && waitMs > 0 && credits(second.credits_micro) === before + 50,
+      `ok=${second.ok}, next ad in ${Math.round(waitMs / 1000)} s, credits ${credits(second.credits_micro)}`);
+
+    // Shorten the wait in the test database: the button comes back when the hub's time is reached.
+    await hub.sql(`update profiles set next_ad_at = now() + interval '45 seconds' where id = $1`, [hub.appUid]);
+    tapNow('Refresh');
+    ({ nodes } = await ui.waitFor((ns) => /^Next ad in 0:[0-4]\d$/.test(ui.textOf(ns, 'ad_status') || ''), { timeout: 40_000 }));
+    check('countdown follows the hub time', true, ui.textOf(nodes, 'ad_status'));
+    ({ nodes } = await ui.waitFor((ns) => ui.find(ns, 'watch_ad')?.enabled !== 'false', { timeout: 90_000 }));
+    check('Watch an ad is enabled again after the wait', true, ui.textOf(nodes, 'ad_status'));
+  }
+
+  ({ nodes } = await scrollTo('open_credits'));
+  tapNow('open_credits');
+  ({ nodes } = await ui.waitFor((ns) => ui.find(ns, 'credit_row') && ui.find(ns, 'seg_credits')?.selected === 'true', { timeout: 20_000 }));
+  check('"See your wallet history" opens History > Wallet', true);
+  if (adDone) {
+    check('the ad shows in Credits as "Watched an ad +50"',
+      texts(nodes, 'credit_title').includes('Watched an ad') && texts(nodes, 'credit_amount').includes('+50'),
+      texts(nodes, 'credit_title').slice(0, 3).join(' | '));
+  }
+  shot('12-history-after-ad.png');
+  tapNow('seg_mine');
+  await ui.sleep(500);
+
+  // ------------------------------------------------------------------ 13-15 me
+  // Google accounts have an HTTPS profile picture; give the test user Google's default one.
+  await hub.sql('update profiles set avatar_url = $2 where id = $1', [hub.appUid, 'https://lh3.googleusercontent.com/a/default-user=s96-c']);
+  overview = await api.rpc(APP_USER, 'account_overview');
+  const p = overview.profile;
+  tapNow('tab_me');
+  ({ nodes } = await ui.waitFor((ns) => ui.textOf(ns, 'profile_name') === APP_USER, { timeout: 20_000 }));
+  check('Me shows name and e-mail', ui.textOf(nodes, 'profile_email') === p.email, ui.textOf(nodes, 'profile_email'));
+  ({ nodes } = await ui.waitFor('Profile picture', { timeout: 20_000 }).catch(() => ({ nodes: ui.dump() })));
+  check('Me loads the profile picture over HTTPS', ui.find(nodes, 'Profile picture'));
+  const aliceCredits = num(ui.textOf(nodes, 'me_platform'));
+  check('Me shows my credits and Bonus hours (no Cash credits)',
+    aliceCredits === credits(p.credits_micro) && num(ui.textOf(nodes, 'me_cash_hours')) === Math.floor(Number(p.cash_hours) * 100) / 100
+      && !ui.find(nodes, 'me_cash'),
+    `${ui.textOf(nodes, 'me_platform')} credits, ${ui.textOf(nodes, 'me_cash_hours')} Bonus hours (hub ${credits(p.credits_micro)}, ${p.cash_hours})`);
+  ({ nodes } = await scrollToAll(['me_trust', 'trust_minipc', 'trust_storage']));
+  check('Me shows the Trust Score (overall and per kind)',
+    num(ui.textOf(nodes, 'me_trust')) === p.trust && ['trust_minipc', 'trust_gpu', 'trust_storage'].every((t) => ui.find(nodes, t)),
+    `${ui.textOf(nodes, 'me_trust')} (hub ${p.trust})`);
+  shot('13-me.png');
+  const meAll = (await collectScreens()).flat();
+  check('"My rentals" shows my waiting Bonus-hours request and what I rent now',
+    ui.find(meAll, 'Waiting for the host to say yes') && ui.find(meAll, 'Pays with Bonus hours') && ui.find(meAll, /^Paid so far: [\d.,]+ credits$/),
+    texts(meAll, 'rental_pay').join(' | '));
+  check('the rental I said yes to is paid with Bonus hours (I get Trust Score)', ui.find(meAll, /Paid with Bonus hours · you get Trust Score/));
+  const notice = texts(meAll, 'quit_notice');
+  let leaveAt = null;
+  try {
+    const tz = ui.adb(['shell', 'getprop', 'persist.sys.timezone']).trim() || 'UTC';
+    const quitAt = ((await api.rpc(APP_USER, 'account_overview', {})).renting || []).map((r) => r.quit_at).find(Boolean);
+    if (quitAt) leaveAt = new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: tz }).format(new Date(quitAt));
+  } catch (e) {
+    console.log(`      (could not work out the leave time: ${e.message})`);
+  }
+  check('the host\'s notice says when they leave (phone time) and that the PC moves by itself',
+    notice.some((t) => /^Host #\w{4} is leaving at \d\d:\d\d\. Your PC will move to another host by itself\.$/.test(t) && (!leaveAt || t.includes(` at ${leaveAt}.`))),
+    `${notice.join(' | ') || 'no notice'} (hub: ${leaveAt || '?'})`);
+  const trustReasons = texts(meAll, 'trust_event_reason');
+  check('Trust Score changes are explained in plain words',
+    trustReasons.includes('Stopped sharing with short notice') && trustReasons.includes('Stopped sharing without notice'), trustReasons.join(' | '));
+  ({ nodes } = await scrollTo('hosting_card'));
+  check('"My sharing" shows my computer and who uses it now', ui.find(nodes, 'sharing_card') || ui.find(nodes, 'hosting_title'),
+    texts(nodes, /^Renter #/).join(', '));
+  check('no request cards or Accept / Deny buttons on Me', !['request_card', 'request_yes', 'request_no', 'request_accept', 'my_history_title'].some((t) => ui.find(meAll, t)));
+  shot('14-me-sharing.png');
+  ({ nodes } = await scrollTo('open_history'));
+  tapNow('open_history');
+  // My rentals opens with "Now" first; the finished ones follow below it.
+  ({ nodes } = await ui.waitFor((ns) => ui.find(ns, 'seg_mine')?.selected === 'true' && (ui.find(ns, 'mine_now_title') || ui.find(ns, 'history_row')), { timeout: 20_000 }));
+  ({ nodes } = await scrollTo('mine_finished_title'));
+  check('"See my finished rentals" opens History > My rentals', ui.find(nodes, 'mine_finished_title'));
+  tapNow('tab_me');
+  ({ nodes } = await ui.waitFor('profile_name', { timeout: 20_000 }));
+
+  // ------------------------------------------------------------------ 15-19 accounts: add, switch, remove, sign out
+  ({ nodes } = await scrollTo('sign_out'));
+  check('Accounts card lists this account as "Using now"',
+    ui.findAll(nodes, 'account_current').length === 1 && ui.find(nodes, 'using_now') && !ui.find(nodes, 'account_row'),
+    texts(nodes, 'account_name').join(', '));
+  check('"Add another account" is there', ui.find(nodes, 'add_account') && ui.find(nodes, 'add_account').enabled !== 'false');
+  // (the note sits under "Sign out"; the Terms and licenses rows below it can leave it just off screen)
+  if (!ui.find(nodes, 'accounts_note')) ({ nodes } = await scrollTo('accounts_note'));
+  check('the card says switching or signing out only changes this phone',
+    ui.textOf(nodes, 'accounts_note') === 'Switching or signing out only changes this phone. Rentals started on a PC keep running.',
+    ui.textOf(nodes, 'accounts_note'));
+  shot('15-me-accounts.png');
+  await scrollTop();
+  ({ nodes } = await openDeveloper('screen_title'));
+  check('Developer says who is signed in', /Signed in as Alice Test/.test(ui.textOf(nodes, 'dev_signed_in') || ''), ui.textOf(nodes, 'dev_signed_in'));
+  await devLogin(SECOND_USER);
+  ({ nodes } = await ui.waitFor((ns) => ui.textOf(ns, 'profile_name') === SECOND_USER && /\d/.test(ui.textOf(ns, 'me_platform') || ''), { timeout: 30_000 }));
+  const benCredits = num(ui.textOf(nodes, 'me_platform'));
+  check('a second account is added and used at once (its own credits and Bonus hours)',
+    benCredits === 1234.5 && ui.textOf(nodes, 'me_cash_hours') === '0.75',
+    `${ui.textOf(nodes, 'profile_name')}: ${ui.textOf(nodes, 'me_platform')} credits, ${ui.textOf(nodes, 'me_cash_hours')} Bonus hours`);
+  ({ nodes } = await scrollTo('sign_out'));
+  check('both accounts are saved, the new one is "Using now"',
+    ui.findAll(nodes, 'account_row').length === 1 && ui.textOf(nodes, 'account_current').includes(SECOND_USER),
+    texts(nodes, 'account_name').join(', '));
+  shot('16-me-two-accounts.png');
+
+  tapNow('tab_history');
+  ({ nodes } = await ui.waitFor((ns) => ui.find(ns, 'history_row') || ui.find(ns, 'history_empty'), { timeout: 20_000 }));
+  const benTitles = texts(nodes, / used /);
+  check('History shows the second account\'s own rentals', benTitles.length === 1 && /^You used Host #/.test(benTitles[0]),
+    benTitles.join(' | '));
+  tapNow('tab_me');
+  ({ nodes } = await scrollTo('account_row'));
+  // One tap switches (a second quick tap could land on whatever moves under the finger).
+  tapNow('account_row');
+  // The list keeps its place (the Accounts card); the name and balance are at the top.
+  await waitUntil('the switch', () => ui.find(ui.dump(), 'account_current') && /Alice/.test(ui.textOf(ui.dump(), 'account_current') || ''), 20_000)
+    .catch(() => null);
+  await scrollTop();
+  ({ nodes } = await ui.waitFor((ns) => ui.textOf(ns, 'profile_name') === APP_USER && /\d/.test(ui.textOf(ns, 'me_platform') || ''), { timeout: 30_000 }));
+  check('tapping an account switches to it (name and balance change)',
+    num(ui.textOf(nodes, 'me_platform')) !== benCredits && num(ui.textOf(nodes, 'me_platform')) >= aliceCredits,
+    `${ui.textOf(nodes, 'profile_name')}: ${ui.textOf(nodes, 'me_platform')} (was ${SECOND_USER}: ${benCredits})`);
+  tapNow('tab_history');
+  ({ nodes } = await ui.waitFor((ns) => ui.find(ns, 'mine_now_title') && ui.find(ns, /^You asked to use Host #\w+$/), { timeout: 20_000 })
+    .catch(() => ({ nodes: ui.dump() })));
+  check('History follows the switch (my own waiting request, not the second account\'s rows)',
+    ui.find(nodes, /^You asked to use Host #\w+$/) && !ui.find(nodes, 'history_empty'), texts(nodes, 'activity_detail').join(' | '));
+  tapNow('tab_me');
+  await ui.waitFor('profile_name', { timeout: 20_000 });
+
+  // The app is killed in the background (Android does this): it comes back with the same account.
+  ui.key('KEYCODE_HOME');
+  await ui.sleep(1500);
+  ui.adb(['shell', 'am', 'kill', PKG]);
+  await ui.sleep(1500);
+  ui.adb(['shell', 'am', 'start', '-n', `${PKG}/.MainActivity`]);
+  ({ nodes } = await ui.waitFor('tab_me', { timeout: 40_000 }));
+  tapNow('tab_me');
+  ({ nodes } = await ui.waitFor((ns) => ui.textOf(ns, 'profile_name') === APP_USER, { timeout: 30_000 }));
+  check('after the app was killed, it opens with the same account', true);
+
+  ({ nodes } = await scrollTo('account_remove'));
+  tapNow('account_remove');
+  ({ nodes } = await ui.waitFor('confirm_remove', { timeout: 10_000 }));
+  check('Remove asks first', ui.find(nodes, `Remove ${SECOND_USER}?`), texts(nodes, /^Remove /).join(' | '));
+  shot('17-remove-account.png');
+  tapNow('confirm_remove');
+  ({ nodes } = await ui.waitFor((ns) => !ui.find(ns, 'account_row') && ui.find(ns, 'account_current'), { timeout: 20_000 }));
+  check('Remove deletes the other account from the phone', ui.textOf(nodes, 'profile_name') === APP_USER || ui.find(nodes, 'using_now'));
+
+  // Add the second account again, then sign it out: the signed-out screen offers "Continue as" the first one.
+  await scrollTop();
+  await openDeveloper('screen_title');
+  await devLogin(SECOND_USER);
+  ({ nodes } = await ui.waitFor((ns) => ui.textOf(ns, 'profile_name') === SECOND_USER, { timeout: 30_000 }));
+  ({ nodes } = await scrollTo('sign_out'));
+  // Sign out asks first; "Stay signed in" keeps everything as it was.
+  tapNow('sign_out');
+  ({ nodes } = await ui.waitFor('confirm_sign_out', { timeout: 10_000 }));
+  check('Sign out asks first ("Sign out of <name>?")', ui.find(nodes, `Sign out of ${SECOND_USER}?`) && ui.find(nodes, 'Stay signed in'),
+    texts(nodes, /^Sign out of /).join(' | '));
+  shot('18a-sign-out-confirm.png');
+  tapNow('cancel_sign_out');
+  ({ nodes } = await ui.waitFor((ns) => !ui.find(ns, 'confirm_sign_out') && (ui.textOf(ns, 'account_current') || '').includes(SECOND_USER), { timeout: 10_000 })
+    .catch(() => ({ nodes: ui.dump() })));
+  check('"Stay signed in" keeps you signed in', (ui.textOf(nodes, 'account_current') || '').includes(SECOND_USER)
+    && ui.find(nodes, 'sign_out') && !ui.find(nodes, 'signin_google'), ui.textOf(nodes, 'account_current'));
+  ({ nodes } = await scrollTo('sign_out'));
+  tapNow('sign_out');
+  await ui.waitFor('confirm_sign_out', { timeout: 10_000 });
+  tapNow('confirm_sign_out');
+  ({ nodes } = await ui.waitFor('signin_google', { timeout: 20_000 }));
+  check('Sign out leaves the app to the sign-in screen', true);
+  check('the signed-out screen offers "Continue as" the saved account',
+    ui.findAll(nodes, 'continue_as').length === 1 && ui.find(nodes, `Continue as ${APP_USER}`) && ui.find(nodes, 'Continue with Google'),
+    texts(nodes, /^Continue /).join(' | '));
+  shot('18-signed-out-continue-as.png');
+  tapNow(`Continue as ${APP_USER}`);
+  ({ nodes } = await ui.waitFor('tab_market', { timeout: 30_000 }));
+  tapNow('tab_me');
+  ({ nodes } = await ui.waitFor((ns) => ui.textOf(ns, 'profile_name') === APP_USER, { timeout: 30_000 }));
+  ({ nodes } = await scrollTo('sign_out'));
+  check('"Continue as" signs straight in, and the signed-out account is gone',
+    ui.findAll(nodes, 'account_row').length === 0 && !ui.find(nodes, SECOND_USER), texts(nodes, 'account_name').join(', '));
+
+  // ------------------------------------------------------------------ 19 offline hub
+  if (!args.includes('--skip-offline')) {
+    await scrollTop();
+    tapNow('tab_market');
+    await ui.waitFor('sharing_row', { timeout: 30_000 });
+    setNetwork(false);
+    networkOff = true;
+    await ui.sleep(4000);
+    ({ nodes } = await waitUntil('the offline message', async () => {
+      const ns = ui.dump();
+      if (ui.find(ns, /^Can't reach the FastCompute hub\. Check your internet connection\.$/)) return { nodes: ns };
+      if (ui.find(ns, 'Refresh')) ui.tap(ns, 'Refresh');
+      return null;
+    }, 60_000, 2500));
+    check('no internet: a plain message, and the last lists stay on screen', ui.find(nodes, 'sharing_row'));
+    shot('19-offline.png');
+    setNetwork(true);
+    networkOff = false;
+    await waitUntil('back online', async () => {
+      const ns = ui.dump();
+      if (!ui.find(ns, /^Can't reach the FastCompute hub/) && ui.find(ns, 'Refresh')) return true;
+      if (ui.find(ns, 'Refresh')) ui.tap(ns, 'Refresh');
+      return false;
+    }, 90_000, 4000);
+    check('back online: the message goes away by itself', true);
+  }
+
+  // ------------------------------------------------------------------ 20-21 sign-in page preview, add account cancel
+  if (!args.includes('--skip-google')) {
+    tapNow('tab_me');
+    await ui.waitFor('profile_name', { timeout: 20_000 });
+    await openDeveloper('screen_title');
+    await scrollTo('dev_preview_page');
+    ui.adb(['logcat', '-c']);
+    tapNow('dev_preview_page');
+    await waitUntil('Chrome opens', () => /com\.android\.chrome/.test(topActivity()), 30_000);
+    await ui.sleep(2000);
+    await dismissChromePrompts();
+    const okPage = await waitForPage("You're signed in!", 25_000);
+    check('the "You\'re signed in!" page is sent to the browser', okPage, okPage ? 'page sent' : 'page not sent');
+    await ui.sleep(1500); // let the animation finish
+    shot('20-signed-in-page.png', { audit: false });
+    // The Custom Tab may have its own back history: press Back until the app is in front again.
+    for (let i = 0; i < 4 && !/com\.fastcompute\.app/.test(topActivity()); i += 1) {
+      ui.key('KEYCODE_BACK');
+      await ui.sleep(1500);
+    }
+    await ui.waitFor('developer_screen', { timeout: 20_000 });
+    ui.key('KEYCODE_BACK'); // closes the Developer screen
+    ({ nodes } = await ui.waitFor('profile_name', { timeout: 20_000 }));
+
+    ({ nodes } = await scrollTo('add_account'));
+    ui.adb(['logcat', '-c']);
+    tapNow('add_account');
+    const termsFirst = await agreeToTerms('terms_minor');
+    check('"Add another account" shows the Terms first', ui.find(termsFirst, 'terms_title') && ui.find(termsFirst, 'Agree and continue'));
+    await waitUntil('Chrome opens', () => /com\.android\.chrome/.test(topActivity()), 30_000);
+    await ui.sleep(3000);
+    await dismissChromePrompts();
+    ({ nodes } = await ui.waitFor((ns) => /Google Accounts|Sign in|Error/.test(ui.textOf(ns, 'title_bar') || ''), { timeout: 40_000 }));
+    check('"Add another account" opens Google\'s account chooser', /Sign in - Google Accounts/.test(ui.textOf(nodes, 'title_bar')), ui.textOf(nodes, 'title_bar'));
+    shot('21-add-account-google.png', { audit: false });
+    // Google's page may have its own back history: press Back until the app is in front again.
+    for (let i = 0; i < 3 && !/com\.fastcompute\.app/.test(topActivity()); i += 1) {
+      ui.key('KEYCODE_BACK');
+      await ui.sleep(1500);
+    }
+    ({ nodes } = await ui.waitFor((ns) => /cancelled/.test(ui.textOf(ns, 'message') || ''), { timeout: 20_000 })
+      .catch(() => ({ nodes: ui.dump() })));
+    // The "cancelled" message shows for 4 seconds only: the app's log says it too (debug builds).
+    const cancelLogged = /sign-in cancelled: back from the browser/.test(ui.adb(['logcat', '-d', '-s', 'FastCompute:D']));
+    check('closing Google keeps you signed in and says it was cancelled',
+      ui.find(nodes, 'tab_me') && (/cancelled/.test(ui.textOf(nodes, 'message') || '') || cancelLogged),
+      ui.textOf(nodes, 'message') || (cancelLogged ? 'message seen in the log' : 'no message'));
+  }
+
+  // ------------------------------------------------------------------ 22-26 sign out, Google sign-in plumbing
+  tapNow('tab_me');
+  ({ nodes } = await scrollTo('sign_out'));
+  tapNow('sign_out');
+  await ui.waitFor('confirm_sign_out', { timeout: 10_000 });
+  tapNow('confirm_sign_out');
+  ({ nodes } = await ui.waitFor('signin_google', { timeout: 20_000 }));
+  check('signing out the last account shows "Sign in with Google" only', ui.find(nodes, 'Sign in with Google') && !ui.find(nodes, 'continue_as'));
+  shot('22-signed-out.png');
+  // The phone runs no rentals: switching and signing out on it must not end any (they belong to the PC that started them).
+  const liveIds = [hub.ids?.aliceRental?.rental_id, hub.ids?.daveRental?.rental_id].filter(Boolean);
+  const liveStates = [];
+  for (const id of liveIds) liveStates.push((await hub.sql('select state from rentals where id = $1', [id]))[0]?.state);
+  check('switching and signing out on the phone end no rentals',
+    liveIds.length === 2 && liveStates.every((s) => ['starting', 'active', 'failover'].includes(s)), liveStates.join(', '));
+
+  if (!args.includes('--skip-google')) {
+    ui.adb(['logcat', '-c']);
+    tapNow('signin_google');
+    // The Terms come first: title, version, the full text, two choices (none picked) and the buttons.
+    ({ nodes } = await ui.waitFor('terms_screen', { timeout: 20_000 }));
+    const version = termsVersion();
+    check('"Sign in with Google" shows the Terms first, with the version and the full text',
+      ui.find(nodes, 'Terms and Privacy') && ui.textOf(nodes, 'terms_version') === `Version ${version}`
+        && ui.find(nodes, /^FastCompute .*Terms and Conditions/) && ui.find(nodes, 'terms_text'),
+      `${ui.textOf(nodes, 'terms_version')} (file: ${version})`);
+    check('two choices, none picked, and "Agree and continue" waits for one',
+      ui.find(nodes, 'I am 18 or older. I agree to the Terms and the Privacy Notice.')
+        && ui.find(nodes, 'I am under 18. My parent or guardian read this with me and agrees for me.')
+        && ui.find(nodes, 'terms_agree')?.enabled === 'false' && ui.find(nodes, 'Cancel'));
+    shot('27-terms-before-sign-in.png');
+    const box = ui.find(nodes, 'terms_text');
+    // Scroll until the last part of the Terms ("8. ...") is on screen (the text gets longer with new versions).
+    let lastSeen = null;
+    for (let i = 0; i < 25 && !lastSeen; i += 1) {
+      ui.swipeUp(box.y2 - 30, box.y1 + 30);
+      await ui.sleep(500);
+      nodes = ui.dump();
+      lastSeen = ui.find(nodes, /^8\. /);
+    }
+    check('the Terms text scrolls to the end', lastSeen && !ui.find(nodes, /^1\. What FastCompute Is/), texts(nodes, /^\d+\. /).join(' | ') || 'no part heading on screen');
+    shot('27b-terms-end.png');
+    tapNow('terms_cancel');
+    ({ nodes } = await ui.waitFor('signin_google', { timeout: 15_000 }));
+    check('"Cancel" goes back without opening Google', !/com\.android\.chrome/.test(topActivity()));
+    tapNow('signin_google');
+    await agreeToTerms('terms_adult');
+    await waitUntil('Chrome opens', () => /com\.android\.chrome/.test(topActivity()), 30_000);
+    await ui.sleep(3000);
+    await dismissChromePrompts();
+    ({ nodes } = await ui.waitFor((ns) => /Google Accounts|Sign in|Error/.test(ui.textOf(ns, 'title_bar') || ''), { timeout: 40_000 }));
+    const title = ui.textOf(nodes, 'title_bar');
+    check('Google accepts the request (Custom Tab shows Google sign-in)', /Sign in - Google Accounts/.test(title), title);
+    shot('23-google-signin.png', { audit: false });
+    let helper = signInHelper();
+    check('the app listens on a one-time 127.0.0.1 port', helper.port && helper.state, helper.port ? `port ${helper.port}` : 'not found');
+    if (helper.port) {
+      openInChrome(`http://127.0.0.1:${helper.port}/?state=wrong-state&code=fake`);
+      await ui.sleep(3000);
+      await dismissChromePrompts();
+      const page = await waitForPage('Something went wrong', 20_000);
+      check('a wrong state gets the app\'s "Something went wrong" page', page, page ? 'page sent' : 'page not sent');
+      shot('24-loopback-wrong-state.png', { audit: false });
+      ui.adb(['shell', 'am', 'start', '-a', 'android.intent.action.VIEW', '-d', 'fastcompute://open']);
+      ({ nodes } = await ui.waitFor('signin_error', { timeout: 20_000 }));
+      check('a wrong state is refused in plain words', /^Sign-in did not work\. Please try again\.$/.test(ui.textOf(nodes, 'signin_error') || '')
+        && /state_mismatch/.test(ui.adb(['logcat', '-d', '-s', 'FastCompute:D'])), ui.textOf(nodes, 'signin_error'));
+      check('fastcompute:// brings the app back', /com\.fastcompute\.app/.test(topActivity()));
+    }
+
+    // The right state with a code Google refuses: the browser waits for the app, then shows the true result.
+    ui.adb(['logcat', '-c']);
+    tapNow('signin_google');
+    await agreeToTerms();
+    await waitUntil('Chrome opens again', () => /com\.android\.chrome/.test(topActivity()), 30_000);
+    await ui.sleep(2500);
+    helper = signInHelper();
+    if (helper.port && helper.state) {
+      openInChrome(`http://127.0.0.1:${helper.port}/?state=${helper.state}&code=4%2Fnot-a-real-code`);
+      const page = await waitForPage('Something went wrong', 30_000);
+      check('a code Google refuses ends on the app\'s "Something went wrong" page', page, page ? 'page sent after the app tried' : 'page not sent');
+      shot('25-loopback-refused-code.png', { audit: false });
+      ui.adb(['shell', 'am', 'start', '-a', 'android.intent.action.VIEW', '-d', 'fastcompute://open']);
+      ({ nodes } = await ui.waitFor('signin_error', { timeout: 20_000 }));
+      check('the app says so in plain words', /^Google did not finish the sign-in\. Please try again\.$/.test(ui.textOf(nodes, 'signin_error') || ''),
+        ui.textOf(nodes, 'signin_error'));
+    } else {
+      check('the app listens again for the second try', false, 'no port/state in the log');
+    }
+
+    tapNow('signin_google');
+    await agreeToTerms();
+    await waitUntil('Chrome opens a third time', () => /com\.android\.chrome/.test(topActivity()), 30_000);
+    await ui.sleep(2500);
+    ui.key('KEYCODE_BACK');
+    ({ nodes } = await ui.waitFor((ns) => /cancelled/.test(ui.textOf(ns, 'signin_error') || ''), { timeout: 20_000 }));
+    check('closing the Google page cancels the sign-in', true, ui.textOf(nodes, 'signin_error'));
+    shot('26-cancelled.png');
+    const ports = [...ui.adb(['logcat', '-d', '-s', 'FastCompute:D']).matchAll(/waiting on 127\.0\.0\.1:(\d+)/g)].map((m) => Number(m[1]));
+    // Listening sockets only (state 0A); Chrome's finished connections may linger in TIME_WAIT.
+    const listening = new Set(ui.adb(['shell', 'cat', '/proc/net/tcp', '/proc/net/tcp6']).split('\n')
+      .map((line) => /^\s*\d+:\s+[0-9A-F]+:([0-9A-F]{4})\s+[0-9A-F]+:[0-9A-F]{4}\s+0A\s/.exec(line))
+      .filter(Boolean)
+      .map((m) => parseInt(m[1], 16)));
+    const open = ports.filter((pt) => listening.has(pt));
+    check('sign-in helpers are closed afterwards', ports.length >= 2 && open.length === 0, `ports ${ports.join(', ')}; still listening: ${open.length}`);
+  }
+
+  // ------------------------------------------------------------------ 28-30 Terms: a new account must agree first
+  ({ nodes } = await openDeveloper());
+  await devLogin(NEW_USER);
+  ({ nodes } = await ui.waitFor('terms_screen', { timeout: 40_000 }));
+  check('a new account sees the Terms before anything else', ui.find(nodes, 'terms_needed') && !ui.find(nodes, 'tab_market'),
+    ui.textOf(nodes, 'terms_needed'));
+  check('blocking Terms: nothing picked, "Agree" waits, and "Sign out" is offered',
+    ui.find(nodes, 'terms_agree')?.enabled === 'false' && ui.find(nodes, 'Agree') && ui.find(nodes, 'Sign out'));
+  shot('28-terms-blocking.png');
+  tapNow('terms_cancel');
+  ({ nodes } = await ui.waitFor('signin_google', { timeout: 20_000 }));
+  check('"Sign out" on the Terms leaves without agreeing', !ui.find(nodes, `Continue as ${NEW_USER}`));
+  ({ nodes } = await openDeveloper());
+  await devLogin(NEW_USER);
+  await agreeToTerms('terms_minor');
+  ({ nodes } = await ui.waitFor('tab_market', { timeout: 30_000 }));
+  const agreed = await new HubApi(hubUrl, { agreeToTerms: false }).rpc(NEW_USER, 'ensure_profile');
+  check('"Agree" saves the version and who agreed on the hub',
+    agreed.terms_version === termsVersion() && agreed.age_group === 'minor_with_parent' && Boolean(agreed.terms_accepted_at),
+    `${agreed.terms_version} / ${agreed.age_group}`);
+  const adLog = () => ui.adb(['logcat', '-d', '-s', 'FastComputeAds:D']).match(/ad settings: .*/g) || [];
+  await waitUntil('the ad settings follow the account', () => /UnderAge/.test(adLog().pop() || ''), 30_000).catch(() => null);
+  check('under 18: ads are tagged for under-age users and family-friendly only (rating G)',
+    /^ad settings: UnderAge \(under-age tag 1, max rating 'G'\)$/.test(adLog().pop() || ''), adLog().pop());
+  tapNow('tab_me');
+  ({ nodes } = await scrollTo('open_terms'));
+  check('Me has a "Terms and Privacy" row', /^Terms and Privacy \| Version [\d.]+ · you agreed /.test(ui.textOf(nodes, 'open_terms') || ''),
+    ui.textOf(nodes, 'open_terms'));
+  tapNow('open_terms');
+  ({ nodes } = await ui.waitFor('terms_close', { timeout: 15_000 }));
+  check('the Terms can be read again, with the day I agreed', /^Version [\d.]+ · You agreed /.test(ui.textOf(nodes, 'terms_version') || '')
+    && !ui.find(nodes, 'terms_agree'), ui.textOf(nodes, 'terms_version'));
+  shot('29-terms-read.png');
+  tapNow('terms_close');
+  await ui.waitFor('tab_me', { timeout: 15_000 });
+
+  // A small phone (360 x 640 dp): every screen still fits; nothing is cut off.
+  await devLoginAgain(APP_USER);
+  await waitUntil('the ad settings follow the account', () => /Standard/.test(adLog().pop() || ''), 30_000).catch(() => null);
+  check('switching to an adult account switches the ad settings back', /^ad settings: Standard /.test(adLog().pop() || ''), adLog().pop());
+  ui.adb(['logcat', '-c']);
+  ui.adb(['shell', 'wm', 'size', '720x1280']);
+  ui.adb(['shell', 'wm', 'density', '320']);
+  await ui.sleep(4000);
+  try {
+    for (const t of ['tab_market', 'tab_history', 'tab_wallet', 'tab_me']) {
+      ({ nodes } = await ui.waitFor(t, { timeout: 20_000 }));
+      tapNow(t);
+      await ui.sleep(3000);
+      shot(`30-small-${t.slice(4)}.png`);
+    }
+    // (the screen is only 1280 pixels high now and the tabs start near y=1070: swipe above them)
+    for (let i = 0; i < 10 && !ui.find(nodes = ui.dump(), 'open_terms'); i += 1) {
+      ui.swipeUp(950, 300);
+      await ui.sleep(700);
+    }
+    tapNow('open_terms');
+    await ui.waitFor('terms_close', { timeout: 15_000 });
+    shot('30-small-terms.png');
+    tapNow('terms_close');
+    await ui.sleep(1500);
+    const cut = [...new Set(ui.adb(['logcat', '-d', '-s', 'FastComputeLayout:D']).match(/cut off: .*/g) || [])];
+    check('small phone (360 x 640 dp): no text is cut off', cut.length === 0, cut.slice(0, 5).join(' | ') || '4 tabs and the Terms');
+  } finally {
+    ui.adb(['shell', 'wm', 'size', 'reset']);
+    ui.adb(['shell', 'wm', 'density', 'reset']);
+  }
+  await termsLicensesAndBans(hub, api);
+  await versionHelpAndReports(hub);
+  check('no emoji characters in the app', emojiSeen.length === 0, emojiSeen.slice(0, 3).join(' | '));
+  check('no Cash text anywhere in the app (Cash hours are now called Bonus hours)', cashSeen.length === 0, cashSeen.slice(0, 3).join(' | '));
+}
+
+/** Terms 0.1.1 after agreeing to 0.1.0, the open-source licenses, a blocked internet connection and a banned account. */
+async function termsLicensesAndBans(hub, api) {
+  let nodes;
+  const version = termsVersion();
+  // ------------------------------------------------------------------ 31 agreed to an older version of the Terms
+  await hub.sql(`update profiles set terms_version = '0.1.0' where id = $1`, [hub.appUid]);
+  // The app may notice by itself (it refreshes every 30 s); otherwise opening Me asks the hub again.
+  nodes = ui.dump();
+  if (ui.find(nodes, 'tab_me')) tapNow('tab_me');
+  ({ nodes } = await ui.waitFor('terms_needed', { timeout: 45_000 }));
+  check(`agreed to 0.1.0: the Terms ${version} come first, with "Agree" and "Sign out"`,
+    ui.textOf(nodes, 'terms_version') === `Version ${version}` && ui.find(nodes, 'Agree') && ui.find(nodes, 'Sign out'), ui.textOf(nodes, 'terms_version'));
+  shot('31-terms-new-version.png');
+  const box = ui.find(nodes, 'terms_text');
+  const seen = new Set();
+  // Slow drags (no fling), half a box at a time, so every line passes the screen once.
+  const step = Math.floor((box.y2 - box.y1) / 2);
+  for (let i = 0; i < 60 && !([...seen].some((s) => s.includes('Support.FastCompute@gmail.com')) && [...seen].some((s) => /^8\. /.test(s))); i += 1) {
+    ui.adb(['shell', 'input', 'swipe', '540', String(box.y2 - 40), '540', String(box.y2 - 40 - step), '1200']);
+    await ui.sleep(500);
+    ui.dump().forEach((n) => n.text && seen.add(n.text));
+  }
+  check('the longer Terms read to the end (support e-mail, 8 parts)',
+    [...seen].some((s) => s.includes('Support.FastCompute@gmail.com')) && [...seen].some((s) => /^8\. /.test(s)), `${seen.size} lines seen`);
+  shot('31b-terms-new-version-end.png');
+  await agreeToTerms('terms_adult');
+  ({ nodes } = await ui.waitFor('tab_market', { timeout: 30_000 }));
+  const [row] = await hub.sql('select terms_version, age_group from profiles where id = $1', [hub.appUid]);
+  check(`"Agree" saves version ${version}`, row && row.terms_version === version && row.age_group === 'adult', row && `${row.terms_version} / ${row.age_group}`);
+
+  // ------------------------------------------------------------------ 32 open-source licenses
+  tapNow('tab_me');
+  ({ nodes } = await scrollTo('open_licenses'));
+  tapNow('open_licenses');
+  ({ nodes } = await ui.waitFor('licenses_screen', { timeout: 15_000 }));
+  check('Open-source licenses: the thank-you line and the Apache License 2.0 group first',
+    ui.textOf(nodes, 'licenses_thanks') === 'FastCompute is built with these open-source programs. Thank you!'
+      && texts(nodes, 'license_name')[0] === 'Apache License 2.0', texts(nodes, 'license_name').join(' | '));
+  shot('32-licenses.png');
+  const coords = new Set();
+  let licenseText = null;
+  for (let i = 0; i < 90; i += 1) {
+    nodes = ui.dump();
+    texts(nodes, /^[\w.-]+:[\w.-]+ · \S+$/).forEach((s) => coords.add(s));
+    let toggle = ui.find(nodes, 'Read the license text');
+    if (licenseText == null && toggle && toggle.y > 300 && toggle.y < 2000) {
+      // Let the list stop moving first (a tap on a moving list only stops it), then tap where the button is now.
+      await ui.sleep(1500);
+      toggle = ui.find(ui.dump(), 'Read the license text');
+      if (!toggle) continue;
+      ui.tapAt(toggle.x, toggle.y);
+      await ui.waitFor('Hide the license text', { timeout: 8000 }).catch(() => null);
+      // The text opens under the button: drag it into view slowly, then read it.
+      for (let k = 0; k < 4 && licenseText == null; k += 1) {
+        const shown = ui.textOf(ui.dump(), 'license_text');
+        if (shown) licenseText = shown;
+        else {
+          ui.adb(['shell', 'input', 'swipe', '540', '1700', '540', '1100', '1200']);
+          await ui.sleep(600);
+        }
+      }
+      if (licenseText == null) licenseText = '';
+    }
+    if (ui.find(nodes, 'google_terms_link')) break;
+    // A slow drag, not a fling: the list stops where the finger stops, so no button flies past between two looks.
+    ui.adb(['shell', 'input', 'swipe', '540', '1700', '540', '1000', '1100']);
+    await ui.sleep(500);
+  }
+  check('the Apache License 2.0 text is in the app', /^Apache License\s+Version 2\.0, January 2004/.test(licenseText || ''), (licenseText || 'not shown').slice(0, 60));
+  let expected = null;
+  try {
+    expected = JSON.parse(fs.readFileSync(path.join(process.env.LOCALAPPDATA || '', 'FastCompute', 'android-build', 'app', 'generated', 'assets',
+      'generateDebugLicenseList', 'licenses', 'libraries.json'), 'utf8')).length;
+  } catch {
+    // the build folder is somewhere else: compare with what the screen shows only
+  }
+  check('every library of the build is listed with its version', coords.size > 50 && (expected == null || coords.size === expected),
+    `${coords.size} listed (build: ${expected ?? '?'})`);
+  check('Google Mobile Ads and Play services are listed apart, with a link to their terms',
+    ui.find(nodes, 'Google programs (not open source)') && ui.find(nodes, "Read Google's terms") && coords.has('com.google.android.gms:play-services-ads · 24.7.0'));
+  shot('32b-licenses-google.png');
+  tapNow('licenses_close');
+  await ui.waitFor('tab_me', { timeout: 15_000 });
+
+  // ------------------------------------------------------------------ 33 a blocked internet connection (it can end)
+  const hubWords = async () => {
+    try {
+      await api.rpc(APP_USER, 'account_overview');
+      return null;
+    } catch (e) {
+      return e.message.replace(/^\d+ /, '');
+    }
+  };
+  await hub.sql(`create or replace function public._client_ip() returns inet language sql stable as $$ select '203.0.113.7'::inet $$`);
+  await hub.sql(`insert into ip_bans (ip, offences, blocked_until, reason) values ('203.0.113.7', 2, now() + interval '90 days', 'ad farming')
+    on conflict (ip) do update set blocked_until = excluded.blocked_until`);
+  const ipText = await hubWords();
+  ui.adb(['logcat', '-c']);
+  tapNow('tab_market');
+  ({ nodes } = await ui.waitFor('blocked_screen', { timeout: 45_000 }));
+  check('a blocked connection gets a screen of its own with the hub\'s exact words',
+    ipText && ui.textOf(nodes, 'blocked_text') === ipText && /blocked on this internet connection until/.test(ipText), ui.textOf(nodes, 'blocked_text'));
+  check('it offers "Try again" and "Sign out", and nothing else of the app', ui.find(nodes, 'blocked_try_again') && ui.find(nodes, 'blocked_sign_out')
+    && !ui.find(nodes, 'tab_market'));
+  shot('33-blocked-connection.png');
+  const answers = () => (ui.adb(['logcat', '-d', '-s', 'FastCompute:D']).match(/blocked by the hub/g) || []).length;
+  await ui.sleep(4000); // answers that were already on their way
+  const first = answers();
+  await ui.sleep(35_000);
+  check('while it shows, the app does not keep asking the hub', answers() === first, `${first} -> ${answers()} blocked answers in 35 s`);
+  tapNow('blocked_try_again');
+  await ui.sleep(4000);
+  ({ nodes } = await ui.waitFor('blocked_screen', { timeout: 30_000 }));
+  check('"Try again" while still blocked shows the notice again', answers() > first, `${answers() - first} more answers`);
+  await hub.sql(`delete from ip_bans where ip = '203.0.113.7'`);
+  tapNow('blocked_try_again');
+  ({ nodes } = await ui.waitFor((ns) => ui.find(ns, 'tab_market') && !ui.find(ns, 'blocked_screen'), { timeout: 30_000 }));
+  check('when the block ends, "Try again" opens the app again', true);
+
+  // ------------------------------------------------------------------ 34 a banned account
+  await hub.sql(`update profiles set banned_at = now(), ban_reason = 'running an ad farm' where id = $1`, [hub.appUid]);
+  const banText = await hubWords();
+  tapNow('tab_me');
+  ({ nodes } = await ui.waitFor('blocked_screen', { timeout: 45_000 }));
+  check('a banned account sees the hub\'s exact words, with the support e-mail',
+    banText && ui.textOf(nodes, 'blocked_text') === banText && /banned from FastCompute for running an ad farm\..*Support\.FastCompute@gmail\.com/.test(banText),
+    ui.textOf(nodes, 'blocked_text'));
+  check('a banned account can only sign out (no "Try again")', ui.find(nodes, 'blocked_sign_out') && !ui.find(nodes, 'blocked_try_again'));
+  shot('34-banned-account.png');
+  tapNow('blocked_sign_out');
+  ({ nodes } = await ui.waitFor('signin_google', { timeout: 20_000 }));
+  check('"Sign out" takes the banned account off the phone', !ui.find(nodes, `Continue as ${APP_USER}`), texts(nodes, /^Continue as /).join(' | '));
+  await hub.sql('update profiles set banned_at = null, ban_reason = null where id = $1', [hub.appUid]);
+}
+
+/** --only-new: sign in, then only the Accounts note, Terms 0.1.1, licenses, blocked connection and ban steps. */
+async function newPartsRun(hub, api) {
+  ui.adb(['shell', 'pm', 'clear', PKG]);
+  ui.adb(['shell', 'am force-stop com.google.android.apps.nexuslauncher; am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS >/dev/null']);
+  setNetwork(true);
+  ui.adb(['logcat', '-c']);
+  ui.adb(['shell', 'am', 'start', '-n', `${PKG}/.MainActivity`]);
+  await ui.waitFor((ns) => {
+    if (ui.find(ns, 'aerr_wait')) {
+      ui.tap(ns, 'aerr_wait');
+      return null;
+    }
+    return ui.find(ns, 'signin_google');
+  }, { timeout: 90_000 });
+  let { nodes } = await openDeveloper();
+  if (ui.textOf(nodes, 'dev_hub_url') !== DEVICE_HUB_URL) {
+    tapNow('dev_hub_url');
+    await ui.sleep(500);
+    ui.clearField(60);
+    ui.typeText(DEVICE_HUB_URL);
+    await ui.sleep(500);
+  }
+  tapNow('dev_use_local');
+  await ui.waitFor((ns) => /Local test hub/.test(ui.textOf(ns, 'dev_hub_now') || ''));
+  await devLogin(APP_USER);
+  await ui.waitFor('tab_market', { timeout: 40_000 });
+  check('test login signs in and opens Market', true);
+  tapNow('tab_me');
+  ({ nodes } = await scrollTo('sign_out'));
+  if (!ui.find(nodes, 'accounts_note')) ({ nodes } = await scrollTo('accounts_note'));
+  check('the card says switching or signing out only changes this phone',
+    ui.textOf(nodes, 'accounts_note') === 'Switching or signing out only changes this phone. Rentals started on a PC keep running.',
+    ui.textOf(nodes, 'accounts_note'));
+  shot('15-me-accounts.png');
+  await scrollTop();
+  await termsLicensesAndBans(hub, api);
+  await versionHelpAndReports(hub);
+  check('no emoji characters in the app', emojiSeen.length === 0, emojiSeen.slice(0, 3).join(' | '));
+  check('no Cash text anywhere in the app (Cash hours are now called Bonus hours)', cashSeen.length === 0, cashSeen.slice(0, 3).join(' | '));
+}
+
+/** V0.0.1.4: the status light, Help (questions, "Report a problem"), "Report" on a rental, and "out of support". */
+async function versionHelpAndReports(hub) {
+  let nodes;
+  const version = installedVersion();
+  const newer = nextVersion(version);
+  const esc = (v) => v.replace(/\./g, '\\.');
+  const [meta] = await hub.sql('select min_app, latest_app from hub_meta where id = 1');
+  // Signed out after the ban checks: sign in again.
+  ({ nodes } = await openDeveloper());
+  await devLogin(APP_USER);
+  ({ nodes } = await ui.waitFor((ns) => ui.find(ns, 'tab_market') && ui.textOf(ns, 'status_word'), { timeout: 40_000 }));
+  check('the status light says "Working" (a dot and the word)', ui.textOf(nodes, 'status_word') === 'Working' && ui.find(nodes, 'status_light'),
+    ui.textOf(nodes, 'status_word'));
+  shot('35-status-working.png');
+
+  // ------------------------------------------------------------------ 35 "Updating": the hub says a function is missing
+  // (the local hub keeps a schema cache like PostgREST: reload it, so the renamed function is "not found")
+  await hub.sql('alter function public.list_trust_events(int) rename to list_trust_events_off', [], { reloadApi: true });
+  tapNow('tab_me');
+  await ui.sleep(1500);
+  tapNow('Refresh');
+  ({ nodes } = await ui.waitFor((ns) => ui.textOf(ns, 'status_word') === 'Updating', { timeout: 30_000 }).catch(() => ({ nodes: ui.dump() })));
+  check('"Could not find the function" turns the light to "Updating", with a plain sentence',
+    ui.textOf(nodes, 'status_word') === 'Updating'
+      && ui.textOf(nodes, 'status_updating') === 'FastCompute is being updated. Some things may not work for a few minutes.',
+    `${ui.textOf(nodes, 'status_word')} / ${ui.textOf(nodes, 'status_updating')}`);
+  shot('35b-status-updating.png');
+  await hub.sql('alter function public.list_trust_events_off(int) rename to list_trust_events', [], { reloadApi: true });
+  await ui.sleep(32_000);
+  tapNow('Refresh');
+  ({ nodes } = await ui.waitFor((ns) => ui.textOf(ns, 'status_word') === 'Working', { timeout: 30_000 }).catch(() => ({ nodes: ui.dump() })));
+  check('when the hub is back, the light says "Working" again', ui.textOf(nodes, 'status_word') === 'Working' && !ui.find(nodes, 'status_updating'),
+    ui.textOf(nodes, 'status_word'));
+
+  // ------------------------------------------------------------------ 36 "Offline"
+  setNetwork(false);
+  await ui.sleep(3000);
+  tapNow('Refresh');
+  ({ nodes } = await ui.waitFor((ns) => ui.textOf(ns, 'status_word') === 'Offline', { timeout: 40_000 }).catch(() => ({ nodes: ui.dump() })));
+  check('no internet turns the light to "Offline"', ui.textOf(nodes, 'status_word') === 'Offline', ui.textOf(nodes, 'status_word'));
+  shot('36-status-offline.png');
+  setNetwork(true);
+  await ui.sleep(5000);
+  tapNow('Refresh');
+  await ui.waitFor((ns) => ui.textOf(ns, 'status_word') === 'Working', { timeout: 60_000 }).catch(() => null);
+
+  // ------------------------------------------------------------------ 37 Help: questions, "Report a problem"
+  ({ nodes } = await scrollTo('open_help'));
+  tapNow('open_help');
+  ({ nodes } = await ui.waitFor('help_screen', { timeout: 15_000 }));
+  const helpFile = fs.readFileSync(path.join(__dirname, '..', 'support', 'help.txt'), 'utf8');
+  const firstQ = ((/^Q:\s*(.+)$/m.exec(helpFile) || [])[1] || '').trim();
+  const firstA = ((/^A:\s*(.+)$/m.exec(helpFile) || [])[1] || '').trim();
+  check('Help lists the questions from support/help.txt', firstQ && ui.find(nodes, firstQ), firstQ);
+  ui.tap(nodes, firstQ);
+  ({ nodes } = await ui.waitFor('help_answer', { timeout: 10_000 }).catch(() => ({ nodes: ui.dump() })));
+  check('tapping a question shows its answer', ui.textOf(nodes, 'help_answer') === firstA, (ui.textOf(nodes, 'help_answer') || '').slice(0, 60));
+  shot('37-help.png');
+  ({ nodes } = await scrollTo('report_problem'));
+  tapNow('report_problem');
+  ({ nodes } = await ui.waitFor('problem_text', { timeout: 10_000 }));
+  tapNow('problem_text');
+  await ui.sleep(800);
+  ui.typeText('The Market list did not load this morning');
+  await ui.sleep(800);
+  ui.key('KEYCODE_BACK'); // hide the keyboard
+  ({ nodes } = await scrollTo('problem_send'));
+  const notesBox = ui.find(nodes, 'problem_add_notes');
+  if (notesBox) ui.tapAt(notesBox.x, notesBox.y);
+  await ui.sleep(600);
+  tapNow('problem_send');
+  ({ nodes } = await ui.waitFor('ticket_number', { timeout: 30_000 }).catch(() => ({ nodes: ui.dump() })));
+  const ticketText = ui.textOf(nodes, 'ticket_number') || '';
+  const code = (/FC-\d{6}/.exec(ticketText) || [])[0];
+  check('"Report a problem" gives a ticket number', /^Thanks! Your ticket number is FC-\d{6}\.$/.test(ticketText), ticketText || ui.textOf(nodes, 'ticket_error'));
+  shot('37b-help-ticket.png');
+  const [tk] = code ? await hub.sql('select kind, platform, app_version, text, coalesce(length(logs), 0) as notes from support_tickets where code = $1', [code]) : [];
+  check(`the hub has the ticket (phone, V${version} from the version header, with the app's notes)`,
+    tk && tk.kind === 'problem' && tk.platform === 'phone' && tk.app_version === version && /Market list/.test(tk.text) && Number(tk.notes) > 0,
+    tk ? `${tk.kind} / ${tk.platform} / V${tk.app_version} / notes ${tk.notes}` : 'not found');
+  check('"Email us" is there', ui.find(nodes, 'email_us'));
+  tapNow('help_close');
+  await ui.waitFor('tab_me', { timeout: 15_000 });
+
+  // ------------------------------------------------------------------ 38 "Report" on one of my rentals
+  await scrollTop();
+  ({ nodes } = await scrollTo('report_user'));
+  tapNow('report_user');
+  ({ nodes } = await ui.waitFor('report_reason_mining', { timeout: 15_000 }));
+  check('Report asks why, with simple choices', ['Illegal stuff', 'Harmful AI deepfakes', 'Crypto-mining', 'Rude or harmful', 'Something else'].every((s) => ui.find(nodes, s))
+    && ui.find(nodes, 'report_send')?.enabled === 'false');
+  tapNow('report_reason_mining');
+  await ui.sleep(500);
+  tapNow('report_send');
+  ({ nodes } = await ui.waitFor('report_ticket', { timeout: 30_000 }).catch(() => ({ nodes: ui.dump() })));
+  const reportCode = (/FC-\d{6}/.exec(ui.textOf(nodes, 'report_ticket') || '') || [])[0];
+  check('the report gets a ticket number and "We never tell them who reported them."',
+    reportCode && ui.find(nodes, 'We never tell them who reported them.'), ui.textOf(nodes, 'report_ticket') || ui.textOf(nodes, 'ticket_error'));
+  shot('38-report-user.png');
+  const [rp] = reportCode ? await hub.sql(`select t.kind, t.reason, (select display_name from profiles where id = t.reported_user) as other
+    from support_tickets t where code = $1`, [reportCode]) : [];
+  check('the hub knows who it is about (the other side of the rental)', rp && rp.kind === 'report' && rp.reason === 'mining' && /Host|Renter/.test(rp.other || ''),
+    rp ? `${rp.kind} / ${rp.reason} / about ${rp.other}` : 'not found');
+  tapNow('report_done');
+  await ui.sleep(800);
+
+  // ------------------------------------------------------------------ 39 out of support
+  await hub.sql('update hub_meta set min_app = $1, latest_app = $1 where id = 1', [newer]);
+  tapNow('tab_market');
+  ({ nodes } = await ui.waitFor('out_of_support_screen', { timeout: 45_000 }).catch(() => ({ nodes: ui.dump() })));
+  check('an app the hub no longer serves shows "Please update FastCompute" with the hub\'s words',
+    ui.find(nodes, 'Please update FastCompute') && new RegExp(`^This version of FastCompute \\(V${esc(version)}\\) is out of support\\.`).test(ui.textOf(nodes, 'out_of_support_text') || ''),
+    ui.textOf(nodes, 'out_of_support_text'));
+  check('only "Update now" and "Help" are left', ui.find(nodes, 'update_now') && ui.find(nodes, 'out_of_support_help') && !ui.find(nodes, 'tab_market'));
+  shot('39-out-of-support.png');
+  tapNow('out_of_support_help');
+  ({ nodes } = await ui.waitFor('help_screen', { timeout: 15_000 }));
+  ({ nodes } = await scrollTo('email_us'));
+  check('Help works there too (questions and "Email us", no reports)', ui.find(nodes, 'email_us') && !ui.find(nodes, 'report_problem'));
+  tapNow('help_close');
+  await ui.waitFor('out_of_support_screen', { timeout: 15_000 });
+  // At start the app asks the hub (hub_info, signed out too) and stays on the update screen.
+  ui.adb(['logcat', '-c']);
+  ui.adb(['shell', 'am', 'force-stop', PKG]);
+  ui.adb(['shell', 'am', 'start', '-n', `${PKG}/.MainActivity`]);
+  ({ nodes } = await ui.waitFor('out_of_support_screen', { timeout: 45_000 }).catch(() => ({ nodes: ui.dump() })));
+  check('at start, hub_info says the version is too old, so the app opens on the update screen',
+    ui.textOf(nodes, 'out_of_support_text') === `This version of FastCompute (V${version}) is out of support. Please update to the newest version (V${newer}) to keep using FastCompute.`,
+    ui.textOf(nodes, 'out_of_support_text'));
+  const updRe = /(no update information.*|verified latest\.json.*|latest\.json did not verify.*|update check:.*)/;
+  await waitUntil('the update check', () => updRe.test(ui.adb(['logcat', '-d', '-s', 'FastCompute:D'])), 30_000).catch(() => null);
+  const updLog = (ui.adb(['logcat', '-d', '-s', 'FastCompute:D']).match(updRe) || [])[1];
+  check('the app looked for a signed update on GitHub (nothing to install yet)', /no update information \(HTTP 404/.test(updLog || '') || /verified latest\.json/.test(updLog || ''), updLog);
+  await hub.sql('update hub_meta set min_app = $1, latest_app = $2 where id = 1', [meta.min_app, meta.latest_app]);
+  ui.adb(['shell', 'am', 'force-stop', PKG]);
+  ui.adb(['shell', 'am', 'start', '-n', `${PKG}/.MainActivity`]);
+  ({ nodes } = await ui.waitFor((ns) => ui.find(ns, 'tab_market') || ui.find(ns, 'out_of_support_screen'), { timeout: 45_000 }).catch(() => ({ nodes: ui.dump() })));
+  check('when the hub serves this version again, the app opens normally', ui.find(nodes, 'tab_market') && !ui.find(nodes, 'out_of_support_screen'));
+}
+
+// ------------------------------------------------------------------ --tour: every screen, several sizes, layout checks
+
+const tourIssues = { small: [], targets: [], labels: [], overlaps: [], offscreen: [] };
+
+/** The screen's density (dots per inch, an override first) and size in pixels (asked once per screen size). */
+let screenCache = null;
+function screenNow() {
+  if (screenCache) return screenCache;
+  const d = ui.adb(['shell', 'wm', 'density']);
+  const s = ui.adb(['shell', 'wm', 'size']);
+  const dpi = Number((/Override density: (\d+)/.exec(d) || /Physical density: (\d+)/.exec(d) || [])[1] || 420);
+  const [w, h] = ((/Override size: (\d+)x(\d+)/.exec(s) || /Physical size: (\d+)x(\d+)/.exec(s) || []).slice(1).map(Number));
+  screenCache = { dpi, scale: dpi / 160, w: w || 1080, h: h || 2400 };
+  return screenCache;
+}
+
+/** Changes the emulator's screen size and density (null: back to normal). */
+async function setScreen(size, density) {
+  ui.adb(['shell', 'wm', 'size', size || 'reset']);
+  ui.adb(['shell', 'wm', 'density', density || 'reset']);
+  screenCache = null;
+  await ui.sleep(4000);
+}
+
+/**
+ * Layout checks on what is on screen now (app nodes only):
+ * - every button is at least 48 x 48 dp (rows cut by a scrolling list's edge are skipped);
+ * - every button has words or a TalkBack label (on itself or inside it);
+ * - no two pieces of text overlap; no text sticks out of the screen.
+ */
+function auditLayout(name, nodes, screen = screenNow()) {
+  const { scale, w } = screen;
+  const app = nodes.filter((n) => n.package === PKG && n.x2 > n.x1 && n.y2 > n.y1);
+  const scrollers = app.filter((n) => n.scrollable === 'true');
+  const inside = (a, b) => a.x1 >= b.x1 && a.x2 <= b.x2 && a.y1 >= b.y1 && a.y2 <= b.y2;
+  const cutByScroller = (n) => scrollers.some((s) => inside(n, { x1: s.x1, x2: s.x2, y1: s.y1 - 2000, y2: s.y2 + 2000 })
+    && (n.y1 <= s.y1 + 2 || n.y2 >= s.y2 - 2));
+  for (const n of app.filter((x) => x.clickable === 'true')) {
+    if (cutByScroller(n)) continue;
+    const wDp = (n.x2 - n.x1) / scale;
+    const hDp = (n.y2 - n.y1) / scale;
+    const label = n.text || n['content-desc'] || app.filter((c) => c !== n && inside(c, n)).map((c) => c.text || c['content-desc']).find(Boolean);
+    const what = n.id || label || `${n.class}@${n.x},${n.y}`;
+    if (wDp < 47.5 || hDp < 47.5) tourIssues.targets.push(`${name}: ${what} is ${wDp.toFixed(0)} x ${hDp.toFixed(0)} dp`);
+    if (!label) tourIssues.labels.push(`${name}: ${what} has no words or label`);
+  }
+  const textNodes = app.filter((n) => n.text);
+  // A message at the bottom (snackbar) floats over the list on purpose.
+  const floating = app.filter((n) => n.id === 'message');
+  for (let i = 0; i < textNodes.length; i += 1) {
+    const a = textNodes[i];
+    if (a.x2 > w + 1 || a.x1 < -1) tourIssues.offscreen.push(`${name}: "${a.text.slice(0, 40)}"`);
+    for (let j = i + 1; j < textNodes.length; j += 1) {
+      const b = textNodes[j];
+      if (floating.some((f) => inside(a, f) || inside(b, f))) continue;
+      const ox = Math.min(a.x2, b.x2) - Math.max(a.x1, b.x1);
+      const oy = Math.min(a.y2, b.y2) - Math.max(a.y1, b.y1);
+      if (ox <= 2 || oy <= 2) continue;
+      // A text inside another node's bounds (a field's label inside the field) is fine.
+      if (inside(a, b) || inside(b, a)) continue;
+      const smaller = Math.min((a.x2 - a.x1) * (a.y2 - a.y1), (b.x2 - b.x1) * (b.y2 - b.y1));
+      if (ox * oy > smaller * 0.15) tourIssues.overlaps.push(`${name}: "${a.text.slice(0, 30)}" / "${b.text.slice(0, 30)}"`);
+    }
+  }
+}
+
+/** A screenshot plus the screen's nodes (for the contrast measurement in scripts/android-contrast.py) and the checks. */
+async function tourShot(name) {
+  await ui.sleep(700);
+  const nodes = ui.dump();
+  shot(`${name}.png`, { audit: false });
+  for (const n of nodes) {
+    if (n.package !== PKG) continue;
+    const text = `${n.text || ''} ${n['content-desc'] || ''}`;
+    if (/\p{Extended_Pictographic}/u.test(text)) emojiSeen.push(`${name}: ${text.trim()}`);
+  }
+  fs.writeFileSync(path.join(OUT, `${name}.json`), JSON.stringify({ screen: screenNow(), nodes: nodes.filter((n) => n.package === PKG) }));
+  auditLayout(name, nodes);
+  return nodes;
+}
+
+/** Back to the top of the list on screen (works on any screen size). */
+async function tourTop() {
+  const { h } = screenNow();
+  for (let i = 0; i < 6; i += 1) {
+    ui.adb(['shell', 'input', 'swipe', '300', String(Math.round(h * 0.3)), '300', String(Math.round(h * 0.8)), '150']);
+    await ui.sleep(250);
+  }
+  await ui.sleep(600);
+}
+
+/** Every screen of every tab: from the top, then scrolled until the list ends (at most [max] screens). */
+async function tourTabs(prefix, max = 4) {
+  for (const t of ['tab_market', 'tab_history', 'tab_wallet', 'tab_me']) {
+    await ui.waitFor(t, { timeout: 20_000 });
+    tapNow(t);
+    await ui.sleep(2500);
+    await tourTop();
+    let last = '';
+    for (let i = 0; i < max; i += 1) {
+      const nodes = await tourShot(`${prefix}-${t.slice(4)}${i ? `-${i + 1}` : ''}`);
+      const sig = nodes.filter((n) => n.text).map((n) => n.text).join('|');
+      if (sig === last) break;
+      last = sig;
+      const { h } = screenNow();
+      ui.adb(['shell', 'input', 'swipe', '300', String(Math.round(h * 0.7)), '300', String(Math.round(h * 0.3)), '900']);
+      await ui.sleep(900);
+    }
+    await tourTop();
+  }
+}
+
+function cutOff() {
+  return [...new Set(ui.adb(['logcat', '-d', '-s', 'FastComputeLayout:D']).match(/cut off: .*/g) || [])];
+}
+
+/** --tour: screenshots of every screen (normal, small 360 x 640 dp, tablet 800 x 1280 dp, big text) and layout checks. */
+async function tourRun(hub) {
+  ui.adb(['shell', 'pm', 'clear', PKG]);
+  ui.adb(['shell', 'am force-stop com.google.android.apps.nexuslauncher; am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS >/dev/null']);
+  setNetwork(true);
+  ui.adb(['logcat', '-c']);
+  ui.adb(['shell', 'am', 'start', '-n', `${PKG}/.MainActivity`]);
+  let { nodes } = await ui.waitFor((ns) => {
+    if (ui.find(ns, 'aerr_wait')) {
+      ui.tap(ns, 'aerr_wait');
+      return null;
+    }
+    return ui.find(ns, 'signin_google');
+  }, { timeout: 90_000 });
+  nodes = await tourShot('01-signin');
+  check('sign-in: the word logo, three simple lines and "Sign in with Google"',
+    ui.find(nodes, 'app_title') && ui.find(nodes, 'Free credits for short ads') && ui.find(nodes, 'Sign in with Google'));
+  ({ nodes } = await openDeveloper());
+  await tourShot('02-developer');
+  if (ui.textOf(nodes, 'dev_hub_url') !== DEVICE_HUB_URL) {
+    tapNow('dev_hub_url');
+    await ui.sleep(500);
+    ui.clearField(60);
+    ui.typeText(DEVICE_HUB_URL);
+    await ui.sleep(500);
+  }
+  tapNow('dev_use_local');
+  await ui.waitFor((ns) => /Local test hub/.test(ui.textOf(ns, 'dev_hub_now') || ''));
+  await devLogin(APP_USER);
+  ({ nodes } = await ui.waitFor((ns) => ui.findAll(ns, 'request_card').length >= 1 && ui.textOf(ns, 'status_word'), { timeout: 40_000 }));
+  check('Market: the top bar has the title, the status chip and Refresh; requests come first',
+    ui.find(nodes, 'screen_title') && ui.textOf(nodes, 'status_word') === 'Working' && ui.find(nodes, 'Refresh')
+      && ui.find(nodes, 'requests_title').y < ui.find(nodes, 'request_card').y);
+  await tourTabs('03');
+
+  // Pages opened from Me, and the dialogs.
+  tapNow('tab_me');
+  ({ nodes } = await scrollTo('open_help'));
+  tapNow('open_help');
+  ({ nodes } = await ui.waitFor('help_question', { timeout: 15_000 }));
+  tapNow('help_question');
+  await ui.waitFor('help_answer', { timeout: 10_000 }).catch(() => null);
+  nodes = await tourShot('04-help');
+  check('Help: a Back button with a label, questions that open', ui.find(nodes, 'help_close') && ui.find(nodes, 'Back') && ui.find(nodes, 'help_answer'));
+  tapNow('help_close');
+  ({ nodes } = await scrollTo('open_licenses'));
+  tapNow('open_licenses');
+  await ui.waitFor('licenses_screen', { timeout: 15_000 });
+  await tourShot('05-licenses');
+  tapNow('licenses_close');
+  ({ nodes } = await scrollTo('open_terms'));
+  tapNow('open_terms');
+  await ui.waitFor('terms_close', { timeout: 15_000 });
+  await tourShot('06-terms-read');
+  tapNow('terms_close');
+  ({ nodes } = await scrollTo('sign_out'));
+  tapNow('sign_out');
+  await ui.waitFor('confirm_sign_out', { timeout: 10_000 });
+  await tourShot('07-sign-out-dialog');
+  tapNow('cancel_sign_out');
+  await ui.sleep(800);
+  await scrollTop();
+  ({ nodes } = await scrollTo('report_user'));
+  tapNow('report_user');
+  await ui.waitFor('report_reason_mining', { timeout: 15_000 });
+  await tourShot('08-report-dialog');
+  ui.key('KEYCODE_BACK');
+  await ui.sleep(800);
+
+  // Small phone (360 x 640 dp).
+  ui.adb(['logcat', '-c']);
+  await setScreen('720x1280', '320');
+  try {
+    await tourTabs('09-small', 5);
+    const cut = cutOff();
+    check('small phone (360 x 640 dp): no text is cut off', cut.length === 0, cut.slice(0, 5).join(' | ') || 'all 4 tabs, every screen');
+  } finally {
+    await setScreen(null, null);
+  }
+  // Tablet (800 x 1280 dp): the content stays a readable width, in the middle.
+  ui.adb(['logcat', '-c']);
+  await setScreen('1600x2560', '320');
+  try {
+    await tourTabs('10-tablet', 2);
+    tapNow('tab_market');
+    await ui.sleep(2000);
+    nodes = ui.dump();
+    const card = ui.find(nodes, 'sharing_row') || ui.find(nodes, 'request_card');
+    const { scale, w } = screenNow();
+    check('tablet: cards are at most 640 dp wide and centered', card && (card.x2 - card.x1) / scale <= 642 && Math.abs((card.x1 + card.x2) / 2 - w / 2) < 4 * scale,
+      card ? `${((card.x2 - card.x1) / scale).toFixed(0)} dp wide` : 'no card');
+    const cut = cutOff();
+    check('tablet: no text is cut off', cut.length === 0, cut.slice(0, 5).join(' | '));
+  } finally {
+    await setScreen(null, null);
+  }
+  // Big text (Android font size 130%).
+  ui.adb(['logcat', '-c']);
+  ui.adb(['shell', 'settings', 'put', 'system', 'font_scale', '1.3']);
+  await ui.sleep(4000);
+  try {
+    await tourTabs('11-bigtext', 4);
+    const cut = cutOff();
+    check('big text (130%): no text is cut off', cut.length === 0, cut.slice(0, 5).join(' | '));
+  } finally {
+    ui.adb(['shell', 'settings', 'put', 'system', 'font_scale', '1.0']);
+  }
+  await ui.sleep(3000);
+
+  // A brand-new account: the Terms first, then the friendly empty lists.
+  await openDeveloper('screen_title');
+  await devLogin(NEW_USER);
+  ({ nodes } = await ui.waitFor('terms_screen', { timeout: 30_000 }));
+  await tourShot('12-terms-first');
+  tapNow('terms_adult');
+  await ui.sleep(600);
+  await tourShot('12b-terms-chosen');
+  tapNow('terms_agree');
+  await ui.waitFor('tab_market', { timeout: 30_000 });
+  tapNow('tab_history');
+  ({ nodes } = await ui.waitFor('history_empty', { timeout: 30_000 }).catch(() => ({ nodes: ui.dump() })));
+  nodes = await tourShot('13-empty-history');
+  check('a new account sees a friendly empty list (picture, title, one line)', ui.find(nodes, 'history_empty') && ui.find(nodes, 'Nothing yet'));
+  tapNow('seg_credits');
+  await ui.sleep(1500);
+  await tourShot('13b-new-wallet-history');
+  tapNow('tab_me');
+  await ui.sleep(2000);
+  await tourShot('14-new-me');
+
+  // No internet: the status chip says "Offline".
+  setNetwork(false);
+  await ui.sleep(3000);
+  tapNow('Refresh');
+  ({ nodes } = await ui.waitFor((ns) => ui.textOf(ns, 'status_word') === 'Offline', { timeout: 40_000 }).catch(() => ({ nodes: ui.dump() })));
+  await tourShot('15-offline');
+  setNetwork(true);
+  await ui.sleep(4000);
+
+  // Out of support.
+  const [meta] = await hub.sql('select min_app, latest_app from hub_meta where id = 1');
+  await hub.sql(`update hub_meta set min_app = '9.0.0.0', latest_app = '9.0.0.0' where id = 1`);
+  ui.adb(['shell', 'am', 'force-stop', PKG]);
+  ui.adb(['shell', 'am', 'start', '-n', `${PKG}/.MainActivity`]);
+  await ui.waitFor('out_of_support_screen', { timeout: 45_000 }).catch(() => null);
+  await tourShot('16-out-of-support');
+  await hub.sql('update hub_meta set min_app = $1, latest_app = $2 where id = 1', [meta.min_app, meta.latest_app]);
+  ui.adb(['shell', 'am', 'force-stop', PKG]);
+  ui.adb(['shell', 'am', 'start', '-n', `${PKG}/.MainActivity`]);
+  await ui.waitFor('tab_market', { timeout: 45_000 }).catch(() => null);
+
+  // A banned account (the hub's words, only "Sign out").
+  const [nia] = await hub.sql('select id from profiles where display_name = $1', [NEW_USER]);
+  if (nia) {
+    await hub.sql(`update profiles set banned_at = now(), ban_reason = 'testing the screen' where id = $1`, [nia.id]);
+    // The app may notice by itself first (it refreshes every 15 s).
+    if (ui.find(ui.dump(), 'tab_wallet')) tapNow('tab_wallet');
+    await ui.waitFor('blocked_screen', { timeout: 45_000 }).catch(() => null);
+    await tourShot('17-banned');
+    await hub.sql('update profiles set banned_at = null, ban_reason = null where id = $1', [nia.id]);
+  }
+
+  layoutChecks();
+}
+
+/** The layout checks over every screen seen (and no emojis anywhere). */
+function layoutChecks() {
+  const counts = Object.entries(tourIssues).map(([k, v]) => `${k} ${v.length}`).join(', ');
+  check('every button is at least 48 x 48 dp', tourIssues.targets.length === 0, tourIssues.targets.slice(0, 6).join(' | '));
+  check('every button has words or a TalkBack label', tourIssues.labels.length === 0, tourIssues.labels.slice(0, 6).join(' | '));
+  check('no text overlaps other text', tourIssues.overlaps.length === 0, tourIssues.overlaps.slice(0, 6).join(' | '));
+  check('no text sticks out of the screen', tourIssues.offscreen.length === 0, tourIssues.offscreen.slice(0, 6).join(' | '));
+  check('no emoji characters in the app', emojiSeen.length === 0, emojiSeen.slice(0, 3).join(' | '));
+  fs.writeFileSync(path.join(OUT, 'tour-issues.json'), JSON.stringify(tourIssues, null, 2));
+  console.log(`      layout issues: ${counts}`);
+}
+
+/** --audit: the layout checks on a --tour folder's saved screens (no phone needed). */
+function auditFolder() {
+  const files = fs.readdirSync(OUT).filter((f) => /^\d.*\.json$/.test(f)).sort();
+  for (const f of files) {
+    const { screen, nodes } = JSON.parse(fs.readFileSync(path.join(OUT, f), 'utf8'));
+    const name = f.replace(/\.json$/, '');
+    auditLayout(name, nodes, screen);
+    for (const n of nodes) {
+      const text = `${n.text || ''} ${n['content-desc'] || ''}`;
+      if (/\p{Extended_Pictographic}/u.test(text)) emojiSeen.push(`${name}: ${text.trim()}`);
+    }
+  }
+  console.log(`      ${files.length} screens checked`);
+  layoutChecks();
+}
+
+// ------------------------------------------------------------------ hub v9 ad safety, "Check my connection", sign-in awake
+
+/** Watches the loaded test ad to its reward, then closes it. Returns once the app is in front again. */
+async function watchTestAd(onReward) {
+  ui.adb(['logcat', '-c']);
+  await ui.waitFor((ns) => ui.find(ns, 'watch_ad')?.enabled === 'true', { timeout: 90_000 });
+  tapNow('watch_ad');
+  await waitUntil('the ad opens', () => /AdActivity/.test(topActivity()), 40_000);
+  await waitUntil('AdMob grants the reward', () => /reward earned/.test(ui.adb(['logcat', '-d', '-s', 'FastComputeAds:D'])), 150_000, 1500);
+  if (onReward) await onReward();
+  await waitUntil('the ad closes', async () => {
+    if (!/AdActivity/.test(topActivity())) return true;
+    await dismissSystemDialogs();
+    ui.key('KEYCODE_BACK');
+    await ui.sleep(1500);
+    return !/AdActivity/.test(topActivity());
+  }, 120_000, 300);
+  await dismissSystemDialogs();
+}
+
+/** Taps the screen's Refresh button (it is a spinner while a refresh runs: then that refresh is enough). */
+async function refreshNow() {
+  await ui.waitFor('Refresh', { timeout: 20_000 }).catch(() => null);
+  try {
+    tapNow('Refresh');
+  } catch {
+    // a refresh is running already
+  }
+}
+
+/** The Wallet's ad card after a refresh: [want] decides when the card shows the expected state. */
+async function walletAfterRefresh(want, timeout = 30_000) {
+  await refreshNow();
+  return ui.waitFor(want, { timeout }).catch(() => ({ nodes: ui.dump() }));
+}
+
+/**
+ * Hub v9 ad safety on the Wallet, for a fresh account: each answer the hub can give (a hint, the 3-hour limit, a
+ * 6-hour pause, a warning, a reward checked by AdMob, a blocked account), with a real test ad where one is needed.
+ */
+async function adSafetyChecks(hub) {
+  let nodes;
+  const ADS_USER = 'Ada Ads';
+  ({ nodes } = await openDeveloper(ui.find(ui.dump(), 'app_title') ? 'app_title' : 'screen_title'));
+  await devLogin(ADS_USER);
+  await agreeToTerms('terms_adult');
+  await ui.waitFor('tab_market', { timeout: 30_000 });
+  const [row] = await hub.sql('select id from profiles where display_name = $1', [ADS_USER]);
+  const uid = row.id;
+  const q = (sql) => hub.sql(sql, [uid]);
+  const addClaims = (n) => hub.sql(`insert into ad_claims (user_id, created_at) select $1, now() - interval '10 minutes' from generate_series(1, ${n})`, [uid]);
+  const reset = async () => {
+    await q('delete from ad_claims where user_id = $1');
+    await q(`update profiles set next_ad_at = null, ad_ban_until = null, ban_until = null, banned_at = null, ban_reason = null, ad_strikes = 0,
+      ad_last_strike_at = null, ad_strike_ends_at = null, ad_forgiven_at = null where id = $1`);
+  };
+  tapNow('tab_wallet');
+  ({ nodes } = await ui.waitFor((ns) => /\d/.test(ui.textOf(ns, 'platform_balance') || ''), { timeout: 30_000 }));
+  check('ads: a new account may watch an ad ("Watch an ad (+50 credits)")', ui.find(nodes, 'Watch an ad (+50 credits)') && !ui.find(nodes, 'ad_hint'));
+
+  // 30 ads in 3 hours and no other use of FastCompute: a yellow hint above the button (ads still allowed).
+  await addClaims(30);
+  ({ nodes } = await walletAfterRefresh((ns) => ui.find(ns, 'ad_hint')));
+  check('ads: many ads and no other use shows the hub\'s "take a break" hint above the button',
+    /take a break/.test(ui.textOf(nodes, 'ad_hint') || '') && ui.find(nodes, 'ad_hint').y < ui.find(nodes, 'watch_ad').y, ui.textOf(nodes, 'ad_hint'));
+  shot('40-ads-hint.png');
+
+  // 35 in 3 hours: the limit, with the hub's words and an H:MM:SS countdown; the button is off.
+  await addClaims(5);
+  ({ nodes } = await walletAfterRefresh((ns) => /^More ads in \d:\d\d:\d\d$/.test(ui.textOf(ns, 'ad_status') || '')));
+  check('ads: the 3-hour limit shows the hub\'s words and an H:MM:SS countdown',
+    /35 ads in 3 hours/.test(ui.textOf(nodes, 'ad_limit') || '') && /^More ads in 2:[45]\d:\d\d$/.test(ui.textOf(nodes, 'ad_status') || ''),
+    `${ui.textOf(nodes, 'ad_status')} / ${ui.textOf(nodes, 'ad_limit')}`);
+  check('ads: the button is off while the limit lasts', ui.find(nodes, 'watch_ad')?.enabled === 'false');
+  shot('41-ads-limit.png');
+
+  // A 6-hour pause (1st strike): a red card and "Ads come back in 5:59:59".
+  await reset();
+  await q(`update profiles set ad_ban_until = now() + interval '6 hours', ad_strikes = 1, ad_last_strike_at = now(),
+    ad_strike_ends_at = now() + interval '6 hours' where id = $1`);
+  ({ nodes } = await walletAfterRefresh((ns) => /^Ads come back in 5:\d\d:\d\d$/.test(ui.textOf(ns, 'ad_status') || '')));
+  check('ads: a 6-hour pause shows a red card with the hub\'s words and "Ads come back in 5:59:.."',
+    /paused for 6 hours/.test(ui.textOf(nodes, 'ad_paused') || '') && /^Ads come back in 5:5\d:\d\d$/.test(ui.textOf(nodes, 'ad_status') || ''),
+    `${ui.textOf(nodes, 'ad_status')} / ${ui.textOf(nodes, 'ad_paused')}`);
+  check('ads: the button is off during the pause', ui.find(nodes, 'watch_ad')?.enabled === 'false');
+  shot('42-ads-paused.png');
+
+  // The timer ends: the app asks the hub again (it never assumes ads are allowed).
+  await q(`update profiles set ad_ban_until = now() + interval '20 seconds' where id = $1`);
+  ({ nodes } = await walletAfterRefresh((ns) => /^Ads come back in 0:[0-2]\d$/.test(ui.textOf(ns, 'ad_status') || '')));
+  ({ nodes } = await ui.waitFor((ns) => ui.find(ns, 'watch_ad')?.enabled === 'true' && !ui.find(ns, 'ad_paused'), { timeout: 60_000 })
+    .catch(() => ({ nodes: ui.dump() })));
+  check('ads: when the timer ends the app asks the hub again, and the button comes back',
+    ui.find(nodes, 'watch_ad')?.enabled === 'true' && !ui.find(nodes, 'ad_paused'), ui.textOf(nodes, 'ad_status'));
+
+  if (!args.includes('--skip-ad')) {
+    // A warning: an earlier strike long forgiven, then a claim that breaks the volume rule. Not paid; orange card.
+    await reset();
+    await q(`update profiles set ad_strikes = 1, ad_last_strike_at = now() - interval '3 days', ad_strike_ends_at = now() - interval '2 days'
+      where id = $1`);
+    await addClaims(34);
+    ({ nodes } = await walletAfterRefresh((ns) => ui.find(ns, 'watch_ad')?.enabled === 'true', 90_000));
+    const [{ credits_micro: beforeWarn }] = await q('select credits_micro from profiles where id = $1');
+    await watchTestAd();
+    ({ nodes } = await ui.waitFor((ns) => ui.find(ns, 'ad_warning'), { timeout: 30_000 }).catch(() => ({ nodes: ui.dump() })));
+    const [{ credits_micro: afterWarn }] = await q('select credits_micro from profiles where id = $1');
+    check('ads: a bot-like claim gets an orange warning with the hub\'s words, and a countdown',
+      /only a warning/.test(ui.textOf(nodes, 'ad_warning') || '') && /^Next ad in \d/.test(ui.textOf(nodes, 'ad_status') || ''),
+      `${ui.textOf(nodes, 'ad_status')} / ${ui.textOf(nodes, 'ad_warning')}`);
+    check('ads: the ad that hit the rule was not paid', String(afterWarn) === String(beforeWarn), `${beforeWarn} -> ${afterWarn}`);
+    shot('43-ads-warning.png');
+
+    // AdMob server-side verification: the app does not claim; it says "Checking your reward..." until the hub pays.
+    await reset();
+    await hub.sql('update hub_meta set ads_ssv = true where id = 1');
+    ({ nodes } = await walletAfterRefresh((ns) => ui.find(ns, 'watch_ad')?.enabled === 'true', 90_000));
+    const [{ credits_micro: beforeSsv }] = await q('select credits_micro from profiles where id = $1');
+    await watchTestAd();
+    nodes = ui.dump();
+    const checkingText = ui.textOf(nodes, 'ad_status') || '';
+    const checkingSeen = checkingText === 'Checking your reward...';
+    shot('44-ads-checking.png');
+    const [{ v }] = await hub.sql(`select ssv_ad_reward('e2e-ssv-' || floor(random() * 1e9)::text, $1::uuid) ->> 'status' as v`, [uid]);
+    ({ nodes } = await ui.waitFor((ns) => num(ui.textOf(ns, 'platform_balance')) === credits(beforeSsv) + 50, { timeout: 30_000 })
+      .catch(() => ({ nodes: ui.dump() })));
+    const sources = await q('select source from ad_claims where user_id = $1');
+    check('ads (AdMob checks rewards): "Checking your reward..." while the hub waits for Google',
+      checkingSeen, checkingText || 'no status line');
+    check('ads (AdMob checks rewards): the app never claims; Google\'s callback pays +50 and the app shows it',
+      v === 'allowed' && num(ui.textOf(nodes, 'platform_balance')) === credits(beforeSsv) + 50 && sources.length === 1 && sources[0].source === 'ssv',
+      `ssv ${v}, balance ${ui.textOf(nodes, 'platform_balance')}, claims ${sources.map((s) => s.source).join(',')}`);
+    check('ads: the ad asked AdMob to verify the reward for this account', /server-side verification: user id set/.test(ui.adb(['logcat', '-d', '-s', 'FastComputeAds:D'])));
+    await hub.sql('update hub_meta set ads_ssv = false where id = 1');
+  }
+
+  // Blocked for 90 days: the full-screen notice (the hub's words), and only "Sign out".
+  await reset();
+  await q(`update profiles set ban_until = now() + interval '90 days', ban_reason = 'using a bot or auto-clicker for ads', ad_strikes = 2 where id = $1`);
+  await refreshNow();
+  ({ nodes } = await ui.waitFor('blocked_screen', { timeout: 45_000 }).catch(() => ({ nodes: ui.dump() })));
+  check('ads: a 90-day block shows the full-screen notice with the hub\'s words and only "Sign out"',
+    ui.find(nodes, 'blocked_screen') && /blocked from FastCompute|banned from FastCompute/.test(ui.textOf(nodes, 'blocked_text') || '')
+      && ui.find(nodes, 'blocked_sign_out') && !ui.find(nodes, 'blocked_try_again'), ui.textOf(nodes, 'blocked_text'));
+  shot('45-ads-blocked.png');
+  await reset();
+  tapNow('blocked_sign_out');
+  await ui.waitFor((ns) => ui.find(ns, 'signin_google') || ui.find(ns, 'tab_market'), { timeout: 30_000 }).catch(() => null);
+}
+
+/** Help > "Check my connection": five checks with a dot and simple words, "Check again", and "Email us" when one fails. */
+async function connectionCheckChecks() {
+  let nodes;
+  tapNow('tab_me');
+  ({ nodes } = await scrollTo('open_help'));
+  tapNow('open_help');
+  await ui.waitFor('help_screen', { timeout: 15_000 });
+  ({ nodes } = await scrollTo('check_connection'));
+  tapNow('check_connection');
+  ({ nodes } = await ui.waitFor((ns) => ui.find(ns, 'connection_running') || ui.find(ns, 'connection_step_0'), { timeout: 20_000 }).catch(() => ({ nodes: ui.dump() })));
+  check('connection check: "Checking..." with a spinner while it runs', ui.find(nodes, 'Checking...') || ui.find(nodes, 'connection_step_0'));
+  ({ nodes } = await ui.waitFor('connection_step_0', { timeout: 60_000 }));
+  ({ nodes } = await scrollToAll(['connection_step_0', 'check_again']).catch(() => scrollTo('check_again')));
+  const steps = [0, 1, 2, 3, 4].map((i) => ui.textOf(nodes, `connection_step_${i}`) || '');
+  check('connection check: five steps (Internet, hub address, hub, Google sign-in, sign-in helper), all working here',
+    steps.filter(Boolean).length === 5 && /^Internet/.test(steps[0]) && /Sign-in helper on this phone/.test(steps[4]) && ui.textOf(nodes, 'connection_result') === 'Everything works.',
+    steps.join(' | '));
+  check('connection check: "Check again" and "Copy"; no "Email us" when everything works',
+    ui.find(nodes, 'check_again') && ui.find(nodes, 'connection_copy') && !ui.find(nodes, 'connection_email'));
+  shot('46-connection-ok.png');
+  setNetwork(false);
+  await ui.sleep(3000);
+  tapNow('check_again');
+  ({ nodes } = await ui.waitFor((ns) => ui.find(ns, 'connection_email') || ui.textOf(ns, 'connection_result') === 'Everything works.', { timeout: 90_000 })
+    .catch(() => ({ nodes: ui.dump() })));
+  ({ nodes } = await scrollTo('connection_step_0', { down: false }).catch(() => ({ nodes: ui.dump() })));
+  const offline = ui.textOf(nodes, 'connection_step_0') || '';
+  check('connection check without internet: the Internet line says what to do', /^Internet \| This phone is not connected to the internet/.test(offline), offline);
+  ({ nodes } = await scrollTo('connection_email').catch(() => ({ nodes: ui.dump() })));
+  check('connection check: a failed step offers "Email us" with the summary', ui.find(nodes, 'connection_email'));
+  shot('47-connection-offline.png');
+  setNetwork(true);
+  await ui.sleep(4000);
+  tapNow('help_close');
+  await ui.waitFor('tab_me', { timeout: 15_000 });
+}
+
+/**
+ * The sign-in freeze fix: while Google sign-in is open in the Custom Tab for 60+ s, Android must not cache or freeze
+ * the app (its 127.0.0.1 helper has to answer Google's redirect). Afterwards the sign-in service is gone.
+ */
+async function signInStaysAwake() {
+  let nodes = ui.dump();
+  ui.adb(['logcat', '-c']);
+  if (ui.find(nodes, 'signin_google')) tapNow('signin_google');
+  else {
+    tapNow('tab_me');
+    ({ nodes } = await scrollTo('add_account'));
+    tapNow('add_account');
+  }
+  await agreeToTerms('terms_adult');
+  await waitUntil('Chrome opens', () => /com\.android\.chrome/.test(topActivity()), 30_000);
+  await ui.sleep(2500);
+  await dismissChromePrompts();
+  const helper = signInHelper();
+  const pid = ui.adb(['shell', 'pidof', PKG]).trim().split(/\s+/)[0];
+  const uid = ui.adb(['shell', 'stat', '-c', '%u', `/proc/${pid}`]).trim();
+  const sh = (cmd) => {
+    try {
+      return ui.adb(['shell', cmd]).trim();
+    } catch {
+      return '';
+    }
+  };
+  const services = () => ui.adb(['shell', 'dumpsys', 'activity', 'services', PKG]);
+  const serviceRunning = /ServiceRecord\{[^}]*SignInService/.test(services());
+  const samples = [];
+  const started = Date.now();
+  while (Date.now() - started < 66_000) {
+    await ui.sleep(11_000);
+    const freeze = sh(`cat /sys/fs/cgroup/uid_${uid}/pid_${pid}/cgroup.freeze 2>/dev/null; cat /sys/fs/cgroup/apps/uid_${uid}/pid_${pid}/cgroup.freeze 2>/dev/null`)
+      .split(/\s+/).filter(Boolean);
+    samples.push({
+      t: Math.round((Date.now() - started) / 1000),
+      adj: Number(sh(`cat /proc/${pid}/oom_score_adj`)),
+      freeze: freeze.length ? freeze.join(',') : '?',
+      // The helper answers any request on its port (a probe is not a sign-in answer).
+      answer: sh(`printf 'GET /probe HTTP/1.0\\r\\n\\r\\n' | timeout 4 nc 127.0.0.1 ${helper.port} | head -1`),
+      chrome: /com\.android\.chrome/.test(topActivity()),
+    });
+  }
+  check('sign-in awake: the sign-in service runs while Google is open', serviceRunning);
+  check('sign-in awake: Google sign-in stayed open in front for 66 s', samples.every((s) => s.chrome));
+  check('sign-in awake: Android keeps the app in use (oom_score_adj <= 250 every 11 s)', samples.every((s) => s.adj <= 250),
+    samples.map((s) => `${s.t}s:${s.adj}`).join(' '));
+  check('sign-in awake: the app is never frozen (cgroup.freeze = 0)', samples.every((s) => /^0(,0)*$/.test(s.freeze)),
+    samples.map((s) => `${s.t}s:${s.freeze}`).join(' '));
+  check('sign-in awake: the 127.0.0.1 helper answers every 11 s while Google is open', samples.every((s) => /^HTTP\/1\.[01] /.test(s.answer)),
+    samples.map((s) => `${s.t}s:${s.answer.slice(0, 15) || 'no answer'}`).join(' '));
+  openInChrome(`http://127.0.0.1:${helper.port}/?state=${helper.state}&code=4%2Fnot-a-real-code`);
+  const page = await waitForPage('Something went wrong', 30_000);
+  check('sign-in awake: after 66 s the 127.0.0.1 helper still answers Google\'s redirect', page && helper.port, `port ${helper.port}`);
+  ui.adb(['shell', 'am', 'start', '-a', 'android.intent.action.VIEW', '-d', 'fastcompute://open']);
+  await waitUntil('the sign-in service stops', () => !/ServiceRecord\{[^}]*SignInService/.test(services()), 30_000).catch(() => null);
+  check('sign-in awake: after sign-in ends, the service has stopped', !/ServiceRecord\{[^}]*SignInService/.test(services()));
+  await ui.waitFor((ns) => ui.find(ns, 'signin_error') || ui.find(ns, 'tab_market') || ui.find(ns, 'tab_me'), { timeout: 20_000 }).catch(() => null);
+}
+
+/** --ads: sign in, then the ad-safety screens, "Check my connection" and the sign-in freeze fix. */
+async function adsRun(hub) {
+  ui.adb(['shell', 'pm', 'clear', PKG]);
+  ui.adb(['shell', 'am force-stop com.google.android.apps.nexuslauncher; am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS >/dev/null']);
+  setNetwork(true);
+  ui.adb(['shell', 'settings', 'put', 'secure', 'immersive_mode_confirmations', 'confirmed']);
+  ui.adb(['logcat', '-c']);
+  ui.adb(['shell', 'am', 'start', '-n', `${PKG}/.MainActivity`]);
+  let { nodes } = await ui.waitFor((ns) => {
+    if (ui.find(ns, 'aerr_wait')) {
+      ui.tap(ns, 'aerr_wait');
+      return null;
+    }
+    return ui.find(ns, 'signin_google');
+  }, { timeout: 90_000 });
+  ({ nodes } = await openDeveloper());
+  if (ui.textOf(nodes, 'dev_hub_url') !== DEVICE_HUB_URL) {
+    tapNow('dev_hub_url');
+    await ui.sleep(500);
+    ui.clearField(60);
+    ui.typeText(DEVICE_HUB_URL);
+    await ui.sleep(500);
+  }
+  tapNow('dev_use_local');
+  await ui.waitFor((ns) => /Local test hub/.test(ui.textOf(ns, 'dev_hub_now') || ''));
+  ui.key('KEYCODE_BACK');
+  await ui.waitFor('signin_google', { timeout: 15_000 });
+  await adSafetyChecks(hub);
+  ({ nodes } = await openDeveloper(ui.find(ui.dump(), 'app_title') ? 'app_title' : 'screen_title'));
+  await devLogin(APP_USER);
+  await ui.waitFor('tab_market', { timeout: 40_000 });
+  await connectionCheckChecks();
+  if (!args.includes('--skip-google')) await signInStaysAwake();
+  check('no emoji characters in the app', emojiSeen.length === 0, emojiSeen.slice(0, 3).join(' | '));
+}
+
+async function main() {
+  fs.mkdirSync(OUT, { recursive: true });
+  if (args.includes('--audit')) {
+    auditFolder();
+    const failedAudit = results.filter((r) => !r.ok);
+    fs.writeFileSync(path.join(OUT, 'audit-results.json'), JSON.stringify({ when: new Date().toISOString(), results }, null, 2));
+    console.log(`\n${results.length - failedAudit.length}/${results.length} checks passed`);
+    process.exitCode = failedAudit.length ? 1 : 0;
+    return;
+  }
+  const hub = await startSeededHub();
+  const hubUrl = hub.hubUrl;
+  console.log(`local test hub on ${hubUrl} (the app uses ${DEVICE_HUB_URL})`);
+  const api = new HubApi(hubUrl);
+
+  try {
+    if (APK) {
+      ui.adb(['install', '-r', APK], { timeout: 180_000 });
+      check('install APK', true, path.basename(APK));
+    }
+    if (args.includes('--tour')) await tourRun(hub);
+    else if (args.includes('--ads')) await adsRun(hub);
+    else if (args.includes('--only-new')) await newPartsRun(hub, api);
+    else await fullRun(hub, api, hubUrl);
+  } catch (e) {
+    check('e2e run completed', false, e.message);
+    try {
+      shot('99-failure.png', { audit: false });
+      fs.writeFileSync(path.join(OUT, '99-failure.txt'), ui.describe(ui.dump()));
+    } catch {
+      // ignore
+    }
+  } finally {
+    if (networkOff) setNetwork(true);
+    await hub.close();
+  }
+
+  const failed = results.filter((r) => !r.ok);
+  fs.writeFileSync(path.join(OUT, 'results.json'), JSON.stringify({ when: new Date().toISOString(), results }, null, 2));
+  console.log(`\n${results.length - failed.length}/${results.length} checks passed`);
+  process.exitCode = failed.length ? 1 : 0;
+}
+
+main().catch((e) => {
+  console.error(e.stack || e);
+  process.exit(1);
+});

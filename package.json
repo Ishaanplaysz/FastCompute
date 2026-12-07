@@ -1,0 +1,31 @@
+{
+  "name": "fastcompute",
+  "productName": "FastCompute",
+  "version": "0.0.1.4",
+  "description": "Share and rent CPU, RAM, GPU and storage with credits, peer to peer.",
+  "private": true,
+  "main": "app/main/main.js",
+  "scripts": {
+    "deps": "node scripts/dev.mjs install",
+    "start": "node scripts/dev.mjs start",
+    "hub": "node scripts/dev.mjs hub",
+    "test": "node scripts/dev.mjs test",
+    "build-image": "node scripts/dev.mjs node scripts/build-base-image.js"
+  },
+  "allowScripts": {
+    "electron@45.5.0": true
+  },
+  "dependencies": {
+    "@electric-sql/pglite": "0.6.0",
+    "@novnc/novnc": "1.7.0",
+    "@supabase/supabase-js": "2.119.2",
+    "@xterm/addon-fit": "0.11.0",
+    "@xterm/xterm": "6.0.0",
+    "ssh2": "1.17.0",
+    "ws": "8.23.0"
+  },
+  "devDependencies": {
+    "electron": "45.5.0",
+    "playwright": "1.65.1"
+  }
+}

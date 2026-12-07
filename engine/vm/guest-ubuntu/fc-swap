@@ -1,0 +1,26 @@
+#!/bin/sh
+# FastCompute encrypted swap (a new random key on every boot): fc-swap start | stop
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+case "${1:-}" in
+start)
+	dev=""
+	for b in /sys/block/vd*; do
+		if [ "$(cat "$b/serial" 2>/dev/null)" = fcswap ]; then dev="/dev/${b##*/}"; break; fi
+	done
+	[ -n "$dev" ] || { echo "fc-swap: no swap disk"; exit 0; }
+	modprobe -q dm_crypt 2>/dev/null || true
+	cryptsetup open --type plain --batch-mode --cipher aes-xts-plain64 --key-size 512 \
+		--key-file /dev/urandom --keyfile-size 64 "$dev" fcswap &&
+		mkswap /dev/mapper/fcswap >/dev/null &&
+		swapon /dev/mapper/fcswap
+	;;
+stop)
+	swapoff /dev/mapper/fcswap 2>/dev/null
+	cryptsetup close fcswap 2>/dev/null
+	exit 0
+	;;
+*)
+	echo "usage: fc-swap start|stop" >&2
+	exit 1
+	;;
+esac

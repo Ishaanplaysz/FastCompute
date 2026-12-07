@@ -1,0 +1,53 @@
+FastCompute Help
+Version 2
+
+Q: What is FastCompute?
+A: FastCompute lets people share their computer's power. You can rent a small computer (a mini-PC), space for files, or graphics power from other people and pay with credits. You can also share your own PC and earn credits.
+
+Q: How do I get credits?
+A: You get 200 free credits when you sign up. You earn more when people use what you share. In the phone app you can also watch an ad for 50 credits (one every 5 minutes, up to 35 in 3 hours).
+
+Q: Why can't I watch more ads right now?
+A: There are two limits: one ad every 5 minutes, and up to 35 ads in 3 hours. The app shows a timer. When it ends, you can watch ads again.
+
+Q: Why are my ads paused?
+A: If ads are watched like a robot would (a bot or auto-clicker), ads and ad rewards pause for 6 hours. If it happens again, the account is blocked for 90 days, and after that for good. Watching lots of ads without ever using FastCompute can look like that too, so use FastCompute as well. Credits you already got are not taken back.
+
+Q: What are Bonus hours?
+A: Free rental hours you earn by sharing: 1 hour for every 500 credits you earn, and 0.25 hours for every full hour your PC waits as a backup. The host says yes first.
+
+Q: Is it safe to share my PC?
+A: Yes. People get a locked box (a mini-PC) on your PC. They can't see your files and you can't see theirs. Only share a PC that is yours and stays cool.
+
+Q: Can the host see what I do on my mini-PC?
+A: No. Your mini-PC is locked and its connection is encrypted. The host can't look inside it, and you never learn who the host is.
+
+Q: What is the Trust Score?
+A: It shows how reliable someone is. Hosts get points when they stay online. Going offline while someone uses your PC costs 5 points. Stopping with 60 minutes of notice costs nothing.
+
+Q: My mini-PC stopped. What happened?
+A: Its host may have gone offline. If you picked a backup, it moves to another PC by itself. You stop paying when it stops.
+
+Q: How do I stop sharing?
+A: Go to Share and press Stop. If someone is using it, pick how much notice to give them. 60 minutes of notice costs no Trust Score.
+
+Q: How do I update FastCompute?
+A: When a new version is ready, FastCompute asks you. Press Install now. Your sign-in, settings and files stay. If someone is using your PC, you can wait until they are done.
+
+Q: Why does it say "out of support"?
+A: Your FastCompute is too old to work any more. Press Update now to get the newest one. Your sign-in, settings and files stay.
+
+Q: The phone app can't connect or sign in. What do I do?
+A: Open Help and press Check my connection. It tests your internet, the FastCompute hub, Google sign-in and the app's sign-in helper, and tells you which one is not working. If your internet provider blocks the hub, try another Wi-Fi or turn on Private DNS (dns.google).
+
+Q: My phone says Play Protect "hasn't seen this app". Is it safe?
+A: Yes. Your phone says this for apps that do not come from the Play Store yet, because Google has not checked them before. Press More details, then Install anyway. You can also press Scan app to let Google check it.
+
+Q: Why is my account banned?
+A: Accounts that break the rules (for example using ad farms, bots or auto-clickers to get credits) are blocked, for 90 days or for good. If you think it is a mistake, write to Support.FastCompute@gmail.com.
+
+Q: How do I report someone?
+A: Open the rental and press Report. Tell us what happened. We never tell them who reported them.
+
+Q: How do I contact you?
+A: Press Report a problem (you get a ticket number), or email Support.FastCompute@gmail.com.

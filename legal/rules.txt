@@ -1,0 +1,9 @@
+Before you start: the FastCompute rules
+Version 2
+
+By clicking "Agree", I agree that I will not use FastCompute to run, store or share:
+  - anything illegal,
+  - harmful AI deepfakes (fake photos, videos or voices of real people, made to trick or hurt someone, or made without their OK), or
+  - crypto-mining apps or tools.
+
+I understand that illegal content can be punished by law, and that breaking these rules gets my account blocked. FastCompute follows Indian law and may have to give information to the police when the law requires it.

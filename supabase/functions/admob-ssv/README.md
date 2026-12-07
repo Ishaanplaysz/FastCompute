@@ -1,0 +1,47 @@
+AdMob server-side verification (SSV) for FastCompute
+=====================================================
+
+What it does
+------------
+After someone watches a rewarded ad in the phone app, Google's AdMob servers call this function. The
+function checks Google's signature. Then the hub (ssv_ad_reward in supabase/setup.sql) pays 50 credits,
+once per ad, using the same rules as the app's own claims:
+  - 5 minutes between ads;
+  - at most 35 ads in 3 hours;
+  - bot/auto-clicker strikes.
+Nobody can fake a reward by calling the hub directly, because the payment comes from Google.
+
+Until you turn SSV on, the app's own claim (claim_ad_reward) pays as before, and the safety rules still
+apply. Google's TEST ad units (the ones the app uses now) cannot call this function. SSV needs your own
+AdMob account and ad unit.
+
+Set it up (about 15 minutes, once)
+----------------------------------
+1. AdMob:
+   - make the real app and a "Rewarded" ad unit: reward 50, item "credits";
+   - put the real app id and unit id in android/app/build.gradle.kts (they replace Google's test ids).
+2. Deploy this function (needs Node.js; you log in to Supabase once):
+     npx supabase login
+     npx supabase functions deploy admob-ssv --no-verify-jwt --project-ref sdnypykulblmaeqqhjkp
+   --no-verify-jwt is needed because Google does not send a Supabase login. The function checks Google's
+   signature instead. Supabase gives the function SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY by itself.
+   If you use the new secret keys instead: npx supabase secrets set FASTCOMPUTE_SERVICE_KEY=sb_secret_...
+3. In AdMob, open the ad unit, then "Server-side verification". Set the callback URL to:
+     https://sdnypykulblmaeqqhjkp.supabase.co/functions/v1/admob-ssv
+   Press "Verify URL". It should say it worked (the test call has no FastCompute user, so nothing is paid).
+4. When everyone has the app version that sends its user id to AdMob (V0.0.1.4 or newer), turn on
+   "only Google pays" in the Supabase SQL Editor:
+     update hub_meta set ads_ssv = true;
+   Older apps then still show ads, but only Google's verified callbacks pay.
+   To undo: update hub_meta set ads_ssv = false;
+
+Check it
+--------
+- Supabase Dashboard > Edge Functions > admob-ssv > Logs: refused calls say "bad signature".
+- SQL Editor: select * from ad_ssv_rewards order by created_at desc limit 20;
+- Strikes: select * from admin_ad_strikes(30);
+
+Files
+-----
+- ssv.mjs: all the logic (works in Deno and Node). Tests: tests/admob-ssv.test.js.
+- index.ts: the Supabase Edge Function entry point.

@@ -1,0 +1,334 @@
+'use strict';
+// Builds and verifies the mini-PC base image (fc-base-v1.qcow2).
+// The build boots the upstream Alpine "tiny" cloud image once under QEMU with
+// normal user networking, provisions it through tiny-cloud NoCloud user-data
+// (guest/provision.sh), lets it power off, then compresses the result.
+
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
+const { spawn } = require('node:child_process');
+const paths = require('./paths');
+const qemu = require('./qemu');
+const { buildFatImage } = require('./fat');
+
+const fsp = fs.promises;
+// Bump the version whenever the guest changes: existing VMs' root disks are
+// overlays on the old file, so an image is never replaced in place.
+const VERSION = 'fc-base-v3';
+const GUEST_DIR = path.join(__dirname, 'guest');
+const GUEST_FILES = [
+  'fc-unlock', 'fc-lock', 'fc-seed-apply', 'fc-init.openrc', 'fc-swap.openrc',
+  'sshd_config', 'proxy.sh', 'sudoers-fc',
+];
+const BUILD_TIMEOUT_MS = 30 * 60_000;
+
+const imagePath = () => path.join(paths.imagesDir(), `${VERSION}.qcow2`);
+const metaPath = () => path.join(paths.imagesDir(), `${VERSION}.json`);
+const verifiedPath = () => path.join(paths.imagesDir(), `${VERSION}.verified.json`);
+const lockPath = () => path.join(paths.imagesDir(), `${VERSION}.lock`);
+const workDir = () => path.join(paths.imagesDir(), `${VERSION}.build`);
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function hashFile(file, algo) {
+  return new Promise((resolve, reject) => {
+    const h = crypto.createHash(algo);
+    fs.createReadStream(file)
+      .on('data', (d) => h.update(d))
+      .on('error', reject)
+      .on('end', () => resolve(h.digest('hex')));
+  });
+}
+
+function readJson(file) {
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function pidAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e.code === 'EPERM';
+  }
+}
+
+/** True if a verified image exists. Throws if an image exists but fails verification. */
+async function verifyExisting(log) {
+  const img = imagePath();
+  const meta = readJson(metaPath());
+  if (!fs.existsSync(img) || !meta || !meta.sha256) return false;
+  const st = fs.statSync(img);
+  const cached = readJson(verifiedPath());
+  if (cached && cached.size === st.size && cached.mtimeMs === st.mtimeMs && cached.sha256 === meta.sha256) {
+    return true;
+  }
+  log(`verifying ${path.basename(img)}`);
+  const sha256 = await hashFile(img, 'sha256');
+  if (sha256 !== meta.sha256) {
+    throw new Error(`base image ${img} failed verification (sha256 mismatch); delete it and ${path.basename(metaPath())} to rebuild`);
+  }
+  fs.writeFileSync(verifiedPath(), JSON.stringify({ size: st.size, mtimeMs: st.mtimeMs, sha256 }));
+  return true;
+}
+
+/** Cross-process lock so only one build runs at a time. */
+async function withLock(log, fn) {
+  const lock = lockPath();
+  const deadline = Date.now() + BUILD_TIMEOUT_MS + 5 * 60_000;
+  let announced = false;
+  for (;;) {
+    try {
+      const fd = fs.openSync(lock, 'wx');
+      fs.writeSync(fd, String(process.pid));
+      fs.closeSync(fd);
+      break;
+    } catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+      const owner = parseInt(fs.readFileSync(lock, 'utf8'), 10);
+      if (!owner || (owner !== process.pid && !pidAlive(owner))) {
+        try { fs.unlinkSync(lock); } catch { /* raced */ }
+        continue;
+      }
+      if (Date.now() > deadline) throw new Error('timed out waiting for another base-image build');
+      if (!announced) log(`waiting for the base-image build in process ${owner}`);
+      announced = true;
+      await sleep(2000);
+    }
+  }
+  try {
+    return await fn();
+  } finally {
+    try { fs.unlinkSync(lock); } catch { /* already gone */ }
+  }
+}
+
+function guestFile(name) {
+  // Shell scripts must have LF line endings even if git checked them out with CRLF.
+  return fs.readFileSync(path.join(GUEST_DIR, name), 'utf8').replace(/\r\n/g, '\n');
+}
+
+async function verifySource(log) {
+  const src = paths.alpineImage();
+  if (!fs.existsSync(src)) throw new Error(`Alpine image not found: ${src}`);
+  const sumFile = `${src}.sha512`;
+  if (!fs.existsSync(sumFile)) {
+    log(`warning: ${path.basename(sumFile)} missing; source image not verified`);
+    return src;
+  }
+  const expected = (fs.readFileSync(sumFile, 'utf8').match(/[0-9a-f]{128}/i) || [''])[0].toLowerCase();
+  const actual = await hashFile(src, 'sha512');
+  if (!expected || actual !== expected) throw new Error(`Alpine image checksum mismatch: ${src}`);
+  return src;
+}
+
+/** Boots the builder VM and waits until it has provisioned itself and powered off. */
+function runBuilder({ accel, root, cidata, serialLog, log, progress, memMb = 1536, timeoutMs = BUILD_TIMEOUT_MS, what = 'base-image' }) {
+  return new Promise((resolve, reject) => {
+    const args = [
+      '-nodefaults', '-no-user-config', '-display', 'none', '-vga', 'none', '-monitor', 'none',
+      '-L', paths.qemuDataDir(),
+      '-machine', 'q35', ...qemu.accelArgs(accel), '-smp', '2', '-m', String(memMb), '-no-reboot',
+      '-chardev', `file,id=ser0,path=${qemu.optValue(serialLog)}`, '-serial', 'chardev:ser0',
+      '-drive', `file=${qemu.optValue(root)},if=none,id=root,format=qcow2,discard=unmap`,
+      '-device', 'virtio-blk-pci,drive=root,serial=fcroot,bootindex=0',
+      '-drive', `file=${qemu.optValue(cidata)},if=none,id=cidata,format=raw,readonly=on`,
+      '-device', 'virtio-blk-pci,drive=cidata,serial=fccidata',
+      '-netdev', 'user,id=n0', '-device', 'virtio-net-pci,netdev=n0',
+      '-device', 'virtio-rng-pci',
+    ];
+    const child = spawn(paths.qemuSystemExe(), args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    let stderr = '';
+    child.stdout.on('data', () => {});
+    child.stderr.on('data', (d) => { stderr = (stderr + d.toString('utf8')).slice(-4000); });
+
+    const packages = [];
+    let offset = 0;
+    let pending = '';
+    let done = false;
+    let failed = null;
+    let doneAt = 0;
+    let settled = false;
+
+    const readSerial = () => {
+      let fd;
+      try {
+        fd = fs.openSync(serialLog, 'r');
+        const st = fs.fstatSync(fd);
+        if (st.size > offset) {
+          const buf = Buffer.alloc(st.size - offset);
+          fs.readSync(fd, buf, 0, buf.length, offset);
+          offset = st.size;
+          pending += buf.toString('utf8');
+          const lines = pending.split(/\r?\n/);
+          pending = lines.pop();
+          for (const raw of lines) {
+            const line = raw.trim();
+            let m;
+            if ((m = /^FCB:(\d+):(.*)$/.exec(line))) {
+              const pct = Number(m[1]);
+              if (pct >= 100) { done = true; doneAt = Date.now(); }
+              else progress(10 + Math.round(pct * 0.7), m[2]);
+            } else if ((m = /^FCB-ERROR:(.*)$/.exec(line))) {
+              failed = m[1];
+            } else if ((m = /^FCPKG:(\S+)$/.exec(line))) {
+              packages.push(m[1]);
+            }
+          }
+        }
+      } catch { /* not created yet */ } finally {
+        if (fd !== undefined) fs.closeSync(fd);
+      }
+    };
+
+    const tail = () => {
+      try {
+        return fs.readFileSync(serialLog, 'utf8').split(/\r?\n/).slice(-25).join('\n');
+      } catch {
+        return '';
+      }
+    };
+
+    const started = Date.now();
+    const timer = setInterval(() => {
+      readSerial();
+      // The guest powers itself off after "done"; kill it if that never happens.
+      if ((done || failed) && Date.now() - (doneAt || started) > 120_000) child.kill();
+      if (Date.now() - started > timeoutMs) {
+        failed = failed || `build timed out after ${timeoutMs / 60_000} min`;
+        child.kill();
+      }
+    }, 1000);
+
+    child.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      clearInterval(timer);
+      reject(err);
+    });
+    child.on('exit', (code) => {
+      if (settled) return;
+      settled = true;
+      clearInterval(timer);
+      readSerial();
+      if (done && !failed) {
+        resolve({ packages, code });
+      } else {
+        const why = failed || `QEMU exited (${code}) before provisioning finished`;
+        const e = new Error(`${what} build failed: ${why}\n${stderr.trim()}\n--- serial log tail ---\n${tail()}`);
+        e.quickExit = Date.now() - started < 30_000;
+        reject(e);
+      }
+    });
+    log(`builder VM started (pid ${child.pid}, ${accel})`);
+  });
+}
+
+async function build(log, onProgress) {
+  const progress = (pct, text) => {
+    log(`[${pct}%] ${text}`);
+    try { onProgress(pct, text); } catch { /* caller's problem */ }
+  };
+  const dir = paths.imagesDir();
+  const work = workDir();
+  await fsp.mkdir(dir, { recursive: true });
+  await fsp.rm(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  await fsp.mkdir(work, { recursive: true });
+
+  progress(1, 'verifying the Alpine image');
+  const src = await verifySource(log);
+
+  const root = path.join(work, 'root.qcow2');
+  const cidata = path.join(work, 'cidata.img');
+  const serialLog = path.join(work, 'serial.log');
+  await qemu.qemuImg(['create', '-q', '-f', 'qcow2', '-b', src, '-F', 'qcow2', root, '4G']);
+  fs.writeFileSync(cidata, buildFatImage({
+    label: 'cidata',
+    files: [
+      { name: 'meta-data', data: 'instance-id: fc-base-build\nlocal-hostname: minipc\n' },
+      { name: 'user-data', data: guestFile('provision.sh') },
+      ...GUEST_FILES.map((name) => ({ name, data: guestFile(name) })),
+    ],
+  }));
+
+  let accel = await qemu.resolveAccel('auto');
+  progress(5, `booting the builder VM (${accel})`);
+  let result;
+  try {
+    result = await runBuilder({ accel, root, cidata, serialLog, log, progress });
+  } catch (err) {
+    if (accel !== 'whpx' || !err.quickExit) throw err;
+    log(`WHPX build failed early, retrying with TCG: ${err.message.split('\n')[0]}`);
+    accel = 'tcg';
+    await qemu.qemuImg(['create', '-q', '-f', 'qcow2', '-b', src, '-F', 'qcow2', root, '4G']);
+    result = await runBuilder({ accel, root, cidata, serialLog, log, progress });
+  }
+
+  progress(85, 'compressing the image');
+  const out = path.join(work, `${VERSION}.qcow2`);
+  try {
+    await qemu.qemuImg(['convert', '-c', '-m', '8', '-W', '-O', 'qcow2', root, out], { timeoutMs: 30 * 60_000 });
+  } catch (err) {
+    log(`parallel compression failed (${err.message.split('\n')[0]}); retrying sequentially`);
+    await fsp.rm(out, { force: true });
+    await qemu.qemuImg(['convert', '-c', '-O', 'qcow2', root, out], { timeoutMs: 30 * 60_000 });
+  }
+
+  progress(95, 'hashing the image');
+  const sha256 = await hashFile(out, 'sha256');
+  const size = fs.statSync(out).size;
+  const meta = {
+    version: VERSION,
+    sha256,
+    size,
+    built: new Date().toISOString(),
+    builtWith: accel,
+    source: path.basename(src),
+    packages: result.packages,
+  };
+  const metaTmp = `${metaPath()}.tmp`;
+  fs.writeFileSync(metaTmp, JSON.stringify(meta, null, 2));
+  await fsp.rename(out, imagePath());
+  await fsp.rename(metaTmp, metaPath());
+  const st = fs.statSync(imagePath());
+  fs.writeFileSync(verifiedPath(), JSON.stringify({ size: st.size, mtimeMs: st.mtimeMs, sha256 }));
+  try {
+    fs.copyFileSync(serialLog, path.join(dir, `${VERSION}.build.log`));
+  } catch { /* log is optional */ }
+  await fsp.rm(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  progress(100, `base image ready (${(size / 2 ** 20).toFixed(0)} MiB)`);
+}
+
+let inflight = null;
+
+/**
+ * Returns the path of the verified base image, building it first if needed.
+ * Idempotent and safe to call concurrently (in-process and across processes).
+ * @param {{ log?: (line: string) => void, onProgress?: (pct: number, text: string) => void }} [opts]
+ * @returns {Promise<string>}
+ */
+function ensureBaseImage({ log = () => {}, onProgress = () => {} } = {}) {
+  if (!inflight) {
+    inflight = (async () => {
+      if (await verifyExisting(log)) return imagePath();
+      await fsp.mkdir(paths.imagesDir(), { recursive: true });
+      await withLock(log, async () => {
+        if (await verifyExisting(log)) return;
+        await build(log, onProgress);
+      });
+      return imagePath();
+    })().finally(() => { inflight = null; });
+  }
+  return inflight;
+}
+
+function baseImageInfo() {
+  return readJson(metaPath());
+}
+
+module.exports = { ensureBaseImage, baseImageInfo, imagePath, VERSION, runBuilder, hashFile };

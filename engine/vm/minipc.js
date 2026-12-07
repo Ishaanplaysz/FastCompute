@@ -1,0 +1,829 @@
+'use strict';
+// A renter's private Linux "mini-PC": an Alpine VM under QEMU, isolated from
+// the host (restricted user networking, no shared folders) with an encrypted
+// data disk and encrypted swap. Internet access is only through the host's
+// filtering proxy, reverse-forwarded into the guest over SSH by user fcnet.
+
+const crypto = require('node:crypto');
+const { EventEmitter } = require('node:events');
+const fs = require('node:fs');
+const net = require('node:net');
+const path = require('node:path');
+const { spawn } = require('node:child_process');
+const paths = require('./paths');
+const qemu = require('./qemu');
+const { Qmp } = require('./qmp');
+const { buildFatImage } = require('./fat');
+const { ensureBaseImage } = require('./base-image');
+const { procStats, processInfo, pidAlive } = require('./proc-stats');
+
+const fsp = fs.promises;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+let ssh2;
+const loadSsh2 = () => (ssh2 = ssh2 || require('ssh2'));
+
+const FILES = {
+  meta: 'minipc.json',
+  root: 'root.qcow2',
+  data: 'data.qcow2',
+  swap: 'swap.qcow2',
+  seed: 'seed.img',
+  pid: 'qemu.pid',
+  serial: 'serial.log',
+  serialPrev: 'serial.prev.log',
+  hostKey: 'hostkey.pin',
+};
+
+const KEY_RE = /^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(?:256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com) ([A-Za-z0-9+/]+={0,3})(?: [^\r\n]*)?$/;
+
+/** Validates an OpenSSH public key line and returns "type base64" (comment dropped). */
+function normalizePublicKey(key, what) {
+  const line = String(key || '').trim();
+  const m = KEY_RE.exec(line);
+  if (!m) throw new Error(`${what} is not a single-line OpenSSH public key`);
+  const parsed = loadSsh2().utils.parseKey(`${m[1]} ${m[2]}`);
+  if (!parsed || parsed instanceof Error) throw new Error(`${what} could not be parsed`);
+  return `${m[1]} ${m[2]}`;
+}
+
+function readJson(file) {
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function fileSize(file) {
+  try {
+    return fs.statSync(file).size;
+  } catch {
+    return 0;
+  }
+}
+
+/** fs.rename, retried while Windows reports the destination as in use (e.g. being streamed). */
+async function renameWithRetry(src, dest) {
+  for (let i = 0; ; i++) {
+    try {
+      await fsp.rename(src, dest);
+      return;
+    } catch (err) {
+      if (!['EPERM', 'EBUSY', 'EACCES'].includes(err.code) || i >= 20) {
+        throw new Error(`cannot move the backup into place at ${dest} (${err.code}); is it open in another program?`);
+      }
+      await sleep(500);
+    }
+  }
+}
+
+/** Resolves true once an SSH server banner arrives on 127.0.0.1:port. */
+function probeSshBanner(port, timeoutMs) {
+  return new Promise((resolve) => {
+    const sock = net.connect({ host: '127.0.0.1', port });
+    let data = '';
+    let settled = false;
+    const done = (ok) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      sock.destroy();
+      resolve(ok);
+    };
+    const timer = setTimeout(() => done(false), timeoutMs);
+    sock.on('data', (d) => {
+      data += d.toString('latin1');
+      if (data.startsWith('SSH-')) done(true);
+      else if (data.length > 256) done(false);
+    });
+    sock.on('error', () => done(false));
+    sock.on('close', () => done(false));
+  });
+}
+
+class MiniPC extends EventEmitter {
+  /**
+   * @param {{ id: string, dir: string, cores?: number, ramGb?: number, diskGb?: number,
+   *   renterKey?: string, fcnetKey?: string, accel?: 'auto'|'whpx'|'tcg',
+   *   log?: (line: string) => void, bootTimeoutMs?: number,
+   *   baseImage?: () => Promise<string> }} opts   (baseImage: another OS image, e.g. the Ubuntu desktop; default Alpine)
+   */
+  constructor(opts = {}) {
+    super();
+    const { id, dir, cores = 2, ramGb = 2, diskGb = 10, renterKey, fcnetKey, accel = 'auto', log, bootTimeoutMs, restoreDataDisk, baseImage } = opts;
+    if (typeof id !== 'string' || !/^[A-Za-z0-9._-]{1,128}$/.test(id)) throw new Error('MiniPC: id must match [A-Za-z0-9._-]{1,128}');
+    if (!dir) throw new Error('MiniPC: dir is required');
+    if (!['auto', 'whpx', 'tcg'].includes(accel)) throw new Error(`MiniPC: unknown accel ${accel}`);
+    this.id = id;
+    this.dir = path.resolve(dir);
+    this.cores = Math.max(1, Math.min(64, Math.floor(Number(cores) || 1)));
+    this.ramGb = Math.max(0.25, Number(ramGb) || 1);
+    this.diskGb = Math.max(1, Math.floor(Number(diskGb) || 1));
+    this.renterKey = renterKey ? normalizePublicKey(renterKey, 'renterKey') : null;
+    this.fcnetKey = fcnetKey ? normalizePublicKey(fcnetKey, 'fcnetKey') : null;
+    this.accel = accel;
+    this.bootTimeoutMs = bootTimeoutMs || 240_000;
+    this.baseImage = typeof baseImage === 'function' ? baseImage : null;
+    // Encrypted data-disk backup to start from (failover); used only when the
+    // VM folder has no data disk yet.
+    this.restoreDataDisk = restoreDataDisk ? path.resolve(restoreDataDisk) : null;
+    this._backup = null;
+    this._log = typeof log === 'function' ? log : () => {};
+    this._state = 'stopped';
+    this._proc = null;
+    this._qmp = null;
+    this._sshPort = null;
+    this._starting = null;
+    this._stopping = null;
+    this._stopRequested = false;
+    this._inet = null;
+    this._lastCpuSeconds = 0;
+    this.bootMs = null;
+    this.accelUsed = null;
+    this.lastStopGraceful = null;
+  }
+
+  get state() { return this._state; }
+  get sshPort() { return this._sshPort; }
+  get pid() { return this._proc ? this._proc.pid : null; }
+  get running() { return this._state === 'running'; }
+  /** "SHA256:..." fingerprint of the guest's SSH host key once pinned by enableInternet(). */
+  get hostKeyFingerprint() {
+    try {
+      return fs.readFileSync(this._file('hostKey'), 'utf8').trim() || null;
+    } catch {
+      return null;
+    }
+  }
+
+  log(line) {
+    try { this._log(`[minipc ${this.id}] ${line}`); } catch { /* ignore logger errors */ }
+  }
+
+  _file(name) {
+    return path.join(this.dir, FILES[name]);
+  }
+
+  _setState(state) {
+    if (state === this._state) return;
+    this._state = state;
+    this.emit('state', state);
+  }
+
+  // -------------------------------------------------------------------------
+  // start
+
+  start() {
+    if (this._starting) return this._starting;
+    if (this._state === 'running') return Promise.resolve();
+    this._starting = (async () => {
+      if (this._stopping) await this._stopping;
+      await this._start();
+    })().finally(() => { this._starting = null; });
+    return this._starting;
+  }
+
+  async _start() {
+    this._stopRequested = false;
+    this._setState('booting');
+    const t0 = Date.now();
+    try {
+      const base = this.baseImage ? await this.baseImage() : await ensureBaseImage({ log: (l) => this.log(`base image: ${l}`) });
+      await fsp.mkdir(this.dir, { recursive: true });
+      await this._killStale();
+      this._checkAborted();
+      await this._prepareDisks(base);
+      const accel = await qemu.resolveAccel(this.accel);
+      this.accelUsed = accel;
+      this._checkAborted();
+      await this._launch(accel);
+      await this._waitForSsh(t0 + this.bootTimeoutMs);
+      this.bootMs = Date.now() - t0;
+      this._setState('running');
+      this.log(`running: booted in ${(this.bootMs / 1000).toFixed(1)} s (${accel}), ssh on 127.0.0.1:${this._sshPort}`);
+    } catch (err) {
+      await this._killProcess();
+      if (this._stopRequested) {
+        this._setState('stopped');
+        throw new Error('start aborted by stop()');
+      }
+      this.log(`start failed: ${err.message}`);
+      this._setState('error');
+      throw err;
+    }
+  }
+
+  _checkAborted() {
+    if (this._stopRequested) throw new Error('start aborted by stop()');
+  }
+
+  /** Kills a QEMU left behind by a crashed host app, if it really is ours. */
+  async _killStale() {
+    const info = readJson(this._file('pid'));
+    if (!info || !Number.isInteger(info.pid)) return;
+    if (pidAlive(info.pid)) {
+      const p = await processInfo(info.pid);
+      const isQemu = p && p.exe && path.resolve(p.exe).toLowerCase() === path.resolve(paths.qemuSystemExe()).toLowerCase();
+      if (isQemu && p.commandLine.toLowerCase().includes(this._file('root').toLowerCase())) {
+        this.log(`killing stale QEMU (pid ${info.pid}) left by a previous run`);
+        try { process.kill(info.pid); } catch { /* already exiting */ }
+        for (let i = 0; i < 50 && pidAlive(info.pid); i++) await sleep(200);
+        if (pidAlive(info.pid)) throw new Error(`stale QEMU pid ${info.pid} did not exit`);
+      }
+    }
+    await fsp.rm(this._file('pid'), { force: true });
+  }
+
+  async _prepareDisks(base) {
+    const metaFile = this._file('meta');
+    const meta = readJson(metaFile);
+    if (meta && meta.id !== this.id) throw new Error(`${this.dir} belongs to another mini-PC (${meta.id})`);
+    const renterKey = this.renterKey || (meta && meta.renterKey);
+    const fcnetKey = this.fcnetKey || (meta && meta.fcnetKey);
+    if (!renterKey) throw new Error('renterKey is required');
+    if (!fcnetKey) throw new Error('fcnetKey is required');
+    const newMeta = {
+      id: this.id,
+      createdAt: (meta && meta.createdAt) || new Date().toISOString(),
+      cores: this.cores,
+      ramGb: this.ramGb,
+      diskGb: (meta && meta.diskGb) || this.diskGb,
+      renterKey,
+      fcnetKey,
+      rootBase: (meta && meta.rootBase) || null,
+    };
+    fs.writeFileSync(metaFile, JSON.stringify(newMeta, null, 2));
+
+    const root = this._file('root');
+    // A root disk is an overlay on one exact base-image build. If that build
+    // is gone or was replaced, the overlay would read as a corrupted mixture:
+    // recreate it (the renter's encrypted data disk is separate and kept).
+    const baseSha = (readJson(base.replace(/\.qcow2$/i, '.json')) || {}).sha256 || null;
+    const rec = meta && meta.rootBase;
+    if (fs.existsSync(root) && rec && rec.path && rec.sha256) {
+      const now = fs.existsSync(rec.path) ? (readJson(rec.path.replace(/\.qcow2$/i, '.json')) || {}).sha256 : null;
+      if (now !== rec.sha256) {
+        this.log(`WARNING: the root disk's base image (${path.basename(rec.path)}) changed or is missing; recreating the root disk (encrypted data disk kept)`);
+        await fsp.rm(root, { force: true });
+        // The new root generates a new SSH host key; forget the old pin.
+        await fsp.rm(this._file('hostKey'), { force: true });
+      }
+    }
+    if (!fs.existsSync(root)) {
+      this.log('creating the root disk');
+      await qemu.qemuImg(['create', '-q', '-f', 'qcow2', '-b', base, '-F', 'qcow2', root]);
+      newMeta.rootBase = { path: base, sha256: baseSha };
+    } else {
+      newMeta.rootBase = rec || null;
+    }
+    fs.writeFileSync(metaFile, JSON.stringify(newMeta, null, 2));
+    // Never recreate or replace an existing data disk: it holds the renter's encrypted files.
+    const data = this._file('data');
+    if (!fs.existsSync(data)) {
+      if (this.restoreDataDisk) {
+        newMeta.diskGb = await this._restoreDataDisk(this.restoreDataDisk, data, newMeta.diskGb);
+        newMeta.restoredFrom = path.basename(this.restoreDataDisk);
+        fs.writeFileSync(metaFile, JSON.stringify(newMeta, null, 2));
+      } else {
+        this.log(`creating the ${newMeta.diskGb} GB data disk`);
+        await qemu.qemuImg(['create', '-q', '-f', 'qcow2', `${data}.tmp`, `${newMeta.diskGb}G`]);
+        await fsp.rename(`${data}.tmp`, data);
+      }
+    } else if (this.restoreDataDisk) {
+      this.log('a data disk already exists; restoreDataDisk ignored');
+    } else if (meta && this.diskGb !== meta.diskGb) {
+      this.log(`keeping the existing ${meta.diskGb} GB data disk (requested ${this.diskGb} GB)`);
+    }
+    // Swap content is useless after a reboot (random key), so start fresh.
+    const swap = this._file('swap');
+    await fsp.rm(swap, { force: true });
+    const swapMb = Math.min(4096, Math.max(256, Math.round(this.ramGb * 1024)));
+    await qemu.qemuImg(['create', '-q', '-f', 'qcow2', swap, `${swapMb}M`]);
+    // Same inputs give a byte-identical seed, so restarts never re-seed differently.
+    fs.writeFileSync(this._file('seed'), buildFatImage({
+      label: 'FCSEED',
+      files: [
+        { name: 'renter.pub', data: `${renterKey}\n` },
+        { name: 'fcnet.pub', data: `${fcnetKey}\n` },
+        { name: 'hostname', data: 'minipc\n' },
+        { name: 'instance-id', data: `${this.id}\n` },
+      ],
+    }));
+  }
+
+  _qemuArgs(accel, sshPort, qmpPort) {
+    const v = qemu.optValue;
+    const ramMb = Math.round(this.ramGb * 1024);
+    return [
+      '-name', `fc-${this.id}`,
+      '-nodefaults', '-no-user-config', '-display', 'none', '-vga', 'none', '-monitor', 'none',
+      '-L', paths.qemuDataDir(),
+      '-machine', 'q35', ...qemu.accelArgs(accel),
+      '-smp', String(this.cores), '-m', String(ramMb),
+      '-chardev', `file,id=ser0,path=${v(this._file('serial'))}`, '-serial', 'chardev:ser0',
+      '-drive', `file=${v(this._file('root'))},if=none,id=root,format=qcow2,discard=unmap`,
+      '-device', 'virtio-blk-pci,drive=root,serial=fcroot,bootindex=0',
+      '-drive', `file=${v(this._file('data'))},if=none,id=data,format=qcow2`,
+      '-device', 'virtio-blk-pci,drive=data,serial=fcdata',
+      '-drive', `file=${v(this._file('swap'))},if=none,id=swap,format=qcow2`,
+      '-device', 'virtio-blk-pci,drive=swap,serial=fcswap',
+      '-drive', `file=${v(this._file('seed'))},if=none,id=seed,format=raw,readonly=on`,
+      '-device', 'virtio-blk-pci,drive=seed,serial=fcseed',
+      // restrict=on: the guest cannot open connections to the host, LAN or internet.
+      '-netdev', `user,id=n0,restrict=on,hostfwd=tcp:127.0.0.1:${sshPort}-:22`,
+      '-device', 'virtio-net-pci,netdev=n0',
+      '-device', 'virtio-rng-pci',
+      '-qmp', `tcp:127.0.0.1:${qmpPort},server=on,wait=off`,
+    ];
+  }
+
+  async _launch(accel) {
+    for (let attempt = 1; ; attempt++) {
+      const sshPort = await qemu.freePort();
+      const qmpPort = await qemu.freePort();
+      try {
+        if (fs.existsSync(this._file('serial'))) await fsp.rename(this._file('serial'), this._file('serialPrev'));
+      } catch { /* keep going with the old log */ }
+
+      const child = spawn(paths.qemuSystemExe(), this._qemuArgs(accel, sshPort, qmpPort), {
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let stderr = '';
+      const onOutput = (d) => {
+        const text = d.toString('utf8');
+        stderr = (stderr + text).slice(-4000);
+        for (const line of text.split(/\r?\n/)) if (line.trim()) this.log(`qemu: ${line.trim()}`);
+      };
+      child.stdout.on('data', onOutput);
+      child.stderr.on('data', onOutput);
+      child.on('error', (err) => this.log(`qemu spawn error: ${err.message}`));
+      child.on('exit', (code) => this._onExit(child, code));
+      this._proc = child;
+      this._sshPort = sshPort;
+      if (child.pid) {
+        fs.writeFileSync(this._file('pid'), JSON.stringify({ pid: child.pid, exe: paths.qemuSystemExe(), startedAt: new Date().toISOString() }));
+      }
+
+      try {
+        this._qmp = await this._connectQmp(child, qmpPort);
+        return;
+      } catch (err) {
+        await this._killProcess();
+        const portClash = /host forwarding|address already in use|could not set up|bind/i.test(stderr);
+        if (attempt < 3 && portClash) {
+          this.log(`port clash, retrying (${stderr.trim().split('\n').pop()})`);
+          continue;
+        }
+        throw new Error(`QEMU failed to start: ${stderr.trim() || err.message}`);
+      }
+    }
+  }
+
+  async _connectQmp(child, port) {
+    const deadline = Date.now() + 20_000;
+    for (;;) {
+      if (child.exitCode !== null || this._proc !== child) throw new Error('QEMU exited');
+      try {
+        const qmp = await Qmp.connect(port, { timeoutMs: 5000 });
+        qmp.on('event', (e) => {
+          if (['SHUTDOWN', 'POWERDOWN', 'RESET', 'GUEST_PANICKED'].includes(e.event)) this.log(`guest event: ${e.event}`);
+        });
+        return qmp;
+      } catch (err) {
+        if (Date.now() > deadline) throw err;
+        await sleep(200);
+      }
+    }
+  }
+
+  async _waitForSsh(deadline) {
+    while (Date.now() < deadline) {
+      this._checkAborted();
+      if (!this._proc) throw new Error(`QEMU exited during boot${this._serialTail()}`);
+      if (await probeSshBanner(this._sshPort, 5000)) return;
+      await sleep(1000);
+    }
+    throw new Error(`the guest's SSH server did not answer within ${Math.round(this.bootTimeoutMs / 1000)} s${this._serialTail()}`);
+  }
+
+  _serialTail() {
+    try {
+      const lines = fs.readFileSync(this._file('serial'), 'utf8').split(/\r?\n/).filter(Boolean).slice(-15);
+      return lines.length ? `\n--- serial console ---\n${lines.join('\n')}` : '';
+    } catch {
+      return '';
+    }
+  }
+
+  _onExit(child, code) {
+    if (child !== this._proc) return;
+    this._proc = null;
+    if (this._qmp) this._qmp.close();
+    this._qmp = null;
+    this._stopInternetNow();
+    try {
+      const info = readJson(this._file('pid'));
+      if (info && info.pid === child.pid) fs.rmSync(this._file('pid'), { force: true });
+    } catch { /* ignore */ }
+    const expected = this._state === 'stopping' || this._stopRequested;
+    this.log(`QEMU exited (code ${code})${expected ? '' : ' unexpectedly'}`);
+    this.emit('exit', code);
+    if (this._state !== 'booting') this._setState(expected || code === 0 ? 'stopped' : 'error');
+  }
+
+  async _killProcess() {
+    const child = this._proc;
+    if (!child) return;
+    const exited = new Promise((r) => child.once('exit', r));
+    try { child.kill(); } catch { /* already gone */ }
+    await Promise.race([exited, sleep(10_000)]);
+  }
+
+  // -------------------------------------------------------------------------
+  // stop / destroy
+
+  /** Graceful ACPI power-off via QMP; the QEMU process is killed after timeoutMs. */
+  stop({ timeoutMs = 20_000 } = {}) {
+    if (this._stopping) return this._stopping;
+    this._stopping = this._stop(timeoutMs).finally(() => { this._stopping = null; });
+    return this._stopping;
+  }
+
+  async _stop(timeoutMs) {
+    this._stopRequested = true;
+    await this.disableInternet();
+    const child = this._proc;
+    if (!child) {
+      if (this._starting) await this._starting.catch(() => {});
+      this._setState('stopped');
+      return;
+    }
+    const booting = this._state === 'booting';
+    this._setState('stopping');
+    const t0 = Date.now();
+    const exited = new Promise((r) => child.once('exit', r));
+    let graceful = false;
+    if (!booting && this._qmp) {
+      try {
+        await this._qmp.execute('system_powerdown');
+        graceful = await Promise.race([exited.then(() => true), sleep(timeoutMs).then(() => false)]);
+      } catch (err) {
+        this.log(`powerdown request failed: ${err.message}`);
+      }
+    }
+    if (!graceful && child.exitCode === null) {
+      if (!booting) this.log(`guest did not power off within ${Math.round(timeoutMs / 1000)} s; killing QEMU`);
+      try { child.kill(); } catch { /* exited */ }
+      await Promise.race([exited, sleep(10_000)]);
+    }
+    this.lastStopGraceful = graceful;
+    this.log(`stopped in ${((Date.now() - t0) / 1000).toFixed(1)} s (${graceful ? 'graceful' : 'killed'})`);
+    if (this._starting) await this._starting.catch(() => {});
+    this._setState('stopped');
+  }
+
+  /** Stops the VM and deletes its folder (disks, logs, keys). */
+  async destroy() {
+    await this.stop();
+    const meta = readJson(this._file('meta'));
+    if (meta && meta.id === this.id) {
+      await fsp.rm(this.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 });
+    } else {
+      // Not provably ours: remove only the files this class creates.
+      for (const name of Object.values(FILES)) await fsp.rm(path.join(this.dir, name), { force: true, maxRetries: 5, retryDelay: 200 });
+      try { await fsp.rmdir(this.dir); } catch { /* not empty or missing */ }
+    }
+    this.log('destroyed');
+    this._setState('stopped');
+  }
+
+  // -------------------------------------------------------------------------
+  // stats
+
+  /**
+   * @returns {Promise<{ cpuSeconds: number, ramGb: number, diskGb: number }>}
+   *   cpuSeconds: cumulative CPU time of the current QEMU process (restarts at 0 with each start);
+   *   ramGb: QEMU working set in GiB; diskGb: host bytes of root + data disks / 1e9.
+   */
+  async stats() {
+    const diskBytes = fileSize(this._file('root')) + fileSize(this._file('data'));
+    let ramBytes = 0;
+    if (this._proc && this._proc.pid) {
+      const s = await procStats(this._proc.pid);
+      if (s) {
+        this._lastCpuSeconds = s.cpuSeconds;
+        ramBytes = s.workingSetBytes;
+      }
+    }
+    return {
+      cpuSeconds: Math.round(this._lastCpuSeconds * 100) / 100,
+      ramGb: Math.round((ramBytes / 2 ** 30) * 1000) / 1000,
+      diskGb: Math.round((diskBytes / 1e9) * 1000) / 1000,
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // data disk backup / restore (the disk holds only LUKS ciphertext)
+
+  /**
+   * Copies the encrypted data disk to destFile as a standalone qcow2.
+   * Running VM: a point-in-time (crash-consistent) QMP blockdev-backup while
+   * the guest keeps running. Otherwise: qemu-img convert. Writes destFile.part
+   * first, then renames it. One backup at a time per VM.
+   * @returns {Promise<{ bytes: number }>}
+   */
+  backupDataDisk(destFile, { onProgress, timeoutMs = 60 * 60_000 } = {}) {
+    if (!destFile) return Promise.reject(new Error('backupDataDisk: destFile is required'));
+    if (this._backup) return Promise.reject(new Error('backupDataDisk: a backup of this mini-PC is already running'));
+    this._backup = this._backupDataDisk(path.resolve(destFile), onProgress, timeoutMs).finally(() => { this._backup = null; });
+    return this._backup;
+  }
+
+  async _backupDataDisk(dest, onProgress, timeoutMs) {
+    const data = this._file('data');
+    if (!fs.existsSync(data)) throw new Error('backupDataDisk: this mini-PC has no data disk yet');
+    if (path.resolve(dest).toLowerCase() === data.toLowerCase()) throw new Error('backupDataDisk: destFile is the data disk itself');
+    const report = (pct) => {
+      try { if (onProgress) onProgress(pct); } catch { /* caller's problem */ }
+    };
+    const part = `${dest}.part`;
+    await fsp.mkdir(path.dirname(dest), { recursive: true });
+    await fsp.rm(part, { force: true });
+    const t0 = Date.now();
+    const live = !!(this._proc && this._qmp && !this._qmp.closed);
+    try {
+      report(0);
+      if (live) {
+        await this._liveBackup(data, part, report, timeoutMs);
+      } else {
+        await qemu.qemuImg(['convert', '-f', 'qcow2', '-O', 'qcow2', data, part], { timeoutMs });
+      }
+      await renameWithRetry(part, dest);
+    } catch (err) {
+      await fsp.rm(part, { force: true, maxRetries: 5, retryDelay: 200 }).catch(() => {});
+      throw err;
+    }
+    report(100);
+    const bytes = fs.statSync(dest).size;
+    this.log(`data disk backed up (${live ? 'live' : 'offline'}): ${(bytes / 2 ** 20).toFixed(1)} MiB in ${((Date.now() - t0) / 1000).toFixed(1)} s`);
+    return { bytes };
+  }
+
+  async _liveBackup(data, part, report, timeoutMs) {
+    const qmp = this._qmp;
+    const info = await qemu.imageInfo(data, { shared: true });
+    await qemu.qemuImg(['create', '-q', '-f', 'qcow2', part, String(info['virtual-size'])]);
+    const node = `fcbk${Date.now().toString(36)}`;
+    const jobId = `${node}job`;
+    let jobError = null;
+    let unlisten = () => {};
+    const done = new Promise((resolve, reject) => {
+      const onEvent = (e) => {
+        const d = e.data || {};
+        if (d.device !== jobId && d.id !== jobId) return;
+        if (e.event === 'BLOCK_JOB_ERROR') {
+          jobError = `${d.operation || 'I/O'} error (${d.action || 'report'})`;
+        } else if (e.event === 'BLOCK_JOB_COMPLETED') {
+          unlisten();
+          if (d.error || jobError) reject(new Error(`backup failed: ${d.error || jobError}`));
+          else resolve();
+        } else if (e.event === 'BLOCK_JOB_CANCELLED') {
+          unlisten();
+          reject(new Error('backup job was cancelled'));
+        }
+      };
+      const onClose = () => {
+        unlisten();
+        reject(new Error('the mini-PC stopped during the backup'));
+      };
+      unlisten = () => {
+        qmp.removeListener('event', onEvent);
+        qmp.removeListener('close', onClose);
+      };
+      qmp.on('event', onEvent);
+      qmp.once('close', onClose);
+    });
+    done.catch(() => {}); // handled below; avoids an unhandled rejection if we bail out early
+
+    let poll = null;
+    let timer = null;
+    let added = false;
+    try {
+      await qmp.execute('blockdev-add', { 'node-name': node, driver: 'qcow2', file: { driver: 'file', filename: part } });
+      added = true;
+      // sync=full from a copy-before-write filter: a point-in-time image of the disk at job start.
+      await qmp.execute('blockdev-backup', { 'job-id': jobId, device: 'data', target: node, sync: 'full' });
+      poll = setInterval(() => {
+        qmp.execute('query-block-jobs').then((jobs) => {
+          const j = (jobs || []).find((x) => x.device === jobId);
+          if (j && j.len > 0) report(Math.min(99, Math.floor((j.offset / j.len) * 100)));
+        }, () => {});
+      }, 500);
+      await Promise.race([
+        done,
+        new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            qmp.execute('block-job-cancel', { device: jobId, force: true }).catch(() => {});
+            reject(new Error(`backup timed out after ${Math.round(timeoutMs / 1000)} s`));
+          }, timeoutMs);
+        }),
+      ]);
+    } finally {
+      clearInterval(poll);
+      clearTimeout(timer);
+      unlisten();
+      // Close the target so it can be renamed (QEMU holds it open while it is a node).
+      if (added) {
+        for (let i = 0; i < 20; i++) {
+          try {
+            await qmp.execute('blockdev-del', { 'node-name': node });
+            break;
+          } catch (err) {
+            if (qmp.closed || !/busy|in use|job/i.test(err.message)) break;
+            await sleep(250);
+          }
+        }
+      }
+    }
+  }
+
+  /** Brings an encrypted data-disk backup into place (first start on a standby host). */
+  async _restoreDataDisk(src, data, diskGb) {
+    if (!fs.existsSync(src)) throw new Error(`restoreDataDisk: ${src} not found`);
+    const info = await qemu.imageInfo(src);
+    // The file comes from another host: a backing file or external data file
+    // would let the guest read host files, so accept only a standalone qcow2.
+    const specific = (info['format-specific'] && info['format-specific'].data) || {};
+    if (info.format !== 'qcow2') throw new Error(`restoreDataDisk: ${path.basename(src)} is ${info.format}, not qcow2`);
+    if (info['backing-filename'] || info['full-backing-filename'] || specific['data-file']) {
+      throw new Error(`restoreDataDisk: ${path.basename(src)} must be a standalone qcow2 (it references another file)`);
+    }
+    const tmp = `${data}.tmp`;
+    await fsp.rm(tmp, { force: true });
+    this.log(`restoring the data disk from ${path.basename(src)} (${(fs.statSync(src).size / 2 ** 20).toFixed(1)} MiB)`);
+    // Rewriting the image (rather than copying it) also drops any unusual qcow2 metadata.
+    await qemu.qemuImg(['convert', '-q', '-f', 'qcow2', '-O', 'qcow2', src, tmp], { timeoutMs: 60 * 60_000 });
+    const size = info['virtual-size'];
+    let gb = Math.ceil(size / 2 ** 30);
+    if (size < diskGb * 2 ** 30) {
+      // fc-unlock grows the ext4 filesystem inside the LUKS volume when it next mounts it.
+      await qemu.qemuImg(['resize', '-q', '-f', 'qcow2', tmp, `${diskGb}G`]);
+      this.log(`restored data disk grown from ${(size / 2 ** 30).toFixed(1)} GiB to ${diskGb} GiB`);
+      gb = diskGb;
+    } else if (size > diskGb * 2 ** 30) {
+      this.log(`restored data disk is ${(size / 2 ** 30).toFixed(1)} GiB (larger than the requested ${diskGb} GB); kept as is`);
+    }
+    await fsp.rename(tmp, data);
+    return gb;
+  }
+
+  // -------------------------------------------------------------------------
+  // internet (reverse forward guest 127.0.0.1:3128 -> host proxy)
+
+  /**
+   * Connects as fcnet and reverse-forwards the guest's 127.0.0.1:3128 to the
+   * host proxy on 127.0.0.1:proxyPort. Reconnects while the VM runs. The guest
+   * host key is pinned on first use (trust on first use) in the VM folder.
+   */
+  async enableInternet({ proxyPort, fcnetPrivateKey } = {}) {
+    if (this._state !== 'running') throw new Error('enableInternet: the mini-PC is not running');
+    if (!Number.isInteger(proxyPort) || proxyPort < 1 || proxyPort > 65535) throw new Error('enableInternet: invalid proxyPort');
+    if (!fcnetPrivateKey) throw new Error('enableInternet: fcnetPrivateKey is required');
+    await this.disableInternet();
+    let resolveFirst;
+    let rejectFirst;
+    const first = new Promise((res, rej) => { resolveFirst = res; rejectFirst = rej; });
+    const inet = {
+      proxyPort,
+      privateKey: fcnetPrivateKey,
+      enabled: true,
+      client: null,
+      timer: null,
+      attempt: 0,
+      sockets: new Set(),
+      resolveFirst,
+      rejectFirst,
+      established: false,
+    };
+    this._inet = inet;
+    this._inetConnect(inet);
+    let timer;
+    try {
+      await Promise.race([
+        first,
+        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('enableInternet: tunnel not established within 30 s')), 30_000); }),
+      ]);
+    } catch (err) {
+      if (this._inet === inet) await this.disableInternet();
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  _inetConnect(inet) {
+    if (!inet.enabled || this._inet !== inet || !this._proc) return;
+    const { Client } = loadSsh2();
+    const client = new Client();
+    inet.client = client;
+    let hostKeyRejected = false;
+
+    client.on('ready', () => {
+      client.forwardIn('127.0.0.1', 3128, (err) => {
+        if (err) {
+          this.log(`internet: reverse forward refused (${err.message}); retrying`);
+          client.end();
+          return;
+        }
+        inet.attempt = 0;
+        if (!inet.established) {
+          inet.established = true;
+          inet.resolveFirst();
+        }
+        this.log('internet: tunnel up');
+      });
+    });
+    client.on('tcp connection', (info, accept, reject) => {
+      if (!inet.enabled) {
+        reject();
+        return;
+      }
+      const stream = accept();
+      const sock = net.connect({ host: '127.0.0.1', port: inet.proxyPort });
+      inet.sockets.add(sock);
+      // Graceful on normal close (pipe() propagates EOF in both directions);
+      // channel destroy() would drop data still queued behind the SSH window.
+      sock.on('error', () => stream.destroy());
+      stream.on('error', () => sock.destroy());
+      sock.on('close', () => { inet.sockets.delete(sock); stream.end(); });
+      stream.on('close', () => sock.destroy());
+      stream.pipe(sock);
+      sock.pipe(stream);
+    });
+    client.on('error', (err) => {
+      if (!hostKeyRejected) this.log(`internet: ${err.message}`);
+    });
+    client.on('close', () => {
+      if (inet.client === client) inet.client = null;
+      if (hostKeyRejected) {
+        inet.enabled = false;
+        inet.rejectFirst(new Error('enableInternet: guest SSH host key does not match the pinned key'));
+        return;
+      }
+      if (!inet.enabled || this._inet !== inet || !this._proc) return;
+      const delay = Math.min(15_000, 1000 * 2 ** Math.min(inet.attempt++, 4));
+      inet.timer = setTimeout(() => this._inetConnect(inet), delay);
+    });
+    client.connect({
+      host: '127.0.0.1',
+      port: this._sshPort,
+      username: 'fcnet',
+      privateKey: inet.privateKey,
+      readyTimeout: 20_000,
+      keepaliveInterval: 15_000,
+      keepaliveCountMax: 3,
+      hostVerifier: (key) => {
+        const ok = this._checkHostKey(key);
+        if (!ok) hostKeyRejected = true;
+        return ok;
+      },
+    });
+  }
+
+  /** Trust-on-first-use pin of the guest host key, stored in the VM folder. */
+  _checkHostKey(keyBlob) {
+    const fp = `SHA256:${crypto.createHash('sha256').update(keyBlob).digest('base64').replace(/=+$/, '')}`;
+    const pinned = this.hostKeyFingerprint;
+    if (!pinned) {
+      fs.writeFileSync(this._file('hostKey'), `${fp}\n`);
+      this.log(`pinned guest host key ${fp}`);
+      return true;
+    }
+    if (pinned === fp) return true;
+    this.log(`SECURITY: guest host key changed (pinned ${pinned}, got ${fp}); refusing to connect`);
+    return false;
+  }
+
+  async disableInternet() {
+    const inet = this._inet;
+    if (!inet) return;
+    this._inet = null;
+    inet.enabled = false;
+    clearTimeout(inet.timer);
+    for (const s of inet.sockets) s.destroy();
+    inet.sockets.clear();
+    if (inet.client) {
+      try { inet.client.end(); } catch { /* closed */ }
+    }
+    if (!inet.established) inet.rejectFirst(new Error('internet disabled'));
+    this.log('internet: disabled');
+  }
+
+  _stopInternetNow() {
+    if (this._inet) this.disableInternet().catch(() => {});
+  }
+}
+
+module.exports = { MiniPC, resolveAccel: qemu.resolveAccel, normalizePublicKey };

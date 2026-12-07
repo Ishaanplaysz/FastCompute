@@ -1,0 +1,10 @@
+node_modules/
+dist/
+out/
+*.log
+.env
+.env.*
+# Never commit OAuth client files or keys
+client_secret_*.json
+*.pem
+*.key

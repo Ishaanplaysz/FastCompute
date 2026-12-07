@@ -1,0 +1,89 @@
+#!/bin/sh
+# Unlocks the renter's encrypted data disk (creating it on first use) and
+# mounts it at /home/fc/data.
+#   printf '%s\n' "$PASS" | sudo -n /usr/local/sbin/fc-unlock
+# Reads one passphrase line from stdin. Prints "formatted", "unlocked" or
+# "already". Exit 0 = success, 2 = wrong passphrase, anything else = error.
+set -u
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+NAME=fcdata
+MAPPER=/dev/mapper/$NAME
+MNT=/home/fc/data
+
+die() { echo "fc-unlock: $2" >&2; exit "$1"; }
+
+exec 9>/run/fc-data.lock
+flock 9 || die 1 "cannot take the lock"
+
+if mountpoint -q "$MNT"; then echo already; exit 0; fi
+
+dev=""
+for b in /sys/block/vd*; do
+	if [ "$(cat "$b/serial" 2>/dev/null)" = fcdata ]; then dev="/dev/${b##*/}"; break; fi
+done
+[ -n "$dev" ] || die 1 "data disk not found"
+
+pass=""
+IFS= read -r pass || true
+pass=${pass%"$(printf '\r')"}
+[ -n "$pass" ] || die 4 "empty passphrase"
+key() { printf '%s' "$pass"; }
+modprobe -q dm_crypt 2>/dev/null || true
+
+make_fs() {
+	mkfs.ext4 -q -F -L fcdata -m 0 -E nodiscard,lazy_itable_init=1,lazy_journal_init=1 "$MAPPER" \
+		|| die 1 "mkfs.ext4 failed"
+	cryptsetup config --label fcdata "$dev" || die 1 "cannot mark the disk as formatted"
+}
+
+mount_fs() {
+	mkdir -p "$MNT"
+	mount -o noatime,nodev,nosuid "$MAPPER" "$MNT" || die 1 "mount failed"
+	chown fc:fc "$MNT"
+	chmod 0700 "$MNT"
+	# A data disk restored onto a bigger disk: grow ext4 online to fill it
+	# (LUKS2 maps the whole device; a no-op when it already fills it).
+	resize2fs "$MAPPER" >/dev/null 2>&1 || true
+}
+
+# A never-used disk: no signature at all and an all-zero first MiB.
+blank() {
+	blkid -p "$dev" >/dev/null 2>&1 && return 1
+	[ "$(head -c 1048576 "$dev" | tr -d '\000' | wc -c)" -eq 0 ]
+}
+
+label() { cryptsetup luksDump "$dev" 2>/dev/null | awk '$1 == "Label:" { print $2 }'; }
+
+if [ -e "$MAPPER" ]; then
+	# Opened earlier but not mounted (for example after a failed mount).
+	mount_fs
+	echo unlocked
+	exit 0
+fi
+
+if cryptsetup isLuks "$dev"; then
+	key | cryptsetup open --type luks2 --key-file=- "$dev" "$NAME"
+	rc=$?
+	if [ "$rc" -ne 0 ]; then
+		[ "$rc" -eq 2 ] && die 2 "wrong passphrase"
+		die 1 "cryptsetup open failed ($rc)"
+	fi
+	result=unlocked
+	# Formatting was interrupted after luksFormat: finish it.
+	if [ "$(label)" = fcdata-new ] && ! blkid -p "$MAPPER" >/dev/null 2>&1; then
+		make_fs
+		result=formatted
+	fi
+	mount_fs
+	echo "$result"
+	exit 0
+fi
+
+blank || die 3 "data disk is neither blank nor encrypted; refusing to format it"
+key | cryptsetup luksFormat --batch-mode --type luks2 --cipher aes-xts-plain64 --key-size 512 \
+	--pbkdf argon2id --pbkdf-memory 131072 --pbkdf-parallel 2 --iter-time 1000 \
+	--label fcdata-new --key-file=- "$dev" || die 1 "luksFormat failed"
+key | cryptsetup open --type luks2 --key-file=- "$dev" "$NAME" || die 1 "cannot open the new volume"
+make_fs
+mount_fs
+echo formatted

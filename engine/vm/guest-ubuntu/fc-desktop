@@ -1,0 +1,48 @@
+#!/bin/bash
+# The renter's Ubuntu desktop: a private screen (VNC on 127.0.0.1:5901 inside this mini-PC only, no network
+# outside it) running XFCE. The FastCompute app reaches it through SSH as user fc, so it is as private as the
+# terminal.
+#   fc-desktop start [WIDTHxHEIGHT]   prints "ready 5901" once the screen answers
+#   fc-desktop stop
+#   fc-desktop status                 prints "running" or "stopped"
+set -u
+DISP=:1
+PORT=5901
+LOG="$HOME/.cache/fc-desktop.log"
+
+running() { pgrep -u "$(id -u)" -f "Xvnc $DISP " >/dev/null 2>&1; }
+answers() { (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null; }
+
+case "${1:-}" in
+start)
+	size="${2:-1600x900}"
+	[[ "$size" =~ ^[0-9]{3,4}x[0-9]{3,4}$ ]] || size=1600x900
+	mkdir -p "$HOME/.cache" "$HOME/.cache/fc-runtime"
+	chmod 700 "$HOME/.cache/fc-runtime"
+	export XDG_RUNTIME_DIR="$HOME/.cache/fc-runtime"
+	if ! running; then
+		setsid -f Xvnc "$DISP" -localhost -rfbport "$PORT" -SecurityTypes None -geometry "$size" -depth 24 \
+			-AlwaysShared -desktop "FastCompute PC" -nolisten tcp >"$LOG" 2>&1 </dev/null
+		for _ in $(seq 1 100); do answers && break; sleep 0.1; done
+		DISPLAY="$DISP" setsid -f dbus-launch --exit-with-session startxfce4 >>"$LOG" 2>&1 </dev/null
+	fi
+	for _ in $(seq 1 150); do
+		if answers; then echo "ready $PORT"; exit 0; fi
+		sleep 0.2
+	done
+	echo "fc-desktop: the screen did not start (see $LOG)" >&2
+	exit 1
+	;;
+stop)
+	pkill -u "$(id -u)" -f "startxfce4|xfce4-session" 2>/dev/null
+	pkill -u "$(id -u)" -f "Xvnc $DISP " 2>/dev/null
+	echo stopped
+	;;
+status)
+	if running; then echo running; else echo stopped; fi
+	;;
+*)
+	echo "usage: fc-desktop start [WIDTHxHEIGHT] | stop | status" >&2
+	exit 1
+	;;
+esac

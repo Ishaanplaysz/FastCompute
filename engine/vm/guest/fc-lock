@@ -1,0 +1,17 @@
+#!/bin/sh
+# Unmounts and closes the renter's encrypted data disk. Prints "locked".
+set -u
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+MNT=/home/fc/data
+
+exec 9>/run/fc-data.lock
+flock 9 || { echo "fc-lock: cannot take the lock" >&2; exit 1; }
+
+if mountpoint -q "$MNT"; then
+	sync
+	umount "$MNT" || { echo "fc-lock: $MNT is busy; close the programs using it" >&2; exit 1; }
+fi
+if [ -e /dev/mapper/fcdata ]; then
+	cryptsetup close fcdata || { echo "fc-lock: cannot close the encrypted volume" >&2; exit 1; }
+fi
+echo locked

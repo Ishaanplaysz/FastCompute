@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <!-- Same rules as index.html, plus ws://127.0.0.1 (the engine's local address for the desktop's screen). -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src ws://127.0.0.1:*; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>Ubuntu desktop</title>
+  <link rel="stylesheet" href="desktop.css">
+  <script type="module" src="js/desktop-frame.js"></script>
+</head>
+<body>
+  <div id="screen" class="screen"></div>
+</body>
+</html>

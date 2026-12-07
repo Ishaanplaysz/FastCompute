@@ -1,0 +1,1037 @@
+'use strict';
+// Host side: runs other people's mini-PCs, keeps their locked file chunks and runs their GPU jobs on
+// THIS computer. Every incoming tunnel is checked against the rentals the hub says we host; measured
+// usage is reported every minute (the hub moves the credits); everything is cleaned up when a rental ends.
+const { EventEmitter } = require('node:events');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const net = require('node:net');
+const path = require('node:path');
+const { secureAccept, sendStatus, readStatus } = require('../net/secure-channel');
+const { every, readJson, writeJson, toCredits, sleep } = require('../util');
+const { ENDED, PART_KINDS, shareOfRental, round2, uiSpec, openTunnel } = require('./common');
+const { SSH_ED25519_PUBLIC: SSH_KEY_RE } = require('../identity');
+
+const REPORT_MS = 60 * 1000;
+const BACKUP_EVERY_MS = 10 * 60 * 1000;
+const MOVE_BACKUP_EVERY_MS = 4 * 60 * 1000;
+const KIND_FOR = { ssh: 'minipc', storage: 'storage', gpu: 'gpu' };
+const KINDS = ['minipc', 'storage', 'gpu'];
+const OS_CHOICES = ['terminal', 'ubuntu'];
+const UBUNTU_MIN_RAM_GB = 2;
+
+function addUsage(a, b) {
+  const out = { ...a };
+  for (const [k, v] of Object.entries(b || {})) out[k] = (out[k] || 0) + v;
+  return out;
+}
+
+function sha256File(file) {
+  return new Promise((resolve, reject) => {
+    const h = crypto.createHash('sha256');
+    fs.createReadStream(file).on('error', reject).on('data', (d) => h.update(d)).on('end', () => resolve(h.digest('hex')));
+  });
+}
+
+// Sends a file into a stream without ending the stream (we still need the answer).
+function pipeFile(file, stream) {
+  return new Promise((resolve, reject) => {
+    const rs = fs.createReadStream(file, { highWaterMark: 256 * 1024 });
+    const onClose = () => {
+      rs.destroy();
+      reject(new Error('connection closed'));
+    };
+    rs.on('error', reject);
+    rs.on('end', () => {
+      stream.off('close', onClose);
+      resolve();
+    });
+    stream.once('close', onClose);
+    rs.pipe(stream, { end: false });
+  });
+}
+
+class HostRole extends EventEmitter {
+  constructor(engine) {
+    super();
+    this.engine = engine;
+    this.hosting = [];
+    this.vms = new Map(); // rentalId -> mini-PC entry
+    this.address = null;
+    this.listening = null;
+    this.listenState = { state: 'off', message: '' };
+    this.baseImage = { state: 'idle', progress: 0, text: '' };
+    this.baseImagePromise = null;
+    this.ubuntuImage = { state: 'idle', progress: 0, text: '' };
+    this.ubuntuPromise = null;
+    this.store = null;
+    this.gpu = null;
+    this.marks = new Map(); // rentalId -> time of the last storage report
+    this.gpuMarks = new Map(); // rentalId -> gpu seconds already reported
+    this.unsent = new Map(); // rentalId -> usage that could not be reported yet
+    this.finishing = new Set();
+    this.receiving = new Set(); // rental ids whose backup copy is arriving right now
+    this.started = false;
+  }
+
+  log(msg) {
+    this.engine.log(`host: ${msg}`);
+  }
+
+  get sharing() {
+    return this.engine.profile.settings.sharing;
+  }
+
+  // One kind (mini-PCs, storage, GPU) runs while its whole-PC share or one of its part shares is on.
+  kindOn(kind) {
+    if (this.sharing[kind]?.enabled) return true;
+    return Object.entries(PART_KINDS).some(([part, k]) => k === kind && this.sharing.parts?.[part]?.enabled);
+  }
+
+  shareOn(kind, shareAs) {
+    return shareAs === 'pc' ? !!this.sharing[kind]?.enabled : PART_KINDS[shareAs] === kind && !!this.sharing.parts?.[shareAs]?.enabled;
+  }
+
+  // 'pc' or the part share a hosted rental was rented from.
+  shareOf(h) {
+    return shareOfRental(h, this.engine.sync?.offers || []);
+  }
+
+  anySharing() {
+    return KINDS.some((k) => this.kindOn(k));
+  }
+
+  // ------------------------------------------------------------------ lifecycle
+
+  start() {
+    if (this.started) return;
+    this.started = true;
+    this.cleanedOrphans = false;
+    for (const kind of KINDS) if (this.kindOn(kind)) this.ensureRunning(kind);
+    this.stopReports = every(REPORT_MS, () => this.reportAll());
+    this.stopBackups = every(60 * 1000, () => this.backupTick());
+  }
+
+  // App quit or sign-out: stop mini-PCs but keep their disks (rentals continue after a restart).
+  async stop() {
+    this.started = false;
+    if (this.stopReports) this.stopReports();
+    if (this.stopBackups) this.stopBackups();
+    this.stopReports = null;
+    this.stopBackups = null;
+    const entries = [...this.vms.values()];
+    this.vms.clear();
+    await Promise.all(entries.map((e) => (e.retired ? e.retiring : this.stopVm(e))));
+    await this.closeListener();
+    try {
+      this.store?.close?.();
+    } catch {
+      // already closed
+    }
+    this.store = null;
+  }
+
+  ensureRunning(kind) {
+    if (!this.started) return;
+    this.ensureListener();
+    if (kind === 'minipc') {
+      this.ensureBaseImage().then(() => {
+        // Get the Ubuntu desktop ready in the background too (whole-PC shares only), so a renter who picks it
+        // doesn't wait for the one-time download and setup.
+        if (this.shareOn('minipc', 'pc')) this.ensureUbuntu().catch(() => {});
+      }, () => {});
+    }
+    if (kind === 'storage') this.ensureStore();
+    if (kind === 'gpu') this.ensureGpu();
+    this.emit('changed');
+  }
+
+  ready(kind) {
+    if (!this.address || !this.kindOn(kind)) return false;
+    if (kind === 'minipc') return this.baseImage.state === 'ready';
+    if (kind === 'storage') return !!this.store;
+    if (kind === 'gpu') return !!this.gpu && !!this.engine.machine?.gpuSupported;
+    return false;
+  }
+
+  // ------------------------------------------------------------------ listener (Tor onion or TCP)
+
+  ensureListener() {
+    if (this.address) return Promise.resolve(this.address);
+    if (this.listening) return this.listening;
+    this.listenState = { state: 'starting', message: '' };
+    this.listening = (async () => {
+      const engine = this.engine;
+      try {
+        if (engine.transportMode === 'tor') await engine.tor.start();
+        this.address = await engine.transport.listen((socket) => this.accept(socket));
+        this.listenState = { state: 'ready', message: '' };
+        this.log(`listening at ${JSON.stringify(this.address)}`);
+        engine.syncNow();
+        this.emit('ready-changed');
+      } catch (e) {
+        this.listenState = { state: 'error', message: e.message };
+        this.log(`cannot listen: ${e.message}`);
+        setTimeout(() => {
+          if (this.started && this.anySharing() && !this.address) this.ensureListener();
+        }, 30000);
+      } finally {
+        this.listening = null;
+        this.emit('changed');
+      }
+      return this.address;
+    })();
+    return this.listening;
+  }
+
+  async closeListener() {
+    const had = !!this.address;
+    this.address = null;
+    try {
+      await this.engine.transport?.close();
+    } catch (e) {
+      this.log(`close listener: ${e.message}`);
+    }
+    if (had) this.emit('ready-changed');
+  }
+
+  reopenListener() {
+    if (this.started && this.anySharing()) this.ensureListener();
+  }
+
+  accept(socket) {
+    socket.on('error', () => {});
+    const identity = this.engine.identity;
+    if (!identity) {
+      socket.destroy();
+      return;
+    }
+    let rental = null;
+    secureAccept(socket, {
+      identity: { publicKey: identity.device.public, privateKey: identity.devicePrivateKey },
+      authorize: async (peer, purpose) => {
+        const verdict = await this.authorize(peer, purpose);
+        if (typeof verdict === 'string') return verdict;
+        rental = verdict;
+        return true;
+      },
+    }).then((stream) => {
+      stream.on('error', (e) => this.log(`tunnel: ${e.message}`));
+      return this.serve(stream, rental, stream.purpose).catch((e) => {
+        this.log(`serve ${stream.purpose?.kind}: ${e.message}`);
+        stream.destroy();
+      });
+    }).catch((e) => {
+      this.log(`tunnel refused: ${e.message}`);
+      socket.destroy();
+    });
+  }
+
+  findRental(id) {
+    return this.hosting.find((h) => h.rental_id === id) || null;
+  }
+
+  async authorize(peer, purpose) {
+    const kind = purpose?.kind;
+    if (kind === 'ping') return { ping: true };
+    if (kind === 'backup') return this.authorizeBackup(peer, purpose);
+    if (!KIND_FOR[kind]) return 'unknown request';
+    if (typeof purpose.rental !== 'string') return 'unknown rental';
+    let r = this.findRental(purpose.rental);
+    if (!r || r.renter_pubkey !== peer || r.epoch !== purpose.epoch || r.state === 'requested') {
+      await this.engine.freshSync(); // maybe a brand-new rental, or a Cash-hours request this PC just said yes to
+      r = this.findRental(purpose.rental);
+    }
+    if (!r) return 'unknown rental';
+    if (r.renter_pubkey !== peer) return 'not your rental';
+    if (r.role !== 'main') return 'this computer is only the backup for that rental';
+    if (r.state === 'requested') return 'the host has not said yes yet';
+    if (ENDED.has(r.state)) return 'this rental has ended';
+    if (r.kind !== KIND_FOR[kind]) return 'wrong kind of rental';
+    if (purpose.epoch !== undefined && Number(purpose.epoch) !== Number(r.epoch)) return 'this rental moved to another host';
+    return r;
+  }
+
+  async serve(stream, rental, purpose) {
+    const refuse = (message, retry = false) => {
+      sendStatus(stream, { ok: false, retry, message });
+      stream.end();
+    };
+    if (purpose.kind === 'ping') {
+      sendStatus(stream, { ok: true });
+      stream.end();
+      return;
+    }
+    if (purpose.kind === 'backup') {
+      sendStatus(stream, { ok: true });
+      await this.receiveBackup(stream, rental);
+      return;
+    }
+    if (purpose.kind === 'ssh') {
+      let e;
+      try {
+        e = this.vmEntry(rental, purpose.sshKey, purpose.os);
+      } catch (err) {
+        refuse(err.message);
+        return;
+      }
+      if (!e) {
+        refuse('The mini-PC needs your key first.', true);
+        return;
+      }
+      if (e.retired) {
+        refuse('This mini-PC is being removed.');
+        return;
+      }
+      if (e.state === 'error' && !e.booting) {
+        e.restarts = 0;
+        e.booting = this.bootVm(e);
+      }
+      if (!(await this.waitRunning(e, 100000))) {
+        refuse(e.text || 'Your mini-PC is still starting…', e.state !== 'error');
+        return;
+      }
+      sendStatus(stream, { ok: true });
+      const sock = net.connect(e.vm.sshPort, '127.0.0.1');
+      sock.setNoDelay(true);
+      const close = () => {
+        sock.destroy();
+        stream.destroy();
+      };
+      sock.on('error', close);
+      sock.on('close', close);
+      stream.on('error', close);
+      stream.on('close', close);
+      stream.pipe(sock);
+      sock.pipe(stream);
+      return;
+    }
+    if (purpose.kind === 'storage') {
+      const store = this.ensureStore();
+      if (!store) {
+        refuse('Storage is not available on this host right now.');
+        return;
+      }
+      sendStatus(stream, { ok: true });
+      await store.handle(stream, { rentalId: rental.rental_id, quotaBytes: Number(rental.spec?.gb || 0) * 1e9 });
+      return;
+    }
+    if (purpose.kind === 'gpu') {
+      const gpu = this.ensureGpu();
+      if (!gpu) {
+        refuse('The GPU is not available on this host right now.');
+        return;
+      }
+      sendStatus(stream, { ok: true });
+      await gpu.handle(stream, { rentalId: rental.rental_id });
+    }
+  }
+
+  // ------------------------------------------------------------------ mini-PCs
+
+  ensureBaseImage() {
+    if (this.engine.config.fakeVm) {
+      this.baseImage = { state: 'ready', progress: 100, text: '' };
+      return Promise.resolve(null);
+    }
+    if (this.baseImagePromise) return this.baseImagePromise;
+    this.baseImage = { state: 'building', progress: 0, text: 'Preparing mini-PCs (one time, a few minutes)…' };
+    this.emit('changed');
+    this.baseImagePromise = (async () => {
+      const { ensureBaseImage } = require('../vm/base-image');
+      return ensureBaseImage({
+        log: (l) => this.log(`image: ${l}`),
+        onProgress: (pct, text) => {
+          this.baseImage = { state: 'building', progress: Math.round(Number(pct) || 0), text: text || this.baseImage.text };
+          this.emit('changed');
+        },
+      });
+    })().then((p) => {
+      this.baseImage = { state: 'ready', progress: 100, text: '' };
+      this.emit('ready-changed');
+      this.emit('changed');
+      return p;
+    }, (e) => {
+      this.log(`base image: ${e.message}`);
+      this.baseImage = { state: 'error', progress: 0, text: e.message };
+      this.baseImagePromise = null;
+      this.emit('changed');
+      throw e;
+    });
+    return this.baseImagePromise;
+  }
+
+  // The Ubuntu desktop image ("Build your PC": Ubuntu). Built once on this PC (download + setup, several minutes).
+  ensureUbuntu() {
+    if (this.engine.config.fakeVm) {
+      this.ubuntuImage = { state: 'ready', progress: 100, text: '' };
+      return Promise.resolve(null);
+    }
+    if (this.ubuntuPromise) return this.ubuntuPromise;
+    this.ubuntuImage = { state: 'building', progress: 0, text: 'Getting the Ubuntu desktop ready (one time)…' };
+    this.emit('changed');
+    this.ubuntuPromise = (async () => {
+      const { ensureUbuntuImage } = require('../vm/ubuntu-image');
+      return ensureUbuntuImage({
+        log: (l) => this.log(`ubuntu image: ${l}`),
+        onProgress: (pct) => {
+          const p = Math.round(Number(pct) || 0);
+          this.ubuntuImage = { state: 'building', progress: p, text: `Getting the Ubuntu desktop ready (one time, ${p}%)…` };
+          this.emit('changed');
+        },
+      });
+    })().then((p) => {
+      this.ubuntuImage = { state: 'ready', progress: 100, text: '' };
+      this.emit('changed');
+      return p;
+    }, (e) => {
+      this.log(`ubuntu image: ${e.message}`);
+      this.ubuntuImage = { state: 'error', progress: 0, text: e.message };
+      this.ubuntuPromise = null;
+      this.emit('changed');
+      throw e;
+    });
+    return this.ubuntuPromise;
+  }
+
+  metaFile(id) {
+    return this.engine.profile.path('vms', `${id}.json`);
+  }
+
+  // Returns the entry for a rental's mini-PC, creating (and booting) it when we know the renter's key.
+  // os: what the renter picked when renting ('terminal' = the small Linux, 'ubuntu' = the Ubuntu desktop); it is
+  // fixed when the mini-PC is first made.
+  vmEntry(rental, sshKey, os) {
+    const id = rental.rental_id;
+    let e = this.vms.get(id);
+    if (e) return e;
+    const meta = readJson(this.metaFile(id), null);
+    let renterKey = meta && meta.epoch === rental.epoch ? meta.renterKey : null;
+    let system = meta && meta.epoch === rental.epoch ? meta.os || 'terminal' : null;
+    if (!renterKey && sshKey !== undefined && sshKey !== null) {
+      if (!SSH_KEY_RE.test(String(sshKey))) throw new Error('That is not a valid key.');
+      system = os === undefined || os === null ? 'terminal' : String(os);
+      if (!OS_CHOICES.includes(system)) throw new Error('This host does not know that kind of PC.');
+      if (system === 'ubuntu' && (Number(rental.spec?.ram_gb) || 0) < UBUNTU_MIN_RAM_GB) {
+        throw new Error(`The Ubuntu desktop needs at least ${UBUNTU_MIN_RAM_GB} GB of RAM.`);
+      }
+      renterKey = String(sshKey);
+      writeJson(this.metaFile(id), { renterKey, os: system, epoch: rental.epoch, createdAt: new Date().toISOString() });
+    }
+    if (!renterKey) return null;
+    e = {
+      id, epoch: rental.epoch, spec: rental.spec || {}, renterKey, os: system || 'terminal',
+      state: 'preparing', text: 'Getting the mini-PC ready…', vm: null, restarts: 0,
+    };
+    this.vms.set(id, e);
+    e.booting = this.bootVm(e);
+    return e;
+  }
+
+  setVm(e, state, text) {
+    e.state = state;
+    e.text = text;
+    this.emit('changed');
+  }
+
+  async bootVm(e) {
+    try {
+      this.setVm(e, 'preparing', 'Getting the mini-PC ready…');
+      await this.ensureBaseImage();
+      if (e.os === 'ubuntu') {
+        if (this.ubuntuImage?.state !== 'ready') this.setVm(e, 'preparing', this.ubuntuImage?.text || 'Getting the Ubuntu desktop ready (one time)…');
+        const watch = () => {
+          const text = this.ubuntuImage?.text;
+          if (e.state === 'preparing' && this.ubuntuImage?.state === 'building' && text && e.text !== text) this.setVm(e, 'preparing', text);
+        };
+        this.on('changed', watch);
+        try {
+          await this.ensureUbuntu();
+        } finally {
+          this.off('changed', watch);
+        }
+      }
+      if (e.retired) return;
+      const MiniPC = this.engine.config.fakeVm ? require('./fake-minipc').FakeMiniPC : require('../vm/minipc').MiniPC;
+      const s = e.spec;
+      const restore = this.backupFile(e.id);
+      e.restored = fs.existsSync(restore);
+      e.vm = new MiniPC({
+        id: e.id,
+        dir: this.engine.profile.path('vms', e.id),
+        cores: Number(s.cores) || 1,
+        ramGb: Number(s.ram_gb) || 1,
+        diskGb: Number(s.disk_gb) || 1,
+        renterKey: e.renterKey,
+        // The guest's one-way internet pipe (user fcnet: one reverse forward, nothing else) belongs to the RENTER:
+        // the mini-PC uses the renter's own internet, never this PC's, and this PC can't see where it goes.
+        fcnetKey: e.renterKey,
+        restoreDataDisk: e.restored ? restore : undefined,
+        accel: 'auto',
+        ...(e.os === 'ubuntu' && !this.engine.config.fakeVm ? {
+          baseImage: () => require('../vm/ubuntu-image').ensureUbuntuImage({ log: (l) => this.log(`ubuntu image: ${l}`) }),
+          bootTimeoutMs: 420_000, // a desktop boots slower than the small terminal PC
+        } : {}),
+        log: (l) => this.log(`vm ${e.id.slice(0, 8)}: ${l}`),
+      });
+      e.vm.on('exit', (code) => this.vmExited(e, code));
+      this.setVm(e, 'booting', e.restored ? 'Starting the mini-PC from its backup…' : 'Starting the mini-PC…');
+      await e.vm.start();
+      if (e.retired) {
+        await e.vm.destroy().catch(() => {});
+        return;
+      }
+      if (e.restored) {
+        this.log(`vm ${e.id.slice(0, 8)} took over from the backup copy`);
+        fs.rmSync(path.dirname(restore), { recursive: true, force: true });
+      }
+      const st = await e.vm.stats().catch(() => null);
+      e.cpuMark = st ? st.cpuSeconds : 0;
+      e.markAt = Date.now();
+      this.setVm(e, 'running', 'Running');
+      this.log(`vm ${e.id.slice(0, 8)} running (ssh port ${e.vm.sshPort})`);
+    } catch (err) {
+      this.log(`vm ${e.id.slice(0, 8)} failed: ${err.message}`);
+      this.setVm(e, 'error', err.message);
+    } finally {
+      e.booting = null;
+    }
+  }
+
+  vmExited(e, code) {
+    if (e.retired || e.stopping) return;
+    this.log(`vm ${e.id.slice(0, 8)} exited (${code})`);
+    if (e.restarts < 3) {
+      e.restarts += 1;
+      this.setVm(e, 'booting', 'Restarting the mini-PC…');
+      setTimeout(() => {
+        if (!e.retired && !e.stopping && !e.booting) e.booting = this.bootVm(e);
+      }, 5000);
+    } else {
+      this.setVm(e, 'error', 'The mini-PC keeps stopping.');
+    }
+  }
+
+  async waitRunning(e, ms) {
+    const until = Date.now() + ms;
+    while (Date.now() < until && !e.retired) {
+      if (e.state === 'running') return true;
+      if (e.state === 'error' && !e.booting) return false;
+      await sleep(500);
+    }
+    return e.state === 'running';
+  }
+
+  async stopVm(e) {
+    e.stopping = true;
+    try {
+      await e.vm?.stop();
+    } catch (err) {
+      this.log(`stop vm: ${err.message}`);
+    }
+  }
+
+  // The rental is over (or moved to another host): delete the mini-PC and its disks.
+  async retireVm(id) {
+    const e = this.vms.get(id);
+    if (!e || e.retired) return e?.retiring;
+    e.retired = true;
+    e.stopping = true;
+    e.retiring = (async () => {
+      try {
+        await e.vm?.destroy();
+      } catch (err) {
+        this.log(`destroy vm: ${err.message}`);
+      }
+      fs.rmSync(this.metaFile(id), { force: true });
+      if (this.vms.get(id) === e) this.vms.delete(id);
+      this.emit('changed');
+    })();
+    return e.retiring;
+  }
+
+  // Deletes leftovers of rentals that ended while the app was closed.
+  cleanupOrphans(byId) {
+    const dir = this.engine.profile.path('vms');
+    let names = [];
+    try {
+      names = fs.readdirSync(dir);
+    } catch {
+      return;
+    }
+    const tooOld = Date.now() - 10 * 60 * 1000;
+    for (const name of names) {
+      const id = name.replace(/\.json$/, '');
+      if (!/^[0-9a-f-]{36}$/.test(id) || this.vms.has(id)) continue;
+      const r = byId.get(id);
+      if (r && r.role === 'main' && !ENDED.has(r.state)) continue;
+      const full = path.join(dir, name);
+      try {
+        if (fs.statSync(full).mtimeMs > tooOld) continue;
+        fs.rmSync(full, { recursive: true, force: true });
+        this.log(`removed leftover ${name}`);
+      } catch {
+        // in use; try again next start
+      }
+    }
+  }
+
+  // ------------------------------------------------------------------ backups to the standby host
+  // The main host copies the renter's data disk (still locked: the renter's key never leaves the renter's PC)
+  // to the standby host every 10 minutes. If the main host disappears, the standby boots the mini-PC with it.
+
+  backupFile(id) {
+    return this.engine.profile.path('vm-backups', id, 'data.qcow2');
+  }
+
+  async authorizeBackup(peer, purpose) {
+    if (typeof purpose.rental !== 'string') return 'unknown rental';
+    let r = this.findRental(purpose.rental);
+    if (!r || r.role !== 'standby' || r.main?.pubkey !== peer || r.epoch !== purpose.epoch) {
+      await this.engine.freshSync();
+      r = this.findRental(purpose.rental);
+    }
+    if (!r) return 'unknown rental';
+    if (r.role !== 'standby') return 'this computer is not the backup host for that rental';
+    if (r.main?.pubkey !== peer) return 'only the main host can send backups';
+    if (ENDED.has(r.state)) return 'this rental has ended';
+    if (Number(purpose.epoch) !== Number(r.epoch)) return 'this backup is out of date';
+    return r;
+  }
+
+  async receiveBackup(stream, r) {
+    const id = r.rental_id;
+    const header = await readStatus(stream, 120000);
+    const size = Number(header.size);
+    const limit = (Number(r.spec?.disk_gb) || 1) * 1.1e9 + 256e6;
+    if (!Number.isSafeInteger(size) || size <= 0 || size > limit || !/^[0-9a-f]{64}$/.test(String(header.sha256))) {
+      sendStatus(stream, { ok: false, message: 'bad backup' });
+      stream.end();
+      return;
+    }
+    const file = this.backupFile(id);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const part = `${file}.part`;
+    const out = fs.createWriteStream(part);
+    out.on('error', () => {});
+    const hash = crypto.createHash('sha256');
+    let got = 0;
+    this.receiving.add(id); // (cleanupBackups leaves it alone meanwhile)
+    try {
+      await new Promise((resolve, reject) => {
+        let idle = null;
+        const done = (err) => {
+          clearTimeout(idle);
+          stream.off('data', onData);
+          stream.off('end', onEnd);
+          stream.off('close', onEnd);
+          stream.off('error', done);
+          out.off('error', done);
+          if (err) reject(err);
+          else resolve();
+        };
+        const arm = () => {
+          clearTimeout(idle);
+          idle = setTimeout(() => done(new Error('backup stalled')), 10 * 60 * 1000);
+        };
+        const onEnd = () => done(new Error('connection closed'));
+        const onData = (chunk) => {
+          arm();
+          if (got + chunk.length > size) {
+            done(new Error('too much data'));
+            return;
+          }
+          got += chunk.length;
+          hash.update(chunk);
+          if (!out.write(chunk)) {
+            stream.pause();
+            out.once('drain', () => stream.resume());
+          }
+          if (got === size) done();
+        };
+        stream.on('data', onData);
+        stream.on('end', onEnd);
+        stream.on('close', onEnd);
+        stream.on('error', done);
+        out.on('error', done);
+        arm();
+      });
+      await new Promise((resolve, reject) => out.end((err) => (err ? reject(err) : resolve())));
+      if (hash.digest('hex') !== header.sha256) throw new Error('the backup arrived damaged');
+      fs.renameSync(part, file);
+      writeJson(path.join(path.dirname(file), 'backup.json'), { epoch: r.epoch, size, at: new Date().toISOString() });
+      sendStatus(stream, { ok: true });
+      stream.end();
+      this.log(`stored backup of ${id.slice(0, 8)} (${(size / 1e6).toFixed(1)} MB)`);
+      this.emit('changed');
+    } catch (e) {
+      out.destroy();
+      fs.rmSync(part, { force: true });
+      try {
+        sendStatus(stream, { ok: false, message: e.message });
+        stream.end();
+      } catch {
+        // already closed
+      }
+      throw e;
+    } finally {
+      this.receiving.delete(id);
+    }
+  }
+
+  // Copies each mini-PC's disk to its backup host: paid backups every 10 minutes, and a mini-PC whose host gave
+  // notice (it moves to that PC when the time is up) right away and then every 4 minutes.
+  backupTick() {
+    for (const r of this.hosting) {
+      if (r.kind !== 'minipc' || r.role !== 'main' || ENDED.has(r.state) || !(r.backup || r.quit_at)) continue;
+      const e = this.vms.get(r.rental_id);
+      if (!e || e.state !== 'running' || e.retired || e.backingUp || typeof e.vm?.backupDataDisk !== 'function') continue;
+      const sb = r.standby;
+      if (!sb?.pubkey || !sb.address || sb.online === false) continue;
+      const every = r.quit_at ? MOVE_BACKUP_EVERY_MS : BACKUP_EVERY_MS;
+      const due = e.backupWanted || e.backupTo !== sb.pubkey || Date.now() - (e.backupAt || 0) > every;
+      if (!due || Date.now() < (e.backupRetryAt || 0)) continue;
+      e.backingUp = true;
+      e.backupWanted = false;
+      this.shipBackup(e, r, sb).catch((err) => {
+        e.backupRetryAt = Date.now() + (r.quit_at ? 60 * 1000 : 5 * 60 * 1000);
+        this.log(`backup of ${e.id.slice(0, 8)} failed: ${err.message}`);
+      }).finally(() => {
+        e.backingUp = false;
+        if (e.backupWanted) this.backupTick(); // a fresh copy was asked for while this one was on its way
+      });
+    }
+  }
+
+  // A fresh copy right away (the host just gave notice), even if one was sent a moment ago.
+  backupNow(ids) {
+    for (const id of ids) {
+      const e = this.vms.get(id);
+      if (e) {
+        e.backupWanted = true;
+        e.backupRetryAt = 0;
+      }
+    }
+    this.backupTick();
+  }
+
+  async shipBackup(e, r, sb) {
+    const file = path.join(this.engine.profile.folder('vm-backups-out'), `${e.id}.qcow2`);
+    const t0 = Date.now();
+    try {
+      await e.vm.backupDataDisk(file);
+      const size = fs.statSync(file).size;
+      const sha256 = await sha256File(file);
+      const stream = await openTunnel(this.engine, sb, { kind: 'backup', rental: e.id, epoch: r.epoch }, 120000);
+      try {
+        sendStatus(stream, { size, sha256 });
+        await pipeFile(file, stream);
+        const ack = await readStatus(stream, 10 * 60 * 1000);
+        if (!ack.ok) throw new Error(ack.message || 'the backup host said no');
+      } finally {
+        stream.destroy();
+      }
+      e.backupAt = Date.now();
+      e.backupTo = sb.pubkey;
+      e.backupBytes = size;
+      this.log(`backup of ${e.id.slice(0, 8)} sent to Host #${sb.alias}: ${(size / 1e6).toFixed(1)} MB in ${((Date.now() - t0) / 1000).toFixed(0)} s`);
+      this.emit('changed');
+    } finally {
+      fs.rmSync(file, { force: true });
+    }
+  }
+
+  // Deletes backups we no longer need to keep.
+  cleanupBackups(byId) {
+    const dir = this.engine.profile.path('vm-backups');
+    let names = [];
+    try {
+      names = fs.readdirSync(dir);
+    } catch {
+      return;
+    }
+    for (const id of names) {
+      if (this.receiving.has(id)) continue;
+      const r = byId.get(id);
+      const keep = r && !ENDED.has(r.state)
+        && (r.role === 'standby' || (r.role === 'main' && this.vms.get(id)?.state !== 'running'));
+      if (!keep) fs.rmSync(path.join(dir, id), { recursive: true, force: true });
+    }
+  }
+
+  // ------------------------------------------------------------------ storage and GPU
+
+  ensureStore() {
+    if (this.store) return this.store;
+    try {
+      const { HostStore } = require('../storage/host-store');
+      this.store = new HostStore({
+        indexFile: this.engine.profile.path('storage-index.json'),
+        folder: this.sharing.storage.folder,
+        log: (l) => this.log(`storage: ${l}`),
+      });
+      this.storeError = null;
+      this.emit('ready-changed');
+    } catch (e) {
+      this.storeError = e.message;
+      this.log(`storage unavailable: ${e.message}`);
+    }
+    return this.store;
+  }
+
+  storageFolderChanged() {
+    this.store?.setFolder(this.sharing.storage.folder);
+  }
+
+  ensureGpu() {
+    if (this.gpu) return this.gpu;
+    try {
+      const { GpuHost } = require('../gpu/host-gpu');
+      this.gpu = new GpuHost({ bridge: this.engine.bridge, log: (l) => this.log(`gpu: ${l}`) });
+      this.gpu.on?.('busy', () => this.emit('changed'));
+      this.gpuError = null;
+      this.emit('ready-changed');
+    } catch (e) {
+      this.gpuError = e.message;
+      this.log(`gpu unavailable: ${e.message}`);
+    }
+    return this.gpu;
+  }
+
+  // ------------------------------------------------------------------ hub sync and billing
+
+  onSync(s) {
+    const list = s.hosting || [];
+    this.hosting = list;
+    const byId = new Map(list.map((h) => [h.rental_id, h]));
+    for (const [id, e] of this.vms) {
+      const r = byId.get(id);
+      if (!r || r.role !== 'main' || r.epoch !== e.epoch || ENDED.has(r.state)) {
+        this.finish(id, r).catch((err) => this.log(`finish: ${err.message}`));
+      }
+    }
+    for (const r of list) {
+      if (r.role !== 'main' || ENDED.has(r.state)) continue;
+      // after an app restart, bring back mini-PCs whose renter key we saved
+      if (r.kind === 'minipc' && !this.vms.has(r.rental_id) && this.started) {
+        try {
+          this.vmEntry(r, null);
+        } catch (err) {
+          this.log(`restart vm: ${err.message}`);
+        }
+      }
+    }
+    if (this.store) {
+      for (const id of this.store.rentals()) {
+        const r = byId.get(id);
+        if (!r || ENDED.has(r.state) || r.role !== 'main') this.finish(id, r).catch((err) => this.log(`finish: ${err.message}`));
+      }
+    }
+    if (!this.cleanedOrphans && this.started) {
+      this.cleanedOrphans = true;
+      this.cleanupOrphans(byId);
+    }
+    this.cleanupBackups(byId);
+    this.emit('changed');
+  }
+
+  // A rental ended or moved away: send the final bill, then delete what we kept for it.
+  async finish(id, r) {
+    if (this.finishing.has(id)) return;
+    this.finishing.add(id);
+    try {
+      if (r && r.role === 'main') await this.reportOne(r).catch((e) => this.log(`final report: ${e.message}`));
+      if (this.vms.has(id)) await this.retireVm(id);
+      fs.rmSync(this.engine.profile.path('vm-backups', id), { recursive: true, force: true });
+      if (this.store && this.store.rentals().includes(id)) await this.store.deleteRental(id);
+      this.gpu?.forget?.(id);
+      this.marks.delete(id);
+      this.gpuMarks.delete(id);
+      this.unsent.delete(id);
+    } finally {
+      this.finishing.delete(id);
+    }
+  }
+
+  async reportAll() {
+    const engine = this.engine;
+    if (!engine.user || !engine.identity?.deviceId) return;
+    for (const r of this.hosting) {
+      if (r.role !== 'main' || ENDED.has(r.state)) continue;
+      try {
+        await this.reportOne(r);
+      } catch (e) {
+        this.log(`report ${r.rental_id.slice(0, 8)}: ${e.message}`);
+      }
+    }
+  }
+
+  // Measures what a rental actually used since the last report.
+  async measure(r) {
+    const now = Date.now();
+    if (r.kind === 'minipc') {
+      const e = this.vms.get(r.rental_id);
+      if (!e || !e.vm || e.state !== 'running') return null;
+      const st = await e.vm.stats();
+      const period = Math.max(0, (now - (e.markAt || now)) / 1000);
+      const cpu = Math.max(0, st.cpuSeconds - (e.cpuMark ?? st.cpuSeconds));
+      e.cpuMark = st.cpuSeconds;
+      e.markAt = now;
+      const cores = Number(r.spec?.cores) || 1;
+      e.lastUsage = {
+        cpuPct: period ? Math.min(100, Math.round((cpu / period / cores) * 100)) : 0,
+        ramGb: round2(st.ramGb),
+        diskGb: round2(st.diskGb),
+      };
+      // (no internet use: the mini-PC uses the renter's own internet, so the host never pays for or sees it)
+      // run_s: how long it really ran since the last report (Cash hours pay only for that).
+      return { cpu_core_s: cpu, ram_gb_s: st.ramGb * period, disk_gb_s: st.diskGb * period, net_gb: 0, run_s: period };
+    }
+    if (r.kind === 'storage') {
+      if (!this.store) return null;
+      const since = this.marks.get(r.rental_id) || Date.parse(r.created_at) || now;
+      const period = Math.max(0, (now - since) / 1000);
+      this.marks.set(r.rental_id, now);
+      return { stored_gb_s: (this.store.usedBytes(r.rental_id) / 1e9) * period };
+    }
+    if (r.kind === 'gpu') {
+      if (!this.gpu) return null;
+      const total = this.gpu.secondsFor(r.rental_id);
+      const prev = this.gpuMarks.get(r.rental_id) || 0;
+      this.gpuMarks.set(r.rental_id, total);
+      return { gpu_s: Math.max(0, total - prev) };
+    }
+    return null;
+  }
+
+  async reportOne(r) {
+    const id = r.rental_id;
+    let usage = await this.measure(r);
+    const pending = this.unsent.get(id);
+    if (pending) usage = addUsage(pending, usage);
+    if (!usage) return null;
+    try {
+      const res = await this.engine.hub.rpc('report_usage', { p_rental: id, p_device: this.engine.identity.deviceId, p_usage: usage });
+      this.unsent.delete(id);
+      return res;
+    } catch (e) {
+      if (!/not the host|unknown rental/.test(e.message)) this.unsent.set(id, usage);
+      throw e;
+    }
+  }
+
+  // Stop sharing one kind (or one share of it): hand every rental to its backup host (or end it).
+  async releaseAll(kind, shareAs = null) {
+    // (Cash-hours requests still waiting for my yes or no are answered "no": this share is going away.)
+    const mine = this.hosting.filter((h) => h.kind === kind && (!ENDED.has(h.state) || h.state === 'requested')
+      && (!shareAs || this.shareOf(h) === shareAs));
+    for (const h of mine) {
+      try {
+        if (h.role === 'main' && h.state !== 'requested') await this.reportOne(h).catch(() => {});
+        await this.engine.hub.rpc('end_rental', { p_rental: h.rental_id });
+      } catch (e) {
+        this.log(`release ${h.rental_id.slice(0, 8)}: ${e.message}`);
+      }
+    }
+    if (kind === 'minipc') {
+      // Other mini-PC shares stay on: only retire the mini-PCs of this share.
+      const othersOn = shareAs && ['pc', 'ram', 'cpu'].some((s) => s !== shareAs && this.shareOn('minipc', s));
+      const ids = othersOn ? mine.map((h) => h.rental_id).filter((id) => this.vms.has(id)) : [...this.vms.keys()];
+      for (const id of ids) await this.retireVm(id);
+    }
+    this.engine.syncNow();
+  }
+
+  // ------------------------------------------------------------------ UI state
+
+  summary() {
+    const storageBytes = (shareAs) => (this.store ? this.hosting
+      .filter((h) => h.kind === 'storage' && this.shareOf(h) === shareAs)
+      .reduce((sum, h) => sum + this.store.usedBytes(h.rental_id), 0) : 0);
+    const partBytes = storageBytes('storage');
+    const totalBytes = this.store ? this.store.totalUsedBytes() : 0;
+    return {
+      minipc: { status: this.statusFor('minipc', 'pc') },
+      storage: { usedGb: round2(Math.max(0, totalBytes - partBytes) / 1e9), status: this.statusFor('storage', 'pc') },
+      gpu: { busy: !!this.gpu?.busy, status: this.statusFor('gpu', 'pc') },
+      parts: {
+        ram: { status: this.statusFor('minipc', 'ram') },
+        cpu: { status: this.statusFor('minipc', 'cpu') },
+        gpu: { status: this.statusFor('gpu', 'gpu') },
+        storage: { usedGb: round2(partBytes / 1e9), status: this.statusFor('storage', 'storage') },
+      },
+    };
+  }
+
+  statusFor(kind, shareAs = 'pc') {
+    if (!this.shareOn(kind, shareAs)) return null;
+    const engine = this.engine;
+    if (kind === 'minipc') {
+      if (this.baseImage.state === 'building') return { kind: 'busy', text: this.baseImage.text, progress: this.baseImage.progress };
+      if (this.baseImage.state === 'error') return { kind: 'error', text: `Could not prepare mini-PCs: ${this.baseImage.text}` };
+    }
+    if (kind === 'storage' && !this.store) return { kind: 'error', text: `Storage can't start: ${this.storeError || 'unknown problem'}` };
+    if (kind === 'gpu') {
+      if (!engine.machine?.gpuSupported) return { kind: 'warn', text: 'This PC has no GPU that FastCompute can share.' };
+      if (!this.gpu) return { kind: 'error', text: `GPU sharing can't start: ${this.gpuError || 'unknown problem'}` };
+    }
+    if (!this.address) {
+      if (this.listenState.state === 'error') return { kind: 'error', text: `Can't go online: ${this.listenState.message}` };
+      if (engine.transportMode === 'tor') {
+        const p = engine.torStatus?.progress || 0;
+        if (p >= 100) return { kind: 'busy', text: 'Making your secret address (about a minute)…', progress: 100 };
+        return { kind: 'busy', text: `Connecting privately (hiding your IP)… ${p}%`, progress: p };
+      }
+      return { kind: 'busy', text: 'Going online…' };
+    }
+    const ofShare = (h) => h.kind === kind && this.shareOf(h) === shareAs && !ENDED.has(h.state);
+    const mine = this.hosting.filter((h) => ofShare(h) && h.role === 'main');
+    const backups = this.hosting.filter((h) => ofShare(h) && h.role === 'standby');
+    const tail = backups.length ? ` Backup for ${backups.length}.` : '';
+    const waiting = shareAs === 'pc' ? 'Ready! Waiting for someone to rent.' : 'Ready! Waiting for someone to add it to their PC.';
+    if (kind === 'minipc') {
+      const ids = new Set(this.hosting.filter(ofShare).map((h) => h.rental_id));
+      const vms = [...this.vms.entries()].filter(([id, e]) => !e.retired && ids.has(id)).map(([, e]) => e);
+      const broken = vms.find((e) => e.state === 'error');
+      if (broken) return { kind: 'warn', text: `A mini-PC has a problem: ${broken.text}` };
+      if (vms.some((e) => e.state !== 'running')) return { kind: 'busy', text: 'Starting a mini-PC for someone…' };
+      if (!mine.length) return { kind: 'info', text: `${waiting}${tail}` };
+      if (shareAs !== 'pc') return { kind: 'info', text: `In use by ${mine.length} ${mine.length > 1 ? 'people' : 'person'}.` };
+      return { kind: 'info', text: `Sharing! ${mine.length} mini-PC${mine.length > 1 ? 's' : ''} running on your PC.${tail}` };
+    }
+    if (kind === 'storage') {
+      if (!mine.length) return { kind: 'info', text: waiting };
+      return { kind: 'info', text: `Keeping locked files for ${mine.length} renter${mine.length > 1 ? 's' : ''}.` };
+    }
+    if (this.gpu.busy) return { kind: 'busy', text: 'Running a GPU job for someone…' };
+    if (!mine.length) return { kind: 'info', text: waiting };
+    return { kind: 'info', text: `${mine.length} renter${mine.length > 1 ? 's' : ''} can use your GPU.` };
+  }
+
+  hostingState(list) {
+    return list.map((h) => {
+      const e = this.vms.get(h.rental_id);
+      let state = h.state;
+      if (h.kind === 'minipc' && h.role === 'main' && !ENDED.has(h.state)) state = e ? e.state : 'waiting';
+      return {
+        id: h.rental_id,
+        kind: h.kind,
+        state,
+        role: h.role,
+        renter: `Renter #${h.renter_alias}`,
+        spec: uiSpec(h.spec),
+        usage: (e && e.lastUsage) || {},
+        earnedCredits: toCredits(h.earned_micro),
+        payWith: h.pay_with === 'cash_hours' ? 'cash_hours' : 'platform',
+        purpose: h.purpose || h.kind,
+        shareAs: this.shareOf(h),
+        renterTrust: Number(h.renter_trust) || 0,
+        requestExpiresAt: h.state === 'requested' ? h.request_expires_at || null : null,
+        // I said I'm leaving: the rental moves (whole mini-PCs) or ends at this time
+        quitAt: h.role === 'main' && !ENDED.has(h.state) ? h.quit_at || null : null,
+      };
+    });
+  }
+}
+
+module.exports = { HostRole };

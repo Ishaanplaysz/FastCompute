@@ -1,0 +1,2 @@
+html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: #0b0f14; }
+.screen { position: absolute; inset: 0; }

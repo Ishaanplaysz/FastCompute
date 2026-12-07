@@ -1,0 +1,21 @@
+# Gradle and Android Studio
+.gradle/
+.kotlin/
+build/
+captures/
+.externalNativeBuild/
+.cxx/
+.idea/
+*.iml
+# Machine-specific SDK path
+local.properties
+# Build outputs and signing keys (never commit)
+*.apk
+*.aab
+*.ap_
+*.dex
+*.keystore
+*.jks
+# OAuth client files (the build reads the path from %LOCALAPPDATA%\FastCompute\config.json)
+client_secret*.json
+google-services.json

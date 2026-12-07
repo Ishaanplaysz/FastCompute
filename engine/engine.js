@@ -1,0 +1,1574 @@
+'use strict';
+// The FastCompute engine: everything that is not UI. Runs as an Electron utility process
+// (see engine/main.js) or headless for tests. The UI talks to it through call(method, params)
+// (allowlist: app/shared/contract.js) and listens to its events.
+const { EventEmitter } = require('node:events');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { Profile } = require('./profile');
+const { detectMachine } = require('./machine');
+const { loadIdentity } = require('./identity');
+const { LocalHubClient } = require('./hub/local-client');
+const { SupabaseHubClient } = require('./hub/supabase-client');
+const { loadGoogleClient, googleSignIn, fetchAvatar } = require('./google-auth');
+const { Tor } = require('./net/tor');
+const { Transport } = require('./net/transport');
+const { powershell } = require('./winutil');
+const { toCredits, toMicro, readJson, writeJson, debounce, clamp, every } = require('./util');
+const { HostRole } = require('./roles/host');
+const { RenterRole } = require('./roles/renter');
+const { ENDED, PART_KINDS, shareOfRental } = require('./roles/common');
+const { PackagesRole } = require('./packages');
+const legal = require('./legal');
+const { APP_VERSION, compareVersions } = require('./version');
+
+const SYNC_MS = 15000;
+const MAX_ACCOUNTS = 8; // accounts kept on one PC for switching
+const AUTO_SIGN_IN_RETRY_MS = 60 * 1000;
+const HUB_NEEDED = 8; // the oldest hub (supabase/setup.sql version) this app works with
+const HUB_CHECK_MS = 30 * 60 * 1000;
+
+// ---- unit conversions between the UI (credits, camelCase) and the hub (micro-credits, snake_case)
+const PRICE_KEYS = {
+  minipc: { cpuCoreHour: 'cpu_core_h', ramGbHour: 'ram_gb_h', diskGbDay: 'disk_gb_day', netGb: 'net_gb' },
+  storage: { storageGbDay: 'gb_day' },
+  gpu: { gpuMinute: 'gpu_min' },
+};
+const SPEC_KEYS = { cores: 'cores', ramGb: 'ram_gb', diskGb: 'disk_gb', gb: 'gb', slots: 'slots' };
+
+function pricesToMicro(kind, prices = {}) {
+  const out = {};
+  for (const [ui, db] of Object.entries(PRICE_KEYS[kind])) {
+    if (prices && prices[ui] !== undefined) out[db] = toMicro(clamp(Number(prices[ui]) || 0, 0, 1000));
+  }
+  return out;
+}
+
+function pricesFromMicro(kind, prices) {
+  if (!prices || typeof prices !== 'object') return null;
+  const out = {};
+  for (const [ui, db] of Object.entries(PRICE_KEYS[kind])) out[ui] = toCredits(prices[db]);
+  return out;
+}
+
+// "Share a part": each part's own price, and what a part takes from this PC while it is shared.
+const PART_PRICE = { ram: 'ramGbHour', cpu: 'cpuCoreHour', gpu: 'gpuMinute', storage: 'storageGbDay' };
+const RAM_PER_CPU_CORE_GB = 2; // each shared CPU-part core comes with 2 GB of RAM (engine/packages/catalog.js specFor)
+const ramPartCores = (gb) => Math.max(1, Math.floor(Number(gb) / 8)); // one core per 8 GB: each person adding RAM gets one
+
+// Every share this PC can publish: whole-PC shares (the Rent page) and part shares ("Add to My Computer").
+function sharesOf(sharing) {
+  const parts = sharing.parts || {};
+  return [
+    { id: 'minipc', kind: 'minipc', shareAs: 'pc', cfg: sharing.minipc },
+    { id: 'storage', kind: 'storage', shareAs: 'pc', cfg: sharing.storage },
+    { id: 'gpu', kind: 'gpu', shareAs: 'pc', cfg: sharing.gpu },
+    ...Object.keys(PART_KINDS).map((part) => ({ id: `part-${part}`, part, kind: PART_KINDS[part], shareAs: part, cfg: parts[part] || {} })),
+  ];
+}
+
+// Cores, RAM (GB) and storage (GB) one share takes away from this PC while it is on.
+function shareNeeds(share) {
+  const c = share.cfg || {};
+  const n = (v) => Math.max(0, Number(v) || 0);
+  if (share.id === 'minipc') return { cores: n(c.cores), ramGb: n(c.ramGb), gb: 0 };
+  if (share.id === 'part-ram') return { cores: ramPartCores(n(c.ramGb)), ramGb: n(c.ramGb), gb: 0 };
+  if (share.id === 'part-cpu') return { cores: n(c.cores), ramGb: n(c.cores) * RAM_PER_CPU_CORE_GB, gb: 0 };
+  if (share.kind === 'storage') return { cores: 0, ramGb: 0, gb: n(c.gb) };
+  return { cores: 0, ramGb: 0, gb: 0 };
+}
+
+function specFromDb(spec = {}) {
+  const out = {};
+  for (const [ui, db] of Object.entries(SPEC_KEYS)) if (spec[db] !== undefined) out[ui] = Number(spec[db]);
+  return out;
+}
+
+function intIn(v, lo, hi, name) {
+  const n = Math.round(Number(v));
+  if (!Number.isFinite(n) || n < lo || n > hi) throw new Error(`${name} must be between ${lo} and ${hi}`);
+  return n;
+}
+
+// How a rental is paid: credits ('platform') or Bonus hours ('cash_hours': pay for time; the host says yes first).
+function payWithOf(v) {
+  if (v === undefined || v === null || v === '') return 'platform';
+  if (v !== 'platform' && v !== 'cash_hours') throw new Error('Pick credits or Bonus hours.');
+  return v;
+}
+
+const INBOX_TEXT = {
+  rental_new: (p) => (p.role === 'standby'
+    ? ['info', 'You are now a backup host for someone. You earn Bonus hours while you keep their copy.']
+    : ['success', 'Someone rented space on your PC! You are earning credits.']),
+  rental_ended: (p) => ['info', p.reason === 'out_of_credit' ? 'A rental ended because the renter ran out of credits.'
+    : p.reason === 'host_left' ? 'A rental ended because its host stopped sharing (after a notice).'
+      : p.reason === 'cash_removed' ? 'A rental paid with Cash credits was stopped, because Cash credits were removed.' : 'A rental has ended.'],
+  rental_request: () => ['info', 'Someone wants to pay you with Bonus hours. Say yes or no on the Home page (you earn Trust Score).'],
+  request_accepted: () => ['success', 'The host said yes to your Bonus hours. Starting now.'],
+  request_denied: (p) => ['warn', p.reason === 'request_expired' ? 'The host did not answer in time. Try another host.' : 'The host said no. Try another host.'],
+  host_leaving: (p) => ['warn', p.moving
+    ? 'A host you rent from is leaving soon. Your mini-PC will move to another PC by itself. Save your work.'
+    : 'A host you rent from is leaving soon. Copy anything you need before then (see My stuff).'],
+  host_staying: () => ['info', 'Good news: your host is staying. Nothing changes.'],
+  failover: (p) => ['warn', p.reason === 'host_moved' ? 'Your host left. Moving your mini-PC to its new PC…'
+    : 'Your host went offline. Moving your mini-PC to its backup host…'],
+  promoted: (p) => ['info', p.reason === 'host_moved' ? 'A mini-PC moved to your PC because its host left.'
+    : 'A mini-PC moved to your PC because its main host went offline.'],
+  rental_moved: (p) => ['info', p.reason === 'host_moved' ? 'A mini-PC moved to another PC, as you said. Thanks for the notice!'
+    : 'A mini-PC moved away from your PC.'],
+};
+
+// "Stop sharing" with notice: how many minutes people can get (the hub decides the Trust Score: 45+ minutes cost nothing).
+const NOTICE_MINUTES = [10, 30, 60];
+
+class Engine extends EventEmitter {
+  constructor({ profileName = 'default', config = {}, bridge, log = () => {} }) {
+    super();
+    this.config = config;
+    this.bridge = bridge;
+    this.log = log;
+    this.profile = new Profile({ name: profileName, root: config.root });
+    this.ready = false;
+    this.user = null;
+    this.avatar = null;
+    this.identity = null;
+    this.sync = null;
+    this.publishedOffers = new Set(); // 'kind:shareAs' this PC published since signing in (the last sync may not show them yet)
+    this.inboxAfter = null;
+    this.tor = null;
+    this.torStatus = { state: 'off', progress: 0, message: '' };
+    this.accountQueue = Promise.resolve();
+    this.accountBusy = false;
+    this.accountCache = null;
+    this.avatars = new Map(); // account id -> data: URL (kept accounts' pictures)
+    this.switchingTo = null;
+    this.googlePending = null; // the Google sign-in waiting for the browser
+    this.googleUrl = null;
+    this.stopping = null;
+    this.hubInfo = null;       // hub_info: { hub, latest, min, download, support }
+    this.hubOld = false;       // the hub is older than this app needs (it is being updated)
+    this.hubDownSince = Date.now();
+    this.outOfSupport = null;  // { message }: this app is too old, only updating works
+    this.blocked = null;       // { kind: 'account'|'ip', message }: banned
+    this.hostNeeded = false;   // the hub wants the host promise before sharing again
+    this.pendingHost = null;   // { id: share id | '*', version }: host promise to send with the next publish
+    this.updater = null;
+    this.emitState = debounce(() => this.emit('state', this.state()), 120);
+  }
+
+  // ------------------------------------------------------------------ lifecycle
+
+  async start() {
+    this.machine = await detectMachine({ dataDir: this.profile.dir });
+    this.profile.loadSettings(this.machine);
+    await this.profile.unlockSecrets(this.bridge.protector);
+    this.vendorDir = this.config.vendorDir || path.join(this.profile.root, 'vendor');
+    this.transportMode = this.config.transport || (this.profile.settings.privateMode ? 'tor' : 'tcp');
+
+    this.hostRole = new HostRole(this);
+    this.renterRole = new RenterRole(this);
+    this.hostRole.on('changed', () => this.emitState());
+    this.hostRole.on('ready-changed', () => this.publishOffers().catch((e) => this.log(`publish: ${e.message}`)));
+    this.renterRole.on('changed', () => this.emitState());
+    this.packages = new PackagesRole(this);
+    this.packages.on('changed', () => this.emitState());
+
+    this.hub = this.createHub();
+    this.hub.on('status', (up) => {
+      if (!up) {
+        this.hubDownSince = Date.now();
+        // after a short while "Connecting" becomes "Offline" on the status light
+        setTimeout(() => this.emitState(), 21000).unref?.();
+      } else {
+        this.checkHub().catch(() => {});
+      }
+      if (up && this.hub.userId && !this.user) {
+        this.autoSignIn().catch((e) => {
+          if (!this.user) this.toast('error', e.message);
+        });
+      }
+      if (up && this.user) this.syncNow();
+      this.emitState();
+    });
+    // The hub client renewed a sign-in: keep the new tokens (the old ones stop working once renewed). If the app
+    // started offline, this is also the moment it can carry on with that account.
+    this.hub.on('session-changed', (s) => {
+      this.keepSession(s);
+      if (!this.user && this.hub.userId) this.autoSignIn().catch(() => {});
+    });
+    this.hub.on('notify', () => this.syncNow());
+    this.hub.on('session-expired', () => {
+      this.profile.deleteSecret('session');
+      if (this.user) {
+        this.dropAccount(this.user.id); // its kept sign-in is no good any more
+        this.toast('warn', 'Please sign in again.');
+      }
+      this.signedOut();
+    });
+    this.hub.start(this.profile.readSecret('session'));
+    this.stopHubCheck = every(HUB_CHECK_MS, () => this.checkHub().catch(() => {}));
+    this.startUpdater();
+    this.bridge.gpuInfo().then((g) => {
+      if (g && g.supported) Object.assign(this.machine, { gpuSupported: true, gpuName: g.name || this.machine.gpuName });
+      else this.machine.gpuSupported = false;
+      this.emitState();
+    }).catch(() => {});
+
+    this.ready = true;
+    this.emitState();
+  }
+
+  createHub() {
+    const hub = this.config.hub || { mode: 'local', url: 'ws://127.0.0.1:8787' };
+    if (hub.mode === 'supabase') {
+      return new SupabaseHubClient({
+        url: hub.url,
+        anonKey: hub.anonKey,
+        store: { get: () => this.profile.readSecret('supabase-auth', {}), set: (v) => this.profile.writeSecret('supabase-auth', v) },
+      });
+    }
+    return new LocalHubClient({ url: hub.url });
+  }
+
+  // ------------------------------------------------------------------ versions, updates, bans
+
+  // Auto-updates from GitHub (engine/updater.js). Tests and the local test hub only check when asked (update.check),
+  // unless config.updates gives its own address.
+  startUpdater() {
+    if (this.config.updates === false) return;
+    try {
+      const { Updater } = require('./updater');
+      const opts = this.config.updates && typeof this.config.updates === 'object' ? this.config.updates : {};
+      this.updater = new Updater({
+        ...opts,
+        appVersion: APP_VERSION,
+        dataDir: this.profile.root,
+        hubLatest: () => this.hubInfo?.latest || null,
+        busyHosting: () => this.busyHosting(),
+        launchInstaller: (o) => this.bridge.installUpdate(o),
+        log: (m) => this.log(`update: ${m}`),
+      });
+      this.updater.on('changed', () => this.emitState());
+      const auto = this.hub.mode !== 'local' || Object.keys(opts).length > 0;
+      if (auto) this.updater.start();
+    } catch (e) {
+      this.log(`updater: ${e.message}`);
+    }
+  }
+
+  // Asks the hub which app versions it serves. An app older than its minimum is out of support (update popup).
+  checkHub() {
+    if (this.checkingHub) return this.checkingHub;
+    this.checkingHub = (async () => {
+      try {
+        const info = await this.hub.info();
+        this.hubInfo = info && typeof info === 'object' ? info : null;
+        this.hubOld = !this.hubInfo || Number(this.hubInfo.hub) < HUB_NEEDED;
+        if (this.hubInfo?.min && compareVersions(APP_VERSION, this.hubInfo.min) < 0) {
+          this.outOfSupport = {
+            message: `This version of FastCompute (V${APP_VERSION}) is out of support. Please update to the newest version `
+              + `(V${this.hubInfo.latest}) to keep using FastCompute.`,
+          };
+        } else if (this.outOfSupport && this.hubInfo) {
+          this.outOfSupport = null;
+        }
+      } catch (e) {
+        if (e.hubOld) this.hubOld = true;
+        this.log(`hub info: ${e.message}`);
+      } finally {
+        this.checkingHub = null;
+        this.emitState();
+      }
+    })();
+    return this.checkingHub;
+  }
+
+  // Hub errors the whole app reacts to: the hub is being updated, this app is out of support, or a ban.
+  noteHubError(e) {
+    if (!e) return;
+    let changed = false;
+    if (e.hubOld && !this.hubOld) [this.hubOld, changed] = [true, true];
+    if (e.outOfSupport) [this.outOfSupport, changed] = [{ message: e.message }, true];
+    if (e.blocked) [this.blocked, changed] = [{ kind: e.blocked, message: e.message }, true];
+    if (changed) this.emitState();
+  }
+
+  hubStatus() {
+    if (!this.hub?.ready) return Date.now() - this.hubDownSince < 20000 ? 'connecting' : 'down';
+    return this.hubOld ? 'old' : 'ok';
+  }
+
+  // People using this PC right now (updating now would stop their PCs).
+  busyHosting() {
+    return (this.sync?.hosting || []).filter((h) => h.role === 'main' && !ENDED.has(h.state) && h.state !== 'requested').length;
+  }
+
+  async stop() {
+    clearTimeout(this.autoSignInTimer);
+    this.autoSignInTimer = null;
+    this.stopped = true;
+    if (this.stopSync) this.stopSync();
+    if (this.stopHubCheck) this.stopHubCheck();
+    this.updater?.stop();
+    await this.hostRole?.stop().catch(() => {});
+    await this.renterRole?.stop().catch(() => {});
+    await this.packages?.stop().catch(() => {});
+    this.tor?.stop();
+    this.hub?.close();
+  }
+
+  // ------------------------------------------------------------------ accounts
+  // More than one account can be kept on this PC (account switching). Each kept account's sign-in is stored,
+  // encrypted, in the 'accounts' secret; the current one is also the hub client's own session. Switching never
+  // signs an account out, so switching back needs no Google sign-in.
+
+  // Account changes run one at a time (double clicks, a switch while a sign-in is finishing).
+  exclusive(fn) {
+    const run = this.accountQueue.then(async () => {
+      this.accountBusy = true;
+      try {
+        return await fn();
+      } finally {
+        this.accountBusy = false;
+      }
+    });
+    this.accountQueue = run.catch(() => {});
+    return run;
+  }
+
+  // At start (or when the hub is back): carry on with the account the hub client is still signed in as.
+  // Queued like every account change, so a switch clicked meanwhile never mixes two accounts. If the hub can't
+  // be reached it tries again every minute (the person can also pick the account on the sign-in page).
+  autoSignIn() {
+    clearTimeout(this.autoSignInTimer);
+    this.autoSignInTimer = null;
+    return this.exclusive(async () => {
+      if (this.user || !this.hub.userId || this.stopped) return;
+      try {
+        await this.afterSignIn();
+      } catch (e) {
+        this.log(`automatic sign-in: ${e.message}`);
+        if (!this.stopped) {
+          this.autoSignInTimer = setTimeout(() => this.autoSignIn().catch(() => {}), AUTO_SIGN_IN_RETRY_MS);
+          this.autoSignInTimer.unref?.();
+        }
+        throw e;
+      }
+    });
+  }
+
+  // Keeps the newest tokens of a kept account (the hub client renews them about every hour).
+  keepSession(s) {
+    if (!s?.user_id || !s.refresh_token || !this.profile.secretKey) return;
+    const list = this.accountList();
+    const old = list.find((a) => a.id === s.user_id);
+    if (!old || old.session?.refresh_token === s.refresh_token) return;
+    this.saveAccounts(list.map((a) => (a.id === s.user_id ? { ...a, session: s } : a)));
+  }
+
+  // acceptTerms: { version, ageGroup } = the person agreed to these Terms in the app right before signing in.
+  async signInDev(name, acceptTerms) {
+    if (this.hub.mode !== 'local') throw new Error('test login only works with the local test hub');
+    const terms = legal.checkTerms(acceptTerms);
+    return this.exclusive(async () => {
+      const previous = await this.leaveAccount();
+      await this.enterAccount(() => this.hub.login({ mode: 'dev', name }), previous, { terms });
+      return { ok: true };
+    });
+  }
+
+  async signInGoogle({ acceptTerms } = {}) {
+    const terms = legal.checkTerms(acceptTerms);
+    const file = this.config.googleClientFile;
+    if (!file) throw new Error('Google sign-in is not set up yet (no Google client file configured).');
+    if (this.googlePending) {
+      // Clicked again, maybe after closing the browser tab: show the same Google page again.
+      if (this.googleUrl) await this.bridge.openExternal(this.googleUrl);
+      return this.googlePending;
+    }
+    const client = loadGoogleClient(file);
+    this.toast('info', 'A browser window opened. Pick your Google account there.');
+    this.googlePending = (async () => {
+      try {
+        await googleSignIn({
+          client,
+          openBrowser: (url) => {
+            this.googleUrl = url;
+            return this.bridge.openExternal(url);
+          },
+          // Runs before the browser page answers, so the page can greet the person who signed in.
+          finish: (g) => this.exclusive(async () => {
+            const email = String(g.profile.email || '').toLowerCase();
+            if (this.user && email && email === String(this.user.email || '').toLowerCase()) return { name: this.user.name };
+            const previous = await this.leaveAccount();
+            await this.enterAccount(() => this.hub.login({ mode: 'google', idToken: g.idToken, nonce: g.rawNonce }), previous, { terms });
+            return { name: this.user?.name || g.profile.name };
+          }),
+        });
+        return { ok: true };
+      } finally {
+        this.googlePending = null;
+        this.googleUrl = null;
+      }
+    })();
+    return this.googlePending;
+  }
+
+  async switchAccount({ id } = {}) {
+    return this.exclusive(async () => {
+      const target = this.accountList().find((a) => a.id === id);
+      if (!target) throw new Error('That account is not on this PC any more.');
+      if (this.user?.id === id) return { ok: true };
+      this.switchingTo = id;
+      this.emitState();
+      try {
+        const previous = await this.leaveAccount();
+        const login = async () => {
+          // The hub client is already signed in as this account (its automatic start failed, for example while
+          // offline): use that live sign-in. The kept copy may hold older tokens that were renewed since.
+          if (this.hub.userId === id) return;
+          await this.hub.importSession(target.session);
+          // Signing in may have renewed its tokens (the old ones stop working): keep the new ones right away.
+          const fresh = await this.hub.exportSession().catch(() => null);
+          if (fresh) this.saveAccounts(this.accountList().map((a) => (a.id === id ? { ...a, session: fresh } : a)));
+        };
+        try {
+          await this.enterAccount(login, previous, { dropOnFail: id });
+        } catch (e) {
+          if (e.needsSignIn) throw new Error(`${target.name || 'That account'} has to sign in with Google again. Use "Add another account".`);
+          throw new Error(`Could not switch accounts right now (${e.message}). Check your internet and try again.`);
+        }
+        return { ok: true };
+      } finally {
+        this.switchingTo = null;
+        this.emitState();
+      }
+    });
+  }
+
+  async forgetAccount({ id } = {}) {
+    return this.exclusive(async () => {
+      if (this.user?.id === id) throw new Error('This is the account you are using now. Sign out to remove it.');
+      const kept = this.accountList().find((a) => a.id === id);
+      this.dropAccount(id);
+      // Also end that sign-in at the hub (best effort; it is deleted from this PC either way).
+      if (kept?.session && this.hub.revokeSession) await this.hub.revokeSession(kept.session).catch(() => {});
+      return {};
+    });
+  }
+
+  async signOut() {
+    return this.exclusive(async () => {
+      if (!this.user) return {};
+      const me = this.user;
+      await this.stopRentingHere(me);
+      await this.stopSharingHere();
+      await this.hub.logout();
+      this.profile.deleteSecret('session');
+      this.dropAccount(me.id);
+      this.signedOut();
+      return {};
+    });
+  }
+
+  // Signs in with `login` and starts everything for that account. If that fails, goes back to `previous`.
+  async enterAccount(login, previous, { dropOnFail = null, terms = null } = {}) {
+    try {
+      await login();
+      await this.afterSignIn({ terms });
+    } catch (e) {
+      this.log(`sign-in: ${e.message}`);
+      if (dropOnFail && e.needsSignIn) this.dropAccount(dropOnFail); // its kept sign-in no longer works (not just offline)
+      if (previous?.session && !this.user) {
+        try {
+          await this.hub.importSession(previous.session);
+          await this.afterSignIn();
+        } catch (e2) {
+          this.log(`back to the previous account: ${e2.message}`);
+        }
+      }
+      throw e;
+    }
+  }
+
+  // Stops using the current account on this PC but keeps it signed in, to switch back to it later.
+  async leaveAccount() {
+    if (!this.user) {
+      // Signed in at the hub but not started here (the automatic sign-in failed): keep that sign-in's newest tokens.
+      const id = this.hub.userId;
+      if (!id) return null;
+      const session = await this.hub.exportSession().catch(() => null);
+      if (session) this.keepSession({ ...session, user_id: session.user_id || id });
+      return { id, session };
+    }
+    const me = this.user;
+    const session = await this.hub.exportSession().catch(() => null);
+    this.rememberAccount(me, session);
+    await this.stopRentingHere(me);
+    await this.stopSharingHere();
+    this.signedOut();
+    await this.stopping;
+    return { id: me.id, session };
+  }
+
+  // What the account rents from this PC stops when it leaves (switch or sign out): the person chose that, so
+  // nothing keeps costing credits (or Cash hours) unseen. A Cash-hours request still waiting for its host is
+  // cancelled too. Kept files stay: ending a storage rental would delete them.
+  rentalsToStopHere() {
+    const here = this.identity?.deviceId;
+    if (!here) return [];
+    return (this.renterRole?.renting || [])
+      .filter((r) => r.renter_device === here && r.kind !== 'storage' && (!ENDED.has(r.state) || r.state === 'requested'))
+      .map((r) => r.rental_id);
+  }
+
+  async stopRentingHere(me) {
+    await this.freshSync().catch(() => {}); // include a rental started a moment ago
+    const ids = this.rentalsToStopHere();
+    let stopped = 0;
+    for (const id of ids) {
+      try {
+        await this.hub.rpc('end_rental', { p_rental: id });
+        stopped += 1;
+      } catch (e) {
+        this.log(`end rental: ${e.message}`);
+      }
+    }
+    if (stopped) this.toast('info', `Stopped ${stopped} rental${stopped === 1 ? '' : 's'} of ${me.name || 'the last account'} on this PC.`);
+  }
+
+  // Sharing belongs to this PC, not to an account: it stops when the account changes or signs out.
+  async stopSharingHere() {
+    let stopped = 0;
+    for (const kind of ['minipc', 'storage', 'gpu']) {
+      if (this.profile.settings.sharing[kind].enabled) {
+        await this.hostRole.releaseAll(kind, 'pc').catch(() => {});
+        this.profile.updateSettings({ sharing: { [kind]: { enabled: false, stoppingAt: null } } });
+        stopped += 1;
+      }
+    }
+    for (const [part, kind] of Object.entries(PART_KINDS)) {
+      if (this.profile.settings.sharing.parts?.[part]?.enabled) {
+        await this.hostRole.releaseAll(kind, part).catch(() => {});
+        this.profile.updateSettings({ sharing: { parts: { [part]: { enabled: false, stoppingAt: null } } } });
+        stopped += 1;
+      }
+    }
+    await this.publishOffers().catch(() => {});
+    if (stopped) this.toast('info', 'Sharing on this PC stopped. You can turn it on again on the Share pages.');
+  }
+
+  accountList() {
+    if (!this.profile.secretKey) return []; // secrets are not unlocked yet
+    if (!this.accountCache) {
+      const saved = this.profile.readSecret('accounts', null);
+      this.accountCache = (Array.isArray(saved?.list) ? saved.list : []).filter((a) => a && typeof a.id === 'string' && a.id);
+    }
+    return this.accountCache;
+  }
+
+  saveAccounts(list) {
+    for (const cut of list.slice(MAX_ACCOUNTS)) this.forgetAvatar(cut.id); // the oldest ones beyond the limit
+    this.accountCache = list.slice(0, MAX_ACCOUNTS);
+    this.profile.writeSecret('accounts', { list: this.accountCache });
+    this.emitState();
+  }
+
+  // Most recently used first.
+  rememberAccount(user, session) {
+    const list = this.accountList();
+    const old = list.find((a) => a.id === user.id);
+    this.saveAccounts([{
+      id: user.id, name: user.name || '', email: user.email || null, avatarUrl: user.avatar_url || null,
+      session: session || old?.session || null, usedAt: Date.now(),
+    }, ...list.filter((a) => a.id !== user.id)]);
+  }
+
+  dropAccount(id) {
+    this.saveAccounts(this.accountList().filter((a) => a.id !== id));
+    this.forgetAvatar(id);
+  }
+
+  forgetAvatar(id) {
+    this.avatars.delete(id);
+    try {
+      fs.rmSync(this.avatarFile(id), { force: true });
+    } catch {
+      // a picture file that can't be deleted is harmless
+    }
+  }
+
+  accountsState() {
+    return this.accountList().map((a) => {
+      const current = !!this.user && this.user.id === a.id;
+      return {
+        id: a.id,
+        name: (current ? this.user.name : a.name) || a.email || 'Account',
+        email: (current ? this.user.email : a.email) || null,
+        avatar: current ? this.avatar : this.savedAvatar(a.id),
+        current,
+        switching: this.switchingTo === a.id,
+        stopsRentals: current ? this.rentalsToStopHere().length : 0,
+      };
+    });
+  }
+
+  // terms: the Terms this person agreed to in the app just now (sign-in through the Terms dialog), saved at the hub.
+  async afterSignIn({ terms = null } = {}) {
+    if (this.signingIn) return this.signingIn;
+    const startedAs = this.hub.userId;
+    // The hub client must still hold the account this sign-in started with (never start one account's
+    // sharing and rentals with another account's sign-in).
+    const sameAccount = (id) => {
+      if ((startedAs && this.hub.userId !== startedAs) || (id && this.hub.userId && id !== this.hub.userId)) {
+        throw new Error('The account changed while signing in. Please try again.');
+      }
+    };
+    this.signingIn = (async () => {
+      if (this.stopping) await this.stopping; // the previous account's mini-PCs and tunnels are fully closed first
+      let p;
+      try {
+        p = await this.hub.rpc('ensure_profile');
+      } catch (e) {
+        this.noteHubError(e);
+        throw e;
+      }
+      this.blocked = null;
+      sameAccount(p.id);
+      const agreedBefore = !!p.terms_version;
+      if (terms) {
+        p = await this.hub.rpc('accept_terms', { p_version: terms.version, p_age_group: terms.ageGroup, p_client: 'pc' });
+        sameAccount(p.id);
+      }
+      // Welcomed once: the account's first sign-in (Terms agreed for the first time), not every start or switch while
+      // its 200 credits are still unused.
+      const firstTime = !!terms && !agreedBefore
+        && p.credits_micro === 200 * 1e6 && Number(p.spent_micro) === 0 && Number(p.earned_micro) === 0;
+      this.identity = loadIdentity(this.profile, p.id);
+      const dev = await this.hub.rpc('register_device', {
+        p_pubkey: this.identity.device.public, p_name: os.hostname(), p_info: this.deviceInfo(),
+      });
+      sameAccount(p.id);
+      if (dev.id !== this.identity.deviceId) this.identity.save({ deviceId: dev.id, deviceAlias: dev.alias });
+      this.user = p;
+      const session = this.hub.session();
+      if (session) this.profile.writeSecret('session', session);
+      this.rememberAccount(p, await this.hub.exportSession().catch(() => null));
+      this.inboxAfter = readJson(this.profile.path(`inbox-${p.id}.json`), {}).after ?? null;
+      this.loadAvatar(p.id, p.avatar_url);
+      this.startNetwork();
+      if (this.stopSync) this.stopSync();
+      this.stopSync = every(SYNC_MS, () => this.doSync());
+      this.hostRole.start();
+      this.renterRole.start();
+      this.packages.start();
+      if (firstTime) this.toast('success', 'Welcome! You got 200 free credits.');
+      this.emitState();
+    })().finally(() => {
+      this.signingIn = null;
+    });
+    return this.signingIn;
+  }
+
+  avatarFile(id) {
+    return this.profile.path(`avatar-${String(id).replace(/[^a-zA-Z0-9-]/g, '')}.json`);
+  }
+
+  savedAvatar(id) {
+    if (!this.avatars.has(id)) this.avatars.set(id, readJson(this.avatarFile(id), {}).data || null);
+    return this.avatars.get(id);
+  }
+
+  async loadAvatar(id, url) {
+    let cache = readJson(this.avatarFile(id), {});
+    if (!cache.data) {
+      const old = readJson(this.profile.path('avatar.json'), {}); // before account switching there was one avatar file
+      if (old.url === url && old.data) cache = old;
+    }
+    if (cache.url === url && cache.data) {
+      this.avatar = cache.data;
+      this.avatars.set(id, cache.data);
+      return;
+    }
+    this.avatar = null;
+    if (!url) return;
+    try {
+      const data = await fetchAvatar(url);
+      if (data) {
+        if (this.user?.id === id) this.avatar = data;
+        this.avatars.set(id, data);
+        writeJson(this.avatarFile(id), { url, data });
+        this.emitState();
+      }
+    } catch {
+      // keep the blank avatar
+    }
+  }
+
+  signedOut() {
+    if (this.stopSync) this.stopSync();
+    this.stopSync = null;
+    const stops = [this.hostRole.stop(), this.renterRole.stop(), this.packages.stop()];
+    this.stopping = Promise.all(stops.map((s) => s.catch((e) => this.log(`stop: ${e.message}`))));
+    this.user = null;
+    this.avatar = null;
+    this.identity = null;
+    this.sync = null;
+    this.publishedOffers = new Set();
+    this.inboxAfter = null;
+    this.blocked = null;
+    this.hostNeeded = false;
+    this.pendingHost = null;
+    this.emitState();
+  }
+
+  requireUser() {
+    if (!this.user || !this.identity?.deviceId) throw new Error('Please register first (it is free and gives you 200 credits).');
+  }
+
+  deviceInfo() {
+    return {
+      cpu: this.machine.cpuModel, cores: this.machine.cores, ram_gb: this.machine.ramGb,
+      gpu_name: this.machine.gpuSupported ? this.machine.gpuName : null, accel: this.machine.accel,
+      ubuntu_ready: this.hostRole?.ubuntuImage?.state === 'ready',
+    };
+  }
+
+  // ------------------------------------------------------------------ network (Tor / direct)
+
+  startNetwork() {
+    if (this.transportMode === 'tor' && !this.tor) {
+      this.tor = new Tor({ vendorDir: this.vendorDir, dataDir: this.profile.folder('tor') });
+      this.tor.on('status', (s) => {
+        this.torStatus = s;
+        this.emitState();
+      });
+    }
+    if (!this.transport) this.transport = new Transport({ mode: this.transportMode, tor: this.tor, profile: this.profile });
+    if (this.tor) {
+      this.tor.start().catch((e) => {
+        this.log(`tor: ${e.message}`);
+        this.toast('error', `Private mode could not start: ${e.message}`);
+      });
+    }
+  }
+
+  // Tor is also used to reach onion hosts when this computer itself is in direct mode.
+  async torForConnecting() {
+    if (!this.tor) {
+      this.tor = new Tor({ vendorDir: this.vendorDir, dataDir: this.profile.folder('tor') });
+      this.tor.on('status', (s) => {
+        this.torStatus = s;
+        this.emitState();
+      });
+      this.transport.tor = this.tor;
+    }
+    await this.tor.start();
+  }
+
+  // ------------------------------------------------------------------ hub sync
+
+  doSync() {
+    if (!this.user || !this.identity) return Promise.resolve();
+    if (this.syncPromise) {
+      this.syncAgain = true;
+      return this.syncPromise;
+    }
+    this.syncPromise = this.syncOnce().finally(() => {
+      this.syncPromise = null;
+      if (this.syncAgain) {
+        this.syncAgain = false;
+        this.syncNow();
+      }
+    });
+    return this.syncPromise;
+  }
+
+  // Waits for a sync that STARTS after this call, so it sees anything that just changed in the hub.
+  async freshSync() {
+    if (this.syncPromise) await this.syncPromise.catch(() => {});
+    await this.doSync();
+  }
+
+  async syncOnce() {
+    try {
+      const s = await this.hub.rpc('device_sync', {
+        p_device: this.identity.deviceId,
+        p_address: this.hostRole.address || null,
+        p_info: this.deviceInfo(),
+        p_inbox_after: this.inboxAfter ?? 0,
+      });
+      if (!this.user) return;
+      this.sync = s;
+      this.user = { ...this.user, ...s.profile };
+      if (this.blocked) this.blocked = null;
+      this.handleInbox(s.inbox || []);
+      this.hostRole.onSync(s);
+      this.renterRole.onSync(s);
+      this.finishNotices();
+      this.emitState();
+    } catch (e) {
+      this.noteHubError(e);
+      this.log(`sync: ${e.message}`);
+    }
+  }
+
+  syncNow() {
+    clearTimeout(this.syncTimer);
+    this.syncTimer = setTimeout(() => this.doSync(), 200);
+  }
+
+  handleInbox(items) {
+    if (!items.length) {
+      if (this.inboxAfter === null) this.inboxAfter = 0;
+      return;
+    }
+    const firstLoad = this.inboxAfter === null;
+    this.inboxAfter = Math.max(this.inboxAfter || 0, ...items.map((i) => Number(i.id)));
+    writeJson(this.profile.path(`inbox-${this.user.id}.json`), { after: this.inboxAfter });
+    if (firstLoad) return; // don't replay old news on start
+    for (const item of items) {
+      const t = INBOX_TEXT[item.kind]?.(item.payload || {});
+      if (t) this.toast(t[0], t[1]);
+    }
+  }
+
+  // ------------------------------------------------------------------ sharing (I am a host)
+
+  async updateSharing(p = {}) {
+    this.requireUser();
+    if (p.part !== undefined && p.part !== null) return this.updatePartSharing(p);
+    const kind = p.kind;
+    if (!['minipc', 'storage', 'gpu'].includes(kind)) throw new Error('bad kind');
+    const cur = this.profile.settings.sharing[kind];
+    const next = { ...cur, prices: { ...cur.prices } };
+    if ('enabled' in p) next.enabled = !!p.enabled;
+    // Turning sharing on needs the host promise ("my own PC, good cooling") every time (legal.get hostText).
+    const hostAgreed = p.enabled === true && !cur.enabled ? legal.checkHost(p.agreeHost) : null;
+    if (kind === 'minipc') {
+      if (p.cores !== undefined) next.cores = intIn(p.cores, 1, Math.max(1, this.machine.cores - 1), 'Cores');
+      if (p.ramGb !== undefined) next.ramGb = intIn(p.ramGb, 1, Math.max(1, this.machine.ramGb - 4), 'RAM');
+      if (p.diskGb !== undefined) next.diskGb = intIn(p.diskGb, 1, Math.max(1, this.machine.diskFreeGb - 10), 'Disk');
+    } else if (kind === 'storage') {
+      if (p.gb !== undefined) next.gb = intIn(p.gb, 1, Math.max(1, this.machine.diskFreeGb - 5), 'Storage');
+    }
+    if (p.prices) {
+      for (const k of Object.keys(PRICE_KEYS[kind])) {
+        if (p.prices[k] !== undefined) next.prices[k] = clamp(Math.round(Number(p.prices[k]) * 100) / 100 || 0, 0, 1000);
+      }
+    }
+    if (p.acceptCashHours !== undefined && kind !== 'storage') next.acceptCashHours = !!p.acceptCashHours; // storage: credits only
+    this.fitShare(kind, next, p);
+    if (p.enabled === true && cur.stoppingAt) await this.cancelNotice(kind, 'pc');
+    if (p.enabled === true || !next.enabled) next.stoppingAt = null;
+    if (cur.enabled && !next.enabled) await this.hostRole.releaseAll(kind, 'pc');
+    this.profile.updateSettings({ sharing: { [kind]: next } });
+    if (hostAgreed) this.pendingHost = { id: '*', version: hostAgreed }; // the promise is the person's: sent with the next share published
+    if (next.enabled) this.hostRole.ensureRunning(kind);
+    await this.publishOffers();
+    this.emitState();
+    return this.state().sharing;
+  }
+
+  // "Share a part": RAM, CPU, GPU or storage for people's "Add to My Computer", separate from the whole-PC shares.
+  async updatePartSharing(p = {}) {
+    const part = p.part;
+    if (!PART_KINDS[part]) throw new Error('Pick RAM, CPU, GPU or storage.');
+    const kind = PART_KINDS[part];
+    const cur = this.profile.settings.sharing.parts[part];
+    const next = { ...cur, prices: { ...cur.prices } };
+    if ('enabled' in p) next.enabled = !!p.enabled;
+    const hostAgreed = p.enabled === true && !cur.enabled ? legal.checkHost(p.agreeHost) : null;
+    if (part === 'ram' && p.ramGb !== undefined) next.ramGb = intIn(p.ramGb, 1, Math.max(1, this.machine.ramGb - 4), 'RAM');
+    if (part === 'cpu' && p.cores !== undefined) next.cores = intIn(p.cores, 1, Math.max(1, this.machine.cores - 1), 'Cores');
+    if (part === 'storage' && p.gb !== undefined) next.gb = intIn(p.gb, 1, Math.max(1, this.machine.diskFreeGb - 5), 'Storage');
+    const key = PART_PRICE[part];
+    if (p.prices && p.prices[key] !== undefined) next.prices[key] = clamp(Math.round(Number(p.prices[key]) * 100) / 100 || 0, 0, 1000);
+    if (p.acceptCashHours !== undefined && part !== 'storage') next.acceptCashHours = !!p.acceptCashHours;
+    this.fitShare(`part-${part}`, next, p);
+    if (p.enabled === true && cur.stoppingAt) await this.cancelNotice(kind, part);
+    if (p.enabled === true || !next.enabled) next.stoppingAt = null;
+    if (cur.enabled && !next.enabled) await this.hostRole.releaseAll(kind, part);
+    this.profile.updateSettings({ sharing: { parts: { [part]: next } } });
+    if (hostAgreed) this.pendingHost = { id: '*', version: hostAgreed };
+    if (next.enabled) this.hostRole.ensureRunning(kind);
+    await this.publishOffers();
+    this.emitState();
+    return this.state().sharing;
+  }
+
+  // "Stop sharing" while people use the share: they get 10, 30 or 60 minutes of notice. Whole mini-PCs move to
+  // another PC by itself when the time is up (the hub does it), and then this share turns off. Waiting requests
+  // are answered no, and backup duties for other people's mini-PCs go to other PCs right away (no Trust Score lost).
+  // 45+ minutes of notice costs no Trust Score. "Keep sharing" (sharing.update enabled: true) takes the notice back.
+  async stopWithNotice(p = {}) {
+    this.requireUser();
+    const minutes = Number(p.minutes);
+    if (!NOTICE_MINUTES.includes(minutes)) throw new Error('Pick 10, 30 or 60 minutes.');
+    const share = this.shareRef(p);
+    if (!share.cfg?.enabled) return { stoppingAt: null, rentals: 0, trustChange: 0 };
+    await this.freshSync().catch(() => {});
+    const mine = (this.sync?.hosting || []).filter((h) => h.kind === share.kind && this.hostRole.shareOf(h) === share.shareAs);
+    const running = mine.filter((h) => h.role === 'main' && !ENDED.has(h.state));
+    if (!running.length) {
+      await this.updateSharing({ ...share.ref, enabled: false });
+      return { stoppingAt: null, rentals: 0, trustChange: 0 };
+    }
+    let latest = 0;
+    let trustChange = 0;
+    const noticed = new Set();
+    // If anyone can't be told, every notice given here is taken back, so the app and the hub never disagree.
+    const undo = async () => {
+      for (const id of noticed) await this.hub.rpc('host_cancel_notice', { p_rental: id }).catch(() => {});
+      this.profile.updateSettings({ sharing: share.patch({ stoppingAt: null }) });
+      await this.publishOffers().catch(() => {});
+      this.emitState();
+    };
+    const tell = async (list) => {
+      for (const h of list) {
+        let res;
+        try {
+          res = await this.hub.rpc('host_give_notice', { p_rental: h.rental_id, p_minutes: minutes });
+        } catch (e) {
+          this.log(`notice ${h.rental_id.slice(0, 8)}: ${e.message}`);
+          await undo();
+          throw new Error(`Could not tell everyone who uses it, so nothing changed. Check your internet and try again. (${e.message})`);
+        }
+        if (res?.quit_at) {
+          latest = Math.max(latest, Date.parse(res.quit_at));
+          trustChange = Math.min(trustChange, Number(res.trust_change) || 0);
+          noticed.add(h.rental_id);
+        }
+      }
+    };
+    await tell(running);
+    for (const h of mine) {
+      if (h.state === 'requested' || (h.role === 'standby' && !ENDED.has(h.state))) {
+        await this.hub.rpc('end_rental', { p_rental: h.rental_id }).catch((e) => this.log(`release ${h.rental_id.slice(0, 8)}: ${e.message}`));
+      }
+    }
+    if (!noticed.size) {
+      // (the rentals ended in the meantime: nobody to wait for)
+      await this.updateSharing({ ...share.ref, enabled: false });
+      return { stoppingAt: null, rentals: 0, trustChange: 0 };
+    }
+    const stoppingAt = new Date(latest).toISOString();
+    this.profile.updateSettings({ sharing: share.patch({ stoppingAt }) });
+    await this.publishOffers().catch(() => {}); // the share takes no new renters
+    await this.freshSync().catch(() => {});
+    // someone who rented in the very moment before the share closed gets the same notice
+    await tell((this.sync?.hosting || []).filter((h) => h.kind === share.kind && h.role === 'main' && !ENDED.has(h.state)
+      && !noticed.has(h.rental_id) && !h.quit_at && this.hostRole.shareOf(h) === share.shareAs));
+    const until = new Date(Math.max(latest, Date.parse(stoppingAt))).toISOString();
+    if (until !== stoppingAt) this.profile.updateSettings({ sharing: share.patch({ stoppingAt: until }) });
+    this.hostRole.backupNow([...noticed]); // copy mini-PCs that will move to their new PC now
+    this.emitState();
+    return { stoppingAt: until, rentals: noticed.size, trustChange };
+  }
+
+  shareRef(p = {}) {
+    const sharing = this.profile.settings.sharing;
+    if (p.part !== undefined && p.part !== null) {
+      if (!PART_KINDS[p.part]) throw new Error('Pick RAM, CPU, GPU or storage.');
+      return {
+        kind: PART_KINDS[p.part], shareAs: p.part, ref: { part: p.part }, cfg: sharing.parts?.[p.part],
+        patch: (v) => ({ parts: { [p.part]: v } }),
+      };
+    }
+    if (!['minipc', 'storage', 'gpu'].includes(p.kind)) throw new Error('bad kind');
+    return { kind: p.kind, shareAs: 'pc', ref: { kind: p.kind }, cfg: sharing[p.kind], patch: (v) => ({ [p.kind]: v }) };
+  }
+
+  // "Keep sharing": takes the notice back on every rental of this share. Throws when the hub could not be told, so
+  // the share is never shown as sharing while its renters still get moved or stopped.
+  async cancelNotice(kind, shareAs) {
+    await this.freshSync().catch(() => {});
+    const noticed = (this.sync?.hosting || []).filter((h) => h.kind === kind && h.role === 'main' && h.quit_at
+      && !ENDED.has(h.state) && this.hostRole.shareOf(h) === shareAs);
+    for (const h of noticed) {
+      try {
+        await this.hub.rpc('host_cancel_notice', { p_rental: h.rental_id });
+      } catch (e) {
+        if (!/not your rental/.test(e.message)) throw new Error(`Could not take the notice back. Check your internet and try again. (${e.message})`);
+      }
+    }
+  }
+
+  // After each sync: a share that gave notice turns off once nobody uses it any more (the hub moved or ended its
+  // rentals when the time was up), or a minute after its time in case this PC missed that.
+  finishNotices() {
+    if (this.noticeBusy || !this.user) return;
+    const hosting = this.sync?.hosting || [];
+    for (const sh of sharesOf(this.profile.settings.sharing)) {
+      const at = Date.parse(sh.cfg?.stoppingAt || '');
+      if (!sh.cfg?.enabled || !at) continue;
+      const busy = hosting.some((h) => h.kind === sh.kind && h.role === 'main' && !ENDED.has(h.state)
+        && this.hostRole.shareOf(h) === sh.shareAs);
+      if (busy && Date.now() < at + 60000) continue;
+      this.noticeBusy = true;
+      this.updateSharing({ ...(sh.part ? { part: sh.part } : { kind: sh.kind }), enabled: false })
+        .then(() => this.toast('info', 'Sharing stopped, as you asked. Thanks for telling people first!'))
+        .catch((e) => this.log(`stop ${sh.id}: ${e.message}`))
+        .finally(() => {
+          this.noticeBusy = false;
+        });
+      return;
+    }
+  }
+
+  // The most one share can take right now: this PC's limits minus what the other enabled shares take.
+  shareMaxFor(id, sharing = this.profile.settings.sharing) {
+    const m = this.machine || {};
+    const room = { cores: Math.max(1, (m.cores || 2) - 1), ramGb: Math.max(1, (m.ramGb || 8) - 4), gb: Math.max(1, (m.diskFreeGb || 20) - 5) };
+    for (const sh of sharesOf(sharing)) {
+      if (sh.id === id || !sh.cfg.enabled) continue;
+      const n = shareNeeds(sh);
+      room.cores -= n.cores;
+      room.ramGb -= n.ramGb;
+      room.gb -= n.gb;
+    }
+    const cores = Math.max(0, room.cores);
+    const ramGb = Math.max(0, room.ramGb);
+    const gb = Math.max(0, room.gb);
+    if (id === 'part-ram') return { cores, ramGb: cores >= 1 ? Math.min(ramGb, 8 * cores + 7) : 0, gb };
+    if (id === 'part-cpu') return { cores: Math.min(cores, Math.floor(ramGb / RAM_PER_CPU_CORE_GB)), ramGb, gb };
+    return { cores, ramGb, gb };
+  }
+
+  shareMax() {
+    const m = this.machine || {};
+    const pc = this.shareMaxFor('minipc');
+    return {
+      minipc: { cores: pc.cores, ramGb: pc.ramGb, diskGb: Math.max(1, (m.diskFreeGb || 20) - 10) },
+      storage: { gb: this.shareMaxFor('storage').gb },
+      parts: {
+        ram: { ramGb: this.shareMaxFor('part-ram').ramGb },
+        cpu: { cores: this.shareMaxFor('part-cpu').cores },
+        storage: { gb: this.shareMaxFor('part-storage').gb },
+      },
+    };
+  }
+
+  // Never gives the same cores, RAM or space out twice. An amount the person just picked must fit; an amount
+  // saved earlier is lowered to fit when its share is turned on.
+  fitShare(id, next, p) {
+    if (!next.enabled) return;
+    const max = this.shareMaxFor(id);
+    const other = id.startsWith('part-') ? 'Share your PC' : 'Share a part';
+    const fields = { minipc: ['cores', 'ramGb'], storage: ['gb'], 'part-ram': ['ramGb'], 'part-cpu': ['cores'], 'part-storage': ['gb'] }[id] || [];
+    const words = { cores: ['cores', 'cores are'], ramGb: ['GB of RAM', 'RAM is'], gb: ['GB of space', 'free space is'] };
+    for (const f of fields) {
+      if (max[f] < 1) throw new Error(`Nothing is left to share here: your ${words[f][1]} already shared in ${other}.`);
+      if (next[f] > max[f]) {
+        if (p[f] !== undefined) throw new Error(`You can share up to ${max[f]} ${words[f][0]} here. The rest is already shared in ${other}.`);
+        next[f] = max[f];
+      }
+    }
+  }
+
+  async publishOffers() {
+    if (!this.user || !this.identity?.deviceId) return;
+    const sharing = this.profile.settings.sharing;
+    const parts = sharing.parts || {};
+    const gpuSlots = sharing.gpu.enabled && parts.gpu?.enabled ? 2 : 4; // one GPU shared both ways: 2 jobs at once each
+    const netPrice = sharing.minipc.prices?.netGb;
+    let failed = null;
+    for (const sh of sharesOf(sharing)) {
+      const cfg = sh.cfg;
+      const active = !!cfg.enabled && !cfg.stoppingAt && this.hostRole.ready(sh.kind);
+      // (an offer published a moment ago is not in the last sync yet, but turning it off must still reach the hub)
+      const key = `${sh.kind}:${sh.shareAs}`;
+      const existing = this.sync?.offers?.some((o) => o.kind === sh.kind && (o.share_as || 'pc') === sh.shareAs)
+        || this.publishedOffers.has(key);
+      if (!active && !existing) continue;
+      let cap;
+      let prices = cfg.prices;
+      if (sh.id === 'minipc') cap = { cores: cfg.cores, ram_gb: cfg.ramGb, disk_gb: cfg.diskGb };
+      else if (sh.id === 'part-ram' || sh.id === 'part-cpu') {
+        // RAM parts: a free core and 1 GB of disk per person. CPU parts: 2 GB of RAM per core. Only the part is priced.
+        const n = shareNeeds(sh);
+        cap = { cores: n.cores, ram_gb: n.ramGb, disk_gb: n.cores };
+        const key = PART_PRICE[sh.part];
+        prices = { cpuCoreHour: 0, ramGbHour: 0, diskGbDay: 0, netGb: netPrice, [key]: Number(cfg.prices?.[key]) || 0 };
+      } else if (sh.kind === 'storage') cap = { gb: cfg.gb };
+      else cap = { slots: gpuSlots };
+      const args = {
+        p_device: this.identity.deviceId, p_kind: sh.kind, p_active: active, p_cap: cap,
+        p_prices: pricesToMicro(sh.kind, prices), p_internet: true, // mini-PCs use the renter's own internet
+        p_accept_cash_hours: sh.kind !== 'storage' && !!cfg.acceptCashHours,
+      };
+      if (sh.shareAs !== 'pc') args.p_share_as = sh.shareAs; // hubs older than v3 only know whole-PC shares
+      const promise = this.pendingHost;
+      if (active && promise && (promise.id === sh.id || promise.id === '*')) args.p_agreed_host = promise.version;
+      this.publishedOffers.add(key); // before the answer: a share turned off while it is on its way is turned off too
+      try {
+        await this.hub.rpc('upsert_offer', args);
+        if (args.p_agreed_host && this.pendingHost === promise) this.pendingHost = null;
+        if (active && this.hostNeeded) this.hostNeeded = false;
+      } catch (e) {
+        // Shared before the host promise existed: the hub waits for it (state.legal.hostNeeded -> legal.acceptHost).
+        if (/agree to the host rules/i.test(e.message)) this.hostNeeded = true;
+        this.log(`publish ${sh.id}: ${e.message}`);
+        failed = failed || e;
+      }
+    }
+    this.syncNow();
+    if (failed) throw failed;
+  }
+
+  async chooseStorageFolder() {
+    const folder = await this.bridge.pickFolder({ title: 'Where should FastCompute keep other people’s (locked) files?' });
+    if (!folder) return { folder: null };
+    this.profile.updateSettings({ sharing: { storage: { folder } } });
+    this.hostRole.storageFolderChanged?.();
+    this.emitState();
+    return { folder };
+  }
+
+  // ------------------------------------------------------------------ renting (I am a renter)
+
+  async marketList({ kind, need, limit } = {}) {
+    this.requireUser();
+    const kinds = kind === 'all' ? Object.keys(PRICE_KEYS) : [kind];
+    if (!kinds.every((k) => PRICE_KEYS[k])) throw new Error('bad kind');
+    const max = clamp(Math.round(Number(limit) || 10), 1, 50);
+    const lists = await Promise.all(kinds.map((k) => this.hub.rpc('list_offers', {
+      p_kind: k, p_need: kind === 'all' ? null : this.needToDb(k, need), p_limit: max,
+    }).then((list) => list.map((o) => ({ ...o, kind: o.kind || k })))));
+    // Hubs from before v4 can still list Cash-only offers (no prices): those can't be rented with credits.
+    return lists.flat().filter((o) => o.prices).map((o) => ({
+      offerId: o.offer_id,
+      kind: o.kind,
+      host: `Host #${o.host}`,
+      online: o.online,
+      fast: o.fast,
+      cap: specFromDb(o.available),
+      prices: pricesFromMicro(o.kind, o.prices),
+      acceptCashHours: o.kind !== 'storage' && !!o.accept_cash_hours,
+      reliability: Number(o.reliability),
+      trust: Number(o.trust) || 0,
+      trustAll: Number(o.trust_all) || 0,
+      internet: o.internet,
+      gpuName: o.gpu_name || null,
+      cpuModel: o.cpu_model || null,
+      desktopReady: o.kind === 'minipc' && !!o.desktop_ready, // the Ubuntu desktop is ready on that PC (starts in a minute)
+      estPerHour: o.est_per_hour === null || o.est_per_hour === undefined ? null : toCredits(o.est_per_hour),
+    }));
+  }
+
+  needToDb(kind, need) {
+    if (!need) return null;
+    if (kind === 'minipc') {
+      return {
+        cores: intIn(need.cores ?? 1, 1, 64, 'Cores'),
+        ram_gb: intIn(need.ramGb ?? 1, 1, 256, 'RAM'),
+        disk_gb: intIn(need.diskGb ?? 1, 1, 2048, 'Disk'),
+      };
+    }
+    if (kind === 'storage') return { gb: intIn(need.gb ?? 1, 1, 10000, 'Storage') };
+    return {};
+  }
+
+  async rentMiniPC({ offerId, cores, ramGb, diskGb, backup = true, payWith, purpose, os, agreeRules } = {}) {
+    this.requireUser();
+    const pay = payWithOf(payWith);
+    const use = purpose === undefined || purpose === null ? 'minipc' : purpose;
+    if (!['minipc', 'ram', 'cpu'].includes(use)) throw new Error('bad purpose');
+    // What kind of PC: 'terminal' (small Linux, a command line) or 'ubuntu' (the Ubuntu desktop). Parts are terminals.
+    const system = os === undefined || os === null || os === '' ? 'terminal' : os;
+    if (!['terminal', 'ubuntu'].includes(system) || (system === 'ubuntu' && use !== 'minipc')) throw new Error('Pick Terminal or Ubuntu desktop.');
+    if (system === 'ubuntu' && Number(ramGb) < 2) throw new Error('The Ubuntu desktop needs at least 2 GB of RAM.');
+    const rules = legal.checkRules(agreeRules); // the renter promised (just now, in the app) to follow the rules
+    const spec = this.needToDb('minipc', { cores, ramGb, diskGb });
+    let offer = offerId;
+    if (!offer) {
+      const list = await this.hub.rpc('list_offers', { p_kind: 'minipc', p_need: spec, p_limit: 20 });
+      const ok = list.find((o) => o.prices && (pay !== 'cash_hours' || o.accept_cash_hours));
+      if (!ok) throw new Error(pay === 'cash_hours' ? 'No host that takes Bonus hours has that much free right now.' : 'No host has that much free right now. Try smaller numbers.');
+      offer = ok.offer_id;
+    }
+    const r = await this.hub.rpc('create_rental', {
+      p_offer: offer, p_renter_device: this.identity.deviceId, p_spec: spec, p_backup: !!backup && pay === 'platform',
+      p_pay_with: pay, p_purpose: use, p_agreed_rules: rules,
+    });
+    if (system !== 'terminal') this.renterRole.setOs(r.rental_id, system); // before the first connection to the host
+    if (r.state === 'requested') this.toast('info', 'Asked the host. They have 10 minutes to say yes.');
+    else if (system === 'ubuntu') this.toast('success', 'Your Ubuntu PC is starting. It can take a few minutes the first time.');
+    else if (use === 'minipc') this.toast('success', 'Your mini-PC is starting. It will be ready in a minute or two.');
+    this.syncNow();
+    return { rentalId: r.rental_id, state: r.state };
+  }
+
+  async rentStorage({ gb, payWith, agreeRules } = {}) {
+    this.requireUser();
+    if (payWithOf(payWith) !== 'platform') throw new Error('Storage is paid with credits only.');
+    const need = this.needToDb('storage', { gb });
+    const rules = legal.checkRules(agreeRules);
+    const list = (await this.hub.rpc('list_offers', { p_kind: 'storage', p_need: need, p_limit: 20 })).filter((o) => o.prices);
+    if (!list.length) throw new Error('No one is sharing that much storage right now. Try fewer GB.');
+    const picks = list.slice(0, 2);
+    const rentalIds = [];
+    for (const o of picks) {
+      const r = await this.hub.rpc('create_rental', {
+        p_offer: o.offer_id, p_renter_device: this.identity.deviceId, p_spec: need, p_backup: false, p_agreed_rules: rules,
+      });
+      rentalIds.push(r.rental_id);
+    }
+    if (picks.length < 2) this.toast('warn', 'Only one host has room right now, so your files have 1 copy for now.');
+    else this.toast('success', 'Storage ready: every file is kept on 2 hosts.');
+    this.syncNow();
+    return { rentalIds };
+  }
+
+  async rentGpu({ offerId, payWith } = {}) {
+    this.requireUser();
+    const pay = payWithOf(payWith);
+    let offer = offerId;
+    if (!offer) {
+      const list = await this.hub.rpc('list_offers', { p_kind: 'gpu', p_need: null, p_limit: 20 });
+      const ok = list.find((o) => o.prices && (pay !== 'cash_hours' || o.accept_cash_hours));
+      if (!ok) throw new Error(pay === 'cash_hours' ? 'No one who takes Bonus hours is sharing a GPU right now.' : 'No one is sharing a GPU right now.');
+      offer = ok.offer_id;
+    }
+    const r = await this.hub.rpc('create_rental', {
+      p_offer: offer, p_renter_device: this.identity.deviceId, p_spec: {}, p_backup: false, p_pay_with: pay,
+    });
+    if (r.state === 'requested') this.toast('info', 'Asked the host. They have 10 minutes to say yes.');
+    this.syncNow();
+    return { rentalId: r.rental_id, state: r.state };
+  }
+
+  async endRental({ rentalId } = {}) {
+    this.requireUser();
+    await this.hub.rpc('end_rental', { p_rental: rentalId });
+    this.syncNow();
+    return {};
+  }
+
+  // ------------------------------------------------------------------ wallet, Cash-hours requests
+
+  // I am the host: yes or no to someone who wants to pay with Cash hours (yes earns Trust Score).
+  async answerRequest({ rentalId, accept } = {}) {
+    this.requireUser();
+    const h = (this.sync?.hosting || []).find((x) => x.rental_id === rentalId);
+    if (accept && h && !this.hostRole.shareOn(h.kind, this.hostRole.shareOf(h))) {
+      throw new Error('That share is turned off now. Turn it on again to say yes.');
+    }
+    const r = await this.hub.rpc('answer_rental_request', { p_rental: rentalId, p_accept: !!accept });
+    if (accept && r.state === 'starting') this.toast('success', 'You said yes. It is starting now. You earn Trust Score when it ends well.');
+    else if (accept) this.toast('warn', 'That request had already run out of time.');
+    await this.freshSync().catch(() => this.syncNow()); // this PC starts serving it right away
+    return { state: r.state };
+  }
+
+  // A signed-in account that has not agreed to these Terms yet (an older account, or the Terms changed) agrees now.
+  // Its shares were paused by the hub until now, so they are published again.
+  async acceptTerms(p = {}) {
+    this.requireUser();
+    const terms = legal.checkTerms(p);
+    const prof = await this.hub.rpc('accept_terms', { p_version: terms.version, p_age_group: terms.ageGroup, p_client: 'pc' });
+    if (this.user?.id === prof.id) this.user = { ...this.user, ...prof };
+    await this.publishOffers().catch((e) => this.log(`publish after terms: ${e.message}`));
+    this.emitState();
+    return { ok: true };
+  }
+
+  async walletHistory() {
+    this.requireUser();
+    const [ledger, trust] = await Promise.all([
+      this.hub.rpc('list_ledger', { p_limit: 30 }),
+      this.hub.rpc('list_trust_events', { p_limit: 30 }).catch(() => []),
+    ]);
+    return {
+      // Hubs from before v4 also list Cash-credit rows (currency 'cash'): those are not shown.
+      // 'cash_hours' rows count thousandths of an hour.
+      ledger: ledger.filter((l) => !l.currency || l.currency === 'platform' || l.currency === 'cash_hours').map((l) => ({
+        amount: l.currency === 'cash_hours' ? Number(l.delta_micro) / 1000 : toCredits(l.delta_micro),
+        unit: l.currency === 'cash_hours' ? 'cash_hours' : 'credits',
+        reason: l.reason, at: l.at,
+      })),
+      trust: trust.map((t) => ({ kind: t.kind, delta: Number(t.delta), reason: t.reason, at: t.at })),
+    };
+  }
+
+  // ------------------------------------------------------------------ settings
+
+  async updateSettings(p = {}) {
+    const s = this.profile.settings;
+    if (p.startWithWindows !== undefined) {
+      await this.bridge.setLoginItem(!!p.startWithWindows);
+      this.profile.updateSettings({ startWithWindows: !!p.startWithWindows });
+    }
+    // (allowGuestInternet is gone: a rented mini-PC always uses the renter's own internet, never the host's)
+    if (p.privateMode !== undefined && !!p.privateMode !== s.privateMode) {
+      this.profile.updateSettings({ privateMode: !!p.privateMode });
+      if (!this.config.transport) {
+        this.transportMode = p.privateMode ? 'tor' : 'tcp';
+        if (this.transport) {
+          await this.hostRole.closeListener();
+          this.transport.mode = this.transportMode;
+          if (p.privateMode) this.startNetwork();
+          this.hostRole.reopenListener();
+        }
+      }
+      if (!p.privateMode) this.toast('warn', 'Direct mode: other computers can see your IP address while connected.');
+    }
+    this.emitState();
+    return this.state().settings;
+  }
+
+  async enableSpeedBoost() {
+    const script = "Start-Process -FilePath dism.exe -ArgumentList '/online','/enable-feature','/featurename:HypervisorPlatform','/all','/norestart' -Verb RunAs -Wait -WindowStyle Hidden";
+    try {
+      await powershell(script, 10 * 60 * 1000);
+    } catch (e) {
+      throw new Error(/canceled|cancelled/i.test(e.message) ? 'Speed boost needs admin permission.' : e.message);
+    }
+    this.toast('success', 'Speed boost is on. Restart your PC to finish.');
+    return { ok: true, rebootNeeded: true };
+  }
+
+  // ------------------------------------------------------------------ UI plumbing
+
+  toast(kind, text) {
+    this.emit('toast', { kind, text });
+  }
+
+  // termsNeeded: signed in, but this account has not agreed to this version of the Terms (show them first).
+  // hostNeeded: sharing from before the host promise existed waits for it (show the host dialog, then legal.acceptHost).
+  legalState() {
+    let v = { termsVersion: null, rulesVersion: null, hostVersion: null };
+    try {
+      v = legal.load();
+    } catch (e) {
+      this.log(`legal texts: ${e.message}`);
+    }
+    return {
+      termsVersion: v.termsVersion,
+      rulesVersion: v.rulesVersion,
+      hostVersion: v.hostVersion,
+      termsNeeded: !!this.user && this.user.terms_version !== v.termsVersion,
+      hostNeeded: !!this.user && this.hostNeeded,
+    };
+  }
+
+  // The host promise for shares that were on before it existed (state.legal.hostNeeded): they are published again.
+  async acceptHost(p = {}) {
+    this.requireUser();
+    this.pendingHost = { id: '*', version: legal.checkHost(p.version) };
+    await this.publishOffers();
+    this.emitState();
+    return { ok: true };
+  }
+
+  // ------------------------------------------------------------------ Help
+
+  async reportProblem(p = {}) {
+    const support = require('./support');
+    const r = support.checkProblem(p);
+    if (!this.hub.userId) throw new Error('Please sign in first, or press Email us.');
+    const logs = r.includeLogs ? support.collectLogs(this.logFiles()) : null;
+    const out = await this.hub.rpc('submit_ticket', { p_kind: 'problem', p_text: r.text, p_logs: logs || null, p_platform: 'pc' });
+    return { ticket: out.ticket };
+  }
+
+  async reportUser(p = {}) {
+    this.requireUser();
+    const r = require('./support').checkReport(p);
+    const out = await this.hub.rpc('submit_ticket', {
+      p_kind: 'report', p_text: r.text || '', p_rental: r.rentalId, p_reason: r.reason, p_platform: 'pc',
+    });
+    return { ticket: out.ticket };
+  }
+
+  async emailUs(p = {}) {
+    const { mailtoUrl } = require('./support');
+    const ticket = /^FC-\d{6}$/.test(String(p.ticket || '')) ? p.ticket : null;
+    await this.bridge.openMail(mailtoUrl({ ticket, version: APP_VERSION }));
+    return {};
+  }
+
+  // This app's log files (the newest lines go with a problem report when the person says yes).
+  logFiles() {
+    const dir = path.join(this.profile.root, 'logs');
+    const name = path.basename(this.profile.dir);
+    return [path.join(dir, `${name}.log`), path.join(dir, 'main.log')];
+  }
+
+  state() {
+    const s = this.profile.settings || {};
+    const sync = this.sync || {};
+    const offers = sync.offers || [];
+    const offer = (kind, shareAs = 'pc') => offers.find((o) => o.kind === kind && (o.share_as || 'pc') === shareAs);
+    const hostSummary = this.hostRole ? this.hostRole.summary() : {};
+    const user = this.user ? {
+      id: this.user.id,
+      name: this.user.name || '',
+      email: this.user.email || null,
+      avatar: this.avatar,
+      alias: this.identity?.deviceAlias || this.user.alias,
+      credits: toCredits(this.user.credits_micro),
+      cashHours: Number(this.user.cash_hours) || 0,
+      cashProgress: toCredits(this.user.cash_progress_micro),
+      cashHourCredits: this.user.cash_hour_micro ? toCredits(this.user.cash_hour_micro) : 500,
+      // minutes on standby (as a backup host) toward the next +0.25 Bonus hour (60 needed)
+      backupMinutes: Math.floor((Number(this.user.standby_progress_s) || 0) / 60),
+      trust: Number(this.user.trust) || 0,
+      trustByKind: this.user.trust_by_kind || { renter: 0, minipc: 0, gpu: 0, storage: 0 },
+      fee: Number(this.user.fees?.platform ?? 0.5),
+      nextAdAt: this.user.next_ad_at || null,
+    } : null;
+    const usedMini = offer('minipc')?.used || {};
+    const live = (h, kind, shareAs) => h.kind === kind && h.role === 'main' && shareOfRental(h, offers) === shareAs
+      && !['ended', 'out_of_credit', 'denied', 'requested'].includes(h.state);
+    const guests = (kind, shareAs) => (sync.hosting || []).filter((h) => live(h, kind, shareAs)).length;
+    const usedOf = (kind, shareAs) => {
+      const u = offer(kind, shareAs)?.used || {};
+      return { cores: Number(u.cores || 0), ramGb: Number(u.ram_gb || 0) };
+    };
+    const partsCfg = s.sharing?.parts || {};
+    const partsSummary = hostSummary.parts || {};
+    const sharing = s.sharing ? {
+      minipc: {
+        ...s.sharing.minipc,
+        used: { cores: Number(usedMini.cores || 0), ramGb: Number(usedMini.ram_gb || 0), diskGb: Number(usedMini.disk_gb || 0) },
+        guests: guests('minipc', 'pc'),
+        status: hostSummary.minipc?.status || null,
+        // the Ubuntu desktop renters can pick: state idle | building | ready | error (made once, in the background)
+        desktop: this.hostRole ? { ...this.hostRole.ubuntuImage } : null,
+      },
+      storage: { ...s.sharing.storage, usedGb: hostSummary.storage?.usedGb || 0, status: hostSummary.storage?.status || null },
+      gpu: { ...s.sharing.gpu, busy: !!hostSummary.gpu?.busy, status: hostSummary.gpu?.status || null },
+      parts: {
+        ram: { ...partsCfg.ram, used: usedOf('minipc', 'ram'), guests: guests('minipc', 'ram'), status: partsSummary.ram?.status || null },
+        cpu: {
+          ...partsCfg.cpu, ramPerCoreGb: RAM_PER_CPU_CORE_GB, used: usedOf('minipc', 'cpu'), guests: guests('minipc', 'cpu'),
+          status: partsSummary.cpu?.status || null,
+        },
+        gpu: { ...partsCfg.gpu, busy: !!hostSummary.gpu?.busy, guests: guests('gpu', 'gpu'), status: partsSummary.gpu?.status || null },
+        storage: {
+          ...partsCfg.storage, usedGb: partsSummary.storage?.usedGb || 0, guests: guests('storage', 'storage'),
+          status: partsSummary.storage?.status || null,
+        },
+      },
+      max: this.shareMax(),
+      earnedToday: toCredits(this.user?.earned_today_micro),
+      earnedTotal: toCredits(this.user?.earned_micro),
+    } : null;
+    return {
+      ready: this.ready,
+      app: { version: APP_VERSION },
+      hub: {
+        mode: this.hub?.mode || 'local', connected: !!this.hub?.ready, status: this.hubStatus(),
+        version: this.hubInfo ? Number(this.hubInfo.hub) || null : null,
+      },
+      support: {
+        state: this.outOfSupport ? 'out_of_support' : 'ok',
+        latest: this.hubInfo?.latest || null, min: this.hubInfo?.min || null, message: this.outOfSupport?.message || null,
+      },
+      blocked: this.blocked,
+      update: this.updater ? this.updater.state() : {
+        state: 'none', version: null, notes: null, sizeMb: null, progress: 0, message: null, later: false, busyHosting: 0,
+      },
+      whatsNew: this.updater ? this.updater.whatsNew() : null,
+      notices: this.updater ? this.updater.notices() : [],
+      user,
+      legal: this.legalState(),
+      accounts: this.accountsState(),
+      privacy: { privateMode: !!s.privateMode, tor: this.torStatus },
+      machine: this.machine || null,
+      sharing,
+      rentals: this.renterRole ? this.renterRole.rentalsState(sync.renting || []) : [],
+      hosting: this.hostRole ? this.hostRole.hostingState(sync.hosting || []) : [],
+      storage: this.renterRole ? this.renterRole.storageState() : { files: [], usedGb: 0, quotaGb: 0 },
+      turbo: this.renterRole ? this.renterRole.turboState() : { folder: '', folderEnabled: false, rightClick: false, cliCommand: 'fc', jobs: [] },
+      computer: this.packages ? this.packages.state() : null,
+      settings: {
+        startWithWindows: !!s.startWithWindows,
+        privateMode: !!s.privateMode,
+      },
+    };
+  }
+
+  async call(method, params = {}) {
+    try {
+      return await this.dispatch(method, params);
+    } catch (e) {
+      this.noteHubError(e);
+      throw e;
+    }
+  }
+
+  async dispatch(method, params = {}) {
+    const p = params && typeof params === 'object' ? params : {};
+    const r = this.renterRole;
+    const updater = () => {
+      if (!this.updater) throw new Error('Updates are not available in this copy of FastCompute.');
+      return this.updater;
+    };
+    switch (method) {
+      case 'app.getState': return this.state();
+      case 'app.openExternal':
+        if (!/^https:\/\/[^\s]+$/.test(String(p.url))) throw new Error('only https links can be opened');
+        await this.bridge.openExternal(p.url);
+        return {};
+      case 'auth.signInGoogle': return this.signInGoogle(p);
+      case 'auth.signInDev': return this.signInDev(p.name, p.acceptTerms);
+      case 'legal.get': return legal.load();
+      case 'legal.acceptTerms': return this.acceptTerms(p);
+      case 'legal.acceptHost': return this.acceptHost(p);
+      case 'legal.licenses': return require('./licenses').listLicenses();
+      case 'update.check': return updater().check({ quiet: false });
+      case 'update.install': return updater().install({ when: p.when === 'when_free' ? 'when_free' : 'now' });
+      case 'update.later': updater().later(); return {};
+      case 'whatsNew.seen': updater().whatsNewSeen(); this.emitState(); return {};
+      case 'notices.dismiss': updater().dismissNotice(String(p.id || '')); this.emitState(); return {};
+      case 'support.help': {
+        const support = require('./support');
+        return { faq: support.loadHelp().faq, email: support.SUPPORT_EMAIL };
+      }
+      case 'support.reportProblem': return this.reportProblem(p);
+      case 'support.reportUser': return this.reportUser(p);
+      case 'support.emailUs': return this.emailUs(p);
+      case 'auth.switchAccount': return this.switchAccount(p);
+      case 'auth.forgetAccount': return this.forgetAccount(p);
+      case 'auth.signOut': return this.signOut();
+      case 'sharing.update': return this.updateSharing(p);
+      case 'sharing.stopWithNotice': return this.stopWithNotice(p);
+      case 'sharing.chooseFolder': return this.chooseStorageFolder();
+      case 'market.list': return this.marketList(p);
+      case 'rent.minipc': return this.rentMiniPC(p);
+      case 'rent.storage': return this.rentStorage(p);
+      case 'rent.gpu': return this.rentGpu(p);
+      case 'rental.end': return this.endRental(p);
+      case 'rental.answer': return this.answerRequest(p);
+      case 'desktop.open': this.requireUser(); return this.renterRole.openDesktop(p);
+      case 'desktop.close': return this.renterRole.closeDesktop(p);
+      case 'wallet.history': return this.walletHistory();
+      case 'terminal.open': return r.openTerminal(p.rentalId);
+      case 'terminal.write': return r.writeTerminal(p.termId, p.data);
+      case 'terminal.resize': return r.resizeTerminal(p.termId, p.cols, p.rows);
+      case 'terminal.close': return r.closeTerminal(p.termId);
+      case 'files.upload': return r.uploadFiles(p.paths);
+      case 'files.download': return r.downloadFile(p.fileId);
+      case 'files.delete': return r.deleteFile(p.fileId);
+      case 'gpu.runDemo': return r.runGpuDemo(p.demo);
+      case 'turbo.openFolder': return r.openTurboFolder();
+      case 'turbo.setFolderEnabled': return r.setTurboFolder(!!p.enabled);
+      case 'turbo.setRightClick': return r.setRightClick(!!p.enabled);
+      case 'turbo.sendJob': return r.sendJob(p);
+      case 'turbo.openResult': return r.openJobResult(p.jobId);
+      case 'connect.bridge': return r.openBridge(p.rentalId);
+      case 'connect.openVSCode': return r.openVSCode(p.rentalId);
+      case 'settings.update': return this.updateSettings(p);
+      case 'settings.enableSpeedBoost': return this.enableSpeedBoost();
+      default:
+        if (this.packages?.handles(method)) return this.packages.call(method, p);
+        throw new Error(`unknown method ${method}`);
+    }
+  }
+}
+
+module.exports = { Engine, pricesToMicro, pricesFromMicro, specFromDb };

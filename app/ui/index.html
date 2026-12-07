@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>FastCompute</title>
+  <link rel="stylesheet" href="vendor/xterm/css/xterm.css">
+  <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="computer.css">
+  <link rel="stylesheet" href="wallet.css">
+  <script src="js/util.js" defer></script>
+  <script src="js/icons.js" defer></script>
+  <script src="js/widgets.js" defer></script>
+  <script src="js/api.js" defer></script>
+  <script src="js/legal.js" defer></script>
+  <script src="js/system.js" defer></script>
+  <script src="js/topbar.js" defer></script>
+  <script src="js/settings.js" defer></script>
+  <script src="js/tab-home.js" defer></script>
+  <script src="js/tab-rent.js" defer></script>
+  <script src="js/tab-share.js" defer></script>
+  <script src="js/tab-share-part.js" defer></script>
+  <script src="js/files.js" defer></script>
+  <script src="js/tab-turbo.js" defer></script>
+  <script src="js/tab-mystuff.js" defer></script>
+  <script src="js/tab-computer.js" defer></script>
+  <script src="js/wallet.js" defer></script>
+  <script src="js/terminal.js" defer></script>
+  <script src="js/desktop.js" defer></script>
+  <script src="js/app.js" defer></script>
+</head>
+<body class="is-loading" data-tab="home">
+  <div id="loading" class="loading" role="status" aria-live="polite">
+    <div class="loading-inner">
+      <img class="loading-logo" src="img/logo-mark.png" alt="" width="56" height="56">
+      <div class="loading-title">FastCompute</div>
+      <p id="loading-text" class="loading-text">Starting…</p>
+      <div class="loading-bar" aria-hidden="true"><span></span></div>
+    </div>
+  </div>
+
+  <div id="app" class="app">
+    <aside class="sidebar" aria-label="FastCompute">
+      <div id="sidebar-brand" class="sidebar-brand drag"></div>
+      <nav class="nav" aria-label="Pages">
+        <div id="tabs" class="nav-list" role="tablist" aria-orientation="vertical"></div>
+      </nav>
+      <div id="topbar" class="sidebar-bottom"></div>
+    </aside>
+    <div class="main">
+      <div class="titlebar drag" id="titlebar"></div>
+      <div id="net-banner" class="flash flash-warn net-banner" role="status" hidden>Can't reach the FastCompute network right now. Trying again…</div>
+      <main id="panels" class="panels"></main>
+    </div>
+  </div>
+
+  <div id="terminal-layer" class="terminal-layer" hidden></div>
+  <div id="desktop-layer" class="terminal-layer desktop-layer" hidden></div>
+  <div id="dialog-layer" class="dialog-layer"></div>
+  <div id="menu-layer" class="menu-layer"></div>
+  <div id="toasts" class="toasts" aria-live="polite"></div>
+</body>
+</html>

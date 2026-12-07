@@ -1,0 +1,199 @@
+package com.fastcompute.app
+
+import com.fastcompute.app.data.Account
+import com.fastcompute.app.data.AccountStore
+import com.fastcompute.app.data.AdState
+import com.fastcompute.app.data.BlockedException
+import com.fastcompute.app.data.HubClient
+import com.fastcompute.app.data.HubConfig
+import com.fastcompute.app.data.HubException
+import com.fastcompute.app.data.HubNeedsUpdateException
+import com.fastcompute.app.data.HubOfflineException
+import com.fastcompute.app.data.HubStatus
+import com.fastcompute.app.data.OutOfSupportException
+import kotlinx.coroutines.runBlocking
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Test
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
+import java.io.Closeable
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
+
+/** A hub that answers each function with a set status and body, and keeps every request it got. */
+private class ScriptedHub : Closeable {
+    class Req(val path: String, val headers: Map<String, String>, val body: String)
+
+    private val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+    val url = "http://127.0.0.1:${server.localPort}"
+    val requests = CopyOnWriteArrayList<Req>()
+    val answers = ConcurrentHashMap<String, Pair<Int, String>>()
+
+    init {
+        Thread {
+            while (!server.isClosed) {
+                val s = try {
+                    server.accept()
+                } catch (e: Exception) {
+                    break
+                }
+                Thread { serve(s) }.apply { isDaemon = true }.start()
+            }
+        }.apply { isDaemon = true }.start()
+    }
+
+    private fun serve(s: Socket) = s.use {
+        val input = BufferedInputStream(s.getInputStream())
+        val head = ByteArrayOutputStream()
+        var last4 = 0
+        while (true) {
+            val b = input.read()
+            if (b < 0) break
+            head.write(b)
+            last4 = (last4 shl 8) or b
+            if (last4 == 0x0D0A0D0A) break
+        }
+        val lines = String(head.toByteArray(), Charsets.ISO_8859_1).split("\r\n")
+        val path = lines[0].split(" ")[1].substringBefore('?')
+        val headers = lines.drop(1).filter { ':' in it }.associate { it.substringBefore(':').trim().lowercase() to it.substringAfter(':').trim() }
+        val body = ByteArray(headers["content-length"]?.toInt() ?: 0)
+        var read = 0
+        while (read < body.size) {
+            val n = input.read(body, read, body.size - read)
+            if (n < 0) break
+            read += n
+        }
+        requests.add(Req(path, headers, String(body, Charsets.UTF_8)))
+        val (status, text) = answers[path] ?: (404 to """{"code":"PGRST202","message":"Could not find the function"}""")
+        val bytes = text.toByteArray(Charsets.UTF_8)
+        s.getOutputStream().apply {
+            write("HTTP/1.1 $status X\r\nContent-Type: application/json\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
+            write(bytes)
+            flush()
+        }
+    }
+
+    override fun close() = server.close()
+}
+
+/** What the app learns from every hub answer: its version headers, the status light, "out of support" and bans. */
+class HubSignalsTest {
+    private val hub = ScriptedHub()
+    private val store = AccountStore(MemPrefs())
+    private val client = HubClient({ HubConfig(hub.url, "test-key", true) }, store)
+    private val statuses = CopyOnWriteArrayList<HubStatus>()
+    private val outOfSupport = CopyOnWriteArrayList<OutOfSupportException>()
+    private val blocked = CopyOnWriteArrayList<BlockedException>()
+    private val alice = store.upsert(Account(hub.url, "alice", "acc-alice", "ref-alice", System.currentTimeMillis() + 3_600_000, name = "Alice"), makeCurrent = true)
+
+    init {
+        client.onStatus = { statuses.add(it) }
+        client.onOutOfSupport = { outOfSupport.add(it) }
+        client.onBlocked = { blocked.add(it) }
+    }
+
+    @After
+    fun tearDown() = hub.close()
+
+    private suspend fun failure(function: String): Exception = try {
+        client.rpc(function)
+        fail("expected the hub to refuse $function")
+        throw IllegalStateException()
+    } catch (e: HubException) {
+        e
+    }
+
+    @Test
+    fun everyHubCallSaysWhichAppItIs() = runBlocking {
+        hub.answers["/rest/v1/rpc/account_overview"] = 200 to """{"profile":{"id":"alice"}}"""
+        hub.answers["/rest/v1/rpc/hub_info"] = 200 to """{"hub":9,"latest":"0.0.1.4","min":"0.0.1.3","download":"https://example.com","support":"help@example.com"}"""
+        client.rpc("account_overview")
+        val info = client.hubInfo()
+        assertEquals("0.0.1.3", info.min)
+        val (signedIn, signedOut) = hub.requests.toList()
+        for (r in listOf(signedIn, signedOut)) {
+            assertEquals(BuildConfig.VERSION_NAME, r.headers["x-fastcompute-version"])
+            assertEquals("phone", r.headers["x-fastcompute-platform"])
+            assertEquals("test-key", r.headers["apikey"])
+        }
+        assertEquals("Bearer acc-alice", signedIn.headers["authorization"])
+        // hub_info works signed out: no token is sent with it.
+        assertEquals("/rest/v1/rpc/hub_info", signedOut.path)
+        assertNull(signedOut.headers["authorization"])
+        assertEquals("{}", signedOut.body)
+    }
+
+    @Test
+    fun theStatusLightFollowsTheHubsAnswers() = runBlocking {
+        hub.answers["/rest/v1/rpc/account_overview"] = 200 to """{}"""
+        client.rpc("account_overview")
+        assertEquals(listOf(HubStatus.Working), statuses.toList())
+        // The hub answered "no": it is still working.
+        hub.answers["/rest/v1/rpc/create_rental"] = 400 to """{"code":"P0001","message":"not enough credits"}"""
+        assertFalse(failure("create_rental") is HubNeedsUpdateException)
+        assertEquals(HubStatus.Working, statuses.last())
+        // "Could not find the function": the hub is being updated.
+        assertTrue(failure("ad_status") is HubNeedsUpdateException)
+        assertEquals(HubStatus.Updating, statuses.last())
+        // A busy hub changes nothing (it says so in its own message instead).
+        val count = statuses.size
+        hub.answers["/rest/v1/rpc/list_offers"] = 503 to """{"message":"upstream connect error"}"""
+        assertTrue(failure("list_offers").message!!.contains("busy"))
+        assertEquals(count, statuses.size)
+        // Not reachable at all: offline.
+        hub.close()
+        assertTrue(failure("account_overview") is HubOfflineException)
+        assertEquals(HubStatus.Offline, statuses.last())
+    }
+
+    @Test
+    fun outOfSupportStopsTheAppWithTheHubsWords() = runBlocking {
+        val words = "This version of FastCompute (V0.0.1.2) is out of support. Please update to the newest version (V0.0.1.4) to keep using FastCompute."
+        hub.answers["/rest/v1/rpc/account_overview"] = 403 to JSONObject().put("code", "42501").put("message", words).put("hint", "out_of_support").toString()
+        val e = failure("account_overview")
+        assertTrue(e is OutOfSupportException)
+        assertEquals(words, e.message)
+        assertEquals(listOf(words), outOfSupport.map { it.message })
+        assertTrue(blocked.isEmpty())
+    }
+
+    @Test
+    fun bansCarryTheHubsWordsAndWhoTheyAreFor() = runBlocking {
+        val account = "This Google account is banned from FastCompute for running an ad farm. If you think this is a mistake, write to Support.FastCompute@gmail.com."
+        hub.answers["/rest/v1/rpc/ensure_profile"] = 403 to JSONObject().put("code", "42501").put("message", account).toString()
+        val a = failure("ensure_profile") as BlockedException
+        assertFalse(a.connection)
+        assertEquals(account, a.message)
+        assertEquals(alice.key, a.accountKey)
+        val connection = "FastCompute is blocked on this internet connection until 6 Mar 2027 because of repeated abuse."
+        hub.answers["/rest/v1/rpc/claim_ad_reward"] = 403 to JSONObject().put("code", "42501").put("message", connection).toString()
+        val c = failure("claim_ad_reward") as BlockedException
+        assertTrue(c.connection)
+        assertEquals(listOf(false, true), blocked.map { it.connection })
+        // A ban is not a sign-out: the account stays on the phone.
+        assertEquals(alice.key, store.current(hub.url)?.key)
+    }
+
+    @Test
+    fun aV9AdAnswerComesThroughTheHubIntact() = runBlocking {
+        hub.answers["/rest/v1/rpc/ad_status"] = 200 to """{"status":"limit_reached","ok":false,"reward_micro":0,"credits_micro":250000000,
+            "next_ad_at":"2026-12-07T12:00:00+00:00","retry_after_seconds":9000,"ban_expires_at":null,
+            "notice":"You watched 35 ads in 3 hours. That is the most for now. You can watch more when the timer ends.",
+            "ads_in_window":35,"window_limit":35,"window_hours":3,"cooldown_seconds":300,"strikes":0,"ssv":false}"""
+        val s = AdState.parse(client.rpc("ad_status") as JSONObject)!!
+        assertEquals(AdState.LIMIT, s.status)
+        assertTrue(s.waits)
+        assertEquals(9000L, s.retryAfterSeconds)
+        assertTrue(s.notice!!.startsWith("You watched 35 ads"))
+        assertFalse(s.ssv)
+    }
+}

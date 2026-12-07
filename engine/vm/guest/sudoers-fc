@@ -1,0 +1,3 @@
+# FastCompute renter: only these commands as root, without a password.
+Defaults:fc lecture=never
+fc ALL=(root) NOPASSWD: /usr/local/sbin/fc-unlock, /usr/local/sbin/fc-lock, /sbin/poweroff

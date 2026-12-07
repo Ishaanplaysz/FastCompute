@@ -1,0 +1,13 @@
+[Unit]
+Description=FastCompute per-boot setup (SSH keys, hostname); locks the data disk at shutdown
+After=local-fs.target systemd-modules-load.service
+Before=ssh.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/fc-seed-apply
+ExecStop=-/usr/local/sbin/fc-lock
+
+[Install]
+WantedBy=multi-user.target

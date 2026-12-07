@@ -1,0 +1,54 @@
+#!/bin/sh
+# Applies the per-boot seed: a read-only FAT disk (virtio serial "fcseed")
+# written by the host. Installs the SSH keys of fc and fcnet (replaced on
+# every boot) and sets the hostname. Runs before sshd.
+set -eu
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+KEYS=/etc/ssh/authorized_keys
+
+dev=""
+for b in /sys/block/vd*; do
+	if [ "$(cat "$b/serial" 2>/dev/null)" = fcseed ]; then dev="/dev/${b##*/}"; break; fi
+done
+[ -n "$dev" ] || { echo "fc-seed-apply: seed disk not found" >&2; exit 1; }
+
+mnt=$(mktemp -d /run/fc-seed.XXXXXX)
+mount -t vfat -o ro,noexec,nosuid,nodev "$dev" "$mnt"
+trap 'umount "$mnt" 2>/dev/null; rmdir "$mnt" 2>/dev/null' EXIT
+
+# "type base64" only: no options or comments can be smuggled in.
+first_key() {
+	[ -f "$1" ] || return 0
+	head -n 1 "$1" | tr -d '\r' | awk '{ print $1 " " $2 }' |
+		grep -E '^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com) [A-Za-z0-9+/]+={0,3}$' || true
+}
+
+renter=$(first_key "$mnt/renter.pub")
+fcnet=$(first_key "$mnt/fcnet.pub")
+[ -n "$renter" ] || echo "fc-seed-apply: no valid renter key in the seed" >&2
+
+install -d -m 0755 "$KEYS"
+umask 022
+if [ -n "$renter" ]; then printf '%s\n' "$renter" > "$KEYS/fc.new"; else : > "$KEYS/fc.new"; fi
+if [ -n "$fcnet" ]; then
+	printf 'restrict,port-forwarding,permitlisten="127.0.0.1:3128" %s\n' "$fcnet" > "$KEYS/fcnet.new"
+else
+	: > "$KEYS/fcnet.new"
+fi
+mv -f "$KEYS/fc.new" "$KEYS/fc"
+mv -f "$KEYS/fcnet.new" "$KEYS/fcnet"
+
+host=$(head -n 1 "$mnt/hostname" 2>/dev/null | tr -cd 'a-z0-9-' | cut -c1-63)
+[ -n "$host" ] || host=minipc
+[ "$(cat /etc/hostname 2>/dev/null)" = "$host" ] || echo "$host" > /etc/hostname
+hostname "$host"
+
+# The host key is created on first boot. If the VM was killed before it reached
+# the disk, it is empty or corrupt and sshd would never start: recreate it, and
+# sync so it is durable before anyone can see (and pin) it.
+hk=/etc/ssh/ssh_host_ed25519_key
+if ! ssh-keygen -l -f "$hk" >/dev/null 2>&1; then
+	rm -f "$hk" "$hk.pub"
+	ssh-keygen -q -t ed25519 -N '' -f "$hk" </dev/null
+fi
+sync

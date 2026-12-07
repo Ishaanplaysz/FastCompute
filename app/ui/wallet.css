@@ -1,0 +1,61 @@
+/* Wallet dialog (one currency: credits), Trust Score badges and the Recommended hosts on the Rent page. */
+.wallet-amount { margin-left: auto; padding: 1px 8px; border-radius: 2em; background: var(--success-subtle); color: var(--success); font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.wallet-amount:empty { display: none; }
+.dialog-wallet { width: min(600px, 100%); }
+.wallet { display: flex; flex-direction: column; gap: 12px; }
+.wallet-block { display: flex; flex-direction: column; gap: 8px; padding: 14px 16px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--canvas); }
+.wallet-block-title { margin: 0; font-size: 14px; font-weight: 600; }
+.wallet-line { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.5; }
+.wallet-big { font: 600 28px/1.2 var(--font-display); font-variant-numeric: tabular-nums; }
+/* Your credits: the big number with a coin, on a soft green tint */
+.wallet-hero { border-color: var(--success-muted); background: linear-gradient(180deg, var(--success-subtle), transparent 85%), var(--canvas); }
+.wallet-hero-row { display: flex; align-items: center; gap: 12px; }
+.wallet-hero-icon { flex: none; display: grid; place-items: center; width: 44px; height: 44px; border-radius: 50%; background: var(--success-subtle); color: var(--success); box-shadow: inset 0 0 0 1px var(--success-muted); }
+.wallet-hero .wallet-big { font-size: 32px; }
+.wallet-unit { margin-left: 6px; color: var(--muted); font: 500 14px/1 var(--font); }
+.wallet-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; align-items: stretch; }
+@media (max-width: 640px) { .wallet-pair { grid-template-columns: 1fr; } }
+.wallet-progress { display: flex; flex-direction: column; gap: 6px; }
+.wallet-progress-text { font-size: 12px; font-variant-numeric: tabular-nums; }
+.wallet-earn { display: flex; flex-direction: column; gap: 10px; }
+.wallet-earn-item { display: flex; align-items: center; gap: 12px; }
+.wallet-earn-icon { flex: none; display: grid; place-items: center; width: 32px; height: 32px; border-radius: 50%; background: var(--accent-subtle); color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent-muted); }
+.wallet-earn-texts { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.wallet-earn-title { font-weight: 600; }
+.wallet-earn-sub { color: var(--muted); font-size: 12px; }
+.wallet-trust-kinds { display: flex; flex-wrap: wrap; gap: 8px; }
+.trust-chip { display: inline-flex; align-items: center; gap: 6px; height: 24px; padding: 0 8px; border: 1px solid var(--border); border-radius: 2em; font-size: 12px; }
+.wallet-history { display: flex; flex-direction: column; max-height: 220px; overflow-y: auto; }
+.wallet-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 12px; align-items: center; padding: 8px 0; border-top: 1px solid var(--border-muted); font-size: 13px; }
+.wallet-row:first-child { border-top: 0; }
+.wallet-row-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wallet-row-value { text-align: right; min-width: 110px; }
+.wallet-row[data-tone="in"] .wallet-row-value { color: var(--success); }
+
+/* Trust Score badge on offers */
+.trust-badge { gap: 4px; }
+.trust-badge svg { width: 12px; height: 12px; }
+.price-lines { display: flex; flex-direction: column; align-items: flex-end; gap: 2px; }
+
+/* Rent page: Recommended (most trusted) hosts */
+.recommended { display: flex; flex-direction: column; gap: 8px; margin-bottom: 16px; }
+.recommended-head { display: flex; align-items: baseline; gap: 8px; }
+.recommended-title { margin: 0; font-size: 14px; font-weight: 600; }
+.recommended-sub { color: var(--muted); font-size: 12px; }
+.recommended-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 8px; }
+.rec-card { display: flex; flex-direction: column; gap: 6px; padding: 12px 14px; border: 1px solid var(--accent-muted); border-radius: var(--radius-md); background: var(--accent-subtle); transition: border-color .12s; }
+.rec-card-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+/* The whole "Host #E5D2 · CPU + RAM" stays readable on small windows: it wraps instead of ending in "...". */
+.rec-card-host { font-weight: 600; min-width: 0; overflow-wrap: anywhere; line-height: 1.35; }
+.rec-card-spec { color: var(--muted); font-size: 12px; }
+.rec-card-bottom { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.rec-card-price { font-weight: 600; }
+.rec-card-tags { display: flex; flex-wrap: wrap; gap: 4px; }
+
+/* Home: Bonus-hours requests waiting for my yes or no */
+.requests { display: flex; flex-direction: column; gap: 8px; }
+.request-row { display: flex; align-items: center; gap: 12px; padding: 12px 16px; border: 1px solid var(--accent-muted); border-radius: var(--radius-md); background: var(--accent-subtle); }
+.request-texts { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.request-title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.request-sub { color: var(--muted); font-size: 12px; }
+.request-actions { display: flex; gap: 8px; flex: none; }

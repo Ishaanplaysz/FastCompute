@@ -1,2 +1,259 @@
 # FastCompute
-An Idle Rent-able Devices
+
+Share your PC's spare **CPU, RAM, GPU and storage** with other people for credits, or rent theirs, peer to peer.
+Everyone gets **200 free credits** when they sign up with Google.
+
+## How it works
+
+```mermaid
+flowchart LR
+    R["Renter's PC"]
+    H["Host's PC<br/>runs the renter's private mini-PC"]
+    B["Backup host<br/>keeps a locked copy"]
+    HUB[("Hub (Supabase)<br/>credits + who rents what")]
+    TOR{{"Tor<br/>hides both IP addresses"}}
+    H -- "I share 8 cores, 16 GB, my prices" --> HUB
+    R -- "rent it" --> HUB
+    B -- "I can be the backup" --> HUB
+    R == "encrypted tunnel" ==> TOR
+    TOR == "encrypted tunnel" ==> H
+    H -. "locked disk copy every 10 min" .-> B
+```
+
+* **Hub**: only a bank and a notice board: accounts, credits, offers and rentals. Your files and your work
+  never go through it. Billing is by actual usage: the host reports what the mini-PC really used every minute
+  and the hub moves the credits (+25% to the backup host when you pick a backup).
+* **Mini-PC**: when you rent CPU/RAM, the host's app starts a small Linux virtual machine (QEMU + Windows
+  Hypervisor Platform) just for you. It can't see the host's files or home network. Its internet is **yours**:
+  it goes out through a filtering proxy on YOUR PC (and through Tor in private mode, so websites never learn your
+  IP). The host's internet is never used, and the host can't see where the traffic goes. The mini-PC has
+  internet while your app is connected to it.
+* **Ubuntu desktop** ("Build your PC", first step): when renting a whole PC you can pick **Terminal** (the small
+  Linux above) or **Ubuntu desktop** (Ubuntu 24.04 with XFCE and Firefox, 2 GB RAM or more). Its screen is a
+  private VNC screen inside the mini-PC (127.0.0.1 only); your app reaches it through SSH inside the encrypted
+  tunnel (`desktop.open`). Hosts build the Ubuntu image once, in the background, when they share their PC
+  (download about 620 MB + setup, about 15 minutes); `node scripts\dev.mjs node scripts\build-ubuntu-image.js`
+  builds it by hand. Windows comes later.
+* **Private disk**: your files live on a LUKS-encrypted disk inside the mini-PC. The key is made on your PC and
+  never leaves it, so the host only ever stores scrambled data.
+* **Storage**: files are cut into chunks, encrypted on your PC (AES-256-GCM) and kept on 2 hosts. Hosts only see
+  random-looking blobs, never names or contents, and never run them.
+* **GPU**: hosts run built-in WebGPU jobs (a fractal and a speed test for now).
+* **Turbo**: send heavy work to your rented mini-PC and get the results back: drop files into the
+  `FastCompute Turbo` folder, right-click a file → *Compute on FastCompute*, or run `fc run <command>` in a folder.
+* **Backup host**: the host copies your (still locked) private disk to a standby host every 10 minutes. If the
+  host disappears for 2.5 minutes, the standby boots your mini-PC from that copy and your app reconnects by itself.
+  The standby rotates every 30 minutes. Backup hosts earn +25% (in credits) and +0.25 Bonus hour for every full
+  hour they keep someone's copy while online.
+* **Stop sharing with notice**: a host whose share is in use picks 60, 30 or 10 minutes of notice (or right now).
+  The renters are told at once and the share takes no new renters. A whole mini-PC gets a new PC right away, its
+  disk is copied there (then every 4 minutes), and when the time is up it moves there by itself and the renter's
+  app reconnects. Parts, GPU and storage rentals end at that time instead. 45+ minutes of notice costs no Trust
+  Score; 30 minutes -2, 10 minutes -4, right now -5. **Keep sharing** takes the notice back.
+* **Privacy (private mode, on by default)**: hosts publish a Tor onion address, renters connect through Tor, so
+  neither side sees the other's IP. Every connection is also end-to-end encrypted and both sides prove who they
+  are (X25519 + Ed25519, AES-256-GCM). Direct mode is faster but shows IPs.
+
+### Layers of protection
+
+1. Tor onion routing (hides IP addresses)
+2. Encrypted, authenticated tunnel between the two apps
+3. SSH inside the tunnel for the mini-PC
+4. The mini-PC itself (a separate virtual computer whose only way out is a filtered pipe to the renter's PC)
+5. Encrypted private disk and encrypted swap inside the mini-PC (key only on the renter's PC)
+
+### Credits and Trust Score
+
+Money is **credits**. You get 200 free when you sign up and 50 for each rewarded ad in the phone app
+(one ad every 5 minutes, up to 35 in 3 hours). When you rent, the host gets half of what you pay (the platform fee
+is 50%). Ads go straight to you, with no fee. (Cash credits were removed in hub v4.)
+
+* **Ad safety (hub v9):** only the hub decides when an ad pays. Watching 35 ads in 3 hours without really using
+  FastCompute in the last 7 days (no renting, no spending, PC app not open), or 12 ads in a row with almost exactly
+  the same time between them, looks like a bot or auto-clicker. The 1st strike pauses ads for 6 hours, the 2nd blocks the account
+  for 90 days, the 3rd for good. A repeat more than 24 hours after a strike ended is forgiven once (a warning), and
+  strikes are forgotten 30 days after the last one ended. Credits already given are kept. People who use
+  FastCompute may watch 35 ads in 3 hours and then just wait. With AdMob server-side verification on
+  (`supabase/functions/admob-ssv`), only Google's signed callbacks pay.
+
+* **Bonus hours** are free rental hours: every 500 credits you earn by sharing gives you 1 Bonus hour (ads don't
+  count), and backup hosts get +0.25 for every full hour on standby. Spend them on hosts that tick "Let people
+  pay with Bonus hours": the host has 10 minutes to say yes, 1 Bonus hour pays for 1 hour of the rental (at least 15 minutes needed), there is no backup host, and storage
+  can't be paid with them. The host earns Trust Score instead of credits: +2 on top of the usual +1 when the
+  rental ran 10+ minutes and the host stayed online until the renter was done.
+
+* **Trust Score** starts at 0 and has no maximum. Hosts get +1 when they stay online until the renter is done,
+  -5 for going offline during a rental, and lose 0 to 5 for stopping while people use the share (see "Stop
+  sharing with notice" above).
+  Renters get +1 for finishing a job properly. Only rentals that ran 10+ minutes count, and gains are capped
+  at 10 a day. Each kind (CPU + RAM, GPU, storage) has its own host score; the market lists the most trusted
+  hosts first and shows them under **Recommended**.
+* **Rent & Share** has 3 tabs: **Rent** (the market), **Share your PC** (others rent your whole mini-PC, plus GPU
+  and storage) and **Share a part** (RAM, CPU, GPU or storage that others add in **Add to My Computer**). Each
+  tab's shares are separate offers with their own on/off, amounts and prices, and the app never gives the same
+  cores, RAM or space out twice. A RAM part comes with 1 free CPU core per person; each CPU-part core comes with
+  2 GB of RAM. A GPU shared in both tabs takes up to 2 jobs at once in each.
+* The **Wallet** (sidebar) shows your credits, your Bonus hours (and how close the next one is), the fee, the
+  Trust Score and recent activity. Ads only play in the phone app.
+* **Accounts:** click your picture to switch between accounts kept on this PC or to **Add another account**.
+  Switching needs no new Google sign-in. When an account leaves this PC (switch or sign out), its sharing here
+  stops and its rentals started from this PC end (stored files stay; Bonus-hours requests still waiting are
+  cancelled); the app asks first if something is running.
+  **Sign out** signs out this PC only (the phone and other PCs stay signed in).
+* **Terms and rules:** the installer and the first sign-in (PC and phone) show the Terms and Privacy Notice
+  (`legal/terms.txt`); people say whether they are 18+ or under 18 with a parent's OK. Before every new mini-PC,
+  RAM/CPU part or storage rental the renter clicks **Agree** on the rules (`legal/rules.txt`: nothing illegal, no AI
+  deepfakes, no crypto-mining). The hub keeps who agreed to which version and when (`consents` table) and refuses
+  sharing, renting and ads until the Terms are agreed. Changing the `Version` line in a file asks everyone again.
+
+**Honest limits:** a very determined host could still inspect the memory of a running mini-PC (consumer CPUs
+can't prevent that), and files outside `~/data` in the mini-PC aren't encrypted. Don't rent out a work/corporate
+PC, and don't put secrets on a computer you don't trust.
+
+## Run it (development)
+
+```powershell
+node scripts\dev.mjs install          # first time: installs dependencies into %LOCALAPPDATA%\FastCompute\dev
+"Start FastCompute.cmd"                # or: node scripts\dev.mjs start
+node scripts\dev.mjs start --profile=second   # a second copy with its own account (testing)
+```
+
+QEMU, Tor and the mini-PC base image live in `%LOCALAPPDATA%\FastCompute` (`vendor\`, `images\`). The base image
+is built on first use (`node scripts\dev.mjs node scripts\build-base-image.js`).
+
+Optional per-PC settings: `%LOCALAPPDATA%\FastCompute\config.json`
+
+```json
+{
+  "googleClientFile": "C:\\path\\to\\client_secret_....json",
+  "hub": { "mode": "local", "url": "ws://127.0.0.1:8787" }
+}
+```
+
+Without `hub`, the app uses the public Supabase hub in `engine/defaults.js`. `FASTCOMPUTE_HUB=local` forces the
+local test hub (it starts automatically and allows a "Test login" without Google).
+
+### Hub setup (Supabase)
+
+1. Create a Supabase project and run `supabase/setup.sql` in the SQL editor. **Run it again after every update**
+   (it keeps your data; the app says "The FastCompute hub needs an update" when the hub is older than the app).
+   **Hub v4 (Cash credits removed, Cash hours kept):** install the new PC app and phone app first, then run
+   `setup.sql`. Older apps stop working with a v4 hub. The update ends rentals paid with Cash credits (reason
+   "Cash removed") and deletes Cash-credit balances and history; credits, Cash hours and Trust Scores are kept.
+   **Hub v5 (stop sharing with notice, backup Bonus hours):** install the new apps first, then run `setup.sql`
+   again. Nothing is lost. ("Cash hours" are now called "Bonus hours"; the database names did not change.)
+   **Hub v6 (Terms and rules):** new apps first, then `setup.sql`. Shares of people who have not agreed to the Terms
+   take no new renters until they agree in the new app (it shares again by itself); running rentals keep going.
+   **Hub v7 + v8 (V0.0.1.4: host promise, ad-farming bans, app versions, Help):** run `setup.sql` FIRST, then
+   publish the apps. From now on the hub always goes first: every hub change only adds things, so the app before
+   the newest keeps working, and apps only offer an update once the hub says it serves it (`hub_info`). The
+   whole file is one transaction, so a run either fully works or changes nothing, and the hub keeps serving
+   apps while it runs. Shares whose owner never made the host promise take no new renters until it is made in
+   the new app. Admin tools (SQL editor only): `admin_ad_farm_report()`, `admin_ban_account(email, reason)`,
+   `admin_unban_account(email)`, `admin_unban_ip(ip)`, and the `support_tickets` table (Help reports).
+   **Hub v9 (rewarded-ad safety):** run `setup.sql` again; nothing is lost and older apps keep working (they get
+   the same fields as before). New admin tools: `admin_ad_strikes(days)`, `admin_clear_ad_strikes(email)`.
+   AdMob server-side verification (optional, needs your own AdMob ad unit):
+   [supabase/functions/admob-ssv/README.md](supabase/functions/admob-ssv/README.md).
+   Releases and the GitHub workflow that updates the hub by itself: see [RELEASING.md](RELEASING.md).
+2. Authentication → Providers → Google: enable it, paste the Google OAuth client ID and secret.
+3. Put the project URL and the publishable (anon) key in `engine/defaults.js`.
+
+### Command line
+
+`%LOCALAPPDATA%\FastCompute\bin\fc.cmd run python3 train.py` runs a command on your rented mini-PC with the
+current folder and brings changed files back. `fc status` shows credits and rentals.
+
+### Installer (Windows 10 and 11, 64-bit)
+
+```powershell
+node scripts\dev.mjs node scripts\build-installer.js     # needs Inno Setup 6
+```
+
+Makes `%LOCALAPPDATA%\FastCompute\installer\output\FastCompute-Setup-V<version>.exe`. It contains the app with its
+own Electron, Tor, QEMU (x86_64 only) and the mini-PC base image, so a new PC needs nothing else. It installs for
+the current user without an admin prompt (`%LOCALAPPDATA%\Programs\FastCompute`), adds Start menu and Desktop
+shortcuts and an uninstaller. Sign-in and settings stay in `%LOCALAPPDATA%\FastCompute`. The Google client file
+from `config.json` is copied into the build (never into git).
+
+**Updates:** the app checks GitHub (`Ishaanplaysz/FastCompute` releases) at start and every 6 hours. It only
+trusts a release whose `latest.json` is signed with the FastCompute update key, checks the installer's size and
+SHA-256, asks the person (or waits until nobody uses their PC), then runs the new installer over the old one:
+old program files are replaced, sign-in, settings, files and mini-PC images stay. Versions: the newest and the
+one before work; older apps get "This version is out of support" and must update. Known problems can be shown
+in every app by editing `status/notices.json` on GitHub. Release steps: [RELEASING.md](RELEASING.md).
+
+**Code signing:** `scripts/sign-windows.js` signs the app and installer automatically once a code-signing
+certificate is set up in `%LOCALAPPDATA%\FastCompute\release-keys\windows-signing.json` (see RELEASING.md).
+Until then the setup file is not code-signed, so on other PCs Windows SmartScreen asks first: More info, then
+Run anyway.
+
+## Phone app (Android, testing build)
+
+`android/` is a small companion app: **Market** (Sharing now and Renting now), **History** (my rentals, my credits
+and what everyone rented, by alias only), **Wallet** (watch a test ad for +50 credits every 5 minutes, up to 35
+in 3 hours) and **Me** (Trust Score, accounts: switch, add another account, sign out). Renting and sharing still
+happen on a PC. It signs in with the same Google account as the desktop app and talks to the same hub.
+While Google sign-in is open in the browser, the app keeps itself awake with a short foreground service
+("Signing in to FastCompute" notification): otherwise Android freezes it within about 25 seconds and the browser
+can't hand the sign-in back. **Help > Check my connection** tests the internet, the hub, Google sign-in and the
+sign-in helper, and says which one does not work.
+
+Android may say Play Protect "hasn't seen this app": that happens to every app installed from outside the Play
+Store with a new signing key. It goes away when the app is registered with Google (Android Developer Console:
+package `com.fastcompute.app` plus the signing key's SHA-256) or published on Google Play.
+
+```powershell
+cd android; $env:JAVA_HOME = 'C:\Program Files\Android\Android Studio\jbr'; .\gradlew.bat assembleDebug
+adb install -r "$env:LOCALAPPDATA\FastCompute\android-build\app\outputs\apk\debug\app-debug.apk"
+```
+
+Ads use Google's test ids. Build, install, the local test hub and the emulator test are in
+[`android/README.md`](android/README.md).
+
+## Tests
+
+```powershell
+node scripts\dev.mjs test                                   # unit tests (hub SQL, tunnel, storage, GPU)
+node scripts\dev.mjs node scripts\e2e-local.js [--real-vm]  # 2 users: share, rent, terminal, billing, Bonus hours, storage, GPU, Turbo, fc run
+node scripts\dev.mjs node scripts\e2e-failover.js [--real-vm]  # backup host takes over with the renter's files
+node scripts\dev.mjs node scripts\e2e-notice.js [--real-vm]    # stop sharing with notice: the mini-PC moves by itself
+node scripts\dev.mjs node scripts\desktop-smoke.js [--out <folder>]  # REAL Ubuntu desktop PC: renter's internet + a screenshot of its screen
+node scripts\dev.mjs node scripts\app-e2e.js [--tor]        # two real app windows clicked by a robot
+node scripts\dev.mjs node scripts\vm-smoke.js               # mini-PC checks (unlock, network filter, stats)
+node scripts\dev.mjs node scripts\tor-smoke.js              # two Tor instances: onion reachability + speed
+node scripts\dev.mjs node scripts\android-e2e.js --apk <apk> --out <folder> --serial <device>  # phone app on an emulator
+node scripts\dev.mjs node scripts\update-e2e.js <old setup.exe> <new setup.exe>  # real in-app update (see RELEASING.md)
+```
+
+## Project layout
+
+| Folder | What |
+| --- | --- |
+| `app/main` | Electron main process: window, tray, engine process, dialogs, GPU worker |
+| `app/ui` | The interface (plain HTML/CSS/JS, `?mock=1` runs it without an engine) |
+| `app/shared/contract.js` | Every method and event between the interface and the engine |
+| `engine/` | Everything else: accounts, hub sync, sharing, renting, billing |
+| `engine/roles` | `host.js` (serve tunnels, run mini-PCs, report usage, backups) and `renter.js` |
+| `engine/vm` | QEMU mini-PCs, base image builder, filtering proxy (runs on the renter's PC), guest scripts |
+| `engine/net` | Encrypted tunnel, Tor, transport |
+| `engine/storage`, `engine/gpu`, `engine/turbo.js` | Storage chunks, GPU jobs, Turbo jobs |
+| `hub-local` | Local test hub (same SQL as Supabase, in PGlite; WebSocket for the PC app, HTTP for the phone app) |
+| `android` | Phone companion app (Kotlin + Jetpack Compose) |
+| `supabase/setup.sql` | All credit/rental/backup rules, used by both hubs |
+| `supabase/functions/admob-ssv` | Edge Function: AdMob server-side verification of rewarded ads |
+| `legal` | Terms and Privacy Notice (`terms.txt`), the rules promise (`rules.txt`) and the host promise (`host.txt`) |
+| `support/help.txt` | The Help questions and answers (PC and phone app) |
+| `engine/updater.js` | Updates from GitHub releases (signed `latest.json`), What's new, known-problem notices |
+| `status/notices.json` | Known problems shown in the apps (edit on GitHub, no app update needed) |
+| `scripts/release.js` | Makes a release: checksums, signed `latest.json`, the `gh release create` command |
+| `bin/fc.js` | The `fc` command |
+
+## Not done yet
+
+* Real payments
+* Phone app: real AdMob ids (then turn on AdMob server-side verification); Google sign-in not yet tried on a
+  real phone with the keep-awake fix; registering the app with Google (Play Protect warning)
+* Windows code signing needs a code-signing certificate (SmartScreen warns on other PCs until then)
+* Faster transfers over Tor for big files (Tor upload speed is the limit)
+* Renter-chosen GPU code (only built-in GPU jobs today)
