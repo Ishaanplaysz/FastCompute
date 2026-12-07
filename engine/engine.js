@@ -6,7 +6,7 @@ const { EventEmitter } = require('node:events');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { Profile } = require('./profile');
+const { Profile, PRICE_MAX } = require('./profile');
 const { detectMachine } = require('./machine');
 const { loadIdentity } = require('./identity');
 const { LocalHubClient } = require('./hub/local-client');
@@ -18,8 +18,8 @@ const { powershell } = require('./winutil');
 const { toCredits, toMicro, readJson, writeJson, debounce, clamp, every } = require('./util');
 const { HostRole } = require('./roles/host');
 const { RenterRole } = require('./roles/renter');
-const { ENDED, PART_KINDS, shareOfRental } = require('./roles/common');
-const { PackagesRole } = require('./packages');
+const { Cart } = require('./cart');
+const { ENDED, shareOfRental } = require('./roles/common');
 const legal = require('./legal');
 const { APP_VERSION, compareVersions } = require('./version');
 
@@ -30,9 +30,11 @@ const HUB_NEEDED = 8; // the oldest hub (supabase/setup.sql version) this app wo
 const HUB_CHECK_MS = 30 * 60 * 1000;
 
 // ---- unit conversions between the UI (credits, camelCase) and the hub (micro-credits, snake_case)
+// Storage: credits per GB paid once (hub v10 'gb'). Hubs before v10 only know a price per GB-day ('gb_day'), so
+// gb_day = gb / 10 is sent too, and read when 'gb' is missing.
 const PRICE_KEYS = {
   minipc: { cpuCoreHour: 'cpu_core_h', ramGbHour: 'ram_gb_h', diskGbDay: 'disk_gb_day', netGb: 'net_gb' },
-  storage: { storageGbDay: 'gb_day' },
+  storage: { storageGb: 'gb' },
   gpu: { gpuMinute: 'gpu_min' },
 };
 const SPEC_KEYS = { cores: 'cores', ramGb: 'ram_gb', diskGb: 'disk_gb', gb: 'gb', slots: 'slots' };
@@ -40,8 +42,9 @@ const SPEC_KEYS = { cores: 'cores', ramGb: 'ram_gb', diskGb: 'disk_gb', gb: 'gb'
 function pricesToMicro(kind, prices = {}) {
   const out = {};
   for (const [ui, db] of Object.entries(PRICE_KEYS[kind])) {
-    if (prices && prices[ui] !== undefined) out[db] = toMicro(clamp(Number(prices[ui]) || 0, 0, 1000));
+    if (prices && prices[ui] !== undefined) out[db] = toMicro(clamp(Number(prices[ui]) || 0, 0, PRICE_MAX[ui] ?? 1000));
   }
+  if (out.gb !== undefined) out.gb_day = Math.round(out.gb / 10);
   return out;
 }
 
@@ -49,22 +52,17 @@ function pricesFromMicro(kind, prices) {
   if (!prices || typeof prices !== 'object') return null;
   const out = {};
   for (const [ui, db] of Object.entries(PRICE_KEYS[kind])) out[ui] = toCredits(prices[db]);
+  if (kind === 'storage' && prices.gb === undefined) out.storageGb = toCredits(Number(prices.gb_day || 0) * 10);
   return out;
 }
 
-// "Share a part": each part's own price, and what a part takes from this PC while it is shared.
-const PART_PRICE = { ram: 'ramGbHour', cpu: 'cpuCoreHour', gpu: 'gpuMinute', storage: 'storageGbDay' };
-const RAM_PER_CPU_CORE_GB = 2; // each shared CPU-part core comes with 2 GB of RAM (engine/packages/catalog.js specFor)
-const ramPartCores = (gb) => Math.max(1, Math.floor(Number(gb) / 8)); // one core per 8 GB: each person adding RAM gets one
-
-// Every share this PC can publish: whole-PC shares (the Rent page) and part shares ("Add to My Computer").
+// Every share this PC can publish ("Share your PC", rented on the Rent page). Older versions also had "Share a part"
+// shares (hub share_as 'ram'|'cpu'|'gpu'|'storage'): see retireOldParts.
 function sharesOf(sharing) {
-  const parts = sharing.parts || {};
   return [
     { id: 'minipc', kind: 'minipc', shareAs: 'pc', cfg: sharing.minipc },
     { id: 'storage', kind: 'storage', shareAs: 'pc', cfg: sharing.storage },
     { id: 'gpu', kind: 'gpu', shareAs: 'pc', cfg: sharing.gpu },
-    ...Object.keys(PART_KINDS).map((part) => ({ id: `part-${part}`, part, kind: PART_KINDS[part], shareAs: part, cfg: parts[part] || {} })),
   ];
 }
 
@@ -73,8 +71,6 @@ function shareNeeds(share) {
   const c = share.cfg || {};
   const n = (v) => Math.max(0, Number(v) || 0);
   if (share.id === 'minipc') return { cores: n(c.cores), ramGb: n(c.ramGb), gb: 0 };
-  if (share.id === 'part-ram') return { cores: ramPartCores(n(c.ramGb)), ramGb: n(c.ramGb), gb: 0 };
-  if (share.id === 'part-cpu') return { cores: n(c.cores), ramGb: n(c.cores) * RAM_PER_CPU_CORE_GB, gb: 0 };
   if (share.kind === 'storage') return { cores: 0, ramGb: 0, gb: n(c.gb) };
   return { cores: 0, ramGb: 0, gb: 0 };
 }
@@ -155,6 +151,7 @@ class Engine extends EventEmitter {
     this.hostNeeded = false;   // the hub wants the host promise before sharing again
     this.pendingHost = null;   // { id: share id | '*', version }: host promise to send with the next publish
     this.updater = null;
+    this.cart = new Cart(this); // the Rent page cart, assembled into one computer (engine/cart.js)
     this.emitState = debounce(() => this.emit('state', this.state()), 120);
   }
 
@@ -163,6 +160,7 @@ class Engine extends EventEmitter {
   async start() {
     this.machine = await detectMachine({ dataDir: this.profile.dir });
     this.profile.loadSettings(this.machine);
+    if (this.profile.oldParts?.length) this.log(`"Share a part" was removed: turned off ${this.profile.oldParts.join(', ')}`);
     await this.profile.unlockSecrets(this.bridge.protector);
     this.vendorDir = this.config.vendorDir || path.join(this.profile.root, 'vendor');
     this.transportMode = this.config.transport || (this.profile.settings.privateMode ? 'tor' : 'tcp');
@@ -172,8 +170,6 @@ class Engine extends EventEmitter {
     this.hostRole.on('changed', () => this.emitState());
     this.hostRole.on('ready-changed', () => this.publishOffers().catch((e) => this.log(`publish: ${e.message}`)));
     this.renterRole.on('changed', () => this.emitState());
-    this.packages = new PackagesRole(this);
-    this.packages.on('changed', () => this.emitState());
 
     this.hub = this.createHub();
     this.hub.on('status', (up) => {
@@ -312,9 +308,9 @@ class Engine extends EventEmitter {
     if (this.stopSync) this.stopSync();
     if (this.stopHubCheck) this.stopHubCheck();
     this.updater?.stop();
+    this.cart?.stop();
     await this.hostRole?.stop().catch(() => {});
     await this.renterRole?.stop().catch(() => {});
-    await this.packages?.stop().catch(() => {});
     this.tor?.stop();
     this.hub?.close();
   }
@@ -549,13 +545,6 @@ class Engine extends EventEmitter {
         stopped += 1;
       }
     }
-    for (const [part, kind] of Object.entries(PART_KINDS)) {
-      if (this.profile.settings.sharing.parts?.[part]?.enabled) {
-        await this.hostRole.releaseAll(kind, part).catch(() => {});
-        this.profile.updateSettings({ sharing: { parts: { [part]: { enabled: false, stoppingAt: null } } } });
-        stopped += 1;
-      }
-    }
     await this.publishOffers().catch(() => {});
     if (stopped) this.toast('info', 'Sharing on this PC stopped. You can turn it on again on the Share pages.');
   }
@@ -663,7 +652,6 @@ class Engine extends EventEmitter {
       this.stopSync = every(SYNC_MS, () => this.doSync());
       this.hostRole.start();
       this.renterRole.start();
-      this.packages.start();
       if (firstTime) this.toast('success', 'Welcome! You got 200 free credits.');
       this.emitState();
     })().finally(() => {
@@ -710,7 +698,7 @@ class Engine extends EventEmitter {
   signedOut() {
     if (this.stopSync) this.stopSync();
     this.stopSync = null;
-    const stops = [this.hostRole.stop(), this.renterRole.stop(), this.packages.stop()];
+    const stops = [this.hostRole.stop(), this.renterRole.stop()];
     this.stopping = Promise.all(stops.map((s) => s.catch((e) => this.log(`stop: ${e.message}`))));
     this.user = null;
     this.avatar = null;
@@ -808,6 +796,7 @@ class Engine extends EventEmitter {
       this.hostRole.onSync(s);
       this.renterRole.onSync(s);
       this.finishNotices();
+      this.retireOldParts().catch((e) => this.log(`old parts: ${e.message}`));
       this.emitState();
     } catch (e) {
       this.noteHubError(e);
@@ -839,7 +828,6 @@ class Engine extends EventEmitter {
 
   async updateSharing(p = {}) {
     this.requireUser();
-    if (p.part !== undefined && p.part !== null) return this.updatePartSharing(p);
     const kind = p.kind;
     if (!['minipc', 'storage', 'gpu'].includes(kind)) throw new Error('bad kind');
     const cur = this.profile.settings.sharing[kind];
@@ -856,7 +844,10 @@ class Engine extends EventEmitter {
     }
     if (p.prices) {
       for (const k of Object.keys(PRICE_KEYS[kind])) {
-        if (p.prices[k] !== undefined) next.prices[k] = clamp(Math.round(Number(p.prices[k]) * 100) / 100 || 0, 0, 1000);
+        if (p.prices[k] === undefined) continue;
+        const v = Math.round(Number(p.prices[k]) * 100) / 100 || 0;
+        if (v > PRICE_MAX[k]) throw new Error(`That price is too high. The most is ${PRICE_MAX[k]} credits.`);
+        next.prices[k] = clamp(v, 0, PRICE_MAX[k]);
       }
     }
     if (p.acceptCashHours !== undefined && kind !== 'storage') next.acceptCashHours = !!p.acceptCashHours; // storage: credits only
@@ -866,33 +857,6 @@ class Engine extends EventEmitter {
     if (cur.enabled && !next.enabled) await this.hostRole.releaseAll(kind, 'pc');
     this.profile.updateSettings({ sharing: { [kind]: next } });
     if (hostAgreed) this.pendingHost = { id: '*', version: hostAgreed }; // the promise is the person's: sent with the next share published
-    if (next.enabled) this.hostRole.ensureRunning(kind);
-    await this.publishOffers();
-    this.emitState();
-    return this.state().sharing;
-  }
-
-  // "Share a part": RAM, CPU, GPU or storage for people's "Add to My Computer", separate from the whole-PC shares.
-  async updatePartSharing(p = {}) {
-    const part = p.part;
-    if (!PART_KINDS[part]) throw new Error('Pick RAM, CPU, GPU or storage.');
-    const kind = PART_KINDS[part];
-    const cur = this.profile.settings.sharing.parts[part];
-    const next = { ...cur, prices: { ...cur.prices } };
-    if ('enabled' in p) next.enabled = !!p.enabled;
-    const hostAgreed = p.enabled === true && !cur.enabled ? legal.checkHost(p.agreeHost) : null;
-    if (part === 'ram' && p.ramGb !== undefined) next.ramGb = intIn(p.ramGb, 1, Math.max(1, this.machine.ramGb - 4), 'RAM');
-    if (part === 'cpu' && p.cores !== undefined) next.cores = intIn(p.cores, 1, Math.max(1, this.machine.cores - 1), 'Cores');
-    if (part === 'storage' && p.gb !== undefined) next.gb = intIn(p.gb, 1, Math.max(1, this.machine.diskFreeGb - 5), 'Storage');
-    const key = PART_PRICE[part];
-    if (p.prices && p.prices[key] !== undefined) next.prices[key] = clamp(Math.round(Number(p.prices[key]) * 100) / 100 || 0, 0, 1000);
-    if (p.acceptCashHours !== undefined && part !== 'storage') next.acceptCashHours = !!p.acceptCashHours;
-    this.fitShare(`part-${part}`, next, p);
-    if (p.enabled === true && cur.stoppingAt) await this.cancelNotice(kind, part);
-    if (p.enabled === true || !next.enabled) next.stoppingAt = null;
-    if (cur.enabled && !next.enabled) await this.hostRole.releaseAll(kind, part);
-    this.profile.updateSettings({ sharing: { parts: { [part]: next } } });
-    if (hostAgreed) this.pendingHost = { id: '*', version: hostAgreed };
     if (next.enabled) this.hostRole.ensureRunning(kind);
     await this.publishOffers();
     this.emitState();
@@ -970,13 +934,6 @@ class Engine extends EventEmitter {
 
   shareRef(p = {}) {
     const sharing = this.profile.settings.sharing;
-    if (p.part !== undefined && p.part !== null) {
-      if (!PART_KINDS[p.part]) throw new Error('Pick RAM, CPU, GPU or storage.');
-      return {
-        kind: PART_KINDS[p.part], shareAs: p.part, ref: { part: p.part }, cfg: sharing.parts?.[p.part],
-        patch: (v) => ({ parts: { [p.part]: v } }),
-      };
-    }
     if (!['minipc', 'storage', 'gpu'].includes(p.kind)) throw new Error('bad kind');
     return { kind: p.kind, shareAs: 'pc', ref: { kind: p.kind }, cfg: sharing[p.kind], patch: (v) => ({ [p.kind]: v }) };
   }
@@ -1008,7 +965,7 @@ class Engine extends EventEmitter {
         && this.hostRole.shareOf(h) === sh.shareAs);
       if (busy && Date.now() < at + 60000) continue;
       this.noticeBusy = true;
-      this.updateSharing({ ...(sh.part ? { part: sh.part } : { kind: sh.kind }), enabled: false })
+      this.updateSharing({ kind: sh.kind, enabled: false })
         .then(() => this.toast('info', 'Sharing stopped, as you asked. Thanks for telling people first!'))
         .catch((e) => this.log(`stop ${sh.id}: ${e.message}`))
         .finally(() => {
@@ -1032,8 +989,6 @@ class Engine extends EventEmitter {
     const cores = Math.max(0, room.cores);
     const ramGb = Math.max(0, room.ramGb);
     const gb = Math.max(0, room.gb);
-    if (id === 'part-ram') return { cores, ramGb: cores >= 1 ? Math.min(ramGb, 8 * cores + 7) : 0, gb };
-    if (id === 'part-cpu') return { cores: Math.min(cores, Math.floor(ramGb / RAM_PER_CPU_CORE_GB)), ramGb, gb };
     return { cores, ramGb, gb };
   }
 
@@ -1043,11 +998,6 @@ class Engine extends EventEmitter {
     return {
       minipc: { cores: pc.cores, ramGb: pc.ramGb, diskGb: Math.max(1, (m.diskFreeGb || 20) - 10) },
       storage: { gb: this.shareMaxFor('storage').gb },
-      parts: {
-        ram: { ramGb: this.shareMaxFor('part-ram').ramGb },
-        cpu: { cores: this.shareMaxFor('part-cpu').cores },
-        storage: { gb: this.shareMaxFor('part-storage').gb },
-      },
     };
   }
 
@@ -1056,13 +1006,12 @@ class Engine extends EventEmitter {
   fitShare(id, next, p) {
     if (!next.enabled) return;
     const max = this.shareMaxFor(id);
-    const other = id.startsWith('part-') ? 'Share your PC' : 'Share a part';
-    const fields = { minipc: ['cores', 'ramGb'], storage: ['gb'], 'part-ram': ['ramGb'], 'part-cpu': ['cores'], 'part-storage': ['gb'] }[id] || [];
+    const fields = { minipc: ['cores', 'ramGb'], storage: ['gb'] }[id] || [];
     const words = { cores: ['cores', 'cores are'], ramGb: ['GB of RAM', 'RAM is'], gb: ['GB of space', 'free space is'] };
     for (const f of fields) {
-      if (max[f] < 1) throw new Error(`Nothing is left to share here: your ${words[f][1]} already shared in ${other}.`);
+      if (max[f] < 1) throw new Error(`Nothing is left to share here: your ${words[f][1]} already shared.`);
       if (next[f] > max[f]) {
-        if (p[f] !== undefined) throw new Error(`You can share up to ${max[f]} ${words[f][0]} here. The rest is already shared in ${other}.`);
+        if (p[f] !== undefined) throw new Error(`You can share up to ${max[f]} ${words[f][0]} here.`);
         next[f] = max[f];
       }
     }
@@ -1071,9 +1020,6 @@ class Engine extends EventEmitter {
   async publishOffers() {
     if (!this.user || !this.identity?.deviceId) return;
     const sharing = this.profile.settings.sharing;
-    const parts = sharing.parts || {};
-    const gpuSlots = sharing.gpu.enabled && parts.gpu?.enabled ? 2 : 4; // one GPU shared both ways: 2 jobs at once each
-    const netPrice = sharing.minipc.prices?.netGb;
     let failed = null;
     for (const sh of sharesOf(sharing)) {
       const cfg = sh.cfg;
@@ -1084,22 +1030,15 @@ class Engine extends EventEmitter {
         || this.publishedOffers.has(key);
       if (!active && !existing) continue;
       let cap;
-      let prices = cfg.prices;
+      const prices = cfg.prices;
       if (sh.id === 'minipc') cap = { cores: cfg.cores, ram_gb: cfg.ramGb, disk_gb: cfg.diskGb };
-      else if (sh.id === 'part-ram' || sh.id === 'part-cpu') {
-        // RAM parts: a free core and 1 GB of disk per person. CPU parts: 2 GB of RAM per core. Only the part is priced.
-        const n = shareNeeds(sh);
-        cap = { cores: n.cores, ram_gb: n.ramGb, disk_gb: n.cores };
-        const key = PART_PRICE[sh.part];
-        prices = { cpuCoreHour: 0, ramGbHour: 0, diskGbDay: 0, netGb: netPrice, [key]: Number(cfg.prices?.[key]) || 0 };
-      } else if (sh.kind === 'storage') cap = { gb: cfg.gb };
-      else cap = { slots: gpuSlots };
+      else if (sh.kind === 'storage') cap = { gb: cfg.gb };
+      else cap = { slots: 4 };
       const args = {
         p_device: this.identity.deviceId, p_kind: sh.kind, p_active: active, p_cap: cap,
         p_prices: pricesToMicro(sh.kind, prices), p_internet: true, // mini-PCs use the renter's own internet
         p_accept_cash_hours: sh.kind !== 'storage' && !!cfg.acceptCashHours,
       };
-      if (sh.shareAs !== 'pc') args.p_share_as = sh.shareAs; // hubs older than v3 only know whole-PC shares
       const promise = this.pendingHost;
       if (active && promise && (promise.id === sh.id || promise.id === '*')) args.p_agreed_host = promise.version;
       this.publishedOffers.add(key); // before the answer: a share turned off while it is on its way is turned off too
@@ -1116,6 +1055,36 @@ class Engine extends EventEmitter {
     }
     this.syncNow();
     if (failed) throw failed;
+  }
+
+  // "Share a part" was removed in V0.0.1.7. Parts an older version still shares from this PC are turned off quietly
+  // after a sync: their offers stop taking new renters at the hub, and people still using a part get the longest
+  // notice (60 minutes: no Trust Score lost, and they can copy their files). Nothing is left to do after that.
+  async retireOldParts() {
+    if (this.retiringParts || !this.user || !this.identity?.deviceId || !this.sync) return;
+    const isPart = (shareAs) => !!shareAs && shareAs !== 'pc';
+    const offers = (this.sync.offers || []).filter((o) => o.active && isPart(o.share_as));
+    const renters = (this.sync.hosting || []).filter((h) => h.role === 'main' && isPart(this.hostRole.shareOf(h))
+      && (h.state === 'requested' || (!ENDED.has(h.state) && !h.quit_at)));
+    if (!offers.length && !renters.length) return;
+    this.retiringParts = true;
+    const zero = { minipc: { cores: 0, ram_gb: 0, disk_gb: 0 }, storage: { gb: 0 }, gpu: { slots: 0 } };
+    try {
+      for (const o of offers) {
+        await this.hub.rpc('upsert_offer', {
+          p_device: this.identity.deviceId, p_kind: o.kind, p_active: false,
+          p_cap: o.cap && typeof o.cap === 'object' ? o.cap : zero[o.kind], p_prices: {}, p_internet: true,
+          p_accept_cash_hours: false, p_share_as: o.share_as,
+        }).catch((e) => this.log(`turn off old part ${o.kind}:${o.share_as}: ${e.message}`));
+      }
+      for (const h of renters) {
+        await this.hub.rpc('host_give_notice', { p_rental: h.rental_id, p_minutes: 60 })
+          .catch((e) => this.log(`notice for old part ${String(h.rental_id).slice(0, 8)}: ${e.message}`));
+      }
+    } finally {
+      this.retiringParts = false;
+    }
+    this.syncNow();
   }
 
   async chooseStorageFolder() {
@@ -1142,6 +1111,7 @@ class Engine extends EventEmitter {
       offerId: o.offer_id,
       kind: o.kind,
       host: `Host #${o.host}`,
+      hostName: o.host_name || null, // the host's username (hub v10+), shown instead of "Host #..." when set
       online: o.online,
       fast: o.fast,
       cap: specFromDb(o.available),
@@ -1171,14 +1141,13 @@ class Engine extends EventEmitter {
     return {};
   }
 
-  async rentMiniPC({ offerId, cores, ramGb, diskGb, backup = true, payWith, purpose, os, agreeRules } = {}) {
+  async rentMiniPC({ offerId, cores, ramGb, diskGb, backup = true, payWith, os, agreeRules } = {}) {
     this.requireUser();
     const pay = payWithOf(payWith);
-    const use = purpose === undefined || purpose === null ? 'minipc' : purpose;
-    if (!['minipc', 'ram', 'cpu'].includes(use)) throw new Error('bad purpose');
-    // What kind of PC: 'terminal' (small Linux, a command line) or 'ubuntu' (the Ubuntu desktop). Parts are terminals.
+    // What kind of PC: 'terminal' (small Linux, a command line), 'ubuntu' (the Ubuntu desktop) or 'alpine' (the same
+    // small Linux as terminal, with its handy tools; hosts and the hub only ever see 'terminal' for it).
     const system = os === undefined || os === null || os === '' ? 'terminal' : os;
-    if (!['terminal', 'ubuntu'].includes(system) || (system === 'ubuntu' && use !== 'minipc')) throw new Error('Pick Terminal or Ubuntu desktop.');
+    if (!['terminal', 'ubuntu', 'alpine'].includes(system)) throw new Error('Pick Terminal, Ubuntu Linux or Alpine Linux.');
     if (system === 'ubuntu' && Number(ramGb) < 2) throw new Error('The Ubuntu desktop needs at least 2 GB of RAM.');
     const rules = legal.checkRules(agreeRules); // the renter promised (just now, in the app) to follow the rules
     const spec = this.needToDb('minipc', { cores, ramGb, diskGb });
@@ -1191,12 +1160,12 @@ class Engine extends EventEmitter {
     }
     const r = await this.hub.rpc('create_rental', {
       p_offer: offer, p_renter_device: this.identity.deviceId, p_spec: spec, p_backup: !!backup && pay === 'platform',
-      p_pay_with: pay, p_purpose: use, p_agreed_rules: rules,
+      p_pay_with: pay, p_purpose: 'minipc', p_agreed_rules: rules,
     });
     if (system !== 'terminal') this.renterRole.setOs(r.rental_id, system); // before the first connection to the host
     if (r.state === 'requested') this.toast('info', 'Asked the host. They have 10 minutes to say yes.');
     else if (system === 'ubuntu') this.toast('success', 'Your Ubuntu PC is starting. It can take a few minutes the first time.');
-    else if (use === 'minipc') this.toast('success', 'Your mini-PC is starting. It will be ready in a minute or two.');
+    else this.toast('success', 'Your mini-PC is starting. It will be ready in a minute or two.');
     this.syncNow();
     return { rentalId: r.rental_id, state: r.state };
   }
@@ -1242,7 +1211,14 @@ class Engine extends EventEmitter {
 
   async endRental({ rentalId } = {}) {
     this.requireUser();
+    // Storage still waiting for a storage host (cart.assemble with "Keep my files") only exists on this PC.
+    if (this.cart.isWaiting(rentalId)) {
+      this.cart.dropWaiting(rentalId);
+      return {};
+    }
     await this.hub.rpc('end_rental', { p_rental: rentalId });
+    // The PC part of an assembled computer: its other parts stop too (storage stays with "Keep my files").
+    await this.cart.afterEnd(rentalId).catch((e) => this.log(`cart: ${e.message}`));
     this.syncNow();
     return {};
   }
@@ -1297,6 +1273,7 @@ class Engine extends EventEmitter {
 
   async updateSettings(p = {}) {
     const s = this.profile.settings;
+    if (p.publicName !== undefined) await this.setPublicName(p.publicName); // first: if the hub says no, nothing changed
     if (p.startWithWindows !== undefined) {
       await this.bridge.setLoginItem(!!p.startWithWindows);
       this.profile.updateSettings({ startWithWindows: !!p.startWithWindows });
@@ -1317,6 +1294,27 @@ class Engine extends EventEmitter {
     }
     this.emitState();
     return this.state().settings;
+  }
+
+  // "Show a username instead of my ID": the hub (v10+) keeps it (unique, 3-20 letters, numbers or _) and shows it to
+  // others instead of "Host #..." / "Renter #...". '' or null turns it off. The hub's own words are passed on.
+  async setPublicName(name) {
+    this.requireUser();
+    const newer = () => new Error('This needs a newer hub. Try again later.');
+    if (this.hubInfo && !(Number(this.hubInfo.hub) >= 10)) throw newer();
+    const value = name === null ? '' : String(name).trim();
+    let prof;
+    try {
+      prof = await this.hub.rpc('set_public_name', { p_name: value || null });
+    } catch (e) {
+      if (e.hubOld || /404|not found|Could not find the function|unknown function/i.test(`${e.message} ${e.detail || ''}`)) throw newer();
+      throw e;
+    }
+    if (this.user) {
+      const fresh = prof && typeof prof === 'object' ? prof : {};
+      this.user = { ...this.user, ...fresh, public_name: fresh.public_name ?? (value || null) };
+    }
+    return this.user?.public_name ?? null;
   }
 
   async enableSpeedBoost() {
@@ -1424,12 +1422,6 @@ class Engine extends EventEmitter {
     const live = (h, kind, shareAs) => h.kind === kind && h.role === 'main' && shareOfRental(h, offers) === shareAs
       && !['ended', 'out_of_credit', 'denied', 'requested'].includes(h.state);
     const guests = (kind, shareAs) => (sync.hosting || []).filter((h) => live(h, kind, shareAs)).length;
-    const usedOf = (kind, shareAs) => {
-      const u = offer(kind, shareAs)?.used || {};
-      return { cores: Number(u.cores || 0), ramGb: Number(u.ram_gb || 0) };
-    };
-    const partsCfg = s.sharing?.parts || {};
-    const partsSummary = hostSummary.parts || {};
     const sharing = s.sharing ? {
       minipc: {
         ...s.sharing.minipc,
@@ -1441,18 +1433,6 @@ class Engine extends EventEmitter {
       },
       storage: { ...s.sharing.storage, usedGb: hostSummary.storage?.usedGb || 0, status: hostSummary.storage?.status || null },
       gpu: { ...s.sharing.gpu, busy: !!hostSummary.gpu?.busy, status: hostSummary.gpu?.status || null },
-      parts: {
-        ram: { ...partsCfg.ram, used: usedOf('minipc', 'ram'), guests: guests('minipc', 'ram'), status: partsSummary.ram?.status || null },
-        cpu: {
-          ...partsCfg.cpu, ramPerCoreGb: RAM_PER_CPU_CORE_GB, used: usedOf('minipc', 'cpu'), guests: guests('minipc', 'cpu'),
-          status: partsSummary.cpu?.status || null,
-        },
-        gpu: { ...partsCfg.gpu, busy: !!hostSummary.gpu?.busy, guests: guests('gpu', 'gpu'), status: partsSummary.gpu?.status || null },
-        storage: {
-          ...partsCfg.storage, usedGb: partsSummary.storage?.usedGb || 0, guests: guests('storage', 'storage'),
-          status: partsSummary.storage?.status || null,
-        },
-      },
       max: this.shareMax(),
       earnedToday: toCredits(this.user?.earned_today_micro),
       earnedTotal: toCredits(this.user?.earned_micro),
@@ -1480,14 +1460,17 @@ class Engine extends EventEmitter {
       privacy: { privateMode: !!s.privateMode, tor: this.torStatus },
       machine: this.machine || null,
       sharing,
-      rentals: this.renterRole ? this.renterRole.rentalsState(sync.renting || []) : [],
+      rentals: [
+        ...(this.renterRole ? this.renterRole.rentalsState(sync.renting || []) : []),
+        ...(this.user ? this.cart.waitingRentals() : []), // storage waiting for a storage host ("Keep my files")
+      ],
       hosting: this.hostRole ? this.hostRole.hostingState(sync.hosting || []) : [],
       storage: this.renterRole ? this.renterRole.storageState() : { files: [], usedGb: 0, quotaGb: 0 },
-      turbo: this.renterRole ? this.renterRole.turboState() : { folder: '', folderEnabled: false, rightClick: false, cliCommand: 'fc', jobs: [] },
-      computer: this.packages ? this.packages.state() : null,
+      cart: this.cart.state(),
       settings: {
         startWithWindows: !!s.startWithWindows,
         privateMode: !!s.privateMode,
+        publicName: this.user?.public_name || null, // "Show a username instead of my ID" (null = off: the ID shows)
       },
     };
   }
@@ -1542,6 +1525,11 @@ class Engine extends EventEmitter {
       case 'rent.minipc': return this.rentMiniPC(p);
       case 'rent.storage': return this.rentStorage(p);
       case 'rent.gpu': return this.rentGpu(p);
+      case 'cart.add': return this.cart.add(p);
+      case 'cart.update': return this.cart.update(p);
+      case 'cart.remove': return this.cart.remove(p);
+      case 'cart.clear': return this.cart.clear();
+      case 'cart.assemble': return this.cart.assemble(p);
       case 'rental.end': return this.endRental(p);
       case 'rental.answer': return this.answerRequest(p);
       case 'desktop.open': this.requireUser(); return this.renterRole.openDesktop(p);
@@ -1555,17 +1543,11 @@ class Engine extends EventEmitter {
       case 'files.download': return r.downloadFile(p.fileId);
       case 'files.delete': return r.deleteFile(p.fileId);
       case 'gpu.runDemo': return r.runGpuDemo(p.demo);
-      case 'turbo.openFolder': return r.openTurboFolder();
-      case 'turbo.setFolderEnabled': return r.setTurboFolder(!!p.enabled);
-      case 'turbo.setRightClick': return r.setRightClick(!!p.enabled);
-      case 'turbo.sendJob': return r.sendJob(p);
-      case 'turbo.openResult': return r.openJobResult(p.jobId);
       case 'connect.bridge': return r.openBridge(p.rentalId);
       case 'connect.openVSCode': return r.openVSCode(p.rentalId);
       case 'settings.update': return this.updateSettings(p);
       case 'settings.enableSpeedBoost': return this.enableSpeedBoost();
       default:
-        if (this.packages?.handles(method)) return this.packages.call(method, p);
         throw new Error(`unknown method ${method}`);
     }
   }

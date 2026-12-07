@@ -99,7 +99,8 @@ main:focus { outline: none; }
 .section-head { max-width: 680px; margin: 0 auto 40px; text-align: center; }
 .eyebrow { color: var(--accent); font-size: 14px; font-weight: 600; letter-spacing: .08em; text-transform: uppercase; }
 .section-head h2 { margin-top: 8px; font: 700 clamp(28px, 3vw, 38px)/1.2 var(--font-display); letter-spacing: -.015em; text-wrap: balance; }
-.section-head p:last-child:not(.eyebrow) { margin-top: 10px; color: var(--text); }
+.section-head h2 + p { margin-top: 10px; color: var(--text); }
+.section-head .section-note { margin-top: 6px; color: var(--muted); font-size: 15px; }
 
 /* Walkthrough: a sticky device next to the steps */
 .tour { padding: 56px 0 24px; border-top: 1px solid var(--border-muted); }

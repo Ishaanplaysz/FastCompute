@@ -1,7 +1,7 @@
 'use strict';
 // The engine through the local test hub, the way the PC app uses it: the welcome credits, sharing with the host
 // promise, the market, renting and ending a rental with the wallet adding up, Help tickets, bans, old apps and old
-// hubs, safe links, sharing limits, the "Add to My Computer" free-space rules, the most accounts kept on one PC, the
+// hubs, safe links, sharing limits, the most accounts kept on one PC, the
 // state the UI is promised (app/shared/contract.js) and the `fc status` command line.
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -341,12 +341,10 @@ test('the state has every field the UI contract documents (app/shared/contract.j
 
   const contract = path.join(__dirname, '..', 'app', 'shared', 'contract.js');
   const shape = contractShape(contract, 'State (pushed with');
-  const computer = contractShape(path.join(__dirname, '..', 'app', 'shared', 'contract-computer.js'), 'State.computer');
   for (const [who, e] of [['hank', hank], ['rita', rita]]) {
     const s = e.state();
     assert.deepEqual(missing(shape, s, 'state'), [], `${who}: documented but missing`);
-    assert.deepEqual(missing(computer, s.computer, 'state.computer'), [], `${who}: documented but missing in computer`);
-    const undocumented = Object.keys(s).filter((k) => !shape.keys.has(k) && k !== 'computer');
+    const undocumented = Object.keys(s).filter((k) => !shape.keys.has(k));
     assert.deepEqual(undocumented, [], `${who}: state fields the contract does not mention`);
     assert.ok(s.accounts.length > 0 && s.user);
   }
@@ -497,9 +495,9 @@ test('links: only https web pages open, and "Email us" only puts a real ticket n
   ]);
 });
 
-test('sharing amounts must fit this PC, and the same cores, RAM or space are never shared twice', async (t) => {
+test('sharing amounts must fit this PC, and prices stay between 0 and 100 credits', async (t) => {
   t.after(async () => {
-    for (const p of [{ kind: 'minipc' }, { kind: 'storage' }, { part: 'cpu' }, { part: 'ram' }]) {
+    for (const p of [{ kind: 'minipc' }, { kind: 'storage' }]) {
       await hank.call('sharing.update', { ...p, enabled: false }).catch(() => {});
     }
   });
@@ -509,27 +507,23 @@ test('sharing amounts must fit this PC, and the same cores, RAM or space are nev
   await assert.rejects(on({ kind: 'minipc', ramGb: 13 }), { message: 'RAM must be between 1 and 12' });
   await assert.rejects(on({ kind: 'minipc', diskGb: 191 }), { message: 'Disk must be between 1 and 190' });
   await assert.rejects(on({ kind: 'storage', gb: 0 }), { message: 'Storage must be between 1 and 195' });
-  await assert.rejects(on({ part: 'disk' }), { message: 'Pick RAM, CPU, GPU or storage.' });
   await assert.rejects(on({ kind: 'printer' }), { message: 'bad kind' });
 
   await on({ kind: 'minipc', cores: 7, ramGb: 8, diskGb: 20 });
-  await assert.rejects(on({ part: 'cpu', cores: 1 }), { message: 'Nothing is left to share here: your cores are already shared in Share your PC.' });
-  assert.equal(hank.state().sharing.parts.cpu.enabled, false);
+  assert.equal(hank.state().sharing.max.minipc.cores, 7);
 
-  await hank.call('sharing.update', { kind: 'minipc', cores: 5 });
-  // 2 cores are left, and each shared CPU core takes 2 GB of the 4 GB of RAM that is left.
-  await assert.rejects(on({ part: 'cpu', cores: 3 }), { message: 'You can share up to 2 cores here. The rest is already shared in Share your PC.' });
-  await on({ part: 'cpu', cores: 2 });
-  await assert.rejects(hank.call('sharing.update', { kind: 'minipc', cores: 6 }), /You can share up to 5 cores here\. The rest is already shared in Share a part\./);
-  const max = hank.state().sharing.max;
-  assert.equal(max.minipc.cores, 5);
-  assert.equal(max.parts.cpu.cores, 2);
-  assert.equal(max.parts.ram.ramGb, 0, 'no core is left for a RAM share');
-
-  const sharing = await hank.call('sharing.update', { kind: 'minipc', prices: { cpuCoreHour: 1.234, ramGbHour: 5000, diskGbDay: -1 } });
-  assert.deepEqual([sharing.minipc.prices.cpuCoreHour, sharing.minipc.prices.ramGbHour, sharing.minipc.prices.diskGbDay], [1.23, 1000, 0]);
-  const storage = await on({ kind: 'storage', gb: 10, acceptCashHours: true });
+  const tooHigh = { message: 'That price is too high. The most is 100 credits.' };
+  await assert.rejects(hank.call('sharing.update', { kind: 'minipc', prices: { ramGbHour: 100.01 } }), tooHigh);
+  await assert.rejects(hank.call('sharing.update', { kind: 'gpu', prices: { gpuMinute: 5000 } }), tooHigh);
+  await assert.rejects(hank.call('sharing.update', { kind: 'storage', prices: { storageGb: 101 } }), tooHigh);
+  const sharing = await hank.call('sharing.update', { kind: 'minipc', prices: { cpuCoreHour: 1.234, ramGbHour: 100, diskGbDay: -1 } });
+  assert.deepEqual([sharing.minipc.prices.cpuCoreHour, sharing.minipc.prices.ramGbHour, sharing.minipc.prices.diskGbDay], [1.23, 100, 0]);
+  const storage = await on({ kind: 'storage', gb: 10, acceptCashHours: true, prices: { storageGb: 3 } });
   assert.notEqual(storage.storage.acceptCashHours, true, 'storage is paid with credits only');
+  assert.deepEqual(storage.storage.prices, { storageGb: 3 }, 'storage: credits per GB, paid once');
+  // the hub gets micro-credits per GB, and gb_day (a tenth) for hubs older than v10
+  const { rows: [st] } = await hub.db.query("select prices from offers where device_id = $1 and kind = 'storage'", [hank.identity.deviceId]);
+  assert.equal(Number(st.prices.gb_day ?? st.prices.gb / 10), 300_000);
 });
 
 test('renting checks what it can before asking the hub', async () => {
@@ -543,9 +537,7 @@ test('renting checks what it can before asking the hub', async () => {
     const rent = (p) => rita.call('rent.minipc', { cores: 1, ramGb: 1, diskGb: 1, agreeRules: RULES, ...p });
     await assert.rejects(rent({ payWith: 'bitcoin' }), { message: 'Pick credits or Bonus hours.' });
     await assert.rejects(rent({ os: 'ubuntu', ramGb: 1 }), { message: 'The Ubuntu desktop needs at least 2 GB of RAM.' });
-    await assert.rejects(rent({ os: 'ubuntu', ramGb: 4, purpose: 'ram' }), { message: 'Pick Terminal or Ubuntu desktop.' });
-    await assert.rejects(rent({ os: 'windows' }), { message: 'Pick Terminal or Ubuntu desktop.' });
-    await assert.rejects(rent({ purpose: 'gpu' }), { message: 'bad purpose' });
+    await assert.rejects(rent({ os: 'windows' }), { message: 'Pick Terminal, Ubuntu Linux or Alpine Linux.' });
     await assert.rejects(rent({ cores: 0 }), { message: 'Cores must be between 1 and 64' });
     await assert.rejects(rent({ diskGb: 4096 }), { message: 'Disk must be between 1 and 2048' });
     await assert.rejects(rita.call('rent.storage', { gb: 1, payWith: 'cash_hours', agreeRules: RULES }), { message: 'Storage is paid with credits only.' });

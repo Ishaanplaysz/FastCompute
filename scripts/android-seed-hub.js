@@ -184,7 +184,7 @@ async function seed({ hubUrl, db = null, appUser = 'Alice Test', secondUser = 'B
   const aliceOffer = await share(appUser, alice, 'minipc', { cores: 4, ram_gb: 8, disk_gb: 100 },
     { cpu_core_h: 0.9 * CREDIT, ram_gb_h: 0.4 * CREDIT, disk_gb_day: 0.1 * CREDIT, net_gb: 0.5 * CREDIT }, { cashHours: true });
 
-  // Parts for "Add to My Computer" (hubs from v3 on).
+  // Old "Share a part" offers (PC apps before V0.0.1.7 made them): the phone must not list them on the Market.
   const bobRam = await tryStep('Bob shares a RAM part', () => share('Bob Host', bob, 'minipc', { cores: 2, ram_gb: 16, disk_gb: 4 },
     { cpu_core_h: 0, ram_gb_h: 0.4 * CREDIT, disk_gb_day: 0, net_gb: 0 }, { shareAs: 'ram', cashHours: true }));
   const carolCpu = await tryStep('Carol shares a CPU part', () => share('Carol Host', carol, 'minipc', { cores: 4, ram_gb: 4, disk_gb: 4 },
@@ -270,6 +270,9 @@ async function seed({ hubUrl, db = null, appUser = 'Alice Test', secondUser = 'B
     if (erinPart) await stop(secondUser, await tryStep('the second account rents Erin\'s GPU part', () => rent(secondUser, second, erinPart, { slots: 1 })), 10, 35, 'it stops');
     await sql('second balance', `update profiles set credits_micro = $2, trust_renter = 1 where id = $1`, [secondUid, 1_234_500_000]);
   }
+
+  // Hub v10: Carol chose to show a username instead of her ID (older hubs: skipped, everyone shows IDs).
+  if (await tryStep('Carol shows a username', () => api.rpc('Carol Host', 'set_public_name', { p_name: 'CarolCloud' }))) ids.carolName = 'CarolCloud';
 
   // Test-only times so the lists show real-looking durations (in-process hub only).
   for (const [id, minutes, ago] of ended) {

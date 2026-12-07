@@ -1,0 +1,411 @@
+'use strict';
+// My cart: the parts of a new computer (one PC = the brain, graphics cards, storage), their prices and Assemble.
+// Assemble: no PC -> "Add a PC first"; warnings -> "Your computer is a bit small"; then "Pick a system"
+// (Terminal / Ubuntu Linux / Alpine Linux + Keep my files); then the FastCompute rules; then cart.assemble.
+(function () {
+  const { h, setText, show, num, fmt, ui } = FC;
+  FC.tabs = FC.tabs || {};
+  const t = {};
+
+  const obj = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {});
+  const arr = (v) => (Array.isArray(v) ? v.filter((x) => x && typeof x === 'object') : []);
+
+  // state.cart, safe to read (older engines send none).
+  FC.cartOf = function (s) {
+    const c = obj(s && s.cart);
+    return {
+      items: arr(c.items).filter((it) => ['pc', 'gpu', 'storage'].includes(it.kind)),
+      perHour: num(c.perHour),
+      oneTime: num(c.oneTime),
+      warnings: arr(c.warnings).filter((w) => w.text),
+    };
+  };
+
+  // The offer an item came from (the Rent page keeps the last list), for names and the most you can pick.
+  const offerOf = (it) => (FC.offerById ? FC.offerById(it.offerId) : null);
+  const hostText = (it) => {
+    const o = offerOf(it);
+    return (o && o.hostName) || it.hostName || it.host || '';
+  };
+
+  // "Brain and memory" / "4 cores, 8 GB memory, 40 GB disk - from Host #30BB"
+  FC.cartItemText = function (it) {
+    const from = hostText(it) ? ` - from ${hostText(it)}` : '';
+    if (it.kind === 'pc') {
+      return { title: 'Brain and memory', icon: 'cpu', spec: `${fmt.plural(num(it.cores), 'core', 'cores')}, ${num(it.ramGb)} GB memory, ${num(it.diskGb)} GB disk${from}` };
+    }
+    if (it.kind === 'gpu') {
+      const o = offerOf(it);
+      return { title: 'Graphics card', icon: 'gpu', spec: `${(o && o.gpuName) || 'A graphics card'}${from}` };
+    }
+    return { title: 'Storage', icon: 'storage', spec: `${num(it.gb)} GB, kept safe on 2 computers${from}` };
+  };
+
+  const priceText = (it) => (num(it.oneTime) > 0 && !num(it.perHour) ? `${fmt.credits(it.oneTime)} credits once` : `${fmt.credits(it.perHour)} credits per hour`);
+
+  // ---------------------------------------------------------------- amounts
+  const RAM_STEPS = [1, 2, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 256];
+  const DISK_STEPS = [5, 10, 20, 40, 60, 80, 120, 160, 200, 300, 500, 1000, 2000];
+  const GB_STEPS = [5, 10, 20, 50, 100, 200, 500, 1000];
+  // The choices up to what the host has free (and always the amount picked now).
+  function choices(steps, most, now) {
+    const list = steps.filter((v) => !most || v <= most);
+    if (most && !list.includes(most)) list.push(most);
+    if (now && !list.includes(now)) list.push(now);
+    return list.sort((a, b) => a - b);
+  }
+  FC.cartChoices = choices;
+  FC.cartSteps = { RAM_STEPS, DISK_STEPS, GB_STEPS };
+  function coreChoices(most, now) {
+    const out = [];
+    for (let i = 1; i <= Math.max(1, most || 16, now || 1); i++) out.push(i);
+    return out;
+  }
+
+  function amountField(id, label) {
+    const sel = h('select', { class: 'select', id });
+    const el = h('label', { class: 'cart-amount', htmlFor: id }, h('span', { class: 'cart-amount-label', text: label }), h('span', { class: 'select-wrap' }, sel));
+    return { sel, el };
+  }
+  function fill(sel, list, unit, value) {
+    const key = `${list.join(',')}|${unit}`;
+    if (sel.dataset.key !== key) {
+      sel.dataset.key = key;
+      sel.replaceChildren(...list.map((v) => h('option', { value: String(v), text: unit ? `${v} ${unit}` : fmt.plural(v, 'core', 'cores') })));
+    }
+    if (document.activeElement !== sel && sel.value !== String(value)) sel.value = String(value);
+  }
+
+  // ---------------------------------------------------------------- page
+  function mount(panel) {
+    // The number on the "My cart" item in the sidebar.
+    t.badge = h('span', { class: 'nav-badge', id: 'cart-count', hidden: true });
+    const navBtn = document.getElementById('tab-cart');
+    if (navBtn) navBtn.appendChild(t.badge);
+
+    t.list = h('div', { class: 'cart-list', id: 'cart-items' });
+    t.notes = h('div', { class: 'cart-notes', id: 'cart-notes' });
+    t.perHour = h('div', { class: 'cart-total-num num', id: 'cart-per-hour' });
+    t.oneTime = h('div', { class: 'cart-total-num num', id: 'cart-one-time' });
+    t.oneTimeRow = h('div', { class: 'cart-total' }, h('span', { class: 'cart-total-label', text: 'Paid once' }), t.oneTime);
+    t.balance = h('p', { class: 'cart-balance', id: 'cart-balance' });
+    t.assemble = ui.button('Assemble', { kind: 'primary', id: 'cart-assemble', onClick: () => assemble(t.assemble) });
+    t.assemble.classList.add('cart-assemble-btn');
+    t.more = ui.button('Add more parts', { kind: 'soft', id: 'cart-more', icon: 'plus', onClick: () => FC.goRent('all') });
+    t.summary = h('section', { class: 'card cart-summary', id: 'cart-summary', aria: { label: 'Total' } },
+      h('h2', { class: 'cart-summary-title', text: 'Your new computer' }),
+      h('div', { class: 'cart-total' }, h('span', { class: 'cart-total-label', text: 'Every hour' }), t.perHour),
+      t.oneTimeRow,
+      t.balance,
+      t.assemble,
+      t.more);
+    t.body = h('div', { class: 'cart-layout' }, h('div', { class: 'cart-main' }, t.list, t.notes), t.summary);
+    t.empty = ui.empty({
+      icon: 'cart',
+      title: 'Your cart is empty',
+      text: 'Add a PC, a graphics card or storage on the Rent page. Then press Assemble to build your computer.',
+      actions: [ui.button('Go to Rent', { kind: 'primary', id: 'cart-go-rent', icon: 'search', onClick: () => FC.goRent('all') })],
+    });
+    t.signedOut = ui.empty({
+      icon: 'user',
+      title: 'Sign in to start',
+      text: 'Sign in to fill your cart and build a computer. New accounts get 200 free credits.',
+      actions: [ui.button('Sign in', { kind: 'primary', onClick: () => FC.showRegisterPrompt() })],
+    });
+    panel.append(t.body, t.empty, t.signedOut);
+  }
+
+  function createItem(it) {
+    const icon = h('div', { class: 'cart-item-icon', aria: { hidden: 'true' } });
+    const title = h('h3', { class: 'cart-item-title' });
+    const spec = h('p', { class: 'cart-item-spec' });
+    const price = h('div', { class: 'cart-item-price num' });
+    const amounts = h('div', { class: 'cart-amounts' });
+    const fields = {};
+    if (it.kind === 'pc') {
+      fields.cores = amountField(`cart-${it.id}-cores`, 'Cores (the brain)');
+      fields.ramGb = amountField(`cart-${it.id}-ram`, 'Memory');
+      fields.diskGb = amountField(`cart-${it.id}-disk`, 'Disk');
+    } else if (it.kind === 'storage') fields.gb = amountField(`cart-${it.id}-gb`, 'How much');
+    for (const [key, f] of Object.entries(fields)) {
+      amounts.appendChild(f.el);
+      f.sel.addEventListener('change', () => change(el.fcItem, key, num(f.sel.value)));
+    }
+    if (!amounts.children.length) amounts.hidden = true;
+    const remove = ui.button('Remove', { kind: 'soft', size: 'sm', icon: 'trash', data: { act: 'remove' } });
+    remove.addEventListener('click', () => removeItem(el.fcItem, remove));
+    const el = h('article', { class: 'card cart-item', data: { kind: it.kind } },
+      icon,
+      h('div', { class: 'cart-item-main' }, title, spec, amounts),
+      h('div', { class: 'cart-item-side' }, price, remove));
+    el.fcRefs = { icon, title, spec, price, fields, remove };
+    return el;
+  }
+
+  function updateItem(el, it) {
+    el.fcItem = it;
+    const x = el.fcRefs;
+    const words = FC.cartItemText(it);
+    if (x.icon.dataset.icon !== words.icon) {
+      x.icon.dataset.icon = words.icon;
+      x.icon.replaceChildren(FC.icon(words.icon));
+    }
+    setText(x.title, words.title);
+    setText(x.spec, words.spec);
+    setText(x.price, priceText(it));
+    x.remove.title = `Remove ${words.title.toLowerCase()} from your cart`;
+    const o = offerOf(it);
+    const cap = obj(o && o.cap);
+    const f = x.fields;
+    if (f.cores) fill(f.cores.sel, coreChoices(num(cap.cores), num(it.cores)), '', num(it.cores));
+    if (f.ramGb) fill(f.ramGb.sel, choices(RAM_STEPS, num(cap.ramGb), num(it.ramGb)), 'GB', num(it.ramGb));
+    if (f.diskGb) fill(f.diskGb.sel, choices(DISK_STEPS, num(cap.diskGb), num(it.diskGb)), 'GB', num(it.diskGb));
+    if (f.gb) fill(f.gb.sel, choices(GB_STEPS, num(cap.gb), num(it.gb)), 'GB', num(it.gb));
+  }
+
+  async function change(it, key, value) {
+    if (!it || num(it[key]) === value) return;
+    try {
+      await FC.call('cart.update', { id: it.id, [key]: value });
+    } catch (_) {
+      // the toast says why; the next state push puts the old amount back
+      if (FC.state) FC.tabs.cart.update(FC.state);
+    }
+  }
+
+  async function removeItem(it, btn) {
+    if (!it) return;
+    try {
+      await ui.busy(btn, () => FC.call('cart.remove', { id: it.id }), 'Removing…');
+    } catch (_) {
+      // toast already shown
+    }
+  }
+
+  function noteRow(w) {
+    const warn = w.level === 'warn' || w.level === 'block';
+    return h('div', { class: `cart-note ${warn ? 'cart-note-warn' : 'cart-note-info'}`, data: { part: w.part || '' } },
+      h('span', { class: 'cart-note-icon', aria: { hidden: 'true' } }, FC.icon(warn ? 'alert' : 'info')),
+      h('span', { class: 'cart-note-text', text: w.text }));
+  }
+
+  function update(s) {
+    const cart = FC.cartOf(s);
+    const signedIn = !!s.user;
+    const count = signedIn ? cart.items.length : 0;
+    setText(t.badge, String(count));
+    show(t.badge, count > 0);
+    const nav = document.getElementById('tab-cart');
+    if (nav) nav.setAttribute('aria-label', count ? `My cart, ${fmt.plural(count, 'part', 'parts')}` : 'My cart');
+
+    show(t.signedOut, !signedIn);
+    show(t.empty, signedIn && !count);
+    show(t.body, signedIn && count > 0);
+    if (!signedIn || !count) return;
+    FC.syncList(t.list, cart.items, (it) => it.id, createItem, updateItem);
+    const notes = cart.warnings.filter((w) => w.part !== 'pc' || !cart.items.some((it) => it.kind === 'pc'));
+    const key = JSON.stringify(notes.map((w) => [w.level, w.text]));
+    if (t.notes.dataset.key !== key) {
+      t.notes.dataset.key = key;
+      t.notes.replaceChildren(...notes.map(noteRow));
+    }
+    show(t.notes, notes.length > 0);
+    setText(t.perHour, `${fmt.credits(cart.perHour)} credits per hour`);
+    setText(t.oneTime, `${fmt.credits(cart.oneTime)} credits once`);
+    show(t.oneTimeRow, cart.oneTime > 0);
+    setText(t.balance, `You have ${fmt.credits(s.user.credits)} credits.`);
+  }
+
+  // ---------------------------------------------------------------- Assemble
+  const SYSTEMS = [
+    {
+      os: 'terminal', name: 'Terminal', icon: 'terminal', short: 'The fastest. Text only.',
+      what: 'Fastest to start. Just a text window where you type commands.',
+      good: 'Good for quick jobs, scripts and learning commands.',
+    },
+    {
+      os: 'ubuntu', name: 'Ubuntu Linux', icon: 'desktop', short: 'A desktop with windows.',
+      what: 'A full desktop with windows and Firefox. Needs at least 2 GB of memory.',
+      start: 'The first start can take a few minutes.',
+      good: 'Good for browsing the web and apps with windows.',
+    },
+    {
+      os: 'alpine', name: 'Alpine Linux', icon: 'code', short: 'Light, with tools ready.',
+      what: 'A small, light Linux with tools ready: Python, Git, nano, htop, ffmpeg and zip. Opens in a text window.',
+      good: 'Good for coding and small programs.',
+    },
+  ];
+
+  function goRentPcs() {
+    setTimeout(() => FC.goRent('cpu'), 0);
+  }
+
+  async function noPc() {
+    const d = FC.dialog({
+      title: 'Add a PC first',
+      className: 'dialog-small dialog-cart-nopc',
+      body: h('p', { class: 'dialog-text', text: 'Add a PC first. It is the brain of your computer.' }),
+      actions: [
+        { label: 'Close', kind: 'soft', value: false, id: 'assemble-nopc-close' },
+        { label: 'Go to Rent', kind: 'primary', value: true, id: 'assemble-go-rent' },
+      ],
+    });
+    if ((await d.closed) === true) goRentPcs();
+  }
+
+  // "Your computer is a bit small": 'build' | 'more' | undefined (closed).
+  async function tooSmall(warns, infos) {
+    const body = h('div', { class: 'cart-small' },
+      h('p', { class: 'dialog-text', text: 'It will work, but:' }),
+      h('ul', { class: 'cart-small-list', id: 'assemble-warnings' }, ...warns.map((w) => h('li', { text: w.text }))),
+      ...(infos.length ? [h('p', { class: 'dialog-note cart-small-info', text: `Good to know: ${infos.map((w) => w.text).join(' ')}` })] : []));
+    const d = FC.dialog({
+      title: 'Your computer is a bit small',
+      className: 'dialog-small dialog-cart-small',
+      body,
+      actions: [
+        { label: 'Add more', kind: 'soft', value: 'more', id: 'assemble-add-more' },
+        { label: 'Build it anyway', kind: 'primary', value: 'build', id: 'assemble-anyway' },
+      ],
+    });
+    return d.closed;
+  }
+
+  // "Pick a system": 3 big cards (a radio group: arrows move, click or Enter/Space picks). The box under them
+  // tells about the card under the mouse or with the keyboard focus (else the picked one).
+  // Resolves { os, keepFiles } or null.
+  function pickSystem(pc) {
+    const ubuntuOk = num(pc.ramGb) >= 2;
+    let picked = 'terminal';
+    let showing = null;
+    const cards = [];
+    const infoName = h('div', { class: 'sys-info-name' });
+    const infoWhat = h('p', { class: 'sys-info-line' });
+    const infoStart = h('p', { class: 'sys-info-line' });
+    const infoGood = h('p', { class: 'sys-info-line' });
+    const infoNo = h('p', { class: 'sys-info-line sys-info-no', hidden: true });
+    const info = h('div', { class: 'sys-info', id: 'sys-info', role: 'status', aria: { live: 'polite' } }, infoName, infoWhat, infoStart, infoGood, infoNo);
+    const sysOf = (os) => SYSTEMS.find((x) => x.os === os);
+    const blocked = (os) => os === 'ubuntu' && !ubuntuOk;
+    function paintInfo() {
+      const sys = sysOf(showing || picked);
+      setText(infoName, sys.name);
+      setText(infoWhat, sys.what);
+      setText(infoStart, sys.start || '');
+      show(infoStart, !!sys.start);
+      setText(infoGood, sys.good);
+      const no = blocked(sys.os) ? `Your PC has ${num(pc.ramGb)} GB of memory. Change it to 2 GB or more in My cart to pick Ubuntu.` : '';
+      setText(infoNo, no);
+      show(infoNo, !!no);
+      info.dataset.os = sys.os;
+    }
+    function pick(os) {
+      if (blocked(os)) return;
+      picked = os;
+      for (const c of cards) {
+        const on = c.dataset.os === os;
+        c.setAttribute('aria-checked', on ? 'true' : 'false');
+        c.tabIndex = on ? 0 : -1;
+      }
+      paintInfo();
+    }
+    for (const sys of SYSTEMS) {
+      const off = blocked(sys.os);
+      const card = h('button', {
+        class: 'sys-card', type: 'button', id: `sys-${sys.os}`, role: 'radio',
+        data: { os: sys.os }, aria: { checked: 'false', describedby: 'sys-info', disabled: off ? 'true' : 'false' },
+      },
+      h('span', { class: 'sys-icon', aria: { hidden: 'true' } }, FC.icon(sys.icon)),
+      h('span', { class: 'sys-name', text: sys.name }),
+      h('span', { class: 'sys-short', text: off ? 'Needs 2 GB of memory' : sys.short }));
+      if (off) card.classList.add('is-off');
+      card.addEventListener('click', () => pick(sys.os));
+      card.addEventListener('mouseenter', () => { showing = sys.os; paintInfo(); });
+      card.addEventListener('mouseleave', () => { showing = cards.includes(document.activeElement) ? document.activeElement.dataset.os : null; paintInfo(); });
+      card.addEventListener('focus', () => { showing = sys.os; paintInfo(); });
+      card.addEventListener('blur', () => { showing = null; paintInfo(); });
+      cards.push(card);
+    }
+    const group = h('div', { class: 'sys-cards', role: 'radiogroup', aria: { label: 'Pick a system' } }, ...cards);
+    group.addEventListener('keydown', (e) => {
+      const keys = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 };
+      if (!keys[e.key]) return;
+      e.preventDefault();
+      const i = cards.indexOf(document.activeElement);
+      const next = cards[(Math.max(0, i) + keys[e.key] + cards.length) % cards.length];
+      next.focus();
+      pick(next.dataset.os);
+    });
+    const keep = ui.checkbox({
+      label: 'Keep my files',
+      sub: 'Your storage keeps your files on other people\'s PCs, even when your computer is off. If no storage host is online, they wait safely on your PC.',
+      id: 'assemble-keep-files',
+      checked: true,
+    });
+    pick('terminal');
+    const body = h('div', { class: 'sys-pick' },
+      h('p', { class: 'dialog-text', text: 'What should your computer run? You can see more about each one here.' }),
+      group, info, keep.el);
+    const d = FC.dialog({
+      title: 'Pick a system',
+      className: 'dialog-cart-system',
+      body,
+      initialFocus: cards[0],
+      actions: [
+        { label: 'Back', kind: 'soft', value: false, id: 'assemble-back' },
+        { label: 'Build my computer', kind: 'primary', value: true, id: 'assemble-build' },
+      ],
+    });
+    return d.closed.then((v) => (v === true ? { os: picked, keepFiles: keep.get() } : null));
+  }
+
+  let assembling = false;
+  async function assemble(btn) {
+    if (assembling) return;
+    if (!FC.requireAccount('Sign in to build a computer.')) return;
+    assembling = true;
+    try {
+      const cart = FC.cartOf(FC.state);
+      const pc = cart.items.find((it) => it.kind === 'pc');
+      if (!pc) {
+        await noPc();
+        return;
+      }
+      // Something the engine says must change first (not about the PC).
+      const block = cart.warnings.find((w) => w.level === 'block' && w.part !== 'pc');
+      if (block) {
+        await FC.dialog({ title: 'Not yet', className: 'dialog-small', body: h('p', { class: 'dialog-text', text: block.text }),
+          actions: [{ label: 'OK', kind: 'primary', value: true, id: 'assemble-block-ok' }] }).closed;
+        return;
+      }
+      const warns = cart.warnings.filter((w) => w.level === 'warn');
+      if (warns.length) {
+        const answer = await tooSmall(warns, cart.warnings.filter((w) => w.level === 'info'));
+        if (answer === 'more') goRentPcs();
+        if (answer !== 'build') return;
+      }
+      const choice = await pickSystem(pc);
+      if (!choice) return;
+      // The FastCompute rules, every time before a computer starts.
+      const rules = await FC.askRules();
+      if (!rules) return;
+      try {
+        await ui.busy(btn, () => FC.call('cart.assemble', { os: choice.os, keepFiles: choice.keepFiles, agreeRules: rules }), 'Building…');
+      } catch (_) {
+        return;
+      }
+      setTimeout(() => FC.goTab('mystuff'), 0);
+    } finally {
+      assembling = false;
+    }
+  }
+  FC.assembleCart = () => assemble(t.assemble);
+
+  FC.tabs.cart = {
+    mount,
+    update,
+    onShow() {
+      if (FC.loadOffers) FC.loadOffers();
+    },
+  };
+})();

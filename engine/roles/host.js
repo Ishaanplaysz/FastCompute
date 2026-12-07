@@ -287,7 +287,8 @@ class HostRole extends EventEmitter {
         e.restarts = 0;
         e.booting = this.bootVm(e);
       }
-      if (!(await this.waitRunning(e, 100000))) {
+      // progress: newer renters show a start progress bar, so they get an answer every few seconds while it starts
+      if (!(await this.waitRunning(e, purpose.progress ? 12000 : 100000))) {
         refuse(e.text || 'Your mini-PC is still starting…', e.state !== 'error');
         return;
       }
@@ -1019,6 +1020,7 @@ class HostRole extends EventEmitter {
         state,
         role: h.role,
         renter: `Renter #${h.renter_alias}`,
+        renterName: h.renter_name || null, // the renter's username (hub v10+), else null
         spec: uiSpec(h.spec),
         usage: (e && e.lastUsage) || {},
         earnedCredits: toCredits(h.earned_micro),

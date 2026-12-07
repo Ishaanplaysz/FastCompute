@@ -20,8 +20,9 @@ import com.google.android.gms.ads.rewarded.RewardedAdLoadCallback
 import com.google.android.gms.ads.rewarded.ServerSideVerificationOptions
 
 /**
- * AdMob rewarded ads with Google's TEST ad unit (no real AdMob account yet). Keeps one ad loaded in
- * advance so "Watch an ad" starts right away. All calls happen on the main thread.
+ * AdMob rewarded ads: Google's TEST ad unit in debug builds, the real "Get credits" unit in release builds
+ * (android/app/build.gradle.kts). Keeps one ad loaded in advance so "Watch an ad" starts right away. All calls
+ * happen on the main thread.
  */
 class RewardedAds(private val app: Application) {
     enum class Status { Idle, Loading, Ready, Failed, Showing }

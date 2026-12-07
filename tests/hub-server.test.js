@@ -366,13 +366,30 @@ test('a ticket records the app version the app says it is', async () => {
   assert.equal(a.status, 200, a.text);
   assert.match(a.json.ticket, /^FC-\d{6}$/);
   // An app that says nonsense counts as 0.0.1.3: the hub serves it here (min 0.0.1.3) to see what its ticket records.
-  const b = await withVersions({ min: '0.0.1.3', latest: '0.0.1.6' }, () => send('banana'));
+  const b = await withVersions({ min: '0.0.1.3', latest: '0.0.1.7' }, () => send('banana'));
   assert.equal(b.status, 200, b.text);
   const { rows } = await hub.db.query('select code, app_version, platform, kind, text from support_tickets where user_id = $1 order by id', [s.user.id]);
   assert.deepEqual(rows.map((r) => [r.code, r.app_version, r.platform, r.kind, r.text]), [
     [a.json.ticket, '0.0.1.4', 'phone', 'problem', 'The app froze.'],
     [b.json.ticket, null, 'phone', 'problem', 'The app froze.'],
   ]);
+});
+
+test('usernames over HTTP (the phone app): set_public_name answers with the profile, refusals keep their plain words', async () => {
+  const a = await devLogin('Uma');
+  const b = await devLogin('Yara');
+  for (const s of [a, b]) await post('/rest/v1/rpc/ensure_profile', {}, bearer(s.access_token));
+  const set = (s, name) => post('/rest/v1/rpc/set_public_name', { p_name: name }, bearer(s.access_token));
+  const ok = await set(a, 'Uma_Online');
+  assert.equal(ok.status, 200, ok.text);
+  assert.deepEqual([ok.json.id, ok.json.public_name], [a.user.id, 'Uma_Online']);
+  for (const [name, words] of [['uma_ONLINE', 'That username is taken. Try another one.'],
+    ['no spaces please', 'Use 3 to 20 letters, numbers or _ (no spaces).'], ['host_1234', 'Please pick a different username.']]) {
+    const r = await set(b, name);
+    assert.equal(r.status, 400, name);
+    assert.equal(r.json.message, words);
+  }
+  assert.equal((await set(a, '')).json.public_name, null, 'turned off');
 });
 
 test('WebSocket: sign in, carry on from another connection, sign out', async () => {

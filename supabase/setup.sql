@@ -49,7 +49,7 @@ create table if not exists public.offers (
   active boolean not null default true,
   cap jsonb not null default '{}'::jsonb,      -- minipc {cores, ram_gb, disk_gb} | storage {gb} | gpu {slots}
   used jsonb not null default '{}'::jsonb,     -- reserved by rentals, same keys as cap
-  prices jsonb not null default '{}'::jsonb,   -- micro-credits: minipc {cpu_core_h, ram_gb_h, disk_gb_day, net_gb} | storage {gb_day} | gpu {gpu_min}
+  prices jsonb not null default '{}'::jsonb,   -- micro-credits: minipc {cpu_core_h, ram_gb_h, disk_gb_day, net_gb} | storage {gb, gb_day} (v10: gb paid once) | gpu {gpu_min}
   internet boolean not null default true,      -- mini-PC guests may use the internet (through the host's filtering proxy)
   updated_at timestamptz not null default now()
   -- one offer per (device_id, kind, share_as): see v3 below
@@ -288,6 +288,24 @@ create table if not exists public.package_log (
   created_at timestamptz not null default now()
 );
 
+-- v10: usernames. Someone may pick a username (profiles.public_name, 3-20 letters, numbers or _; null = off) that other
+-- people then see instead of "Host #A7F3" / "Renter #9C2B" (host_name / renter_name in the lists). No two people have
+-- the same one, not even with different capital letters. Prices have limits and storage is paid once per GB (see the
+-- v10 block near the end of this file).
+alter table public.profiles add column if not exists public_name text;
+alter table public.profiles drop constraint if exists profiles_public_name_check;
+alter table public.profiles add constraint profiles_public_name_check
+  check (public_name is null or public_name ~ '^[A-Za-z0-9_]{3,20}$');
+create unique index if not exists profiles_public_name_key on public.profiles (lower(public_name)) where public_name is not null;
+
+-- Every username someone picked (for the change limit and for reading "Report a user" tickets). Kept 90 days.
+create table if not exists public.public_name_log (
+  id bigserial primary key,
+  user_id uuid not null references public.profiles(id) on delete cascade,
+  public_name text not null,
+  created_at timestamptz not null default now()
+);
+
 create index if not exists devices_owner_idx on public.devices (owner);
 create index if not exists offers_kind_idx on public.offers (kind) where active;
 create index if not exists rentals_host_idx on public.rentals (host_device);
@@ -306,6 +324,7 @@ create index if not exists support_tickets_user_idx on public.support_tickets (u
 create index if not exists ad_strikes_user_idx on public.ad_strikes (user_id, created_at desc);
 create index if not exists trust_events_user_idx on public.trust_events (user_id, created_at desc);
 create index if not exists package_log_rental_idx on public.package_log (rental_id, created_at desc);
+create index if not exists public_name_log_user_idx on public.public_name_log (user_id, created_at desc);
 
 -- ===========================================================================
 -- Access control: clients may only read their own profile, ledger and inbox rows.
@@ -327,6 +346,7 @@ alter table public.hub_meta enable row level security;
 alter table public.support_tickets enable row level security;
 alter table public.ad_strikes enable row level security;
 alter table public.ad_ssv_rewards enable row level security;
+alter table public.public_name_log enable row level security;
 
 drop policy if exists profiles_self on public.profiles;
 create policy profiles_self on public.profiles for select to authenticated using (id = auth.uid());
@@ -537,10 +557,38 @@ language sql immutable as $$
   end
 $$;
 
+-- v10: the most a host may ask: 100 credits per unit for every price (micro-credits; null: no limit for that key).
+-- gb_day is the old storage price per GB-day (apps before V0.0.1.7), always a tenth of gb.
+create or replace function public._price_cap(k text) returns bigint
+language sql immutable as $$
+  select (case when k in ('cpu_core_h', 'ram_gb_h', 'disk_gb_day', 'net_gb', 'gpu_min', 'gb') then 100000000
+               when k = 'gb_day' then 10000000 end)::bigint
+$$;
+
+-- v10: prices (as sent by an app, or as stored) with every number above its limit lowered to the limit.
+create or replace function public._lower_to_caps(p jsonb) returns jsonb
+language sql immutable as $$
+  select case when jsonb_typeof(p) = 'object' then coalesce((
+    select jsonb_object_agg(e.key, case when jsonb_typeof(e.value) = 'number' and (e.value #>> '{}')::numeric > _price_cap(e.key)
+                                        then to_jsonb(_price_cap(e.key)) else e.value end)
+    from jsonb_each(p) e), '{}'::jsonb) else p end
+$$;
+
+-- '20 credits', '1 credit', '0.5 credits' (micro-credits in words for messages).
+create or replace function public._credits_text(p_micro numeric) returns text
+language sql immutable as $$
+  select rtrim(rtrim(round(coalesce(p_micro, 0) / 1000000.0, 2)::text, '0'), '.')
+         || case when coalesce(p_micro, 0) = 1000000 then ' credit' else ' credits' end
+$$;
+
+-- A price from the app, in micro-credits (dflt when it is missing). v10: above the limit it is refused in plain words;
+-- apps before V0.0.1.7 did not know the limits, so their price is lowered to the limit instead.
 create or replace function public._price_in(p jsonb, k text, dflt bigint) returns bigint
-language plpgsql immutable as $$
+language plpgsql stable set search_path = public, pg_temp as $$
 declare
   n numeric;
+  cap bigint := _price_cap(k);
+  v text;
 begin
   if p is null or p -> k is null then
     return dflt;
@@ -549,16 +597,29 @@ begin
     raise exception 'price % must be a number', k;
   end if;
   n := (p ->> k)::numeric;
-  if n < 0 or n > 1000000000 then
+  if n < 0 or (cap is null and n > 1000000000) then
     raise exception 'price % out of range', k;
+  end if;
+  if n > cap then
+    v := _client_version();
+    if v is not null and _ver(v) < _ver('0.0.1.7') then
+      n := cap;
+    else
+      raise exception 'That price is too high. The most is %.', _credits_text(cap) using hint = 'price_too_high';
+    end if;
   end if;
   return floor(n)::bigint;
 end $$;
 
 -- Prices in micro-credits. Defaults: 1 credit per core-hour, 0.5 per GB-hour of RAM, 0.2 per GB-day of disk,
--- 0.5 per GB of internet traffic, 0.2 per GB-day of storage, 0.1 per GPU-minute.
+-- 0.5 per GB of internet traffic, 0.1 per GPU-minute. v10: storage costs 2 credits per GB, paid once when the rental
+-- starts (gb); gb_day (= gb / 10) stays for apps before V0.0.1.7, which still send and show a price per GB-day: theirs
+-- becomes 10 days of it (at most the limit).
 create or replace function public._clean_prices(p_kind text, p jsonb) returns jsonb
-language plpgsql immutable set search_path = public, pg_temp as $$
+language plpgsql stable set search_path = public, pg_temp as $$
+declare
+  n numeric;
+  gb bigint := 2000000;
 begin
   if p is not null and jsonb_typeof(p) <> 'object' then
     raise exception 'bad prices';
@@ -570,7 +631,19 @@ begin
       'disk_gb_day', _price_in(p, 'disk_gb_day', 200000),
       'net_gb', _price_in(p, 'net_gb', 500000));
   elsif p_kind = 'storage' then
-    return jsonb_build_object('gb_day', _price_in(p, 'gb_day', 200000));
+    if p -> 'gb' is not null then
+      gb := _price_in(p, 'gb', 2000000);
+    elsif p -> 'gb_day' is not null then
+      if jsonb_typeof(p -> 'gb_day') <> 'number' then
+        raise exception 'price gb_day must be a number';
+      end if;
+      n := (p ->> 'gb_day')::numeric;
+      if n < 0 then
+        raise exception 'price gb_day out of range';
+      end if;
+      gb := floor(least(n * 10, _price_cap('gb')))::bigint;
+    end if;
+    return jsonb_build_object('gb', gb, 'gb_day', gb / 10);
   elsif p_kind = 'gpu' then
     return jsonb_build_object('gpu_min', _price_in(p, 'gpu_min', 100000));
   end if;
@@ -593,16 +666,25 @@ language sql immutable as $$
   from jsonb_object_keys(need) k
 $$;
 
--- Estimated micro-credits per hour if the request were fully used (for sorting offers).
+-- Estimated micro-credits per hour if the request were fully used (for sorting offers). Storage (v10: paid once per GB)
+-- keeps its old per-hour figure from gb_day, so apps before V0.0.1.7 still sort and show it.
 create or replace function public._est_price(p_kind text, prices jsonb, need jsonb) returns numeric
 language sql immutable as $$
   select case p_kind
     when 'minipc' then coalesce((need ->> 'cores')::numeric, 0) * coalesce((prices ->> 'cpu_core_h')::numeric, 0)
                      + coalesce((need ->> 'ram_gb')::numeric, 0) * coalesce((prices ->> 'ram_gb_h')::numeric, 0)
                      + coalesce((need ->> 'disk_gb')::numeric, 0) * coalesce((prices ->> 'disk_gb_day')::numeric, 0) / 24
-    when 'storage' then coalesce((need ->> 'gb')::numeric, 0) * coalesce((prices ->> 'gb_day')::numeric, 0) / 24
+    when 'storage' then coalesce((need ->> 'gb')::numeric, 0)
+                        * coalesce((prices ->> 'gb_day')::numeric, (prices ->> 'gb')::numeric / 10, 0) / 24
     else coalesce((prices ->> 'gpu_min')::numeric, 0) * 60
   end
+$$;
+
+-- v10: what a storage rental costs, paid once when it starts: GB x the price per GB.
+create or replace function public._storage_once(prices jsonb, spec jsonb) returns bigint
+language sql immutable as $$
+  select floor(coalesce((spec ->> 'gb')::numeric, 0)
+               * coalesce((prices ->> 'gb')::numeric, (prices ->> 'gb_day')::numeric * 10, 0))::bigint
 $$;
 
 -- Share of this device's past (non-trivial) main-host rentals that did not end because the host vanished.
@@ -998,8 +1080,15 @@ language sql stable set search_path = public, pg_temp as $$
     'ad', a.ad,
     'ad_reward_micro', _ad_reward_micro(),
     'fees', jsonb_build_object('platform', _fee()),
-    'terms_version', p.terms_version, 'terms_accepted_at', p.terms_accepted_at, 'age_group', p.age_group)
+    'terms_version', p.terms_version, 'terms_accepted_at', p.terms_accepted_at, 'age_group', p.age_group,
+    'public_name', p.public_name)
   from (select _ad_state(p.id) as ad) a
+$$;
+
+-- v10: the username other people see for this account (null: they see the ID, like "Host #A7F3").
+create or replace function public._public_name(p_user uuid) returns text
+language sql stable set search_path = public, pg_temp as $$
+  select public_name from profiles where id = p_user
 $$;
 
 create or replace function public._device_contact(p_device uuid) returns jsonb
@@ -1020,7 +1109,8 @@ language sql stable set search_path = public, pg_temp as $$
     'quit_at', r.quit_at,
     'hours_used', round(r.hours_used_milli / 1000.0, 3),
     'host_trust', _host_trust((select owner from devices where id = r.host_device), r.kind),
-    'host', _device_contact(r.host_device))
+    'host', _device_contact(r.host_device),
+    'host_name', _public_name((select owner from devices where id = r.host_device)))
 $$;
 
 create or replace function public._hosting_json(r public.rentals, p_device uuid) returns jsonb
@@ -1034,6 +1124,7 @@ language sql stable set search_path = public, pg_temp as $$
     'pay_with', r.pay_with, 'purpose', r.purpose, 'request_expires_at', r.request_expires_at,
     'quit_at', r.quit_at,
     'renter_alias', _renter_alias(r.id),
+    'renter_name', _public_name(r.renter),
     'renter_trust', (select trust_renter from profiles where id = r.renter),
     'renter_pubkey', (select pubkey from devices where id = r.renter_device),
     'main', _device_contact(r.host_device),
@@ -1125,6 +1216,7 @@ language sql immutable as $$
 $$;
 
 -- The main host leaves rental r (it moves or ends): Trust Score by how much notice the renter really got.
+-- v10: storage loses at most 1 per rental (stopping right away), and nothing with any notice.
 create or replace function public._quit_trust(r public.rentals) returns void
 language plpgsql volatile set search_path = public, pg_temp as $$
 declare
@@ -1137,7 +1229,8 @@ begin
   if r.quit_notice_at is not null then
     notice := extract(epoch from least(now(), coalesce(r.quit_at, now())) - r.quit_notice_at) / 60;
   end if;
-  delta := _quit_penalty(notice);
+  delta := case when r.kind = 'storage' then case when r.quit_notice_at is null then -1 else 0 end
+                else _quit_penalty(notice) end;
   if delta < 0 then
     perform _trust(_device_owner(r.host_device), r.kind, delta,
                    case when r.quit_notice_at is null then 'quit_without_notice' else 'left_with_short_notice' end, r.id);
@@ -1203,10 +1296,13 @@ begin
   end if;
 
   -- Trust Score. Only rentals that really ran for 10+ minutes count, so nobody can farm points.
+  -- v10: a storage host being offline costs nothing (the files wait until it is back).
   host_owner := _device_owner(r.host_device);
   served := r.state <> 'requested' and r.started_at is not null and r.started_at < now() - interval '10 minutes';
   if p_reason = 'host_lost' and r.state <> 'requested' then
-    perform _trust(host_owner, r.kind, -5, 'went_offline', r.id);
+    if r.kind <> 'storage' then
+      perform _trust(host_owner, r.kind, -5, 'went_offline', r.id);
+    end if;
   elsif p_reason in ('host_stopped', 'host_left') then
     perform _quit_trust(r);
   elsif served and p_reason in ('renter_stopped', 'out_of_credit') then
@@ -1265,7 +1361,9 @@ begin
          epoch = epoch + 1, state = 'failover', last_report = now()
    where id = r.id;
   if p_reason = 'host_lost' then
-    perform _trust(_device_owner(r.host_device), r.kind, -5, 'went_offline', r.id);
+    if r.kind <> 'storage' then
+      perform _trust(_device_owner(r.host_device), r.kind, -5, 'went_offline', r.id);
+    end if;
   elsif p_reason in ('host_stopped', 'host_moved') then
     perform _quit_trust(r);
   end if;
@@ -1378,6 +1476,54 @@ begin
   end if;
   insert into consents (user_id, kind, version, age_group, client)
   values (uid, 'terms', v, p_age_group, left(coalesce(p_client, ''), 10));
+  return _profile_json(p);
+end $$;
+
+-- v10: the username other people see instead of this account's ID ("Host #A7F3", "Renter #9C2B"): 3 to 20 letters,
+-- numbers or _, and nobody else's (not even with other capital letters). '' or null turns it off (the ID shows again).
+-- Returns the profile, like ensure_profile. At most 5 new usernames an hour; turning it off always works.
+create or replace function public.set_public_name(p_name text) returns jsonb
+language plpgsql volatile security definer set search_path = public, pg_temp as $$
+declare
+  uid uuid := _me();
+  n text := nullif(trim(coalesce(p_name, '')), '');
+  p profiles;
+begin
+  select * into p from profiles where id = uid for update;
+  if not found then
+    raise exception 'call ensure_profile first';
+  end if;
+  if n is null then
+    if p.public_name is not null then
+      update profiles set public_name = null where id = uid returning * into p;
+    end if;
+    return _profile_json(p);
+  end if;
+  if n !~ '^[A-Za-z0-9_]{3,20}$' then
+    raise exception 'Use 3 to 20 letters, numbers or _ (no spaces).';
+  end if;
+  -- Not an ID look-alike ("Host_A7F3", "renter9C2B") or FastCompute itself, and nothing rude.
+  if lower(n) ~ '^(host|renter|fastcompute|admin|support)'
+     or lower(n) ~ '(fuck|shit|bitch|cunt|nigger|nigga|faggot|whore|slut|penis|vagina|dildo|hitler|retard|asshole)' then
+    raise exception 'Please pick a different username.';
+  end if;
+  if p.public_name is distinct from n then
+    if exists (select 1 from profiles where public_name is not null and lower(public_name) = lower(n) and id <> uid) then
+      raise exception 'That username is taken. Try another one.';
+    end if;
+    if (select count(*) from public_name_log where user_id = uid and created_at > now() - interval '1 hour') >= 5 then
+      raise exception 'You changed your username 5 times in the last hour. Please wait a little and try again.';
+    end if;
+    begin
+      update profiles set public_name = n where id = uid returning * into p;
+    exception when unique_violation then
+      raise exception 'That username is taken. Try another one.';
+    end;
+    insert into public_name_log (user_id, public_name) values (uid, n);
+    if random() < 0.02 then
+      delete from public_name_log where created_at < now() - interval '90 days';
+    end if;
+  end if;
   return _profile_json(p);
 end $$;
 
@@ -1505,7 +1651,9 @@ begin
   end if;
   insert into offers (device_id, kind, share_as, active, cap, used, prices, internet, accept_cash_hours, updated_at)
   values (p_device, p_kind, share, coalesce(p_active, true), _clean_spec(p_kind, p_cap, true), _zero_spec(p_kind),
-          _clean_prices(p_kind, p_prices), coalesce(p_internet, true), coalesce(p_accept_cash_hours, false), now())
+          -- (v10: a price above the limit can't stop a share being turned off: it is lowered instead)
+          _clean_prices(p_kind, case when coalesce(p_active, true) then p_prices else _lower_to_caps(p_prices) end),
+          coalesce(p_internet, true), coalesce(p_accept_cash_hours, false), now())
   on conflict (device_id, kind, share_as) do update
     set active = excluded.active, cap = excluded.cap, prices = excluded.prices,
         internet = excluded.internet, accept_cash_hours = excluded.accept_cash_hours, updated_at = now()
@@ -1539,6 +1687,7 @@ begin
     from (
       select jsonb_build_object(
         'offer_id', o.id, 'kind', o.kind, 'share_as', o.share_as, 'host', d.alias, 'online', true,
+        'host_name', _public_name(d.owner),
         'fast', coalesce(d.info ->> 'accel', '') = 'whpx',
         'available', _spec_add(o.cap, o.used, -1),
         'prices', o.prices,
@@ -1565,6 +1714,8 @@ end $$;
 -- p_purpose 'ram' makes an "Add to My Computer" RAM part: the memory plus 1 free CPU core and the smallest disk.
 -- p_agreed_rules: the rules version the renter agreed to just before ("I will not run anything illegal, AI deepfakes or
 -- crypto-mining..."), needed for every mini-PC (whole PCs and RAM/CPU parts) and every storage rental.
+-- v10: storage is paid with credits once, right here: GB x the host's price per GB (the host gets its share at once,
+-- like report_usage pays for the other kinds).
 drop function if exists public.create_rental(uuid, uuid, jsonb, boolean);
 drop function if exists public.create_rental(uuid, uuid, jsonb, boolean, text);
 drop function if exists public.create_rental(uuid, uuid, jsonb, boolean, text, text);
@@ -1583,6 +1734,7 @@ declare
   pay text := coalesce(p_pay_with, 'platform');
   purpose text;
   waiting boolean;
+  once bigint := 0;
 begin
   perform 1 from devices where id = p_renter_device and owner = uid;
   if not found then
@@ -1608,6 +1760,9 @@ begin
   if d.last_seen is null or d.last_seen < now() - interval '90 seconds' then
     raise exception 'that host is offline';
   end if;
+  if o.kind = 'storage' and pay <> 'platform' then
+    raise exception 'Storage is paid with credits only.';
+  end if;
   if pay = 'cash_hours' and not o.accept_cash_hours then
     raise exception 'this host does not take Bonus hours';
   end if;
@@ -1630,6 +1785,12 @@ begin
   if not _fits(o.cap, o.used, spec) then
     raise exception 'that host does not have enough free space';
   end if;
+  if o.kind = 'storage' then
+    once := _storage_once(o.prices, spec);
+    if coalesce(me.credits_micro, 0) < once then
+      raise exception 'not enough credits (storing % GB costs %)', spec ->> 'gb', _credits_text(once);
+    end if;
+  end if;
 
   waiting := pay = 'cash_hours';
   update offers set used = _spec_add(used, spec, 1) where id = o.id;
@@ -1645,6 +1806,16 @@ begin
   returning * into r;
   if r.agreed_rules is not null then
     insert into consents (user_id, kind, version, rental_id) values (uid, 'rules', r.agreed_rules, r.id);
+  end if;
+  if once > 0 then
+    update profiles set credits_micro = credits_micro - once, spent_micro = spent_micro + once
+     where id = uid and credits_micro >= once;
+    if not found then
+      raise exception 'not enough credits (storing % GB costs %)', spec ->> 'gb', _credits_text(once);
+    end if;
+    insert into ledger (user_id, delta_micro, reason, rental_id) values (uid, -once, 'rent', r.id);
+    perform _pay(d.owner, floor(once * (1 - _fee()))::bigint, 'earn', r.id);
+    update rentals set charged_micro = once where id = r.id;
   end if;
   if waiting then
     perform _notify(d.owner, 'rental_request', jsonb_build_object('rental_id', r.id, 'kind', r.kind));
@@ -1688,6 +1859,7 @@ end $$;
 -- Called by the main host about once a minute with measured usage since the last report.
 -- Charges the renter and pays the host (and the standby its +25%) after the platform fee (50%).
 -- Cash hours pay for time instead: 1 Cash hour = 1 hour of the rental, and the host earns Trust Score.
+-- v10: storage reports still keep the rental going but cost nothing (storage is paid once, in create_rental).
 -- Rotates the standby every 30 minutes.
 create or replace function public.report_usage(p_rental uuid, p_device uuid, p_usage jsonb) returns jsonb
 language plpgsql volatile security definer set search_path = public, pg_temp as $$
@@ -1753,7 +1925,7 @@ begin
           + v_disk / 86400 * (r.prices ->> 'disk_gb_day')::numeric
           + v_net * (r.prices ->> 'net_gb')::numeric;
   elsif r.kind = 'storage' then
-    cost := v_store / 86400 * (r.prices ->> 'gb_day')::numeric;
+    cost := 0;  -- v10: storage was paid once when it started (create_rental); nothing per day any more
   else
     cost := v_gpu / 60 * (r.prices ->> 'gpu_min')::numeric;
   end if;
@@ -1768,6 +1940,9 @@ begin
     -- running (the renter's app was closed, a restart) is never charged. Older host apps don't send it.
     total := ceil(least(period, case when u ? 'run_s' then greatest(coalesce((u ->> 'run_s')::numeric, 0), 0) else period end)
                   * 1000 / 3600)::bigint;
+    if r.kind = 'storage' then
+      total := 0;  -- v10: storage is never charged per hour
+    end if;
     select cash_hours_milli into balance from profiles where id = r.renter for update;
     charge := least(total, balance);
     if charge > 0 then
@@ -1811,7 +1986,7 @@ begin
    where id = r.id;
 
   if r.state not in ('ended', 'out_of_credit') then
-    if left_after <= 0 then
+    if left_after <= 0 and r.kind <> 'storage' then  -- (storage is already paid for)
       perform _end_rental(r.id, 'out_of_credit', 'out_of_credit');
     elsif r.backup and r.quit_at is null and (r.standby_device is null or r.standby_since < now() - interval '30 minutes') then
       if not _pick_standby(r.id) and r.standby_device is not null then
@@ -1857,7 +2032,8 @@ end $$;
 
 -- The main host says it will leave a rental in 10, 30 or 60 minutes ("Stop sharing" with notice). The renter is told,
 -- the share takes no new renters, and a whole mini-PC gets a host to move to: it moves there by itself when the time
--- is up (paid backups keep their backup host). Leaving with 45+ minutes of notice costs no Trust Score.
+-- is up (paid backups keep their backup host). Leaving with 45+ minutes of notice costs no Trust Score (v10: storage
+-- costs nothing with any notice).
 create or replace function public.host_give_notice(p_rental uuid, p_minutes int) returns jsonb
 language plpgsql volatile security definer set search_path = public, pg_temp as $$
 declare
@@ -1891,7 +2067,8 @@ begin
   moving := r.standby_device is not null;
   perform _notify(r.renter, 'host_leaving', jsonb_build_object('rental_id', r.id, 'quit_at', r.quit_at, 'moving', moving));
   return jsonb_build_object('state', r.state, 'quit_at', r.quit_at, 'moving', moving,
-                            'trust_change', _quit_penalty(extract(epoch from r.quit_at - r.quit_notice_at) / 60));
+                            'trust_change', case when r.kind = 'storage' then 0
+                                                 else _quit_penalty(extract(epoch from r.quit_at - r.quit_notice_at) / 60) end);
 end $$;
 
 -- The host changed their mind ("Keep sharing"): the rental stays, and a host found only for the move is let go.
@@ -2102,7 +2279,7 @@ begin
       select jsonb_agg(jsonb_build_object(
         'rental_id', r.id, 'kind', r.kind, 'purpose', r.purpose, 'state', r.state,
         'role', case when d.id = r.host_device then 'main' else 'standby' end,
-        'device', d.alias, 'renter', _renter_alias(r.id),
+        'device', d.alias, 'renter', _renter_alias(r.id), 'renter_name', _public_name(r.renter),
         'renter_trust', (select trust_renter from profiles where id = r.renter),
         'spec', r.spec, 'pay_with', r.pay_with, 'created_at', r.created_at,
         'request_expires_at', r.request_expires_at, 'quit_at', r.quit_at,
@@ -2115,7 +2292,8 @@ begin
     'renting', coalesce((
       select jsonb_agg(jsonb_build_object(
         'rental_id', r.id, 'kind', r.kind, 'purpose', r.purpose, 'state', r.state, 'spec', r.spec,
-        'host', hd.alias, 'host_online', coalesce(hd.last_seen > now() - interval '90 seconds', false),
+        'host', hd.alias, 'host_name', _public_name(hd.owner),
+        'host_online', coalesce(hd.last_seen > now() - interval '90 seconds', false),
         'host_trust', _host_trust(hd.owner, r.kind), 'pay_with', r.pay_with,
         'created_at', r.created_at, 'ended_at', r.ended_at, 'end_reason', r.end_reason, 'quit_at', r.quit_at,
         'charged_micro', r.charged_micro, 'hours_used', round(r.hours_used_milli / 1000.0, 3))
@@ -2126,6 +2304,7 @@ begin
     'requests', coalesce((
       select jsonb_agg(jsonb_build_object(
         'rental_id', r.id, 'kind', r.kind, 'purpose', r.purpose, 'device', d.alias, 'renter', _renter_alias(r.id),
+        'renter_name', _public_name(r.renter),
         'renter_trust', (select trust_renter from profiles where id = r.renter), 'spec', r.spec,
         'cash_hours_available', (select round(cash_hours_milli / 1000.0, 3) from profiles where id = r.renter),
         'expires_at', r.request_expires_at) order by r.created_at)
@@ -2167,7 +2346,8 @@ begin
 end $$;
 
 -- Phone app: who rents what from whom right now, and rentals that finished in the last 7 days.
--- Only aliases: never names, e-mails, device ids, or other people's rental ids. Newest first.
+-- Only aliases (v10: and the usernames people chose to show, host_name / renter_name): never real names, e-mails,
+-- device ids, or other people's rental ids. Newest first.
 -- p_mine = true: only rentals I rent or host (the phone's "My rentals", so a busy hub can't push them out).
 drop function if exists public.market_activity(int);
 create or replace function public.market_activity(p_limit int, p_mine boolean default false) returns jsonb
@@ -2183,6 +2363,7 @@ begin
              jsonb_build_object(
                'rental_id', case when r.renter = uid or hd.owner = uid then r.id end,
                'kind', r.kind, 'purpose', r.purpose, 'host', hd.alias, 'renter', _renter_alias(r.id),
+               'host_name', _public_name(hd.owner), 'renter_name', _public_name(r.renter),
                'state', r.state, 'spec', r.spec, 'pay_with', r.pay_with,
                'started_at', coalesce(r.started_at, r.created_at), 'ended_at', r.ended_at,
                'minutes', greatest(0, floor(extract(epoch from coalesce(r.ended_at, now()) - coalesce(r.started_at, r.created_at)) / 60))::int,
@@ -2429,13 +2610,47 @@ update public.profiles set ip_offence_counted = true
  where banned_at is not null and ban_reason = 'ad farming' and not ip_offence_counted;
 
 -- ===========================================================================
+-- v10: storage is paid once per GB, and prices have limits.
+-- Storage shares (and storage rentals) get a price per GB, gb: 10 days of their old price per GB-day (at most the
+-- limit), with gb_day = gb / 10 next to it for apps before V0.0.1.7. Running storage rentals keep going and are not
+-- charged any more. Shares and running rentals priced above the limits are lowered to the limits.
+-- (Each step only changes rows that still need it, so running this file again changes nothing.)
+-- ===========================================================================
+update public.offers o
+   set prices = jsonb_build_object('gb', g.gb, 'gb_day', g.gb / 10), updated_at = now()
+  from (select id, floor(least(case when jsonb_typeof(prices -> 'gb_day') = 'number'
+                                    then greatest((prices ->> 'gb_day')::numeric, 0) else 200000 end * 10,
+                               public._price_cap('gb')))::bigint as gb
+          from public.offers where kind = 'storage' and not (prices ? 'gb')) g
+ where o.id = g.id;
+
+update public.rentals r
+   set prices = jsonb_build_object('gb', g.gb, 'gb_day', g.gb / 10)
+  from (select id, floor(least(case when jsonb_typeof(prices -> 'gb_day') = 'number'
+                                    then greatest((prices ->> 'gb_day')::numeric, 0) else 200000 end * 10,
+                               public._price_cap('gb')))::bigint as gb
+          from public.rentals where kind = 'storage' and not (prices ? 'gb')) g
+ where r.id = g.id;
+
+update public.offers o
+   set prices = public._lower_to_caps(o.prices), updated_at = now()
+ where exists (select 1 from jsonb_each(o.prices) e
+               where jsonb_typeof(e.value) = 'number' and (e.value #>> '{}')::numeric > public._price_cap(e.key));
+
+update public.rentals r
+   set prices = public._lower_to_caps(r.prices)
+ where r.state in ('requested', 'starting', 'active', 'failover')
+   and exists (select 1 from jsonb_each(r.prices) e
+               where jsonb_typeof(e.value) = 'number' and (e.value #>> '{}')::numeric > public._price_cap(e.key));
+
+-- ===========================================================================
 -- Release: the versions this hub serves. scripts/release.js checks latest_app matches the app being released.
 -- Rules for every hub change (so the app before the newest keeps working while people update):
 --   never remove or rename a function, a parameter or a returned field the previous app uses;
 --   new parameters always get a default; only add things; min_app = the release before latest_app.
 -- ===========================================================================
 insert into public.hub_meta (id, hub_version, latest_app, min_app, download_url)
-values (1, 9, '0.0.1.6', '0.0.1.4', 'https://github.com/Ishaanplaysz/FastCompute/releases/latest')
+values (1, 10, '0.0.1.7', '0.0.1.4', 'https://github.com/Ishaanplaysz/FastCompute/releases/latest')
 on conflict (id) do update
   set hub_version = excluded.hub_version, latest_app = excluded.latest_app, min_app = excluded.min_app,
       download_url = excluded.download_url, updated_at = now();
@@ -2451,6 +2666,7 @@ begin
 end $$;
 grant execute on function public.ensure_profile() to authenticated;
 grant execute on function public.accept_terms(text, text, text) to authenticated;
+grant execute on function public.set_public_name(text) to authenticated;
 grant execute on function public.register_device(text, text, jsonb) to authenticated;
 grant execute on function public.device_sync(uuid, jsonb, jsonb, bigint) to authenticated;
 grant execute on function public.upsert_offer(uuid, text, boolean, jsonb, jsonb, boolean, boolean, text, text) to authenticated;

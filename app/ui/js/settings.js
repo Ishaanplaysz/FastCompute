@@ -1,10 +1,12 @@
 'use strict';
-// Settings window: privacy (Tor), account, start with Windows, speed boost, storage folder, and About (version,
-// updates, the legal texts, support).
+// Settings window: privacy (Tor), account, username, start with Windows, speed boost, storage folder, and About
+// (version, updates, the legal texts, support).
 (function () {
   const { h, setText, show, num, clamp, ui } = FC;
   let open = null;
   let rebootNeeded = false;
+  // A username: 3-20 letters, numbers or _ (the engine and the hub check it too, and that it is free).
+  const NAME_RULE = /^[A-Za-z0-9_]{3,20}$/;
 
   function section(title, ...children) {
     return h('section', { class: 'settings-section' }, h('h3', { class: 'settings-title', text: title }), children);
@@ -68,6 +70,105 @@
 
     const account = h('div', { class: 'settings-account', id: 'set-account' });
     let accountKey = '';
+
+    // Username: others see it instead of "Host #30BB" / "Renter #9C2B". Off = they see the ID (publicName '').
+    let nameOn = false; // switched on here, maybe not saved yet
+    let nameFor = null; // the account the box was filled for
+    let nameShown = null; // the saved name last put in the box
+    const nameError = h('p', { class: 'field-error', id: 'set-name-error', role: 'alert', hidden: true });
+    const setNameError = (text) => {
+      setText(nameError, text || '');
+      show(nameError, !!text);
+    };
+    const nameInput = h('input', {
+      class: 'text-input settings-name-input', type: 'text', id: 'set-name-input', maxLength: 20, placeholder: 'Type a username',
+      autocomplete: 'off', spellcheck: false, aria: { describedby: 'set-name-hint' },
+    });
+    const nameSave = ui.button('Save', { kind: 'primary', size: 'sm', id: 'btn-set-name-save' });
+    const nameSaved = h('p', { class: 'settings-note settings-name-saved', id: 'set-name-saved', hidden: true });
+    const nameBox = h('div', { class: 'settings-name-box', id: 'set-name-box', hidden: true },
+      h('label', { class: 'field-label', htmlFor: 'set-name-input', text: 'Your username' }),
+      h('div', { class: 'settings-name-row' }, nameInput, nameSave),
+      h('p', { class: 'settings-note', id: 'set-name-hint', text: '3 to 20 letters, numbers or _. Do not use your real name.' }),
+      nameError, nameSaved);
+    async function saveName(name) {
+      const res = await FC.call('settings.update', { publicName: name }, { quiet: true });
+      if (res && typeof res === 'object') FC.patchState({ settings: Object.assign({}, FC.state.settings, res) });
+    }
+    const nameSwitch = ui.toggle({
+      label: 'Show a username instead of my ID',
+      id: 'set-public-name',
+      sub: 'People see your ID by default. Turn this on to show a name instead.',
+      onChange: async (on) => {
+        setNameError('');
+        if (on) {
+          nameOn = true;
+          show(nameBox, true);
+          nameInput.focus();
+          return true;
+        }
+        const saved = FC.state && FC.state.settings && FC.state.settings.publicName;
+        if (saved) {
+          try {
+            await saveName('');
+          } catch (e) {
+            setNameError(e.message);
+            return false;
+          }
+          FC.toast('success', 'Username removed. People see your ID again.');
+        }
+        nameOn = false;
+        show(nameBox, false);
+        return true;
+      },
+    });
+    function submitName() {
+      const name = nameInput.value.trim();
+      if (!NAME_RULE.test(name)) {
+        setNameError('Use 3 to 20 letters, numbers or _ (no spaces).');
+        return;
+      }
+      setNameError('');
+      ui.busy(nameSave, async () => {
+        try {
+          await saveName(name);
+          FC.toast('success', `Saved. People now see ${name}.`);
+        } catch (e) {
+          setNameError(e.message);
+        }
+      }, 'Saving…').catch(() => {});
+    }
+    nameSave.addEventListener('click', submitName);
+    nameInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') submitName();
+    });
+    nameInput.addEventListener('input', () => setNameError(''));
+    const nameSection = section('Username', nameSwitch.el, nameBox);
+    nameSection.id = 'set-name-section';
+
+    function paintName(s) {
+      const u = s.user;
+      // Old networks (hub before v10) have no usernames: the section stays hidden.
+      const hubVersion = s.hub && Number.isFinite(Number(s.hub.version)) && s.hub.version !== null ? Number(s.hub.version) : null;
+      show(nameSection, !!u && (hubVersion === null || hubVersion >= 10));
+      if (!u) return;
+      if (nameFor !== u.id) {
+        nameFor = u.id;
+        nameOn = false;
+        nameShown = null;
+        setNameError('');
+      }
+      const saved = s.settings && typeof s.settings.publicName === 'string' ? s.settings.publicName : '';
+      if (saved !== nameShown && document.activeElement !== nameInput) {
+        nameShown = saved;
+        nameInput.value = saved;
+      }
+      const on = nameOn || !!saved;
+      nameSwitch.set(on, { sub: `People see Host #${u.alias || '????'} by default. Turn this on to show a name instead.` });
+      show(nameBox, on);
+      setText(nameSaved, saved ? `People see you as ${saved}.` : '');
+      show(nameSaved, !!saved);
+    }
     const termsBtn = ui.button('Terms and Privacy', { kind: 'soft', size: 'sm', id: 'btn-settings-terms' });
     termsBtn.addEventListener('click', () => FC.showTerms());
     const rulesBtn = ui.button('The rules', { kind: 'soft', size: 'sm', id: 'btn-settings-rules' });
@@ -102,7 +203,8 @@
       { class: 'settings-grid' },
       h('div', { class: 'settings-col' },
         section('Privacy', privacy.el, privacyStatus, torProgress),
-        section('Account', account)),
+        section('Account', account),
+        nameSection),
       h('div', { class: 'settings-col' },
         section('This PC', autostart.el, speedBox, folderRow),
         section('About', aboutRow)),
@@ -203,6 +305,7 @@
       if (FC.system) setText(emailBtn, FC.system.supportEmail());
 
       paintAccount(s);
+      paintName(s);
     }
 
     const d = FC.dialog({

@@ -152,14 +152,16 @@ The debug APK is signed with the Android debug key, so it can be installed direc
 - **Copy the file**: copy the APK to the phone (USB, Drive, e-mail...), open it in the Files app and
   allow "Install unknown apps" for that app when Android asks.
 
-## Ads (test only)
+## Ads
 
-Rewarded ads use Google's official **test** ids (app `ca-app-pub-3940256099942544~3347511713`, rewarded
-unit `ca-app-pub-3940256099942544/5224354917`), so the ads say "Test Ad" and earn nobody money. Every ad request
+**Debug builds** use Google's official **test** ids (app `ca-app-pub-3940256099942544~3347511713`, rewarded
+unit `ca-app-pub-3940256099942544/5224354917`), so the ads say "Test Ad" and earn nobody money; the Wallet shows a
+"Test ads" label. **Release builds** use the real AdMob app `ca-app-pub-5413014537901773~6555602698` and its
+rewarded unit "Get credits" `ca-app-pub-5413014537901773/3943036744` (see `ADMOB.md`). Never tap real ads on your
+own phone: add it as a test device in AdMob first. Every ad request
 asks AdMob for non-personalized ads (`npa=1` through `AdMobAdapter`), as the Terms promise. Accounts that agreed as
 "under 18 with a parent" (`age_group` `minor_with_parent`) also get `tagForUnderAgeOfConsent` and the G content
-rating; the settings follow the account in use (an ad loaded for another account is thrown away). Before a real
-release, create an AdMob account and replace both ids in `app/build.gradle.kts`.
+rating; the settings follow the account in use (an ad loaded for another account is thrown away).
 
 Ad safety (hub v9): before an ad is shown the app asks the hub (`ad_status`) and shows the ad only when it says
 `allowed`. The Wallet shows the hub's answer in simple words: a "take a break" hint above the button, "Next ad in

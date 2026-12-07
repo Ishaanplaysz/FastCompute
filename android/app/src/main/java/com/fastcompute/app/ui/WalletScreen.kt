@@ -23,6 +23,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import com.fastcompute.app.BuildConfig
 import com.fastcompute.app.R
 import com.fastcompute.app.ads.RewardedAds
 import com.fastcompute.app.data.AdState
@@ -103,7 +104,7 @@ private fun CreditsBlock(vm: AppViewModel, profile: Profile?, now: Long, elapsed
                 IconTile(R.drawable.ic_coins, Fc.AccentText, size = 36.dp)
                 Spacer(Modifier.width(Gap.Medium))
                 Text("Your credits", style = MaterialTheme.typography.titleMedium, color = Fc.Text, modifier = Modifier.weight(1f))
-                Pill("Test ads", Fc.Muted)
+                if (BuildConfig.DEBUG) Pill("Test ads", Fc.Muted)
             }
             Spacer(Modifier.height(Gap.Medium))
             BigAmount(profile?.creditsMicro?.let { Format.credits(it) } ?: "-", "credits", valueTag = "platform_balance")

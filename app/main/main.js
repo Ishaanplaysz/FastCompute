@@ -503,23 +503,20 @@ ipcMain.handle('fc:call', async (event, method, params) => {
   return callEngine(method, params);
 });
 
-// ---------------------------------------------------------------------------- Explorer right-click → Turbo
+// ---------------------------------------------------------------------------- removed features
 
-function turboFileFrom(argv) {
-  const i = argv.indexOf('--turbo-file');
-  return i >= 0 && argv[i + 1] ? argv[i + 1] : null;
-}
-
-async function startTurboFromExplorer(file) {
-  showWindow();
-  const toast = (kind, text) => win?.webContents.send('fc:event', 'toast', { kind, text });
-  try {
-    const { guessPreset } = require('../../engine/turbo');
-    await callEngine('turbo.sendJob', { files: [file], preset: guessPreset(file) });
-    toast('success', `Turbo started for ${path.basename(file)}. Results go to "FastCompute Turbo\\Done".`);
-  } catch (e) {
-    toast('error', `Turbo: ${e.message}`);
-  }
+// Turbo (removed in V0.0.1.7) could add "Compute on FastCompute" to the Explorer right-click menu of every file.
+// Take that entry away for people who had turned it on (it only lives in this Windows user's registry).
+function removeOldTurboMenu() {
+  if (process.platform !== 'win32') return;
+  const { execFile } = require('node:child_process');
+  const key = 'HKCU\\Software\\Classes\\*\\shell\\FastComputeTurbo';
+  execFile('reg.exe', ['query', key], { windowsHide: true }, (err) => {
+    if (err) return; // not there: nothing to do
+    execFile('reg.exe', ['delete', key, '/f'], { windowsHide: true }, (e) => {
+      log(e ? `could not remove the old Turbo right-click menu: ${e.message}` : 'removed the old Turbo right-click menu');
+    });
+  });
 }
 
 // ---------------------------------------------------------------------------- app lifecycle
@@ -527,10 +524,8 @@ async function startTurboFromExplorer(file) {
 if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
-  app.on('second-instance', (_e, argv) => {
+  app.on('second-instance', () => {
     showWindow();
-    const file = turboFileFrom(argv);
-    if (file) startTurboFromExplorer(file);
   });
   app.whenReady().then(async () => {
     log(`FastCompute starting (profile ${PROFILE})`);
@@ -541,8 +536,7 @@ if (!app.requestSingleInstanceLock()) {
     startEngine();
     createTray();
     createWindow();
-    const file = turboFileFrom(process.argv);
-    if (file) startTurboFromExplorer(file);
+    removeOldTurboMenu();
   });
 
   app.on('window-all-closed', () => {

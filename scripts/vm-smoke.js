@@ -126,7 +126,7 @@ async function main() {
     r = await exec(fc, "env -u no_proxy -u NO_PROXY curl -s -m 15 -o /dev/null -w '%{http_connect}' https://localhost:8443/");
     check('CONNECT to localhost blocked', r.stdout === '403', `CONNECT ${r.stdout}`);
     r = await exec(fc, 'command -v zip unzip ffmpeg pip3 python3 git >/dev/null && echo ok');
-    check('Turbo tools present (zip, unzip, ffmpeg, pip3, python3, git)', r.stdout === 'ok', r.stdout || r.stderr);
+    check('tools present (zip, unzip, ffmpeg, pip3, python3, git)', r.stdout === 'ok', r.stdout || r.stderr);
     check('proxy counted bytes', proxy.bytes > 1000, `${proxy.bytes} bytes`);
 
     const fn = await connect(vm.sshPort, 'fcnet', fcnet.private);

@@ -110,7 +110,7 @@ async function tab(id) {
   if (id === 'rent') return rentView('market');
   await sleep(300);
 }
-// Rent & Share has three views: market (Rent), share-pc (Share your PC) and share-part (Share a part).
+// Rent & Share has two views: market (Rent) and share-pc (Share your PC).
 async function rentView(v) {
   if (await js(`document.body.dataset.tab !== 'rent'`)) {
     await click('#tab-rent');
@@ -405,6 +405,8 @@ async function step(name, fn) {
     } catch (_) {
       // ignore
     }
+    // A dialog left open by the failed step would block the next steps.
+    await closeOverlays().catch(() => {});
   }
 }
 
@@ -533,31 +535,6 @@ async function tour() {
     await scrollTop();
   });
 
-  await step('share-part', async () => {
-    await rentView('share-part');
-    report.checks.sharePartLead = await js(`document.getElementById('share-part-lead').textContent`);
-    await shot('11a-share-part-off', 'Share a part: RAM, CPU, GPU, Storage cards');
-    await click('#share-part-ram-toggle');
-    await agreeHost();
-    await waitFor(`/Waiting for someone|In use/.test(document.getElementById('share-part-ram-status').textContent)`, 'RAM part ready', 15000);
-    report.checks.ramPartAmounts = await js(`[...document.querySelectorAll('#share-part-ram-amount option')].map((o) => o.value)`);
-    report.checks.ramPartAlreadyShared = await js(`(document.getElementById('share-part-ram-shared') || {}).textContent || ''`);
-    await clearToasts();
-    await shot('11b-share-part-ram-on', 'RAM part on; amounts limited by what Share your PC uses');
-    await rentView('share-pc');
-    await click('#share-gpu-toggle');
-    await agreeHost();
-    await rentView('share-part');
-    await click('#share-part-gpu-toggle');
-    await agreeHost();
-    await sleep(800);
-    report.checks.gpuBothTabsNote = await js(`(() => { const e = document.getElementById('share-part-gpu-both'); return !!e && e.getClientRects().length > 0; })()`);
-    await scrollTo('#share-part-gpu-toggle');
-    await clearToasts();
-    await shot('11c-share-part-gpu-both', 'GPU shared in both tabs: 2 jobs at once each');
-    await scrollTop();
-  });
-
   await step('rent', async () => {
     await tab('rent');
     await waitFor(`document.querySelectorAll('#rent-results .offer').length > 5`, 'offers');
@@ -654,8 +631,8 @@ async function tour() {
     report.checks.recommendedByTrust = await js(`[...document.querySelectorAll('#rent-recommended-list .rec-card .trust-badge')].map((b) => Number(b.textContent))`);
     report.checks.hoursBadges = await js(`[...document.querySelectorAll('#rent-results .badge, #rent-recommended-list .badge')].filter((b) => b.textContent.trim() === 'Takes Bonus hours').length`);
     await shot('18a-rent-recommended', 'Recommended (most trusted) + "Takes Bonus hours" badges');
-    // Rent a mini-PC with Bonus hours: it waits for the host to say yes.
-    await click('#rent-recommended-list .rec-card[data-offer^="minipc"] [data-act="rent"]');
+    // Rent a mini-PC with Bonus hours ("Rent now"): it waits for the host to say yes.
+    await click('#rent-results .offer[data-offer="minipc-A7F3"] [data-act="rent"]');
     await waitShown('#rent-pay');
     report.checks.payChoices = await js(`[...document.querySelectorAll('#rent-pay option')].map((o) => o.value + (o.disabled ? ' (disabled)' : ''))`);
     await setValue('#rent-pay', 'cash_hours');
@@ -697,9 +674,107 @@ async function tour() {
     await clearToasts();
     await shot('18f-share-cash-hours', 'Share: prices, "Let people pay with Bonus hours", renters use their own internet');
     await scrollTop();
-    await rentView('share-part');
-    report.checks.partHoursBoxes = await js(`['ram', 'cpu', 'gpu', 'storage'].map((k) => k + ':' + !!document.querySelector('#share-part-' + k + '-cash-hours'))`);
     await tab('mystuff');
+  });
+
+  // The cart: Add to cart on the Rent page, My cart, Assemble (a bit small, Pick a system, rules) and the new
+  // computer starting in My stuff.
+  await step('cart', async () => {
+    await open('fresh');
+    await tab('rent');
+    await waitFor(`document.querySelectorAll('#rent-results .offer').length > 5`, 'offers');
+    await clearToasts();
+    report.checks.addToCartButtons = await js(`document.querySelectorAll('#rent-results .offer [data-act="add"]').length`);
+    await shot('32a-rent-add-to-cart', 'Rent: every offer has a big Add to cart button');
+    await click('#rent-results .offer[data-offer="minipc-E5D2"] [data-act="add"]');
+    await waitShown('#cart-add-confirm');
+    await setValue('#cart-add-cores', '4');
+    await setValue('#cart-add-ram', '8');
+    await setValue('#cart-add-disk', '40');
+    await shot('32b-cart-add-pc', 'Add a PC: cores, memory and disk from one host');
+    await click('#cart-add-confirm');
+    await waitGone('.dialog-backdrop');
+    await click('#rent-results .offer[data-offer="gpu-A7F3"] [data-act="add"]');
+    await waitFor(`FC.state.cart && FC.state.cart.items.length === 2`, 'graphics card in the cart');
+    await click('#rent-results .offer[data-offer="storage-C4B8"] [data-act="add"]');
+    await waitShown('#cart-add-confirm');
+    await setValue('#cart-add-gb', '20');
+    await click('#cart-add-confirm');
+    await waitFor(`FC.state.cart.items.length === 3`, 'storage in the cart');
+    await waitGone('.dialog-backdrop');
+    // A second PC: asked first, because the brain and the memory have to be in the same PC.
+    await click('#rent-results .offer[data-offer="minipc-A7F3"] [data-act="add"]');
+    await waitShown('#btn-confirm-yes');
+    report.checks.replacePc = await js(`document.querySelector('#dialog-layer .dialog-text').textContent`);
+    await shot('32c-cart-replace-pc', 'a second PC: Replace the PC in your cart?');
+    await click('#btn-confirm-no');
+    await waitGone('.dialog-backdrop');
+    await clearToasts();
+    await click('#tab-cart');
+    await waitFor(`document.body.dataset.tab === 'cart'`, 'My cart');
+    await sleep(500);
+    report.checks.cartBadge = await js(`document.getElementById('cart-count').textContent`);
+    report.checks.cartItems = await js(`[...document.querySelectorAll('#cart-items .cart-item')].map((c) => c.innerText.replace(/\\s+/g, ' '))`);
+    await shot('33-cart', 'My cart: PC + graphics card + storage, totals, Assemble');
+    // 1 GB of memory: "Your computer is a bit small", and Ubuntu can not be picked.
+    const ram = await js(`document.querySelector('.cart-item[data-kind="pc"] select[id$="-ram"]').id`);
+    await setValue(`#${ram}`, '1');
+    await waitFor(`FC.state.cart.warnings.some((w) => w.level === 'warn')`, 'a warning');
+    await click('#cart-assemble');
+    await waitShown('#assemble-anyway');
+    report.checks.smallWarnings = await js(`[...document.querySelectorAll('#assemble-warnings li')].map((li) => li.textContent)`);
+    await shot('34-cart-a-bit-small', 'Your computer is a bit small: Add more / Build it anyway');
+    await click('#assemble-anyway');
+    await waitShown('#sys-terminal');
+    report.checks.ubuntuOffWith1Gb = await js(`document.getElementById('sys-ubuntu').getAttribute('aria-disabled')`);
+    await click('#assemble-back');
+    await waitGone('.dialog-backdrop');
+    await setValue(`#${ram}`, '8');
+    await waitFor(`!FC.state.cart.warnings.some((w) => w.level === 'warn')`, 'no warning');
+    await click('#cart-assemble');
+    await waitShown('#sys-terminal');
+    // Keyboard focus shows the info box; so does the mouse (wait for the dialog's own first focus).
+    await sleep(250);
+    await js(`document.getElementById('sys-alpine').focus()`);
+    await sleep(150);
+    report.checks.sysInfoOnFocus = await js(`document.getElementById('sys-info').innerText.replace(/\\s+/g, ' ')`);
+    await click('#sys-ubuntu');
+    await js(`document.getElementById('sys-ubuntu').dispatchEvent(new MouseEvent('mouseenter'))`);
+    await sleep(150);
+    report.checks.sysInfoOnHover = await js(`document.getElementById('sys-info').innerText.replace(/\\s+/g, ' ')`);
+    await shot('35-cart-pick-system', 'Pick a system: 3 cards, the info box, Keep my files');
+    await click('#assemble-build');
+    await agreeRules();
+    await waitFor(`document.body.dataset.tab === 'mystuff'`, 'My stuff');
+    report.checks.cartEmptyAfter = await js(`FC.state.cart.items.length === 0`);
+    await waitFor(`FC.state.rentals.some((r) => r.start && r.start.pct >= 35)`, 'start progress', 8000);
+    await clearToasts();
+    await shot('36-computer-starting', 'the new computer starting: one card, progress bar with the step');
+    await waitFor(`(() => { const b = document.querySelector('#mystuff-rentals .computer [data-act="desktop"]'); return !!b && b.getClientRects().length > 0; })()`, 'computer ready', 15000);
+    await clearToasts();
+    await shot('37-computer-ready', 'ready: one computer card listing its parts, Open desktop');
+  });
+
+  await step('cart-nopc', async () => {
+    await open('fresh');
+    await tab('rent');
+    await waitFor(`document.querySelectorAll('#rent-results .offer').length > 5`, 'offers');
+    await click('#rent-results .offer[data-offer="gpu-A7F3"] [data-act="add"]');
+    await waitFor(`FC.state.cart && FC.state.cart.items.length === 1`, 'graphics card in the cart');
+    await click('#tab-cart');
+    await click('#cart-assemble');
+    await waitShown('#assemble-go-rent');
+    await clearToasts();
+    await shot('38-cart-no-pc', 'Assemble without a PC: Add a PC first + Go to Rent');
+    await click('#assemble-go-rent');
+    await waitFor(`document.body.dataset.tab === 'rent'`, 'back on Rent');
+  });
+
+  await step('computer', async () => {
+    await open('computer');
+    await tab('mystuff');
+    await clearToasts();
+    await shot('39-computer-running', 'an assembled Ubuntu computer running: its parts, meters, Open desktop');
   });
 
   await step('terminal', async () => {
@@ -764,23 +839,6 @@ async function tour() {
     await clearToasts();
     await scrollTo('#gpu-result');
     await shot('25-gpu-demo', 'GPU demo result in My stuff');
-    await scrollTop();
-  });
-
-  await step('turbo', async () => {
-    await tab('turbo');
-    await clearToasts();
-    await shot('26-turbo', 'Turbo page');
-    await setValue('#turbo-preset', 'video-mp4');
-    await click('#turbo-send');
-    await waitFor(`document.querySelectorAll('#turbo-jobs .job').length > 0`, 'job listed');
-    await sleep(2500);
-    await clearToasts();
-    await shot('27-turbo-job-running');
-    await scrollTo('#turbo-connect');
-    await click('#turbo-connect');
-    await waitShown('#turbo-bridge .code-box');
-    await shot('28-turbo-connect', 'ssh command for my mini-PC');
     await scrollTop();
   });
 
@@ -855,9 +913,6 @@ async function tour() {
     await open('fresh');
     await tab('mystuff');
     await shot('40-mystuff-empty', 'signed in, nothing rented or shared');
-    await tab('turbo');
-    await scrollTo('#turbo-connect');
-    await shot('41-turbo-empty', 'no jobs, no mini-PC to connect');
     await scrollTop();
   });
 
@@ -891,8 +946,6 @@ async function tour() {
     report.checks.shareStopping = await js(`(document.getElementById('share-storage-stopping') || {}).textContent || ''`);
     report.checks.busyDesktopLine = await js(`document.getElementById('share-minipc-desktop').textContent`);
     await shot('53-share-busy', 'Share page with everything on (storage stopping later)');
-    await tab('turbo');
-    await shot('54-turbo-busy', 'running / done / failed jobs');
     // Three accounts on this PC. Switching stops this account's rentals here, so it asks first.
     await tab('home');
     await click('#avatar-btn');
@@ -1205,7 +1258,7 @@ async function tour() {
 
   await step('sparse', async () => {
     await open('sparse');
-    for (const id of ['home', 'rent', 'share', 'mystuff', 'turbo']) await tab(id);
+    for (const id of ['home', 'rent', 'share', 'mystuff']) await tab(id);
     await tab('mystuff');
     await shot('80-sparse-mystuff', 'engine state with missing/null fields');
     await tab('share');

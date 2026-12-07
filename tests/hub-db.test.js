@@ -313,7 +313,8 @@ const spec = { cores: 1, ram_gb: 1, disk_gb: 1 };
 test('credits: hosts keep half of what renters pay, and every 500 credits earned gives 1 Cash hour', async () => {
   const host = await user('one-host');
   const hostDev = await device(host, 'pc-one-host');
-  const offer = await share(host, hostDev, { cores: 4, ram_gb: 8, disk_gb: 50 }, { cpu_core_h: 1000 * CREDIT, ram_gb_h: 400 * CREDIT, disk_gb_day: 0 });
+  // 100 credits per core-hour is the most a host may ask (v10)
+  const offer = await share(host, hostDev, { cores: 10, ram_gb: 10, disk_gb: 50 }, { cpu_core_h: 100 * CREDIT, ram_gb_h: 40 * CREDIT, disk_gb_day: 0 });
   assert.deepEqual(Object.keys(offer).sort(), ['accept_cash_hours', 'active', 'cap', 'id', 'internet', 'kind', 'prices', 'share_as', 'used']);
   assert.equal(offer.accept_cash_hours, false, 'Cash hours are off unless the host turns them on');
   const renter = await user('one-renter');
@@ -321,8 +322,8 @@ test('credits: hosts keep half of what renters pay, and every 500 credits earned
   await db.query('update profiles set credits_micro = $2 where id = $1', [renter, 5000 * CREDIT]);
 
   const listed = (await db.call(renter, 'list_offers', { p_kind: 'minipc', p_need: null, p_limit: 50 })).find((o) => o.offer_id === offer.id);
-  assert.equal(listed.prices.cpu_core_h, 1000 * CREDIT);
-  assert.equal(listed.est_per_hour, 1400 * CREDIT);
+  assert.equal(listed.prices.cpu_core_h, 100 * CREDIT);
+  assert.equal(listed.est_per_hour, 140 * CREDIT);
   assert.equal(listed.accept_cash_hours, false);
   for (const k of ['accepts', 'cash_prices', 'est_cash_per_hour']) assert.ok(!(k in listed), k);
 
@@ -332,11 +333,16 @@ test('credits: hosts keep half of what renters pay, and every 500 credits earned
   await assert.rejects(db.call(renter, 'create_rental', {
     p_offer: offer.id, p_renter_device: renterDev, p_spec: spec, p_backup: false, p_pay_with: 'cash_hours',
   }), /does not take Bonus hours/);
-  const r = await db.call(renter, 'create_rental', { p_offer: offer.id, p_renter_device: renterDev, p_spec: spec, p_backup: false });
+  const r = await db.call(renter, 'create_rental', {
+    p_offer: offer.id, p_renter_device: renterDev, p_spec: { cores: 10, ram_gb: 10, disk_gb: 1 }, p_backup: false,
+  });
   assert.equal(r.state, 'starting');
   assert.equal(r.pay_with, 'platform');
   await rewind(r.rental_id, 3600);
-  const paid = await db.call(host, 'report_usage', { p_rental: r.rental_id, p_device: hostDev, p_usage: { cpu_core_s: 3600, ram_gb_s: 3600 } });
+  // an hour of 10 cores (1000 credits) and 10 GB of RAM (400 credits)
+  const paid = await db.call(host, 'report_usage', {
+    p_rental: r.rental_id, p_device: hostDev, p_usage: { cpu_core_s: 10 * 3600, ram_gb_s: 10 * 3600 },
+  });
   assert.equal(paid.earned_micro, 700 * CREDIT);
   assert.equal(await credits(renter), 3600 * CREDIT);
 
@@ -1134,8 +1140,8 @@ test('ad farming: claims keep the IP, a ban blocks the account, the 2nd banned a
 
 test('app versions: the newest and the one before work, older apps are out of support', async () => {
   const info = await db.call(null, 'hub_info');
-  assert.equal(info.hub, 9);
-  assert.equal(info.latest, '0.0.1.6');
+  assert.equal(info.hub, 10);
+  assert.equal(info.latest, '0.0.1.7');
   assert.equal(info.min, '0.0.1.4');
   assert.match(info.download, /^https:\/\/github\.com\/Ishaanplaysz\/FastCompute\/releases\/latest$/);
   assert.equal(info.support, 'Support.FastCompute@gmail.com');
@@ -1143,22 +1149,22 @@ test('app versions: the newest and the one before work, older apps are out of su
 
   const u = await user('versions');
   const as = (v) => db.call(u, 'ensure_profile', {}, { 'x-fastcompute-version': v === undefined ? null : v });
-  for (const ok of ['0.0.1.4', 'V0.0.1.4', '0.0.1.6', '0.0.2']) assert.ok(await as(ok), `${ok} works`);
-  await assert.rejects(as('0.0.1.2'), /This version of FastCompute \(V0\.0\.1\.2\) is out of support\. Please update to the newest version \(V0\.0\.1\.6\)/);
+  for (const ok of ['0.0.1.4', 'V0.0.1.4', '0.0.1.6', '0.0.1.7', '0.0.2']) assert.ok(await as(ok), `${ok} works`);
+  await assert.rejects(as('0.0.1.2'), /This version of FastCompute \(V0\.0\.1\.2\) is out of support\. Please update to the newest version \(V0\.0\.1\.7\)/);
   await assert.rejects(as('0.0.0.9'), /out of support/);
   // Apps that don't say their version (or say nonsense) count as 0.0.1.3: out of support since V0.0.1.6.
   await assert.rejects(as(undefined), /\(V0\.0\.1\.3\) is out of support.*releases\/latest/);
   await assert.rejects(as('0.0.1.3'), /out of support/);
   await assert.rejects(as('not-a-version'), /out of support/);
 
-  // The next release (0.0.1.7) moves the window on: 0.0.1.4 stops working.
-  await db.query(`update hub_meta set latest_app = '0.0.1.7', min_app = '0.0.1.6'`);
+  // A later release (0.0.1.8, serving 0.0.1.7 and newer) moves the window on: 0.0.1.4 stops working.
+  await db.query(`update hub_meta set latest_app = '0.0.1.8', min_app = '0.0.1.7'`);
   try {
-    await assert.rejects(as('0.0.1.4'), /\(V0\.0\.1\.4\) is out of support\. Please update to the newest version \(V0\.0\.1\.7\)/);
-    assert.ok(await as('0.0.1.6'));
+    await assert.rejects(as('0.0.1.4'), /\(V0\.0\.1\.4\) is out of support\. Please update to the newest version \(V0\.0\.1\.8\)/);
     assert.ok(await as('0.0.1.7'));
+    assert.ok(await as('0.0.1.8'));
   } finally {
-    await db.query(`update hub_meta set latest_app = '0.0.1.6', min_app = '0.0.1.4'`);
+    await db.query(`update hub_meta set latest_app = '0.0.1.7', min_app = '0.0.1.4'`);
   }
 });
 
@@ -1451,4 +1457,230 @@ test('ad safety: admin tools list strikes, clear them, and unbanning lifts a 90-
   await db.query(`select admin_unban_account('ads-admin-90@local.test')`);
   assert.ok(await db.call(v, 'ensure_profile'));
   assert.equal((await adProfile(v)).ad_strikes, 0);
+});
+
+// ---------------------------------------------------------------------------- v10: price limits, storage paid once, usernames
+
+// V0.0.1.7 knows the price limits and storage paid per GB; older apps (friends' V0.0.1.6 test builds, V0.0.1.4) don't.
+const NEW_APP = { 'x-fastcompute-version': '0.0.1.7' };
+const OLD_APP = { 'x-fastcompute-version': '0.0.1.6' };
+
+test('v10 prices: 100 credits is the most; more is refused in plain words, older apps are lowered to it', async () => {
+  const host = await user('cap-host');
+  const hostDev = await device(host, 'pc-cap-host');
+  const caps = { minipc: { cores: 2, ram_gb: 4, disk_gb: 10 }, gpu: { slots: 1 }, storage: { gb: 10 } };
+  const up = (kind, prices, headers = NEW_APP) => db.call(host, 'upsert_offer', {
+    p_device: hostDev, p_kind: kind, p_active: true, p_cap: caps[kind], p_prices: prices, p_internet: true,
+  }, headers);
+  const most = 100 * CREDIT;
+  for (const [kind, key] of [['minipc', 'cpu_core_h'], ['minipc', 'ram_gb_h'], ['minipc', 'disk_gb_day'], ['minipc', 'net_gb'],
+    ['gpu', 'gpu_min'], ['storage', 'gb']]) {
+    await assert.rejects(up(kind, { [key]: most + 1 }), /That price is too high\. The most is 100 credits\./, key);
+    assert.equal((await up(kind, { [key]: most })).prices[key], most, `${key}: 100 credits is fine`);
+  }
+  for (const old of [OLD_APP, { 'x-fastcompute-version': '0.0.1.4' }]) {
+    assert.equal((await up('minipc', { cpu_core_h: 500 * CREDIT }, old)).prices.cpu_core_h, most, 'an older app is lowered, not refused');
+    assert.equal((await up('gpu', { gpu_min: 101 * CREDIT }, old)).prices.gpu_min, most);
+  }
+  await assert.rejects(up('minipc', { cpu_core_h: -1 }), /price cpu_core_h out of range/);
+  const off = await db.call(host, 'upsert_offer', {
+    p_device: hostDev, p_kind: 'minipc', p_active: false, p_cap: caps.minipc, p_prices: { cpu_core_h: 500 * CREDIT }, p_internet: true,
+  }, NEW_APP);
+  assert.deepEqual([off.active, off.prices.cpu_core_h], [false, most], 'turning a share off always works (the price is lowered)');
+});
+
+test('v10 storage: priced per GB and paid once when it starts, never per day; older apps send and see gb_day', async () => {
+  const host = await user('store-host');
+  const hostDev = await device(host, 'pc-store-host');
+  const store = (prices, headers = NEW_APP) => db.call(host, 'upsert_offer', {
+    p_device: hostDev, p_kind: 'storage', p_active: true, p_cap: { gb: 100 }, p_prices: prices, p_internet: true,
+  }, headers);
+  // Older apps send a price per GB-day: 10 days of it is the price per GB (at most 100 credits).
+  assert.deepEqual((await store({ gb_day: 300000 }, OLD_APP)).prices, { gb: 3 * CREDIT, gb_day: 300000 });
+  assert.deepEqual((await store({ gb_day: 50 * CREDIT }, { 'x-fastcompute-version': '0.0.1.4' })).prices,
+    { gb: 100 * CREDIT, gb_day: 10 * CREDIT });
+  assert.deepEqual((await store({})).prices, { gb: 2 * CREDIT, gb_day: 200000 }, '2 credits per GB unless the host says');
+  const offer = await store({ gb: 3 * CREDIT, gb_day: 1 });
+  assert.deepEqual(offer.prices, { gb: 3 * CREDIT, gb_day: 300000 }, 'gb wins; gb_day is always gb / 10');
+  const synced = (await db.call(host, 'device_sync', { p_device: hostDev })).offers.find((o) => o.id === offer.id);
+  assert.deepEqual(synced.prices, { gb: 3 * CREDIT, gb_day: 300000 });
+
+  const renter = await user('store-renter');
+  const renterDev = await device(renter, 'pc-store-renter');
+  const listed = (await db.call(renter, 'list_offers', { p_kind: 'storage', p_need: { gb: 10 }, p_limit: 50 }))
+    .find((o) => o.offer_id === offer.id);
+  assert.deepEqual(listed.prices, { gb: 3 * CREDIT, gb_day: 300000 });
+  const rent = (extra = {}) => db.call(renter, 'create_rental', {
+    p_offer: offer.id, p_renter_device: renterDev, p_spec: { gb: 10 }, p_backup: false, ...extra,
+  });
+  await assert.rejects(rent({ p_pay_with: 'cash_hours' }), /Storage is paid with credits only/);
+  await db.query('update profiles set credits_micro = $2 where id = $1', [renter, 29 * CREDIT]);
+  await assert.rejects(rent(), /not enough credits \(storing 10 GB costs 30 credits\)/);
+  assert.deepEqual(await offerUsed(offer.id), { gb: 0 }, 'nothing is held when it fails');
+
+  // 10 GB at 3 credits per GB: 30 credits, paid right away, and the host gets its half right away.
+  await db.query('update profiles set credits_micro = $2 where id = $1', [renter, 200 * CREDIT]);
+  const r = await rent();
+  assert.equal(r.charged_micro, 30 * CREDIT);
+  assert.deepEqual(r.prices, { gb: 3 * CREDIT, gb_day: 300000 });
+  assert.equal(await credits(renter), 170 * CREDIT);
+  assert.equal(await credits(host), 215 * CREDIT);
+  assert.deepEqual((await db.call(renter, 'list_ledger', { p_limit: 1 })).map((l) => [l.reason, l.delta_micro, l.rental_id]),
+    [['rent', -30 * CREDIT, r.rental_id]]);
+  const hosted = (await db.call(host, 'device_sync', { p_device: hostDev })).hosting.find((h) => h.rental_id === r.rental_id);
+  assert.equal(hosted.earned_micro, 15 * CREDIT);
+  assert.deepEqual(hosted.prices, { gb: 3 * CREDIT, gb_day: 300000 });
+
+  // Keeping the files costs nothing more, even with no credits left: the rental keeps going.
+  await db.query('update profiles set credits_micro = 0 where id = $1', [renter]);
+  for (let i = 0; i < 2; i++) {
+    await rewind(r.rental_id, 3600);
+    const rep = await db.call(host, 'report_usage', { p_rental: r.rental_id, p_device: hostDev, p_usage: { stored_gb_s: 10 * 3600 } });
+    assert.deepEqual([rep.state, rep.earned_micro], ['active', 0]);
+  }
+  assert.equal(await credits(renter), 0);
+  assert.equal(await credits(host), 215 * CREDIT);
+  assert.equal(Number((await rental(r.rental_id)).charged_micro), 30 * CREDIT);
+});
+
+test('v10 Trust Score: a storage host loses at most 1 per rental for stopping right away, nothing with notice or offline', async () => {
+  const host = await user('st-trust-host');
+  const hostDev = await device(host, 'pc-st-trust-host');
+  const shareStorage = () => db.call(host, 'upsert_offer', {
+    p_device: hostDev, p_kind: 'storage', p_active: true, p_cap: { gb: 50 }, p_prices: { gb: CREDIT }, p_internet: true,
+  }, NEW_APP);
+  const offer = await shareStorage();
+  const renter = await user('st-trust-renter');
+  const renterDev = await device(renter, 'pc-st-trust-renter');
+  await db.query('update profiles set trust_storage = 20 where id = $1', [host]);
+  const rent = () => db.call(renter, 'create_rental', { p_offer: offer.id, p_renter_device: renterDev, p_spec: { gb: 1 }, p_backup: false });
+  const storageTrust = async () => (await profile(host)).trust_storage;
+
+  // Stopping right away: 1 per rental (a mini-PC loses 5).
+  const a = await rent();
+  const b = await rent();
+  for (const x of [a, b]) await db.call(host, 'end_rental', { p_rental: x.rental_id });
+  assert.equal((await rental(a.rental_id)).end_reason, 'host_stopped');
+  assert.equal(await storageTrust(), 18);
+
+  // Any notice, even 10 minutes: nothing.
+  const c = await rent();
+  const n = await db.call(host, 'host_give_notice', { p_rental: c.rental_id, p_minutes: 10 });
+  assert.deepEqual([n.trust_change, n.moving], [0, false]);
+  await timeIsUp(c.rental_id, 10);
+  await db.call(host, 'device_sync', { p_device: hostDev });
+  assert.equal((await rental(c.rental_id)).end_reason, 'host_left');
+  assert.equal(await storageTrust(), 18);
+
+  // Being offline: nothing, even when the rental ends because the host stayed away.
+  await shareStorage(); // (the notice stopped the share taking new renters)
+  const d = await rent();
+  await db.query(`update devices set last_seen = now() - interval '20 minutes' where id = $1`, [hostDev]);
+  await db.call(renter, 'check_failover', { p_rental: d.rental_id });
+  assert.equal((await rental(d.rental_id)).end_reason, 'host_lost');
+  assert.equal(await storageTrust(), 18);
+  assert.deepEqual(await trustReasons(host), ['quit_without_notice:-1', 'quit_without_notice:-1']);
+});
+
+test('v10 usernames: set, change and clear; nobody else may have it in any capitals; plain-words errors', async () => {
+  const ann = await user('name-ann');
+  const bob = await user('name-bob');
+  const set = (uid, name) => db.call(uid, 'set_public_name', { p_name: name });
+  assert.equal((await db.call(ann, 'ensure_profile')).public_name, null, 'off until someone picks one');
+  const p = await set(ann, ' Ann_42 ');
+  assert.equal(p.public_name, 'Ann_42');
+  assert.equal(p.alias, (await db.call(ann, 'ensure_profile')).alias, 'the answer is the profile, like ensure_profile');
+  assert.equal((await db.call(ann, 'ensure_profile')).public_name, 'Ann_42');
+  for (const taken of ['Ann_42', 'ann_42', 'ANN_42']) await assert.rejects(set(bob, taken), /That username is taken\. Try another one\./, taken);
+  for (const bad of ['ab', 'a'.repeat(21), 'has space', 'dash-name', 'Ann.42', 'Zo\u00eb']) {
+    await assert.rejects(set(bob, bad), /Use 3 to 20 letters, numbers or _ \(no spaces\)\./, bad);
+  }
+  for (const fake of ['Host_A7F3', 'host', 'RENTER9C2B', 'Renter_x', 'FastCompute_Help', 'xXfuckXx']) {
+    await assert.rejects(set(bob, fake), /Please pick a different username\./, fake);
+  }
+  assert.equal((await set(ann, 'ann_42')).public_name, 'ann_42', 'other capitals of your own name are fine');
+  assert.equal((await set(ann, '')).public_name, null, "'' turns it off");
+  assert.equal((await set(bob, 'ANN_42')).public_name, 'ANN_42', 'a name someone let go is free again');
+  assert.equal((await set(bob, null)).public_name, null, 'null turns it off too');
+
+  // At most 5 new usernames an hour; sending the same one again or turning it off always works.
+  const cy = await user('name-cy');
+  for (let i = 1; i <= 5; i++) await set(cy, `cy_${i}`);
+  assert.equal((await set(cy, 'cy_5')).public_name, 'cy_5');
+  await assert.rejects(set(cy, 'cy_6'), /You changed your username 5 times in the last hour/);
+  assert.equal((await set(cy, '')).public_name, null);
+});
+
+test('v10 usernames: others see host_name / renter_name next to the IDs (null until set), never accounts or e-mails', async () => {
+  const host = await user('named-host');
+  const renter = await user('named-renter');
+  const stranger = await user('named-stranger');
+  const hostDev = await device(host, 'pc-named-host');
+  const renterDev = await device(renter, 'pc-named-renter');
+  const offer = await share(host, hostDev, { cores: 2, ram_gb: 4, disk_gb: 10 });
+  const r = await db.call(renter, 'create_rental', { p_offer: offer.id, p_renter_device: renterDev, p_spec: spec, p_backup: false });
+  assert.equal(r.host_name, null);
+  const names = async () => {
+    const market = (await db.call(stranger, 'list_offers', { p_kind: 'minipc', p_need: null, p_limit: 50 })).find((o) => o.offer_id === offer.id);
+    const feed = await db.call(stranger, 'market_activity', { p_limit: 100 });
+    const act = feed.renting.find((x) => x.host === market.host);
+    const renting = (await db.call(renter, 'device_sync', { p_device: renterDev })).renting.find((x) => x.rental_id === r.rental_id);
+    const hosting = (await db.call(host, 'device_sync', { p_device: hostDev })).hosting.find((x) => x.rental_id === r.rental_id);
+    const hostView = (await db.call(host, 'account_overview')).hosting.find((x) => x.rental_id === r.rental_id);
+    const renterView = (await db.call(renter, 'account_overview')).renting.find((x) => x.rental_id === r.rental_id);
+    assert.match(market.host, /^[0-9A-F]{4,6}$/, 'the IDs stay next to the names');
+    assert.match(act.renter, /^[0-9A-F]{4}$/);
+    return {
+      text: JSON.stringify([market, feed]),
+      hostNames: [market.host_name, act.host_name, renting.host_name, renterView.host_name],
+      renterNames: [act.renter_name, hosting.renter_name, hostView.renter_name],
+    };
+  };
+  const before = await names();
+  assert.deepEqual([...before.hostNames, ...before.renterNames], [null, null, null, null, null, null, null]);
+
+  await db.call(host, 'set_public_name', { p_name: 'Hana_Hosts' });
+  await db.call(renter, 'set_public_name', { p_name: 'Rex_Rents' });
+  const after = await names();
+  assert.deepEqual(after.hostNames, ['Hana_Hosts', 'Hana_Hosts', 'Hana_Hosts', 'Hana_Hosts']);
+  assert.deepEqual(after.renterNames, ['Rex_Rents', 'Rex_Rents', 'Rex_Rents']);
+  for (const secret of ['named-host', 'named-renter', host, renter, hostDev]) assert.ok(!after.text.includes(secret), `no ${secret}`);
+
+  await db.call(host, 'set_public_name', { p_name: null });
+  assert.equal((await names()).hostNames[0], null, 'turned off: only the ID again');
+});
+
+// Last: runs setup.sql (the hub update) on this database.
+test('v10 upgrade: prices above the limits are lowered, storage gets a price per GB, and running it again changes nothing', async () => {
+  const host = await user('v10up-host');
+  const hostDev = await device(host, 'pc-v10up-host');
+  const pc = await share(host, hostDev, { cores: 4, ram_gb: 8, disk_gb: 20 });
+  const store = await db.call(host, 'upsert_offer', {
+    p_device: hostDev, p_kind: 'storage', p_active: true, p_cap: { gb: 50 }, p_prices: {}, p_internet: true,
+  });
+  const renter = await user('v10up-renter');
+  const renterDev = await device(renter, 'pc-v10up-renter');
+  const r = await db.call(renter, 'create_rental', { p_offer: pc.id, p_renter_device: renterDev, p_spec: spec, p_backup: false });
+  const s = await db.call(renter, 'create_rental', { p_offer: store.id, p_renter_device: renterDev, p_spec: { gb: 5 }, p_backup: false });
+  const done = await db.call(renter, 'create_rental', { p_offer: pc.id, p_renter_device: renterDev, p_spec: spec, p_backup: false });
+  await db.call(renter, 'end_rental', { p_rental: done.rental_id });
+  // What a v9 hub has: prices up to 1000 credits, and storage priced per GB-day.
+  const v9pc = { cpu_core_h: 300 * CREDIT, ram_gb_h: 500000, disk_gb_day: 200000, net_gb: 900 * CREDIT };
+  for (const [table, id, prices] of [['offers', pc.id, v9pc], ['rentals', r.rental_id, v9pc], ['rentals', done.rental_id, v9pc],
+    ['offers', store.id, { gb_day: 250000 }], ['rentals', s.rental_id, { gb_day: 250000 }]]) {
+    await db.query(`update ${table} set prices = $2::jsonb where id = $1`, [id, JSON.stringify(prices)]);
+  }
+
+  const setupSql = fs.readFileSync(path.join(__dirname, '..', 'supabase', 'setup.sql'), 'utf8');
+  const prices = async (table, id) => (await db.query(`select prices from ${table} where id = $1`, [id])).rows[0].prices;
+  const lowered = { cpu_core_h: 100 * CREDIT, ram_gb_h: 500000, disk_gb_day: 200000, net_gb: 100 * CREDIT };
+  for (const run of [1, 2]) {
+    await db.db.exec(setupSql);
+    assert.deepEqual(await prices('offers', pc.id), lowered, `run ${run}: the share is lowered to the limits`);
+    assert.deepEqual(await prices('rentals', r.rental_id), lowered, 'and so is its running rental');
+    assert.deepEqual(await prices('rentals', done.rental_id), v9pc, 'finished rentals stay as they were');
+    assert.deepEqual(await prices('offers', store.id), { gb: 2.5 * CREDIT, gb_day: 250000 }, 'storage: 10 days of the old price');
+    assert.deepEqual(await prices('rentals', s.rental_id), { gb: 2.5 * CREDIT, gb_day: 250000 });
+  }
+  assert.equal((await db.call(null, 'hub_info')).hub, 10);
 });

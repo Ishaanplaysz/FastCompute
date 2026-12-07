@@ -155,7 +155,7 @@ fun DeveloperScreen(vm: AppViewModel, onClose: () -> Unit) {
                 Spacer(Modifier.height(4.dp))
                 Muted("Version ${BuildConfig.VERSION_NAME} (${BuildConfig.BUILD_TYPE})")
                 Muted(if (vm.googleConfigured) "Google sign-in: set up" else "Google sign-in: not set up on this build")
-                Muted("Ads: Google test ads")
+                Muted(if (BuildConfig.DEBUG) "Ads: Google test ads" else "Ads: real ads (AdMob)")
             }
         }
     }

@@ -27,19 +27,31 @@ function defaultSettings(machine, profileDir) {
         prices: { cpuCoreHour: 1, ramGbHour: 0.5, diskGbDay: 0.2, netGb: 0.5 },
         acceptCashHours: false,
       },
-      storage: { enabled: false, gb: 10, folder: path.join(profileDir, 'shared-storage'), prices: { storageGbDay: 0.2 } },
+      // storageGb: credits per GB, paid once when someone stores (no daily charge)
+      storage: { enabled: false, gb: 10, folder: path.join(profileDir, 'shared-storage'), prices: { storageGb: 2 } },
       gpu: { enabled: false, prices: { gpuMinute: 0.1 }, acceptCashHours: false },
-      // "Share a part": separate from the whole-PC shares above, with their own amounts and prices.
-      // acceptCashHours: people may pay with Cash hours (the host says yes first). Storage takes credits only.
-      parts: {
-        ram: { enabled: false, ramGb: Math.max(1, Math.min(8, Math.floor(ramGb / 4))), prices: { ramGbHour: 0.5 }, acceptCashHours: false },
-        cpu: { enabled: false, cores: Math.max(1, Math.min(2, Math.floor(cores / 4))), prices: { cpuCoreHour: 1 }, acceptCashHours: false },
-        gpu: { enabled: false, prices: { gpuMinute: 0.1 }, acceptCashHours: false },
-        storage: { enabled: false, gb: 10, prices: { storageGbDay: 0.2 } },
-      },
     },
-    turbo: { folderEnabled: true, rightClick: false },
   };
+}
+
+// Settings of features removed in V0.0.1.7: "Share a part" (sharing.parts) and Turbo (turbo).
+// Parts that were still switched on are turned off at the hub by the engine after its next sync (retireOldParts).
+function dropRemovedKeys(settings) {
+  let changed = false;
+  const oldParts = [];
+  const parts = settings.sharing?.parts;
+  if (parts !== undefined) {
+    if (parts && typeof parts === 'object') {
+      for (const [part, cfg] of Object.entries(parts)) if (cfg?.enabled) oldParts.push(part);
+    }
+    delete settings.sharing.parts;
+    changed = true;
+  }
+  if ('turbo' in settings) {
+    delete settings.turbo;
+    changed = true;
+  }
+  return { changed, oldParts };
 }
 
 // Settings that only Cash credits used (removed in v4). Cash hours stay, but storage never takes them.
@@ -54,8 +66,38 @@ function dropCashKeys(sharing) {
       }
     }
   };
-  for (const share of [sharing.minipc, sharing.gpu, sharing.parts?.ram, sharing.parts?.cpu, sharing.parts?.gpu]) drop(share, CASH_KEYS);
-  for (const share of [sharing.storage, sharing.parts?.storage]) drop(share, [...CASH_KEYS, 'acceptCashHours']);
+  for (const share of [sharing.minipc, sharing.gpu]) drop(share, CASH_KEYS);
+  drop(sharing.storage, [...CASH_KEYS, 'acceptCashHours']);
+  return changed;
+}
+
+// The most a host may ask, in credits per unit (the hub has the same caps). Prices are never below 0.
+const PRICE_MAX = { cpuCoreHour: 100, ramGbHour: 100, diskGbDay: 100, netGb: 100, gpuMinute: 100, storageGb: 100 };
+
+// Storage used to cost per GB-day (storageGbDay); now it is paid once per GB (storageGb = 10 x the old price, at most
+// the cap). Saved prices above the caps are lowered to the cap. Returns true when something changed.
+function fixPrices(sharing, saved) {
+  let changed = false;
+  const st = sharing.storage?.prices;
+  if (st && 'storageGbDay' in st) {
+    if (saved?.storage?.prices?.storageGb === undefined) {
+      st.storageGb = Math.min(PRICE_MAX.storageGb, Math.round((Number(st.storageGbDay) || 0) * 1000) / 100);
+    }
+    delete st.storageGbDay;
+    changed = true;
+  }
+  for (const share of [sharing.minipc, sharing.gpu, sharing.storage]) {
+    const prices = share?.prices;
+    if (!prices || typeof prices !== 'object') continue;
+    for (const [k, max] of Object.entries(PRICE_MAX)) {
+      if (prices[k] === undefined) continue;
+      const v = Math.min(max, Math.max(0, Number(prices[k]) || 0));
+      if (v !== prices[k]) {
+        prices[k] = v;
+        changed = true;
+      }
+    }
+  }
   return changed;
 }
 
@@ -92,13 +134,16 @@ class Profile {
   loadSettings(machine) {
     const saved = readJson(this.path('settings.json'), {});
     this.settings = deepMerge(defaultSettings(machine, this.dir), saved);
-    let changed = dropCashKeys(this.settings.sharing);
-    // "Only RAM" on the whole-PC share moved to its own "Share a part" RAM share.
+    const removed = dropRemovedKeys(this.settings);
+    this.oldParts = removed.oldParts; // "Share a part" shares that were still on (names), for the engine's log
+    let changed = removed.changed;
+    if (dropCashKeys(this.settings.sharing)) changed = true;
+    if (fixPrices(this.settings.sharing, saved?.sharing)) changed = true;
+    // "Only RAM" on the whole-PC share (very old versions) is gone: that share is switched off.
     const mp = this.settings.sharing.minipc;
     if ('ramOnly' in mp) {
       const { ramOnly, ...rest } = mp;
       if (ramOnly) {
-        this.settings.sharing.parts.ram = { ...this.settings.sharing.parts.ram, enabled: !!mp.enabled, ramGb: mp.ramGb };
         rest.enabled = false;
         rest.cores = defaultSettings(machine, this.dir).sharing.minipc.cores;
       }
@@ -173,4 +218,4 @@ class Profile {
   }
 }
 
-module.exports = { Profile, defaultRoot, deepMerge };
+module.exports = { Profile, defaultRoot, deepMerge, PRICE_MAX };

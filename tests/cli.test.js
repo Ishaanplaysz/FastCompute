@@ -1,7 +1,6 @@
 'use strict';
 // The `fc` command line (bin/fc.js) against the local control server (engine/control.js) of a stand-in app:
-// finding the running app, `fc status`, `fc run` (sends this folder, streams the job's output, exits with its code)
-// and its error messages.
+// finding the running app, `fc status` and its error messages (`fc run` went away with Turbo).
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -80,7 +79,7 @@ test('fc without a command, or with help, says how to use it', async () => {
   for (const args of [[], ['help'], ['--help']]) {
     const r = await fc(args);
     assert.equal(r.code, 0, args.join(' '));
-    assert.deepEqual(r.lines, ['fc run <command...>   run a command on your mini-PC with this folder', 'fc status             credits and rentals']);
+    assert.deepEqual(r.lines, ['fc status             credits and rentals']);
   }
 });
 
@@ -130,7 +129,7 @@ test('--profile and FC_PROFILE pick which running app fc talks to; --profile win
 });
 
 test('fc reports what the app says went wrong, and refuses unknown commands', async (t) => {
-  await app(t, 'grumpy', () => {
+  const grumpy = await app(t, 'grumpy', () => {
     throw new Error('Please register first (it is free and gives you 200 credits).');
   });
   const r = await fc(['status', '--profile', 'grumpy']);
@@ -139,62 +138,9 @@ test('fc reports what the app says went wrong, and refuses unknown commands', as
 
   const unknown = await fc(['launch', '--profile', 'grumpy']);
   assert.equal(unknown.code, 2);
-  assert.equal(unknown.stderr.trim(), 'fc: unknown command "launch" (try: fc run, fc status)');
-  const empty = await fc(['run', '--profile', 'grumpy']);
-  assert.equal(empty.code, 2);
-  assert.equal(empty.stderr.trim(), 'fc: usage: fc run <command...>   e.g.  fc run python3 train.py');
-});
-
-// A stand-in app that runs a Turbo job: some output comes before the app answers with the job id, the rest after.
-function turboApp(job) {
-  return (method, params, engine) => {
-    if (method !== 'turbo.sendJob') throw new Error(`unexpected ${method}`);
-    engine.emit('turbo.output', { jobId: 'j1', data: 'starting\n' });
-    setTimeout(() => {
-      engine.emit('turbo.output', { jobId: 'someone-else', data: 'not this job\n' });
-      engine.emit('turbo.output', { jobId: 'j1', data: 'epoch 1 done\n' });
-      engine.emit('state', { turbo: { jobs: [{ id: 'j1', state: 'uploading', progress: 40, message: 'Sending your package (locked)…' }] } });
-      // (repeated: fc only starts reading job states once it knows its job id)
-      const timer = setInterval(() => engine.emit('state', { turbo: { jobs: [job] } }), 50);
-      engine.once('stop', () => clearInterval(timer));
-    }, 100);
-    return { jobId: 'j1' };
-  };
-}
-
-test('fc run sends this folder and the command, shows only its own output and exits with the job\'s exit code', async (t) => {
-  const work = fs.mkdtempSync(path.join(ROOT, 'project-'));
-  const done = { id: 'j1', state: 'failed', exitCode: 3, message: 'It stopped with an error (code 3). See output.txt.' };
-  const engine = await app(t, 'runner', turboApp(done));
-  t.after(() => engine.emit('stop'));
-  // The command's own --profile is left for the command (fc's own goes before the command, or in FC_PROFILE).
-  const r = await fc(['run', 'cargo', 'build', '--profile', 'release'], { cwd: work, env: { FC_PROFILE: 'runner' } });
-  assert.equal(r.code, 3, r.stderr);
-  assert.equal(r.stdout, 'starting\nepoch 1 done\n');
-  assert.match(r.stderr, /^fc: sending project-\w+ to your mini-PC…\n/);
-  assert.match(r.stderr, /Sending your package \(locked\)… 40%/);
-  assert.ok(r.stderr.trimEnd().endsWith('fc: It stopped with an error (code 3). See output.txt.'), r.stderr);
-  assert.equal(engine.calls.length, 1);
-  const [method, params] = engine.calls[0];
-  assert.equal(method, 'turbo.sendJob');
-  assert.equal(params.preset, 'custom');
-  assert.equal(params.command, 'cargo build --profile release');
-  assert.equal(params.baseDir.toLowerCase(), work.toLowerCase());
-  assert.equal(params.resultDir.toLowerCase(), work.toLowerCase(), 'results come back into the same folder');
-});
-
-test('fc run exits 0 when the job is done, and 1 when it failed without an exit code', async (t) => {
-  const ok = await app(t, 'ok', turboApp({ id: 'j1', state: 'done', exitCode: 0, message: 'Done! 2 files came back.' }));
-  const bad = await app(t, 'bad', turboApp({ id: 'j1', state: 'failed', exitCode: null, message: 'Your mini-PC is not connected right now.' }));
-  t.after(() => {
-    ok.emit('stop');
-    bad.emit('stop');
-  });
-  const good = await fc(['--profile', 'ok', 'run', 'make']);
-  assert.equal(good.code, 0, good.stderr);
-  assert.ok(good.stderr.trimEnd().endsWith('fc: Done! 2 files came back.'));
-  const failed = await fc(['run', '--profile', 'bad', 'make']);
-  assert.equal(failed.code, 1);
-  assert.ok(failed.stderr.trimEnd().endsWith('fc: Your mini-PC is not connected right now.'));
-  assert.equal(bad.calls[0][1].command, 'make');
+  assert.equal(unknown.stderr.trim(), 'fc: unknown command "launch" (try: fc status)');
+  const run = await fc(['run', 'make', '--profile', 'grumpy']);
+  assert.equal(run.code, 2, 'fc run went away with Turbo');
+  assert.equal(run.stderr.trim(), 'fc: unknown command "run" (try: fc status)');
+  assert.deepEqual(grumpy.calls.map(([m]) => m), ['app.getState'], 'unknown commands never reach the app');
 });

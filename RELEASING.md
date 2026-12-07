@@ -10,7 +10,7 @@
 
 ## Stages
 
-1. **Alpha** (now, from V0.0.1.6): friends and early testers. Things may break and credits may be reset.
+1. **Alpha** (now, from V0.0.1.7): friends and early testers. Things may break and credits may be reset.
    Publish it as a normal release named `FastCompute V<version> (Alpha)`, **not** as a GitHub "pre-release": the
    apps' updater and the website download buttons use `releases/latest`, which skips pre-releases.
 2. **Beta**: open to everyone, still free credits only.

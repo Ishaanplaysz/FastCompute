@@ -1,22 +1,21 @@
 'use strict';
 // Rent & Share -> "Share your PC": others rent your whole mini-PC (cores + RAM + disk), your storage folder and
 // your graphics card from the Rent tab. One card per kind: switch, amounts (dropdowns), prices (number inputs)
-// and the engine's status line. FC.shareUi holds the pieces that "Share a part" (tab-share-part.js) uses too.
+// and the engine's status line.
 (function () {
   const { h, setText, show, num, clamp, fmt, ui } = FC;
   FC.views = FC.views || {};
   const t = {};
 
-  // Saves a change. target: 'minipc' | 'storage' | 'gpu' (Share your PC) or { part: 'ram' | 'cpu' | 'gpu' | 'storage' }.
+  // Saves a change. kind: 'minipc' | 'storage' | 'gpu'.
   // opts.quiet: no toast when it fails (the caller shows the error itself).
-  FC.sharingUpdate = async function (target, patch, reason, opts) {
+  FC.sharingUpdate = async function (kind, patch, reason, opts) {
     if (!FC.requireAccount(reason || 'Sign in to share and earn credits.')) return false;
-    const where = typeof target === 'string' ? { kind: target } : { part: target.part };
     const who = FC.state && FC.state.user ? FC.state.user.id : null;
-    const sharing = await FC.call('sharing.update', Object.assign(where, patch), opts);
+    const sharing = await FC.call('sharing.update', Object.assign({ kind }, patch), opts);
     // Only use the answer if the same account is still signed in (a switch stops sharing).
     const still = FC.state && FC.state.user && FC.state.user.id === who;
-    if (still && sharing && typeof sharing === 'object' && (where.kind ? sharing[where.kind] : sharing.parts)) FC.patchState({ sharing });
+    if (still && sharing && typeof sharing === 'object' && sharing[kind]) FC.patchState({ sharing });
     return true;
   };
 
@@ -49,35 +48,32 @@
   }
 
   const GPU_UNSUPPORTED = "This graphics card can't be shared yet. You can still rent one in the Rent tab.";
-  const GPU_BOTH = 'Your GPU is shared in both tabs, so each tab takes up to 2 jobs at once.';
 
+  // The most any price can be (credits). The engine and the hub refuse higher prices too.
+  const PRICE_MAX = 100;
+  const TOO_HIGH = `That price is too high. The most is ${PRICE_MAX} credits.`;
   // Price keys: [label, decimals].
   const PRICES = {
     cpuCoreHour: ['Per core, per hour', 2],
     ramGbHour: ['Per GB of RAM, per hour', 2],
     diskGbDay: ['Per GB of disk, per day', 3],
-    storageGbDay: ['Per GB, per day', 3],
+    storageGb: ['Per GB (paid once)', 2],
     gpuMinute: ['Per GPU-minute', 2],
   };
-  const PRICE_KEYS = { minipc: ['cpuCoreHour', 'ramGbHour', 'diskGbDay'], storage: ['storageGbDay'], gpu: ['gpuMinute'], ram: ['ramGbHour'], cpu: ['cpuCoreHour'] };
 
-  // One thing you share: a Share your PC kind ({ kind }) or a part ({ part }). Its element ids start with share-<id>-.
+  // One thing you share ({ kind }). Its element ids start with share-<kind>-.
   // A change that fails (e.g. "Nothing is left to share here: ...") shows in the card's red error box, not a toast.
-  function target({ kind, part }) {
-    const name = part || kind;
-    const id = part ? `part-${part}` : kind;
-    const error = ui.status({ id: `share-${id}-error` });
+  function target({ kind }) {
+    const error = ui.status({ id: `share-${kind}-error` });
     return {
-      id,
+      id: kind,
       kind,
-      part,
-      keys: PRICE_KEYS[name],
       error,
-      where: () => (part ? { part } : { kind }),
-      cfg: () => (part ? FC.state.sharing.parts[part] : FC.state.sharing[kind]),
+      where: () => ({ kind }),
+      cfg: () => FC.state.sharing[kind],
       async update(patch) {
         try {
-          const ok = await FC.sharingUpdate(part ? { part } : kind, patch, undefined, { quiet: true });
+          const ok = await FC.sharingUpdate(kind, patch, undefined, { quiet: true });
           if (ok) error.set(null);
           return ok;
         } catch (e) {
@@ -91,24 +87,43 @@
     };
   }
 
+  // A price box with "Most: 100" next to it. A higher price is refused: the box goes back to the saved price and
+  // a red line says why (it shows while typing, too).
   function priceField(tg, key, id) {
     const [label, decimals] = PRICES[key];
-    return ui.numberField({
-      id, label, unit: 'credits', min: 0.01, max: 100, step: decimals === 3 ? 0.001 : 0.01, decimals, compact: true,
-      onCommit: (v) => tg.update({ prices: Object.assign({}, tg.cfg().prices, { [key]: v }) }),
+    const tooHigh = h('span', { class: 'field-error price-too-high', id: `${id}-too-high`, role: 'alert', hidden: true });
+    let field = null;
+    const check = (v) => {
+      const bad = num(v) > PRICE_MAX;
+      setText(tooHigh, bad ? TOO_HIGH : '');
+      show(tooHigh, bad);
+      field.input.setAttribute('aria-invalid', bad ? 'true' : 'false');
+      return !bad;
+    };
+    field = ui.numberField({
+      id, label, unit: 'credits', min: 0.01, max: 1e6, step: decimals === 3 ? 0.001 : 0.01, decimals, compact: true,
+      onInput: (v) => check(v),
+      onCommit: (v) => (check(v) ? tg.update({ prices: Object.assign({}, tg.cfg().prices, { [key]: v }) }) : false),
     });
+    // The arrows stop at the most; a typed higher number is refused by check().
+    field.input.max = String(PRICE_MAX);
+    field.input.setAttribute('aria-describedby', `${id}-most`);
+    field.el.querySelector('.num-wrap').appendChild(h('span', { class: 'price-most', id: `${id}-most`, text: `Most: ${PRICE_MAX}` }));
+    field.el.appendChild(tooHigh);
+    return field;
   }
 
   // How many people use a share right now: its running main rentals in state.hosting (backups do not count).
   const RUNNING_MAIN = (x) => x.role === 'main' && !['ended', 'requested', 'denied'].includes(x.state);
   function usersOf(tg) {
     const s = FC.state || {};
-    return (s.hosting || []).filter((x) => RUNNING_MAIN(x)
-      && (tg.part ? x.shareAs === tg.part : (!x.shareAs || x.shareAs === 'pc') && x.kind === tg.kind)).length;
+    return (s.hosting || []).filter((x) => RUNNING_MAIN(x) && (!x.shareAs || x.shareAs === 'pc') && x.kind === tg.kind).length;
   }
 
   // "People are using this. When should it stop?" Resolves 60 | 30 | 10 | 'now', or null (Cancel).
-  function askWhenToStop() {
+  // Storage costs less Trust Score: nothing with any notice, at most 1 point right now.
+  function askWhenToStop(kind) {
+    const storage = kind === 'storage';
     let d = null;
     const pick = (value, label, id, danger) => {
       const b = ui.button(label, { kind: danger ? 'danger' : 'soft', block: true, id });
@@ -119,9 +134,9 @@
     const body = h('div', { class: 'stop-choices' },
       h('p', { class: 'dialog-text', text: 'People are using this. When should it stop?' }),
       first,
-      pick(30, 'In 30 minutes (-2 Trust Score)', 'stop-notice-30'),
-      pick(10, 'In 10 minutes (-4 Trust Score)', 'stop-notice-10'),
-      pick('now', 'Right now (-5 Trust Score)', 'stop-notice-now', true),
+      pick(30, storage ? 'In 30 minutes (no Trust Score loss)' : 'In 30 minutes (-2 Trust Score)', 'stop-notice-30'),
+      pick(10, storage ? 'In 10 minutes (no Trust Score loss)' : 'In 10 minutes (-4 Trust Score)', 'stop-notice-10'),
+      pick('now', storage ? 'Right now (-1 Trust Score)' : 'Right now (-5 Trust Score)', 'stop-notice-now', true),
       h('p', { class: 'dialog-note', text: 'Until then, no one new can rent it. The people using it move to another host by themselves.' }));
     d = FC.dialog({
       title: 'Stop sharing?',
@@ -137,7 +152,7 @@
   // a notice keeps it on until then (false puts the switch back on).
   async function switchOff(tg) {
     if (!usersOf(tg)) return tg.update({ enabled: false });
-    const when = await askWhenToStop();
+    const when = await askWhenToStop(tg.kind);
     if (!when) return false;
     if (when === 'now') return tg.update({ enabled: false });
     let res;
@@ -227,46 +242,6 @@
     };
   }
 
-  // One small grey line under an amount, e.g. "8 GB is already shared in Share a part."
-  function sharedNote(field, id) {
-    const el = h('span', { class: 'field-sub', id, hidden: true });
-    field.el.querySelector('.field-texts').appendChild(el);
-    return {
-      el,
-      set(text) {
-        setText(el, text);
-        show(el, !!text);
-      },
-    };
-  }
-  const round1 = (v) => Math.round(num(v) * 10) / 10;
-  const alreadyCores = (n, where) => (n > 0 ? `${fmt.plural(round1(n), 'core is', 'cores are')} already shared in ${where}.` : '');
-  const alreadyGb = (n, where) => (n > 0 ? `${round1(n)} GB is already shared in ${where}.` : '');
-
-  // What each tab gives out right now (only shares that are on). A RAM part also gives 1 core per 8 GB to run
-  // it (parts.ram.cores when the engine says), a CPU part gives ramPerCoreGb of RAM with every core.
-  function sharedAmounts(sh) {
-    const p = sh.parts;
-    const pc = { cores: 0, ramGb: 0, diskGb: 0 };
-    if (sh.minipc.enabled) {
-      pc.cores += num(sh.minipc.cores);
-      pc.ramGb += num(sh.minipc.ramGb);
-      pc.diskGb += num(sh.minipc.diskGb);
-    }
-    if (sh.storage.enabled) pc.diskGb += num(sh.storage.gb);
-    const part = { cores: 0, ramGb: 0, diskGb: 0 };
-    if (p.ram.enabled) {
-      part.ramGb += num(p.ram.ramGb);
-      part.cores += has(p.ram.cores) ? num(p.ram.cores) : Math.max(1, Math.ceil(num(p.ram.ramGb) / 8));
-    }
-    if (p.cpu.enabled) {
-      part.cores += num(p.cpu.cores);
-      part.ramGb += num(p.cpu.cores) * (has(p.cpu.ramPerCoreGb) ? num(p.cpu.ramPerCoreGb) : 2);
-    }
-    if (p.storage.enabled) part.diskGb += num(p.storage.gb);
-    return { pc, part };
-  }
-
   // "Folder  C:\...  [Change]" for shared storage.
   function folderRow(id, sub) {
     const path = h('span', { class: 'folder-path', id: `${id}-path` });
@@ -295,11 +270,6 @@
     };
   }
 
-  FC.shareUi = {
-    has, choices, target, section, priceField, cashHoursBox, sharedNote, sharedAmounts, alreadyCores, alreadyGb, folderRow, gpuRow,
-    GPU_UNSUPPORTED, GPU_BOTH,
-  };
-
   // ---------------------------------------------------------------- the Share your PC view
   const DISK_STEPS = [5, 10, 20, 40, 60, 80, 120, 160, 200, 300, 500, 1000];
   const STORAGE_STEPS = [5, 10, 20, 50, 100, 200, 500, 1000, 2000];
@@ -316,9 +286,6 @@
     t.mpCores = ui.selectField({ id: 'share-cores', label: 'CPU cores', sub: 'How many cores others can use', onCommit: (v) => PC.minipc.update({ cores: num(v) }) });
     t.mpRam = ui.selectField({ id: 'share-ram', label: 'Memory', sub: 'How much RAM others can use', onCommit: (v) => PC.minipc.update({ ramGb: num(v) }) });
     t.mpDisk = ui.selectField({ id: 'share-disk', label: 'Disk space', sub: 'Space for the mini-PCs you host', onCommit: (v) => PC.minipc.update({ diskGb: num(v) }) });
-    t.mpCoresShared = sharedNote(t.mpCores, 'share-cores-shared');
-    t.mpRamShared = sharedNote(t.mpRam, 'share-ram-shared');
-    t.mpDiskShared = sharedNote(t.mpDisk, 'share-disk-shared');
     t.mpPriceCore = priceField(PC.minipc, 'cpuCoreHour', 'share-price-core');
     t.mpPriceRam = priceField(PC.minipc, 'ramGbHour', 'share-price-ram');
     t.mpPriceDisk = priceField(PC.minipc, 'diskGbDay', 'share-price-disk');
@@ -334,20 +301,19 @@
     t.st = section(PC.storage, 'storage', 'Storage', 'Others keep files in a folder you choose.');
     t.stFolder = folderRow('share-folder');
     t.stGb = ui.selectField({ id: 'share-storage-gb', label: 'Space to share', sub: 'Taken from your free disk space', onCommit: (v) => PC.storage.update({ gb: num(v) }) });
-    t.stGbShared = sharedNote(t.stGb, 'share-storage-gb-shared');
-    t.stPrice = priceField(PC.storage, 'storageGbDay', 'share-price-storage');
+    t.stPrice = priceField(PC.storage, 'storageGb', 'share-price-storage');
+    t.stPriceNote = h('p', { class: 'card-note', id: 'share-storage-price-note', text: 'People pay this once for every GB they keep with you.' });
     t.stUsed = ui.meter({ label: 'Used by others' });
-    t.st.card.body.append(t.stFolder.el, t.stGb.el, h('div', { class: 'price-grid price-grid-1' }, t.stPrice.el), t.stUsed.el);
+    t.st.card.body.append(t.stFolder.el, t.stGb.el, h('div', { class: 'price-grid price-grid-1' }, t.stPrice.el), t.stPriceNote, t.stUsed.el);
 
     // GPU
     t.gp = section(PC.gpu, 'gpu', 'Graphics card', 'Others run short GPU tasks on your graphics card.');
     t.gpName = gpuRow('share-gpu-name');
     t.gpUnsupported = h('div', { class: 'flash flash-warn', id: 'share-gpu-unsupported', hidden: true, text: GPU_UNSUPPORTED });
     t.gpPrice = priceField(PC.gpu, 'gpuMinute', 'share-price-gpu');
-    t.gpBoth = h('p', { class: 'card-note', id: 'share-gpu-both', hidden: true, text: GPU_BOTH });
     t.gpBusy = h('div', { class: 'stat-line', id: 'share-gpu-busy' });
     t.gpHours = cashHoursBox(PC.gpu);
-    t.gp.card.body.append(t.gpName.el, t.gpUnsupported, h('div', { class: 'price-grid price-grid-1' }, t.gpPrice.el), t.gpHours.el, t.gpBoth, t.gpBusy);
+    t.gp.card.body.append(t.gpName.el, t.gpUnsupported, h('div', { class: 'price-grid price-grid-1' }, t.gpPrice.el), t.gpHours.el, t.gpBusy);
 
     panel.append(t.lead, t.earned, t.mp.card.el, t.st.card.el, t.gp.card.el);
   }
@@ -357,11 +323,9 @@
     const sh = s.sharing;
     const mx = sh.max;
     const known = has(m.cores);
-    const inParts = sharedAmounts(sh).part;
     setText(t.earned, s.user ? `Earned today: ${fmt.credits(sh.earnedToday)} credits · All time: ${fmt.credits(sh.earnedTotal)} credits` : 'Sign in to share and earn credits.');
 
-    // CPU and RAM. Limits come from state.sharing.max (what Share a part uses is already taken off),
-    // or from this PC alone when the engine does not send max.
+    // CPU and RAM. Limits come from state.sharing.max, or from this PC alone when the engine does not send max.
     const mp = sh.minipc;
     const pcCores = Math.floor(num(m.cores)) - 1;
     const pcRam = Math.floor(num(m.ramGb)) - 4;
@@ -376,8 +340,6 @@
     let note = '';
     if (known && pcCores < 1) note = 'This PC needs at least 2 CPU cores to share.';
     else if (known && pcRam < 1) note = 'This PC needs more than 5 GB of RAM to share.';
-    else if (limited && maxCores < 1) note = 'All your spare CPU cores are shared in Share a part. Share fewer there first.';
-    else if (limited && maxRam < 1) note = 'All your spare RAM is shared in Share a part. Share less there first.';
     setText(t.mpNote, note);
     show(t.mpNote, !!note);
     const coresNow = Math.max(1, Math.round(num(mp.cores, 1)));
@@ -386,9 +348,6 @@
     t.mpCores.set(coresNow, { options: withCurrent(range(1, Math.max(1, maxCores)), coresNow).map((v) => ({ value: v, label: fmt.plural(v, 'core', 'cores') })), disabled: !canShare });
     t.mpRam.set(ramNow, { options: opt(withCurrent(range(1, Math.max(1, maxRam)), ramNow), 'GB'), disabled: !canShare });
     t.mpDisk.set(diskNow, { options: opt(choices(DISK_STEPS, maxDisk, diskNow), 'GB'), disabled: !canShare });
-    t.mpCoresShared.set(alreadyCores(inParts.cores, 'Share a part'));
-    t.mpRamShared.set(alreadyGb(inParts.ramGb, 'Share a part'));
-    t.mpDiskShared.set(alreadyGb(inParts.diskGb, 'Share a part'));
     t.mpPriceCore.set(num(mp.prices.cpuCoreHour), { disabled: !canShare });
     t.mpPriceRam.set(num(mp.prices.ramGbHour), { disabled: !canShare });
     t.mpPriceDisk.set(num(mp.prices.diskGbDay), { disabled: !canShare });
@@ -424,8 +383,7 @@
     const maxStorage = has(mx.storage.gb) ? Math.floor(num(mx.storage.gb)) : Math.max(5, Math.floor(num(m.diskFreeGb)) - 10);
     const gbNow = Math.round(num(st.gb, 10));
     t.stGb.set(gbNow, { options: opt(choices(STORAGE_STEPS, maxStorage, gbNow), 'GB') });
-    t.stGbShared.set(alreadyGb(inParts.diskGb, 'Share a part'));
-    t.stPrice.set(num(st.prices.storageGbDay));
+    t.stPrice.set(num(st.prices.storageGb));
     const shareGb = Math.max(0, num(st.gb));
     t.stUsed.set(shareGb ? (num(st.usedGb) / shareGb) * 100 : 0, `${fmt.gb(st.usedGb)} of ${fmt.gb(shareGb)}`);
     t.st.card.el.classList.toggle('is-on', !!st.enabled);
@@ -442,7 +400,6 @@
     show(t.gpPrice.el.parentElement, supported);
     t.gpHours.set(g.acceptCashHours);
     show(t.gpHours.el, supported);
-    show(t.gpBoth, supported && !!g.enabled && !!sh.parts.gpu.enabled);
     let busy = 'Sharing is off.';
     if (g.enabled) busy = g.busy ? 'Busy: someone is using your graphics card right now.' : 'Ready. Waiting for work.';
     setText(t.gpBusy, busy);

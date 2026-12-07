@@ -1,6 +1,6 @@
 'use strict';
-// Rent & Share page. Three big tabs at the top: "Rent" (the marketplace below), "Share your PC" (tab-share.js)
-// and "Share a part" (tab-share-part.js). The last tab is remembered.
+// Rent & Share page. Two big tabs at the top: "Rent" (the marketplace below) and "Share your PC" (tab-share.js).
+// The last tab is remembered.
 // Rent: a marketplace of everything hosts offer. Search + categories + filters run in the page; the list comes
 // from market.list({ kind: 'all' }) and refreshes every 15 s while the Rent tab is open.
 (function () {
@@ -11,7 +11,6 @@
   const VIEWS = [
     { value: 'market', label: 'Rent' },
     { value: 'share-pc', label: 'Share your PC' },
-    { value: 'share-part', label: 'Share a part' },
   ];
   const VIEW_KEY = 'fc.rentShareView';
   const isView = (v) => VIEWS.some((x) => x.value === v);
@@ -61,6 +60,11 @@
     }
   };
 
+  // The last list of offers: My cart reads host names, graphics card names and the most you can pick from it.
+  FC.offerById = (offerId) => (offerId ? offers.find((o) => o.offerId === offerId) || null : null);
+  FC.loadOffers = () => (offers.length ? Promise.resolve() : load(false));
+  const hostLabel = (o) => o.hostName || o.host || 'Host';
+
   function specText(o) {
     const c = capOf(o);
     if (o.kind === 'storage') return `${fmt.gb(c.gb)} free`;
@@ -69,7 +73,7 @@
   }
 
   function haystack(o) {
-    const words = [o.host, KIND_NAME[o.kind], o.gpuName, o.cpuModel, specText(o)];
+    const words = [o.host, o.hostName, KIND_NAME[o.kind], o.gpuName, o.cpuModel, specText(o)];
     if (o.kind === 'minipc') words.push('mini-pc minipc cpu ram memory computer vm');
     if (o.kind === 'storage') words.push('storage disk files space');
     if (o.kind === 'gpu') words.push('gpu graphics card');
@@ -139,7 +143,7 @@
     return { input, el: h('label', { class: 'filter-field', htmlFor: id }, h('span', { class: 'filter-label', text: label }), input) };
   }
 
-  // ---------------------------------------------------------------- page: the three tabs
+  // ---------------------------------------------------------------- page: the two tabs
   function mount(panel) {
     t.views = ui.segmented({ id: 'rent-view', label: 'Rent or share', options: VIEWS, value: view, onChange: (v) => setView(v) });
     t.views.el.classList.add('segmented-big');
@@ -151,7 +155,6 @@
     }
     mountMarket(t.panes.market);
     FC.views.sharePc.mount(t.panes['share-pc']);
-    FC.views.sharePart.mount(t.panes['share-part']);
     panel.append(t.views.el, ...VIEWS.map((v) => t.panes[v.value]));
     applyView();
   }
@@ -248,10 +251,12 @@
     paint();
   }
 
-  // "1.20 credits" (per hour; the column and the card say so).
+  // "1.20 credits" (per hour; the column and the card say so). Storage is paid once: "2.00 credits per GB".
   function priceText(o) {
+    if (o.kind === 'storage') return `${fmt.credits(gbPrice(pricesOf(o)))} per GB`;
     return `${fmt.credits(perHour(o))} credits`;
   }
+  const recPriceText = (o) => (o.kind === 'storage' ? `${fmt.credits(gbPrice(pricesOf(o)))} credits per GB (paid once)` : `${priceText(o)} / hour`);
 
   // Hosts can let renters pay with Bonus hours (never for storage: credits only).
   const takesHours = (o) => !!o.acceptCashHours && o.kind !== 'storage';
@@ -267,26 +272,27 @@
   }
 
   function createRec(o) {
-    const btn = ui.button('Rent', { kind: 'primary', size: 'sm', data: { act: 'rent' } });
+    const btn = ui.button('Add to cart', { kind: 'primary', size: 'sm', icon: 'cart', data: { act: 'add' } });
     const el = h('div', { class: 'rec-card', data: { offer: o.offerId || '' } });
-    btn.addEventListener('click', () => openRentDialog(el.fcOffer));
+    btn.addEventListener('click', () => addToCart(el.fcOffer, btn));
     el.fcBtn = btn;
     return el;
   }
 
   function updateRec(el, o) {
     el.fcOffer = o;
-    const sig = JSON.stringify([o.host, o.kind, o.trust, specText(o), perHour(o), takesHours(o), hasDesktop(o)]);
+    setCartButton(el.fcBtn, o);
+    const sig = JSON.stringify([o.host, o.hostName, o.kind, o.trust, specText(o), perHour(o), takesHours(o), hasDesktop(o)]);
     if (el.dataset.sig === sig) return;
     el.dataset.sig = sig;
-    const name = `${o.host || 'Host'} · ${KIND_NAME[o.kind] || 'Offer'}`;
+    const name = `${hostLabel(o)} · ${KIND_NAME[o.kind] || 'Offer'}`;
     const tags = [hasDesktop(o) ? badge(...DESKTOP_BADGE) : null, takesHours(o) ? badge(...HOURS_BADGE) : null].filter(Boolean);
     // (No null children here: replaceChildren would show the word "null".)
     el.replaceChildren(
       h('div', { class: 'rec-card-top' }, h('span', { class: 'rec-card-host', text: name, title: name }), trustBadge(o)),
       h('span', { class: 'rec-card-spec', text: specText(o) }),
       ...(tags.length ? [h('span', { class: 'rec-card-tags' }, ...tags)] : []),
-      h('div', { class: 'rec-card-bottom' }, h('span', { class: 'rec-card-price num', text: `${priceText(o)} / hour` }), el.fcBtn));
+      h('div', { class: 'rec-card-bottom' }, h('span', { class: 'rec-card-price num', text: recPriceText(o) }), el.fcBtn));
   }
 
   function createRow() {
@@ -297,13 +303,16 @@
     const sub = h('span', { class: 'market-sub' });
     const rel = h('span', { class: 'col-num market-rel' });
     const price = h('span', { class: 'col-num market-price' });
-    const btn = ui.button('Rent', { kind: 'soft', size: 'sm', data: { act: 'rent' } });
+    const add = ui.button('Add to cart', { kind: 'primary', size: 'sm', icon: 'cart', data: { act: 'add' } });
+    // Renting one thing right away (and paying with Bonus hours) still works; the cart is the main way.
+    const btn = h('button', { class: 'link-btn market-rent-now', type: 'button', text: 'Rent now', data: { act: 'rent' } });
     const el = h('div', { class: 'market-row offer', role: 'row' },
       h('div', { class: 'market-cell' }, host, h('div', { class: 'market-line' }, kind, badges)),
       h('div', { class: 'market-cell' }, spec, sub),
-      rel, price, h('div', { class: 'market-action' }, btn));
-    el.fcRefs = { host, kind, badges, spec, sub, rel, price, btn };
+      rel, price, h('div', { class: 'market-action' }, add, btn));
+    el.fcRefs = { host, kind, badges, spec, sub, rel, price, btn, add };
     btn.addEventListener('click', () => openRentDialog(el.fcOffer));
+    add.addEventListener('click', () => addToCart(el.fcOffer, add));
     return el;
   }
 
@@ -317,7 +326,7 @@
     el.fcOffer = o;
     const r = el.fcRefs;
     const online = o.online !== false;
-    setText(r.host, o.host || 'Host');
+    setText(r.host, hostLabel(o));
     setText(r.kind, KIND_NAME[o.kind] || 'Offer');
     const key = `${online}|${!!o.fast}|${o.kind}|${takesHours(o)}|${hasDesktop(o)}`;
     if (r.badges.dataset.key !== key) {
@@ -337,6 +346,8 @@
     }
     setText(r.price, priceText(o));
     r.btn.disabled = !online;
+    show(r.btn, online);
+    setCartButton(r.add, o);
     el.dataset.kind = o.kind || '';
     el.dataset.offer = o.offerId || '';
     el.classList.toggle('is-offline', !online);
@@ -381,6 +392,126 @@
       state = 'ready';
     } else state = 'error';
     paint();
+    // My cart shows names and the most you can pick from this list.
+    if (FC.tabs.cart && FC.state) FC.tabs.cart.update(FC.state);
+  }
+
+  // ---------------------------------------------------------------- Add to cart
+  // PC = the brain (cores + memory + disk from one host), GPU, or storage. Only one PC fits in a cart.
+  const CART_KIND = { minipc: 'pc', gpu: 'gpu', storage: 'storage' };
+  const cartNow = () => (FC.cartOf ? FC.cartOf(FC.state) : { items: [] });
+  const inCart = (o) => !!o.offerId && cartNow().items.some((it) => it.offerId === o.offerId);
+  function setCartButton(btn, o) {
+    const added = inCart(o);
+    const online = o.online !== false;
+    const label = added ? 'In your cart' : 'Add to cart';
+    if (btn.dataset.state !== `${added}|${online}`) {
+      btn.dataset.state = `${added}|${online}`;
+      ui.setLabel(btn, label);
+      btn.classList.toggle('btn-primary', !added);
+      btn.classList.toggle('btn-soft', added);
+      btn.classList.toggle('is-added', added);
+      btn.title = added ? 'Open My cart' : online ? 'Add this to your cart' : 'This host is offline';
+    }
+    btn.disabled = !online && !added;
+  }
+  let cartSig = '';
+  function cartChanged(s) {
+    const sig = FC.cartOf ? FC.cartOf(s).items.map((it) => it.offerId).join(',') : '';
+    if (sig === cartSig) return;
+    cartSig = sig;
+    paint();
+  }
+
+  async function addToCart(o, btn) {
+    if (!o) return;
+    if (!FC.requireAccount('Sign in to fill your cart.')) return;
+    if (inCart(o)) {
+      FC.goTab('cart');
+      return;
+    }
+    const kind = CART_KIND[o.kind];
+    if (!kind) return;
+    if (kind === 'gpu') {
+      await sendAdd({ offerId: o.offerId, kind }, btn);
+      return;
+    }
+    if (kind === 'pc' && cartNow().items.some((it) => it.kind === 'pc')) {
+      const ok = await FC.confirm({
+        title: 'Replace the PC in your cart?',
+        text: 'The brain (CPU) and the memory (RAM) of a computer have to be in the same PC. So your cart can have only one PC.',
+        yes: 'Replace it',
+        no: 'Keep the old one',
+      });
+      if (!ok) return;
+    }
+    openAddDialog(o, kind);
+  }
+
+  async function sendAdd(params, btn) {
+    try {
+      await ui.busy(btn, () => FC.call('cart.add', params), 'Adding…');
+    } catch (_) {
+      return false;
+    }
+    FC.toast('success', 'Added to your cart.');
+    return true;
+  }
+
+  const gbPrice = (p) => (p.storageGb !== undefined ? num(p.storageGb) : p.storageGbDay !== undefined ? num(p.storageGbDay) * 10 : 2);
+
+  // How much of this host's PC (or how much storage) goes into the cart.
+  function openAddDialog(o, kind) {
+    const c = capOf(o);
+    const p = pricesOf(o);
+    const steps = FC.cartSteps || { RAM_STEPS, DISK_STEPS, GB_STEPS };
+    const est = h('div', { class: 'estimate', id: 'cart-add-estimate' });
+    const body = h('div', { class: 'form rent-form' });
+    let params;
+    let title;
+    if (kind === 'pc') {
+      title = `Add a PC from ${hostLabel(o)}`;
+      const coreList = [];
+      for (let i = 1; i <= Math.max(1, Math.floor(num(c.cores, 1))); i++) coreList.push(i);
+      const ramList = (FC.cartChoices || ((l) => l))(steps.RAM_STEPS, Math.max(1, Math.floor(num(c.ramGb, 1))));
+      const diskList = (FC.cartChoices || ((l) => l))(steps.DISK_STEPS, Math.max(1, Math.floor(num(c.diskGb, 10))));
+      const cores = selectRow('cart-add-cores', 'Cores (the brain)', coreList, '', pickDefault(coreList, 4));
+      const ram = selectRow('cart-add-ram', 'Memory', ramList, 'GB', pickDefault(ramList, 8));
+      const disk = selectRow('cart-add-disk', 'Disk', diskList, 'GB', pickDefault(diskList, 40));
+      const calc = () => {
+        const need = { cores: num(cores.sel.value), ramGb: num(ram.sel.value), diskGb: num(disk.sel.value) };
+        const v = num(p.cpuCoreHour) * need.cores + num(p.ramGbHour) * need.ramGb + (num(p.diskGbDay) * need.diskGb) / 24;
+        setText(est, `About ${fmt.credits(v)} credits per hour`);
+        params = Object.assign({ offerId: o.offerId, kind }, need);
+      };
+      for (const s of [cores.sel, ram.sel, disk.sel]) s.addEventListener('change', calc);
+      calc();
+      body.append(
+        h('p', { class: 'dialog-note', text: [o.cpuModel, specText(o)].filter(Boolean).join(' · ') }),
+        h('p', { class: 'dialog-note', text: 'This is the brain (CPU), the memory (RAM) and the disk of your computer.' }),
+        cores.el, ram.el, disk.el, est);
+    } else {
+      title = 'Add storage';
+      const list = (FC.cartChoices || ((l) => l))(steps.GB_STEPS, Math.max(5, Math.floor(num(c.gb, 10))));
+      const amount = selectRow('cart-add-gb', 'How much', list, 'GB', pickDefault(list, 10));
+      const calc = () => {
+        const gb = num(amount.sel.value);
+        setText(est, `${fmt.credits(gbPrice(p) * gb)} credits, paid once`);
+        params = { offerId: o.offerId, kind, gb };
+      };
+      amount.sel.addEventListener('change', calc);
+      calc();
+      body.append(h('p', { class: 'dialog-note', text: 'Your files are kept on 2 computers, so they stay safe if one goes offline.' }), amount.el, est);
+    }
+    FC.dialog({
+      title,
+      body,
+      className: 'dialog-small dialog-rent dialog-cart-add',
+      actions: [
+        { label: 'Cancel', kind: 'soft', value: false, id: 'cart-add-cancel' },
+        { label: 'Add to cart', kind: 'primary', value: true, id: 'cart-add-confirm', icon: 'cart', onClick: (b) => sendAdd(params, b) },
+      ],
+    });
   }
 
   // ---------------------------------------------------------------- rent dialog
@@ -511,7 +642,7 @@
       const amount = selectRow('rent-gb', 'Amount', list.length ? list : [5], 'GB', pickDefault(list.length ? list : [5], 10));
       const calc = () => {
         const gb = num(amount.sel.value);
-        setText(est, `About ${fmt.credits(num(p.storageGbDay) * gb * 2)} credits per day`);
+        setText(est, `${fmt.credits(gbPrice(p) * gb)} credits, paid once`);
         params = { gb };
       };
       amount.sel.addEventListener('change', calc);
@@ -565,9 +696,10 @@
   FC.tabs.rent = {
     mount,
     setView,
-    // The share tabs are kept up to date even when hidden, so switching to them is instant.
+    // The share tab is kept up to date even when hidden, so switching to it is instant.
     update(s) {
-      for (const v of [FC.views.sharePc, FC.views.sharePart]) {
+      cartChanged(s);
+      for (const v of [FC.views.sharePc]) {
         try {
           v.update(s);
         } catch (e) {

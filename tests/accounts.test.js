@@ -334,14 +334,13 @@ test('Terms before signing in, and the rules promise before every new PC (engine
   await assert.rejects(e.call('rent.minipc', { cores: 1, ramGb: 1, diskGb: 1 }), rules);
   await assert.rejects(e.call('rent.minipc', { cores: 1, ramGb: 1, diskGb: 1, agreeRules: '0' }), rules);
   await assert.rejects(e.call('rent.storage', { gb: 1 }), rules);
-  await assert.rejects(e.call('computer.addPart', { kind: 'ram', amount: 1, offerIds: ['x'] }), rules);
   await assert.rejects(e.call('rent.minipc', { cores: 1, ramGb: 1, diskGb: 1, agreeRules: RULES }), /No host has that much free/,
     'with the promise it goes on to look for a host');
 
   // The host promise: turning sharing on needs it every time; turning it off never does.
   const host = /Please agree to the host rules first/;
   await assert.rejects(e.call('sharing.update', { kind: 'gpu', enabled: true }), host);
-  await assert.rejects(e.call('sharing.update', { part: 'storage', enabled: true, agreeHost: '0' }), host);
+  await assert.rejects(e.call('sharing.update', { kind: 'storage', enabled: true, agreeHost: '0' }), host);
   assert.equal(e.profile.settings.sharing.gpu.enabled, false, 'nothing turned on without the promise');
   await e.call('sharing.update', { kind: 'gpu', enabled: true, agreeHost: texts.hostVersion });
   assert.equal(e.profile.settings.sharing.gpu.enabled, true);

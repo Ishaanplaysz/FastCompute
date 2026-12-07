@@ -24,8 +24,8 @@ body:
     id: version
     attributes:
       label: Which version?
-      description: In the PC app, open Settings. In the phone app, open Me. It looks like V0.0.1.6.
-      placeholder: V0.0.1.6
+      description: In the PC app, open Settings. In the phone app, open Me. It looks like V0.0.1.7.
+      placeholder: V0.0.1.7
     validations:
       required: true
   - type: textarea

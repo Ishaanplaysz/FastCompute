@@ -34,6 +34,24 @@ function leavingText(r) {
   return `The host is leaving ${time}. This rental ends then.`;
 }
 
+// The start progress bar of a mini-PC (state.rentals[].start), from what its host last answered (engine/roles/host.js).
+const START = {
+  asking: { pct: 5, step: 'asking', text: 'Asking the host' },
+  disk: { pct: 20, step: 'disk', text: 'Making your disk' },
+  booting: { pct: 70, step: 'booting', text: 'Starting' },
+  connecting: { pct: 95, step: 'connecting', text: 'Connecting' },
+};
+function startStep(hostText) {
+  const t = String(hostText || '');
+  if (/Ubuntu desktop ready/i.test(t)) {
+    const m = /(\d{1,3})\s*%/.exec(t); // the host's real progress while it makes the Ubuntu desktop (one time)
+    return { pct: 20 + Math.round(Math.min(100, m ? Number(m[1]) : 0) * 0.4), step: 'image', text: 'Getting Ubuntu ready' };
+  }
+  if (/Getting the mini-PC ready|Preparing mini-PCs/i.test(t)) return { ...START.disk };
+  if (/Starting the mini-PC|Restarting the mini-PC|still starting/i.test(t)) return { ...START.booting };
+  return { ...START.asking };
+}
+
 // Most a rental can cost per hour (if it used everything it reserved), in credits.
 function maxRatePerHour(r) {
   const p = r.prices || {};
@@ -43,7 +61,8 @@ function maxRatePerHour(r) {
     micro = (Number(s.cores) || 0) * (Number(p.cpu_core_h) || 0) + (Number(s.ram_gb) || 0) * (Number(p.ram_gb_h) || 0)
       + ((Number(s.disk_gb) || 0) * (Number(p.disk_gb_day) || 0)) / 24;
   } else if (r.kind === 'storage') {
-    micro = ((Number(s.gb) || 0) * (Number(p.gb_day) || 0)) / 24;
+    // hubs v10+ ('gb' price): storage is paid once per GB when it starts, nothing per hour
+    micro = p.gb !== undefined && p.gb !== null ? 0 : ((Number(s.gb) || 0) * (Number(p.gb_day) || 0)) / 24;
   } else if (r.kind === 'gpu') {
     micro = (Number(p.gpu_min) || 0) * 60;
   }
@@ -117,7 +136,8 @@ class MiniPcSession extends EventEmitter {
           }
           this.attempt += 1;
           this.set('connecting', e.retry ? e.message : friendly(e));
-          await sleep(Math.min(30000, 1500 * this.attempt));
+          // e.retry: the host answered that it is still making the mini-PC (it already waited a while): ask again soon
+          await sleep(e.retry ? 2000 : Math.min(30000, 1500 * this.attempt));
         }
       }
     } finally {
@@ -128,7 +148,9 @@ class MiniPcSession extends EventEmitter {
   async connectOnce() {
     const role = this.role;
     const identity = role.engine.identity;
-    const stream = await role.openTunnel(this.rental, role.sshPurpose(this.rental), 150000);
+    // progress: hosts that know it answer "still starting" (with what they are doing) every few seconds, so the start
+    // progress bar moves; older hosts ignore it and answer once the mini-PC runs (or after about 100 s)
+    const stream = await role.openTunnel(this.rental, { ...role.sshPurpose(this.rental), progress: true }, 150000);
     const conn = new Client();
     await new Promise((resolve, reject) => {
       const fail = (err) => {
@@ -174,6 +196,7 @@ class MiniPcSession extends EventEmitter {
     if (code !== 0) throw new Error(`Could not unlock your private disk (${String(out).trim().slice(0, 160) || code})`);
     role.afterUnlock(this.rental, String(out));
     this.attempt = 0;
+    role.markStarted(this.rental);
     this.set('ready', 'Ready');
     this.startInternet();
   }
@@ -331,10 +354,10 @@ class RenterRole extends EventEmitter {
     this.terms = new Map(); // termId -> { ch, rentalId }
     this.bridges = new Map(); // rentalId -> { server, port }
     this.desktops = new Map(); // rentalId -> { wss, token, port } (Ubuntu desktop screens)
-    this.osCache = new Map(); // rentalId -> 'terminal' | 'ubuntu'
+    this.osCache = new Map(); // rentalId -> 'terminal' | 'ubuntu' | 'alpine'
+    this.startedCache = new Map(); // rentalId -> true once its mini-PC was ready here (no start progress after that)
     this.storage = null;
     this.gpuClient = null;
-    this.turbo = null;
     this.cliPath = null;
     this.started = false;
   }
@@ -348,11 +371,7 @@ class RenterRole extends EventEmitter {
     this.started = true;
     this.stopFailover = every(30000, () => this.checkFailovers());
     this.initStorage();
-    try {
-      this.initTurbo();
-    } catch (e) {
-      this.log(`turbo: ${e.message}`);
-    }
+    this.writeCliShim();
   }
 
   async stop() {
@@ -361,8 +380,6 @@ class RenterRole extends EventEmitter {
     this.stopRepair?.();
     this.stopFailover = null;
     this.stopRepair = null;
-    this.turbo?.close();
-    this.turbo = null;
     for (const t of this.terms.values()) {
       try {
         t.ch.close();
@@ -446,8 +463,9 @@ class RenterRole extends EventEmitter {
     return this.engine.profile.readSecret(`rental-${rental.rental_id}`, {}) || {};
   }
 
-  // Which kind of PC I picked when renting it: 'terminal' (the small Linux) or 'ubuntu' (the Ubuntu desktop).
-  // Kept only on this PC; the host learns it when the mini-PC is first made.
+  // Which kind of PC I picked when renting it: 'terminal' (the small Linux), 'ubuntu' (the Ubuntu desktop) or 'alpine'
+  // (the same small Linux as terminal, with its handy tools). Kept only on this PC; the host learns it when the
+  // mini-PC is first made, and is told 'terminal' for alpine (hosts only know terminal and ubuntu).
   osOf(rental) {
     const id = rental.rental_id;
     if (!this.osCache.has(id)) this.osCache.set(id, this.vaultRecord(rental).os || 'terminal');
@@ -463,7 +481,24 @@ class RenterRole extends EventEmitter {
   }
 
   sshPurpose(rental) {
-    return { kind: 'ssh', sshKey: this.engine.identity.renterSsh.public, os: this.osOf(rental) };
+    const os = this.osOf(rental);
+    return { kind: 'ssh', sshKey: this.engine.identity.renterSsh.public, os: os === 'ubuntu' ? 'ubuntu' : 'terminal' };
+  }
+
+  // A mini-PC that was ready once on this PC is not "starting" any more when it reconnects later.
+  startedOnce(rental) {
+    const id = rental.rental_id;
+    if (!this.startedCache.has(id)) this.startedCache.set(id, !!this.vaultRecord(rental).started);
+    return this.startedCache.get(id);
+  }
+
+  markStarted(rental) {
+    if (this.startedOnce(rental)) return;
+    const name = `rental-${rental.rental_id}`;
+    const rec = this.vaultRecord(rental);
+    rec.started = true;
+    this.engine.profile.writeSecret(name, rec);
+    this.startedCache.set(rental.rental_id, true);
   }
 
   // The mini-PC's own key is trusted the first time we see it (per host move) and must never change after.
@@ -664,27 +699,7 @@ class RenterRole extends EventEmitter {
     return { image: res.image, text: res.text, gpuSeconds, credits };
   }
 
-  // ------------------------------------------------------------------ Turbo (see ../turbo.js)
-
-  readySession() {
-    for (const s of this.sessions.values()) if (s.state === 'ready' && s.conn) return s;
-    return null;
-  }
-
-  initTurbo() {
-    if (this.turbo) return;
-    const { TurboCenter } = require('../turbo');
-    this.turbo = new TurboCenter({
-      profile: this.engine.profile,
-      bridge: this.engine.bridge,
-      getSession: () => this.readySession(),
-      emit: (name, data) => this.engine.emit(name, data),
-      log: (l) => this.log(l),
-      onChange: () => this.emit('changed'),
-    });
-    this.turbo.watch(!!this.engine.profile.settings.turbo?.folderEnabled);
-    this.writeCliShim();
-  }
+  // ------------------------------------------------------------------ the `fc` command (bin/fc.js)
 
   // %LOCALAPPDATA%\FastCompute\bin\fc.cmd runs bin/fc.js with this app's own Node (or Electron as Node).
   writeCliShim() {
@@ -701,61 +716,6 @@ class RenterRole extends EventEmitter {
     } catch (e) {
       this.log(`fc shim: ${e.message}`);
     }
-  }
-
-  turboFolder() {
-    return path.join(os.homedir(), 'FastCompute Turbo');
-  }
-
-  turboState() {
-    const t = this.engine.profile.settings.turbo || {};
-    const onPath = String(process.env.PATH || '').toLowerCase().includes(path.join(this.engine.profile.root, 'bin').toLowerCase());
-    return {
-      folder: this.turboFolder(),
-      folderEnabled: !!t.folderEnabled,
-      rightClick: !!t.rightClick,
-      cliCommand: onPath || !this.cliPath ? 'fc' : `"${this.cliPath}"`,
-      jobs: this.turbo ? this.turbo.state() : [],
-    };
-  }
-
-  async openTurboFolder() {
-    this.initTurbo();
-    this.turbo.ensureFolders();
-    await this.engine.bridge.openPath(this.turboFolder());
-    return {};
-  }
-
-  setTurboFolder(enabled) {
-    this.engine.profile.updateSettings({ turbo: { folderEnabled: enabled } });
-    this.turbo?.watch(enabled);
-    this.emit('changed');
-    return {};
-  }
-
-  async setRightClick(enabled) {
-    if (!process.versions.electron) throw new Error('Right-click works when FastCompute runs as the app.');
-    this.initTurbo();
-    const dev = path.basename(process.execPath).toLowerCase() === 'electron.exe';
-    await this.turbo.setRightClick(enabled, {
-      exe: process.execPath,
-      appArgs: dev ? [path.join(__dirname, '..', '..')] : [],
-      profileName: this.engine.profile.name,
-    });
-    this.engine.profile.updateSettings({ turbo: { rightClick: enabled } });
-    this.emit('changed');
-    return {};
-  }
-
-  async sendJob(p) {
-    this.initTurbo();
-    return this.turbo.send(p);
-  }
-
-  async openJobResult(jobId) {
-    this.initTurbo();
-    await this.turbo.openResult(jobId);
-    return {};
   }
 
   // ------------------------------------------------------------------ connect apps (SSH bridge, VS Code)
@@ -958,9 +918,26 @@ class RenterRole extends EventEmitter {
         quitAt: ENDED.has(r.state) ? null : r.quit_at || null,
         moving: !!r.quit_at && !!r.has_standby,
         notice: ENDED.has(r.state) || !r.quit_at ? null : leavingText(r),
+        computerId: this.engine.cart?.computerOf(r.rental_id) ?? null, // parts assembled together share one id
+        hostName: r.host_name || r.host?.host_name || null, // the host's username (hub v10+), else null
+        start: this.startOf(r), // the start progress bar while a mini-PC starts (null when ready or stopped)
       };
     });
   }
+
+  // Where a starting mini-PC is: asking the host -> making the disk -> getting Ubuntu ready (Ubuntu only, while
+  // the host still makes it) -> starting -> connecting. Read from what the host last answered.
+  startOf(r) {
+    if (r.kind !== 'minipc') return null;
+    if (r.state === 'requested') return { ...START.asking };
+    if (ENDED.has(r.state) || r.state === 'failover') return null;
+    const s = this.sessions.get(r.rental_id);
+    if (!s) return { ...START.asking };
+    if (s.state === 'ready' || s.state === 'error' || this.startedOnce(r)) return null;
+    if (s.state === 'unlocking') return { ...START.connecting };
+    if (r.host?.online === false) return { ...START.asking };
+    return startStep(s.message);
+  }
 }
 
-module.exports = { RenterRole };
+module.exports = { RenterRole, startStep };

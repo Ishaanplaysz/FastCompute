@@ -50,7 +50,7 @@
 
   // Updates (update.*): the demo's newer version, and how the download goes.
   const noUpdate = () => ({ state: 'none', version: null, notes: null, sizeMb: null, progress: 0, message: null, later: false, busyHosting: 0 });
-  const NEXT = { version: '0.0.1.7', sizeMb: 92, notes: 'Rented PCs start faster.\nThe Rent page shows more hosts at once.\nFixed: the wallet sometimes showed 0 credits for a moment.' };
+  const NEXT = { version: '0.0.1.8', sizeMb: 92, notes: 'Rented PCs start faster.\nThe Rent page shows more hosts at once.\nFixed: the wallet sometimes showed 0 credits for a moment.' };
   let newer = null; // the version update.check finds (null = this is the newest)
   let updateWhen = 'now';
   let downloadStep = 20; // percent per second (0 = stays where it is, for screenshots)
@@ -67,9 +67,9 @@
   function baseState() {
     return {
       ready: false,
-      app: { version: '0.0.1.6' },
-      hub: { mode: 'local', connected: true, status: 'ok', version: 3 },
-      support: { state: 'ok', latest: '0.0.1.6', min: '0.0.1.4', message: null },
+      app: { version: '0.0.1.7' },
+      hub: { mode: 'local', connected: true, status: 'ok', version: 10 },
+      support: { state: 'ok', latest: '0.0.1.7', min: '0.0.1.4', message: null },
       update: noUpdate(),
       whatsNew: null,
       notices: [],
@@ -79,24 +79,16 @@
       sharing: {
         minipc: { enabled: false, cores: 3, ramGb: 6, diskGb: 40, acceptCashHours: false, prices: { cpuCoreHour: 1.2, ramGbHour: 0.3, diskGbDay: 0.05 }, used: { cores: 0, ramGb: 0, diskGb: 0 }, guests: 0, status: null,
           stoppingAt: null, desktop: { state: 'idle', progress: 0, text: '' } },
-        storage: { enabled: false, gb: 50, folder: `${HOME}\\FastCompute\\Shared`, prices: { storageGbDay: 0.02 }, usedGb: 0, status: null, stoppingAt: null },
+        storage: { enabled: false, gb: 50, folder: `${HOME}\\FastCompute\\Shared`, prices: { storageGb: 2 }, usedGb: 0, status: null, stoppingAt: null },
         gpu: { enabled: false, prices: { gpuMinute: 0.5 }, acceptCashHours: false, busy: false, status: null, stoppingAt: null },
-        // Share a part: each part has its own switch, amount and prices (max is added by sharingView()).
-        parts: {
-          ram: { enabled: false, ramGb: 8, prices: { ramGbHour: 0.5 }, acceptCashHours: false, used: { ramGb: 0, cores: 0 }, guests: 0, status: null, stoppingAt: null },
-          cpu: { enabled: false, cores: 2, ramPerCoreGb: 2, prices: { cpuCoreHour: 1 }, acceptCashHours: false, used: { cores: 0, ramGb: 0 }, guests: 0, status: null, stoppingAt: null },
-          gpu: { enabled: false, prices: { gpuMinute: 0.1 }, acceptCashHours: false, busy: false, guests: 0, status: null, stoppingAt: null },
-          storage: { enabled: false, gb: 10, prices: { storageGbDay: 0.2 }, usedGb: 0, guests: 0, status: null, stoppingAt: null },
-        },
         earnedToday: 0,
         earnedTotal: 0,
       },
       rentals: [],
       hosting: [],
       storage: { files: [], usedGb: 0, quotaGb: 0 },
-      turbo: { folder: `${HOME}\\FastCompute\\Turbo`, folderEnabled: true, rightClick: false, cliCommand: 'fc run python train.py', jobs: [] },
-      settings: { startWithWindows: true, privateMode: true },
-      legal: { termsVersion: '0.1.1', rulesVersion: '2', hostVersion: '1', termsNeeded: false, hostNeeded: false },
+      settings: { startWithWindows: true, privateMode: true, publicName: null },
+      legal: { termsVersion: '0.1.2', rulesVersion: '2', hostVersion: '1', termsNeeded: false, hostNeeded: false },
       blocked: null,
     };
   }
@@ -108,16 +100,14 @@
   const updateView = () => Object.assign({}, state.update, { busyHosting: busyHosting() });
   const fullState = () => Object.assign({}, state, { sharing: sharingView(), accounts: accountsView(), update: state.update ? updateView() : state.update }, ...stateExtras.map((fn) => fn()));
 
-  // ---------------------------------------------------------------- sharing amounts (never give the same RAM out twice)
-  const PART_AMOUNT = { ram: 'ramGb', cpu: 'cores', gpu: null, storage: 'gb' };
-  const PART_PREP = { ram: 'Getting your RAM part ready…', cpu: 'Getting your CPU part ready…', gpu: 'Testing your graphics card…', storage: 'Checking your folder…' };
-  const PART_READY = { kind: 'ok', text: 'Ready! Waiting for someone to add it to their PC.' };
-  const isPartRow = (x) => !!x.shareAs && x.shareAs !== 'pc';
+  // ---------------------------------------------------------------- sharing amounts and prices
+  // The most any price can be (credits), like the engine and the hub.
+  const PRICE_MAX = 100;
   // Terms and Privacy, the rules and the host rules (like the engine: no sign-in without the Terms, no PC start
   // without the rules, no share turned on without the host rules).
-  const LEGAL = { termsVersion: '0.1.1', rulesVersion: '2', hostVersion: '1' };
+  const LEGAL = { termsVersion: '0.1.2', rulesVersion: '2', hostVersion: '1' };
   const DEMO_LEGAL = {
-    termsText: 'FastCompute - Terms and Privacy (demo copy)\nVersion 0.1.1\n\n1. What FastCompute is\nPeople share spare computer power and rent it with credits.\n  - Credits and Bonus hours have no money value.\n  - Be kind and follow the rules.\n\n2. Privacy\nWe keep only what the app needs to work.',
+    termsText: 'FastCompute - Terms and Privacy (demo copy)\nVersion 0.1.2\n\n1. What FastCompute is\nPeople share spare computer power and rent it with credits.\n  - Credits and Bonus hours have no money value.\n  - Be kind and follow the rules.\n\n2. Privacy\nWe keep only what the app needs to work.',
     rulesTitle: 'Before you start: the FastCompute rules',
     rulesText: 'By clicking "Agree", I agree that I will not use FastCompute to run, store or share:\n  - anything illegal,\n  - harmful AI deepfakes (fake photos, videos or voices of real people), or\n  - crypto-mining apps or tools.',
     hostTitle: 'Before you share this PC',
@@ -157,9 +147,9 @@
   const banned = new Set(); // account ids the hub refuses
   // Stop notices (sharing.stopWithNotice): who uses a share right now, and the Trust Score rule
   // (45+ minutes notice: no loss; 30: -2; 10: -4; switched off while people use it: -5).
-  const shareOf = (w) => (w.part ? state.sharing.parts[w.part] : state.sharing[w.kind]);
-  const shareRows = (w) => state.hosting.filter((x) => !['requested', 'denied'].includes(x.state)
-    && (w.part ? x.shareAs === w.part : !isPartRow(x) && x.kind === w.kind));
+  // Storage is milder: any notice costs nothing, switched off right away -1.
+  const shareOf = (w) => state.sharing[w.kind];
+  const shareRows = (w) => state.hosting.filter((x) => !['requested', 'denied'].includes(x.state) && x.kind === w.kind);
   function trustLoss(points, why) {
     const u = state.user;
     if (!u || !points) return;
@@ -169,22 +159,17 @@
   // The on/off switch was used: a running notice ends ("Keep sharing" or off right now).
   function switchedByHand(w, on) {
     const s = shareOf(w);
-    if (!on && s.enabled && shareRows(w).some((x) => x.role === 'main')) trustLoss(5, 'people were still using it');
+    if (!on && s.enabled && shareRows(w).some((x) => x.role === 'main')) trustLoss(w.kind === 'storage' ? 1 : 5, 'people were still using it');
     if (!s.stoppingAt) return;
     s.stoppingAt = null;
     for (const x of shareRows(w)) x.quitAt = null;
   }
-  const ramPartCores = (gb) => Math.max(1, Math.floor(n(gb) / 8)); // like the engine: 1 core per 8 GB, at least 1
 
   // What every share that is on takes from this PC.
   function takes(sh) {
-    const p = sh.parts;
     return {
       minipc: sh.minipc.enabled ? { cores: n(sh.minipc.cores), ramGb: n(sh.minipc.ramGb), diskGb: n(sh.minipc.diskGb) } : null,
       storage: sh.storage.enabled ? { diskGb: n(sh.storage.gb) } : null,
-      ram: p.ram.enabled ? { cores: ramPartCores(p.ram.ramGb), ramGb: n(p.ram.ramGb) } : null,
-      cpu: p.cpu.enabled ? { cores: n(p.cpu.cores), ramGb: n(p.cpu.cores) * p.cpu.ramPerCoreGb } : null,
-      partStorage: p.storage.enabled ? { diskGb: n(p.storage.gb) } : null,
     };
   }
   // The most each amount can be set to right now: what this PC can spare (cores - 1, RAM - 4 GB, free disk - 5 GB)
@@ -192,38 +177,30 @@
   function shareMax() {
     const m = state.machine;
     const sh = state.sharing;
-    if (!m || !sh || !sh.parts) return undefined;
+    if (!m || !sh || !sh.minipc || !sh.storage) return undefined;
     const all = takes(sh);
     const free = (skip, key, total) => Math.max(0, total - Object.keys(all).reduce((a, k) => a + (k !== skip && all[k] ? n(all[k][key]) : 0), 0));
-    const cores = (skip) => free(skip, 'cores', m.cores - 1);
-    const ram = (skip) => free(skip, 'ramGb', m.ramGb - 4);
-    const disk = (skip) => free(skip, 'diskGb', m.diskFreeGb - 5);
     return {
-      minipc: { cores: cores('minipc'), ramGb: ram('minipc'), diskGb: disk('minipc') },
-      storage: { gb: disk('storage') },
-      parts: {
-        ram: { ramGb: cores('ram') >= 1 ? Math.min(ram('ram'), cores('ram') * 8 + 7) : 0 },
-        cpu: { cores: Math.min(cores('cpu'), Math.floor(ram('cpu') / sh.parts.cpu.ramPerCoreGb)) },
-        storage: { gb: disk('partStorage') },
-      },
+      minipc: { cores: free('minipc', 'cores', m.cores - 1), ramGb: free('minipc', 'ramGb', m.ramGb - 4), diskGb: free('minipc', 'diskGb', m.diskFreeGb - 5) },
+      storage: { gb: free('storage', 'diskGb', m.diskFreeGb - 5) },
     };
   }
   function sharingView() {
-    return state.sharing && state.sharing.parts ? Object.assign({}, state.sharing, { max: shareMax() }) : state.sharing;
+    const max = shareMax();
+    return max ? Object.assign({}, state.sharing, { max }) : state.sharing;
   }
-  // Same rule and words as the engine (fitShare): an amount just picked must fit next to the other tab's shares;
-  // an amount saved earlier is lowered to fit. Returns the lowered amounts.
+  // Same rule and words as the engine (fitShare): the mini-PC disk and the storage folder share the free disk space.
+  // An amount just picked must fit; an amount saved earlier is lowered to fit. Returns the lowered amounts.
   function checkFits(which, cfg, picked = {}) {
     const max = shareMax();
     if (!max) return {};
-    const other = ['ram', 'cpu', 'partStorage'].includes(which) ? 'Share your PC' : 'Share a part';
     const cores = (v) => `${v} ${v === 1 ? 'core' : 'cores'}`;
     const gbOf = (what) => (v) => `${v} GB of ${what}`;
     const fixed = {};
     const check = (field, limit, what, amount) => {
       if (n(cfg[field]) <= limit) return;
-      if (limit < 1) fail(`Nothing is left to share here: your ${what} ${what === 'cores' ? 'are' : 'is'} already shared in ${other}.`);
-      if (picked[field] !== undefined) fail(`You can share up to ${amount(limit)} here. The rest is already shared in ${other}.`);
+      if (limit < 1) fail(`Nothing is left to share here: your ${what} ${what === 'cores' ? 'are' : 'is'} already shared.`);
+      if (picked[field] !== undefined) fail(`You can share up to ${amount(limit)} here. The rest is already shared.`);
       fixed[field] = limit;
     };
     if (which === 'minipc') {
@@ -231,52 +208,22 @@
       check('ramGb', max.minipc.ramGb, 'RAM', gbOf('RAM'));
       check('diskGb', max.minipc.diskGb, 'disk space', gbOf('disk space'));
     } else if (which === 'storage') check('gb', max.storage.gb, 'disk space', gbOf('disk space'));
-    else if (which === 'ram') check('ramGb', max.parts.ram.ramGb, 'RAM', gbOf('RAM'));
-    else if (which === 'cpu') check('cores', max.parts.cpu.cores, 'cores', cores);
-    else if (which === 'partStorage') check('gb', max.parts.storage.gb, 'disk space', gbOf('disk space'));
     return fixed;
   }
   // Prices and "Let people pay with Bonus hours": the same for every share (storage is credits only).
+  // Prices above PRICE_MAX are refused, like the engine.
+  function checkPrices(prices) {
+    if (prices && typeof prices === 'object' && Object.values(prices).some((v) => n(v) > PRICE_MAX)) fail(`That price is too high. The most is ${PRICE_MAX} credits.`);
+  }
   function setPrices(s, p, isStorage) {
     if (p.prices && typeof p.prices === 'object') {
+      checkPrices(p.prices);
       for (const k of Object.keys(p.prices)) if (k in s.prices) s.prices[k] = Math.max(0.01, r2(n(p.prices[k])));
     }
     if (p.acceptCashHours !== undefined) {
       if (isStorage && p.acceptCashHours) fail('Storage is paid with credits only.');
       if (!isStorage) s.acceptCashHours = !!p.acceptCashHours;
     }
-  }
-  function updatePart(p) {
-    if (!Object.prototype.hasOwnProperty.call(PART_AMOUNT, p.part)) fail('Unknown part');
-    const s = state.sharing.parts[p.part];
-    if (p.part === 'gpu' && p.enabled && !state.machine.gpuSupported) fail("This graphics card can't be shared yet");
-    checkHost(s, p);
-    const key = PART_AMOUNT[p.part];
-    const next = {};
-    if (key && p[key] !== undefined) next[key] = clampInt(p[key], 1, 4096);
-    if (key && (p.enabled !== undefined ? p.enabled : s.enabled)) Object.assign(next, checkFits(p.part === 'storage' ? 'partStorage' : p.part, Object.assign({}, s, next), p));
-    Object.assign(s, next);
-    if (p.enabled !== undefined) switchedByHand({ part: p.part }, !!p.enabled);
-    if (p.enabled !== undefined && !!p.enabled !== s.enabled) {
-      s.enabled = !!p.enabled;
-      enabledAt[`part-${p.part}`] = Date.now();
-      if (s.enabled) s.status = { kind: 'busy', text: PART_PREP[p.part], progress: 0 };
-      else {
-        s.status = null;
-        state.hosting = state.hosting.filter((x) => x.shareAs !== p.part);
-      }
-    }
-    setPrices(s, p, p.part === 'storage');
-    push();
-    return sharingView();
-  }
-  // Part status like the real engine once the part is ready.
-  function partStatus(part, ps) {
-    const g = n(ps.guests);
-    if (part === 'gpu' && ps.busy) return { kind: 'busy', text: 'Running a GPU job for someone…' };
-    if (g && part === 'storage') return { kind: 'ok', text: `Keeping locked files for ${g} ${g === 1 ? 'renter' : 'renters'}.` };
-    if (g && part !== 'gpu') return { kind: 'ok', text: `In use by ${g} ${g === 1 ? 'person' : 'people'}.` };
-    return Object.assign({}, PART_READY);
   }
 
   const HOSTS = [
@@ -302,7 +249,7 @@
     // internet: true for every host on this version (a rented mini-PC uses the renter's own internet).
     const base = { offerId: `${kind}-${h.alias}`, kind, host: `Host #${h.alias}`, online: h.online, fast: h.fast, reliability: h.rel, internet: true, gpuName: h.gpu ? `NVIDIA GeForce ${h.gpu}`.replace('NVIDIA GeForce RX', 'AMD Radeon RX') : null, cpuModel: CPU_MODEL[h.alias] || null, trust: TRUST[h.alias] || 0, trustAll: (TRUST[h.alias] || 0) + 3, acceptCashHours: kind !== 'storage' && !!CASH_HOURS[h.alias] };
     if (kind === 'minipc') return Object.assign(base, { desktopReady: !!DESKTOP_READY[h.alias], cap: { cores: h.cores, ramGb: h.ramGb, diskGb: h.diskGb }, prices: { cpuCoreHour: h.cpu, ramGbHour: h.ram, diskGbDay: h.disk }, estPerHour: r2(hourly(h, { cores: 2, ramGb: 4, diskGb: 20 }, false)) });
-    if (kind === 'storage') return Object.assign(base, { cap: { gb: h.sGb }, prices: { storageGbDay: h.sDay }, estPerHour: r2((h.sDay * 10 * 2) / 24) });
+    if (kind === 'storage') return Object.assign(base, { cap: { gb: h.sGb }, prices: { storageGb: r2(h.sDay * 100) }, estPerHour: r2((h.sDay * 10 * 2) / 24) });
     return Object.assign(base, { cap: { slots: 1 }, prices: { gpuMinute: h.gpuMinute }, estPerHour: r2(h.gpuMinute * 60) });
   }
 
@@ -430,7 +377,6 @@
     stopRentalsHere();
     const sh = state.sharing;
     for (const k of ['minipc', 'storage', 'gpu']) Object.assign(sh[k], { enabled: false, status: null, stoppingAt: null });
-    for (const p of Object.values(sh.parts)) Object.assign(p, { enabled: false, status: null, stoppingAt: null });
     sh.gpu.busy = false;
     state.hosting = [];
   }
@@ -554,33 +500,9 @@
     if (out) termOut(termId, out);
   }
 
-  // ---------------------------------------------------------------- jobs
-  async function runJob(job) {
-    const stages = [['queued', 800, 'Waiting in line…'], ['renting', 1500, 'Finding a fast computer…'], ['uploading', 2000, 'Sending your files…'], ['running', 4000, 'Working on it…'], ['downloading', 1500, 'Bringing results back…']];
-    const total = stages.reduce((a, s) => a + s[1], 0);
-    let done = 0;
-    for (const [name, ms, msg] of stages) {
-      job.state = name;
-      job.message = msg;
-      for (let t = 0; t < ms; t += 250) {
-        job.progress = Math.round(((done + t) / total) * 100);
-        push();
-        await sleep(250);
-      }
-      done += ms;
-    }
-    job.state = 'done';
-    job.progress = 100;
-    job.message = 'Finished in 10 seconds';
-    job.resultPath = `${HOME}\\FastCompute\\Turbo\\results\\${job.id}`;
-    if (state.user) spend(0.12);
-    push();
-    toast('success', `Job done: ${job.name}.`);
-  }
-
   // ---------------------------------------------------------------- scenarios
   function addRental(r) {
-    const full = Object.assign({ id: id('r'), os: r.kind === 'minipc' ? 'terminal' : null, backup: false, usage: {}, spentCredits: 0, ratePerHour: 1, payWith: 'platform', hoursUsed: 0, requestExpiresAt: null, startedAt: ago(20), message: '' }, r);
+    const full = Object.assign({ id: id('r'), os: r.kind === 'minipc' ? 'terminal' : null, computerId: null, hostName: null, start: null, backup: false, usage: {}, spentCredits: 0, ratePerHour: 1, payWith: 'platform', hoursUsed: 0, requestExpiresAt: null, startedAt: ago(20), message: '' }, r);
     state.rentals.push(full);
     return full;
   }
@@ -664,14 +586,8 @@
         { id: id('h'), kind: 'storage', shareAs: 'pc', state: 'active', role: 'standby', renter: 'Renter #D3A1', spec: { gb: 12 }, usage: { storedGb: 3.2 }, earnedCredits: 0.98, quitAt: leaveAt },
         // Someone wants to pay with Bonus hours: it waits for my yes or no (Home > Requests for you).
         { id: id('h'), kind: 'minipc', shareAs: 'pc', state: 'requested', role: 'main', renter: 'Renter #6B10', spec: { cores: 2, ramGb: 8, diskGb: 20 }, usage: {}, earnedCredits: 0, payWith: 'cash_hours', renterTrust: 5, requestExpiresAt: new Date(Date.now() + 8 * 60000).toISOString() },
-        // Share a part: a RAM part, a GPU part and a storage part in use
-        { id: id('h'), kind: 'minipc', shareAs: 'ram', state: 'active', role: 'main', renter: 'Renter #7D21', spec: { cores: 1, ramGb: 2, diskGb: 5 }, usage: {}, earnedCredits: 0.42 },
-        { id: id('h'), kind: 'gpu', shareAs: 'gpu', state: 'active', role: 'main', renter: 'Renter #3B9F', spec: {}, usage: {}, earnedCredits: 0.6 },
-        { id: id('h'), kind: 'storage', shareAs: 'storage', state: 'active', role: 'main', renter: 'Renter #E1C4', spec: { gb: 5 }, usage: { storedGb: 3.2 }, earnedCredits: 0.05 },
+        { id: id('h'), kind: 'gpu', shareAs: 'pc', state: 'active', role: 'main', renter: 'Renter #3B9F', spec: {}, usage: {}, earnedCredits: 0.6 },
       );
-      Object.assign(state.sharing.parts.ram, { enabled: true, ramGb: 4, status: Object.assign({}, PART_READY) });
-      Object.assign(state.sharing.parts.gpu, { enabled: true, status: Object.assign({}, PART_READY) });
-      Object.assign(state.sharing.parts.storage, { enabled: true, gb: 20, status: Object.assign({}, PART_READY) });
       // This host gave notice: the mini-PC moves to another host by itself at quitAt (the engine writes the sentence).
       const quitAt = new Date(Date.now() + 25 * 60000);
       addRental({ kind: 'minipc', state: 'active', host: 'Host #A7F3', spec: { cores: 4, ramGb: 8, diskGb: 40 }, backup: true, usage: { cpuPct: 37, ramGb: 3.1, diskGb: 6.4 }, spentCredits: 2.15, ratePerHour: 7.55, startedAt: ago(42),
@@ -693,11 +609,6 @@
         { id: id('f'), name: 'homework.docx', size: 86 * 1024, uploadedAt: ago(60 * 24 * 40), copies: 2 },
       ];
       state.storage.usedGb = r2(state.storage.files.reduce((a, f) => a + f.size, 0) / GB);
-      state.turbo.jobs = [
-        { id: id('j'), name: 'train.py', preset: 'python', state: 'running', progress: 62, resultPath: null, message: 'Working on it…' },
-        { id: id('j'), name: 'birthday-video.mov', preset: 'video-mp4', state: 'done', progress: 100, resultPath: `${HOME}\\FastCompute\\Turbo\\results\\video`, message: 'Finished in 2 minutes' },
-        { id: id('j'), name: 'photos (12 files)', preset: 'zip', state: 'failed', progress: 40, resultPath: null, message: 'The host went away. Try again?' },
-      ];
     },
     errors() {
       signIn('Sam Rivera', 'sam.rivera@gmail.com');
@@ -709,8 +620,6 @@
         desktop: { state: 'error', progress: 0, text: 'Not enough free disk space for the Ubuntu desktop (it needs 6 GB).' } });
       Object.assign(state.sharing.storage, { enabled: true, usedGb: 48, status: { kind: 'warn', text: 'Your shared folder is almost full.' } });
       Object.assign(state.sharing.gpu, { enabled: true, status: { kind: 'busy', text: 'Checking your graphics card…', progress: 70 } });
-      Object.assign(state.sharing.parts.ram, { enabled: true, ramGb: 4, status: { kind: 'error', text: "Couldn't start the RAM part: not enough free disk space." } });
-      Object.assign(state.sharing.parts.storage, { enabled: true, gb: 10, usedGb: 9.6, guests: 1, status: { kind: 'warn', text: 'Your shared folder is almost full.' } });
       addRental({ kind: 'minipc', state: 'error', host: 'Host #7A6C', spec: { cores: 2, ramGb: 4, diskGb: 20 }, spentCredits: 1.02, ratePerHour: 2.4, message: 'Host #7A6C stopped answering and there was no backup.' });
       addRental({ kind: 'minipc', state: 'out_of_credit', host: 'Host #C4B8', spec: { cores: 4, ramGb: 8, diskGb: 40 }, spentCredits: 12.3, ratePerHour: 8.1 });
       addRental({ kind: 'minipc', state: 'failover', host: 'Host #A7F3', backup: true, spec: { cores: 2, ramGb: 4, diskGb: 20 }, usage: { cpuPct: 12, ramGb: 1.1, diskGb: 3 }, spentCredits: 3.4, ratePerHour: 4.9, message: 'Host #A7F3 went away. Your backup is taking over…' });
@@ -790,7 +699,7 @@
     whatsnew() {
       signIn('Sam Rivera', 'sam.rivera@gmail.com');
       torReady();
-      state.whatsNew = { version: '0.0.1.6', notes: 'This is the first Alpha: thank you for testing FastCompute!\nInstalling an update now always finishes and opens FastCompute again.\nHelp has a new answer: Can FastCompute promise that I am 100% safe?' };
+      state.whatsNew = { version: '0.0.1.7', notes: 'New: a cart. Add a PC, a graphics card and storage, then press Assemble to build your own computer.\nPick a system for it: Terminal, Ubuntu Linux or Alpine Linux.\nStorage is now paid once per GB, not every day.\nPrices have a top limit: the most is 100 credits.\nYou can show a username instead of your ID (Settings).' };
     },
     // Signed out on a PC that kept three accounts: the sign-in dialog and Home show "Continue as" rows.
     returning() {
@@ -818,7 +727,6 @@
         rentals: [{ id: 'r1', kind: 'minipc', state: 'booting', host: 'Host #A7F3' }, { kind: 'storage', state: 'starting', usage: null }],
         hosting: [{ kind: 'gpu', role: 'main' }],
         storage: null,
-        turbo: { jobs: [{ id: 'j1', state: 'running', progress: null }] },
       };
       frozen = true;
     },
@@ -977,13 +885,13 @@
     },
     'sharing.update': (p) => {
       needUser();
-      if (p.part !== undefined) return updatePart(p);
       if (!['minipc', 'storage', 'gpu'].includes(p.kind)) fail('Unknown sharing kind');
       const s = state.sharing[p.kind];
       const m = state.machine;
       if (p.kind === 'gpu' && p.enabled && !m.gpuSupported) fail("This graphics card can't be shared yet");
       checkHost(s, p);
-      // New amounts stay within this PC; while the share is (or turns) on they must also fit next to Share a part.
+      checkPrices(p.prices);
+      // New amounts stay within this PC; while the share is (or turns) on they must also fit next to the other share.
       const next = {};
       if (p.kind === 'minipc') {
         if (p.cores !== undefined) next.cores = clampInt(p.cores, 1, Math.max(1, m.cores - 1));
@@ -998,7 +906,7 @@
         s.enabled = !!p.enabled;
         enabledAt[p.kind] = Date.now();
         if (!s.enabled) {
-          state.hosting = state.hosting.filter((x) => x.kind !== p.kind || isPartRow(x));
+          state.hosting = state.hosting.filter((x) => x.kind !== p.kind);
           s.status = null;
         } else if (p.kind === 'minipc' && !prepared.minipc) {
           s.status = { kind: 'busy', text: 'Preparing your mini-PC (one time)…', progress: 0 };
@@ -1023,10 +931,10 @@
       return { folder: state.sharing.storage.folder };
     },
     // No new renters from now; at stoppingAt the people using it move to another host and the share turns off.
-    'sharing.stopWithNotice': ({ kind, part, minutes }) => {
+    'sharing.stopWithNotice': ({ kind, minutes }) => {
       needUser();
-      const w = part !== undefined ? { part } : { kind };
-      if (w.part !== undefined ? !Object.prototype.hasOwnProperty.call(PART_AMOUNT, w.part) : !['minipc', 'storage', 'gpu'].includes(w.kind)) fail('Unknown sharing kind');
+      const w = { kind };
+      if (!['minipc', 'storage', 'gpu'].includes(w.kind)) fail('Unknown sharing kind');
       const mins = Number(minutes);
       if (![10, 30, 60].includes(mins)) fail('Pick 10, 30 or 60 minutes.');
       const s = shareOf(w);
@@ -1042,7 +950,7 @@
       const stoppingAt = new Date(Date.now() + mins * 60000).toISOString();
       s.stoppingAt = stoppingAt;
       for (const x of shareRows(w)) x.quitAt = stoppingAt;
-      const trustChange = mins >= 45 ? 0 : mins >= 30 ? -2 : -4;
+      const trustChange = w.kind === 'storage' || mins >= 45 ? 0 : mins >= 30 ? -2 : -4;
       if (state.user) state.user.trust = Math.max(0, n(state.user.trust) + trustChange);
       push();
       return { stoppingAt, rentals: rows.length, trustChange };
@@ -1055,7 +963,7 @@
       const list = offers('minipc', need).filter((o) => o.online);
       const offer = (p.offerId && list.find((o) => o.offerId === p.offerId)) || list[0];
       if (!offer) fail('No computer this big is free right now');
-      const os = p.os === 'ubuntu' ? 'ubuntu' : 'terminal';
+      const os = ['ubuntu', 'alpine'].includes(p.os) ? p.os : 'terminal';
       if (os === 'ubuntu' && need.ramGb < 2) fail('Ubuntu needs at least 2 GB of RAM. Pick 2 GB or more.');
       if (p.payWith === 'cash_hours') return askWithHours(offer, { kind: 'minipc', spec: need, os, purpose: p.purpose || 'minipc' });
       const rate = r2(hourly(hostOf(offer.offerId), need, !!p.backup));
@@ -1072,8 +980,12 @@
       const size = clampInt(gb, 1, 1000);
       const list = offers('storage', { gb: size }).filter((o) => o.online).slice(0, 2);
       if (list.length < 2) fail('Not enough hosts have space right now');
+      // Paid once: every GB on every copy, when the storage starts (no daily charge).
+      const cost = r2(list.reduce((a, o) => a + size * n(o.prices.storageGb), 0));
+      if (state.user.credits < cost) fail('Not enough credits. Share your PC to earn more.');
+      spend(cost);
       const ids = list.map((o) => {
-        const r = addRental({ kind: 'storage', state: 'starting', host: o.host, spec: { gb: size }, usage: { storedGb: 0 }, ratePerHour: r2((size * o.prices.storageGbDay) / 24 + 0.005), startedAt: new Date().toISOString() });
+        const r = addRental({ kind: 'storage', state: 'starting', host: o.host, spec: { gb: size }, usage: { storedGb: 0 }, ratePerHour: 0, spentCredits: r2(size * n(o.prices.storageGb)), startedAt: new Date().toISOString() });
         setTimeout(() => {
           r.state = 'active';
           push();
@@ -1220,37 +1132,6 @@
       push();
       return { text: '18.6 TFLOPS About 25× faster than this PC!', gpuSeconds: 3.0, credits: 0.05 };
     },
-    'turbo.openFolder': () => {
-      toast('info', '(Demo) Explorer would open the Turbo Folder');
-      return {};
-    },
-    'turbo.setFolderEnabled': ({ enabled }) => {
-      state.turbo.folderEnabled = !!enabled;
-      push();
-      return {};
-    },
-    'turbo.setRightClick': ({ enabled }) => {
-      state.turbo.rightClick = !!enabled;
-      push();
-      return {};
-    },
-    'turbo.sendJob': ({ preset, command }) => {
-      needUser();
-      const names = { python: 'train.py', 'video-mp4': 'birthday-video.mov', zip: 'photos (12 files)' };
-      if (!['python', 'video-mp4', 'zip', 'custom'].includes(preset)) fail('Unknown preset');
-      if (preset === 'custom' && !String(command || '').trim()) fail('Type a command first');
-      const job = { id: id('j'), name: preset === 'custom' ? String(command).slice(0, 40) : names[preset], preset, state: 'queued', progress: 0, resultPath: null, message: 'Waiting in line…' };
-      state.turbo.jobs.unshift(job);
-      push();
-      runJob(job);
-      return { jobId: job.id };
-    },
-    'turbo.openResult': ({ jobId }) => {
-      const j = state.turbo.jobs.find((x) => x.id === jobId);
-      if (!j || !j.resultPath) fail('No result yet');
-      toast('info', `(Demo) Explorer would open ${j.resultPath}`);
-      return {};
-    },
     'connect.bridge': ({ rentalId }) => {
       const r = state.rentals.find((x) => x.id === rentalId && x.kind === 'minipc');
       if (!r || r.state !== 'active') fail('This mini-PC is not running');
@@ -1262,7 +1143,18 @@
       toast('info', '(Demo) VS Code would open now');
       return {};
     },
-    'settings.update': (p) => {
+    // publicName: a username others see instead of "Host #A7F3" ('' or null = off). The demo says "taken" for 'taken'.
+    'settings.update': async (p) => {
+      if (p.publicName !== undefined) {
+        needUser();
+        const name = String(p.publicName || '').trim();
+        if (name && !/^[A-Za-z0-9_]{3,20}$/.test(name)) fail('Use 3 to 20 letters, numbers or _ (no spaces).');
+        if (name.toLowerCase() === 'taken') {
+          await sleep(300);
+          fail('That username is taken. Try another one.');
+        }
+        state.settings.publicName = name || null;
+      }
       for (const k of ['startWithWindows', 'privateMode']) if (p[k] !== undefined) state.settings[k] = !!p[k];
       if (p.privateMode !== undefined) {
         state.privacy.privateMode = !!p.privateMode;
@@ -1371,7 +1263,7 @@
       if (desk.progress >= 100) Object.assign(desk, { state: 'ready', progress: 100, text: '' });
     }
     // Stop notices that ran out: the people using it moved on, the share turns off.
-    for (const w of [{ kind: 'minipc' }, { kind: 'storage' }, { kind: 'gpu' }, ...Object.keys(sh.parts || {}).map((part) => ({ part }))]) {
+    for (const w of [{ kind: 'minipc' }, { kind: 'storage' }, { kind: 'gpu' }]) {
       const s = shareOf(w);
       if (!s || !s.enabled || !s.stoppingAt || Date.parse(s.stoppingAt) > Date.now()) continue;
       const gone = shareRows(w);
@@ -1379,69 +1271,37 @@
       Object.assign(s, { enabled: false, stoppingAt: null, status: null });
       toast('info', 'Sharing stopped, as you planned.');
     }
-    if (u && mp.enabled && !mp.stoppingAt && prepared.minipc && Date.now() - (enabledAt.minipc || 0) > 2500 && !state.hosting.some((x) => x.kind === 'minipc' && !isPartRow(x))) {
+    if (u && mp.enabled && !mp.stoppingAt && prepared.minipc && Date.now() - (enabledAt.minipc || 0) > 2500 && !state.hosting.some((x) => x.kind === 'minipc')) {
       state.hosting.push({ id: id('h'), kind: 'minipc', state: 'active', role: 'main', renter: 'Renter #9C2B', spec: { cores: Math.min(2, mp.cores), ramGb: Math.min(4, mp.ramGb), diskGb: 10 }, usage: { cpuPct: 40 }, earnedCredits: 0, shareAs: 'pc' });
       toast('success', 'Someone is using your mini-PC. You are earning credits!');
     }
     const st = sh.storage;
-    if (u && st.enabled && !st.stoppingAt && Date.now() - (enabledAt.storage || 0) > 3000 && !state.hosting.some((x) => x.kind === 'storage' && !isPartRow(x))) {
-      state.hosting.push({ id: id('h'), kind: 'storage', state: 'active', role: 'standby', renter: 'Renter #D3A1', spec: { gb: 12 }, usage: { storedGb: 3.2 }, earnedCredits: 0, shareAs: 'pc' });
+    if (u && st.enabled && !st.stoppingAt && Date.now() - (enabledAt.storage || 0) > 3000 && !state.hosting.some((x) => x.kind === 'storage')) {
+      // Storage is paid once when it starts: the host gets its share (half, like the platform fee) right away.
+      const earned = r2(12 * n(st.prices.storageGb) * (1 - n(u.fee, 0.5)));
+      state.hosting.push({ id: id('h'), kind: 'storage', state: 'active', role: 'standby', renter: 'Renter #D3A1', spec: { gb: 12 }, usage: { storedGb: 3.2 }, earnedCredits: earned, shareAs: 'pc' });
+      u.credits += earned;
+      sh.earnedToday += earned;
+      sh.earnedTotal += earned;
     }
-    // Share a part: "getting ready" turns into ready, then someone adds the part to their PC.
-    const parts = sh.parts || {};
-    for (const part of Object.keys(parts)) {
-      const ps = parts[part];
-      if (!ps.enabled) {
-        ps.status = null;
-        continue;
-      }
-      if (ps.status && ps.status.text === PART_PREP[part]) {
-        ps.status.progress = Math.min(100, n(ps.status.progress) + 34);
-        if (ps.status.progress >= 100) {
-          ps.status = Object.assign({}, PART_READY);
-          enabledAt[`part-${part}`] = Date.now();
-        }
-      }
-    }
-    const addPartRow = (part, row) => {
-      const ps = parts[part];
-      if (!u || !ps || !ps.enabled || ps.stoppingAt || !ps.status || ps.status.kind === 'error' || ps.status.text === PART_PREP[part]) return;
-      if (Date.now() - (enabledAt[`part-${part}`] || 0) < 2500 || state.hosting.some((x) => x.shareAs === part)) return;
-      state.hosting.push(Object.assign({ id: id('h'), state: 'active', role: 'main', usage: {}, earnedCredits: 0, purpose: part, shareAs: part, renterTrust: 3 }, row));
-    };
-    if (parts.ram) addPartRow('ram', { kind: 'minipc', renter: 'Renter #5E21', spec: { cores: 1, ramGb: Math.min(4, n(parts.ram.ramGb)), diskGb: 1 }, usage: { cpuPct: 12 } });
-    if (parts.gpu) addPartRow('gpu', { kind: 'gpu', renter: 'Renter #7B10', spec: {}, usage: { gpuSeconds: 0 } });
-    if (parts.storage) addPartRow('storage', { kind: 'storage', renter: 'Renter #2C44', spec: { gb: Math.min(5, n(parts.storage.gb)) }, usage: { storedGb: 1.4 } });
     const gp = sh.gpu;
-    const gpuOn = gp.enabled || !!(parts.gpu && parts.gpu.enabled);
-    if (u && gpuOn && (prepared.gpu || (parts.gpu && parts.gpu.enabled)) && Math.random() < 0.25) gp.busy = !gp.busy;
-    if (!gpuOn) gp.busy = false;
+    if (u && gp.enabled && prepared.gpu && Math.random() < 0.25) gp.busy = !gp.busy;
+    if (!gp.enabled) gp.busy = false;
     mp.used = { cores: 0, ramGb: 0, diskGb: 0 };
-    const partUsed = { ram: { ramGb: 0, cores: 0 }, cpu: { cores: 0, ramGb: 0 } };
     // A request I did not answer in time goes away by itself.
     state.hosting = state.hosting.filter((x) => x.state !== 'requested' || !x.requestExpiresAt || Date.parse(x.requestExpiresAt) > Date.now());
     const serving = state.hosting.filter((x) => x.state !== 'requested' && x.state !== 'denied');
     for (const x of serving) {
       let rate = 0;
-      if (isPartRow(x)) {
-        const pp = (parts[x.shareAs] && parts[x.shareAs].prices) || {};
-        if (x.kind === 'minipc' && partUsed[x.shareAs]) {
-          partUsed[x.shareAs].cores += n(x.spec.cores);
-          partUsed[x.shareAs].ramGb += n(x.spec.ramGb);
-        }
-        if (x.shareAs === 'ram') rate = n(x.spec.ramGb) * n(pp.ramGbHour);
-        else if (x.shareAs === 'cpu') rate = n(x.spec.cores) * n(pp.cpuCoreHour);
-        else if (x.shareAs === 'gpu') rate = gp.busy ? n(pp.gpuMinute) * 60 : 0;
-        else if (x.shareAs === 'storage') rate = (n(x.spec.gb) * n(pp.storageGbDay)) / 24;
-      } else if (x.kind === 'minipc') {
+      if (x.kind === 'minipc') {
         mp.used.cores += x.spec.cores;
         mp.used.ramGb += x.spec.ramGb;
         mp.used.diskGb += x.spec.diskGb;
         rate = x.spec.cores * mp.prices.cpuCoreHour + x.spec.ramGb * mp.prices.ramGbHour;
         if (x.role === 'standby') rate *= 0.15;
-      } else if (x.kind === 'storage') rate = (x.spec.gb * st.prices.storageGbDay) / 24;
+      }
       // People paying with Bonus hours give Trust Score, not credits.
-      if (x.payWith === 'cash_hours') continue;
+      if (x.payWith === 'cash_hours' || !rate) continue;
       const earn = (rate * SPEED) / 3600;
       x.earnedCredits += earn;
       sh.earnedToday += earn;
@@ -1458,25 +1318,246 @@
         }
       }
     }
-    mp.guests = serving.filter((x) => x.kind === 'minipc' && !isPartRow(x)).length;
-    st.usedGb = Math.max(st.usedGb, serving.filter((x) => x.kind === 'storage' && !isPartRow(x)).reduce((a, x) => a + x.usage.storedGb, 0));
-    const partRows = (part) => serving.filter((x) => x.shareAs === part && x.role === 'main');
-    if (parts.ram) Object.assign(parts.ram, { used: partUsed.ram, guests: partRows('ram').length });
-    if (parts.cpu) Object.assign(parts.cpu, { used: partUsed.cpu, guests: partRows('cpu').length });
-    if (parts.gpu) Object.assign(parts.gpu, { busy: parts.gpu.enabled && gp.busy, guests: partRows('gpu').length });
-    if (parts.storage) {
-      Object.assign(parts.storage, { usedGb: r2(partRows('storage').reduce((a, x) => a + n(x.usage.storedGb), 0)), guests: partRows('storage').length });
-    }
-    // Ready parts show who is using them (errors and warnings from a scenario stay as they are).
-    for (const part of Object.keys(parts)) {
-      const ps = parts[part];
-      const ready = ps.status && ps.status.text !== PART_PREP[part] && (ps.status.kind === 'ok' || (part === 'gpu' && ps.status.kind === 'busy'));
-      if (ps.enabled && ready) ps.status = partStatus(part, ps);
-    }
+    mp.guests = serving.filter((x) => x.kind === 'minipc').length;
+    st.usedGb = Math.max(st.usedGb, serving.filter((x) => x.kind === 'storage').reduce((a, x) => a + x.usage.storedGb, 0));
     push();
   }
 
-  // ---------------------------------------------------------------- add-ons (mock-computer.js ...)
+  // ---------------------------------------------------------------- the cart and assembled computers
+  // Like the engine: the cart holds ONE PC (the brain: cores + memory + disk from one host's "Share your PC" offer),
+  // graphics cards and storage, kept per account. cart.assemble rents them together as ONE computer: its rentals
+  // share a computerId, and the PC shows its start progress (rentals[].start) until it is ready (about 10 s here).
+  const carts = new Map(); // account id -> [item]
+  // Demo hosts that show a username instead of their ID.
+  const HOST_NAMES = { E5D2: 'nova_rigs', C4B8: 'KaiBuilds' };
+  const hostNameOf = (host) => HOST_NAMES[String(host || '').replace(/^Host #/, '')] || null;
+  const CART_KIND = { pc: 'minipc', gpu: 'gpu', storage: 'storage' };
+  const CART_ORDER = { pc: 0, gpu: 1, storage: 2 };
+  const START_MS = 10000;
+  let noStorageHosts = false;
+  function cartItems() {
+    const key = state.user ? state.user.id : '';
+    if (!carts.has(key)) carts.set(key, []);
+    return carts.get(key);
+  }
+  const offerById = (offerId) => (offerId ? offers('all').find((o) => o.offerId === offerId) || null : null);
+  // Storage is paid once per GB (offers with only a daily price: 10 times it, like the hub; else the default 2).
+  function storageGbPrice(o) {
+    const p = (o && o.prices) || {};
+    if (p.storageGb !== undefined) return n(p.storageGb);
+    if (p.storageGbDay !== undefined) return r2(n(p.storageGbDay) * 10);
+    return 2;
+  }
+  function priceItem(it) {
+    const o = offerById(it.offerId);
+    const p = (o && o.prices) || {};
+    if (it.kind === 'pc') Object.assign(it, { perHour: r2(n(p.cpuCoreHour) * it.cores + n(p.ramGbHour) * it.ramGb + (n(p.diskGbDay) * it.diskGb) / 24), oneTime: 0 });
+    else if (it.kind === 'gpu') Object.assign(it, { perHour: r2(n(p.gpuMinute) * 60), oneTime: 0 });
+    else Object.assign(it, { perHour: 0, oneTime: r2(storageGbPrice(o) * it.gb) });
+    return it;
+  }
+  // Amounts must fit what the host has free (plain-English errors, nothing changes on an error).
+  function withAmounts(it, p, o) {
+    const next = Object.assign({}, it);
+    const cap = (o && o.cap) || {};
+    const who = o ? o.host : 'This host';
+    const take = (key, most, few, many) => {
+      if (p[key] === undefined || p[key] === null) return;
+      const v = Math.round(n(p[key], NaN));
+      if (!Number.isFinite(v) || v < 1) fail(`Pick at least 1 ${few}.`);
+      if (v > most) fail(`${who} has only ${most} ${most === 1 ? few : many} free.`);
+      next[key] = v;
+    };
+    if (it.kind === 'pc') {
+      take('cores', n(cap.cores, 64), 'core', 'cores');
+      take('ramGb', n(cap.ramGb, 256), 'GB of memory', 'GB of memory');
+      take('diskGb', n(cap.diskGb, 4000), 'GB of disk', 'GB of disk');
+    } else if (it.kind === 'storage') take('gb', o ? n(cap.gb, 1000) : 1000, 'GB', 'GB');
+    return next;
+  }
+  function cartWarnings(items) {
+    const pc = items.find((x) => x.kind === 'pc');
+    const out = [];
+    if (!pc) out.push({ part: 'pc', level: 'block', text: 'Add a PC first. It is the brain of your computer.' });
+    else {
+      if (pc.ramGb < 2) out.push({ part: 'ram', level: 'warn', text: 'Ubuntu needs at least 2 GB of memory.' });
+      if (pc.cores < 2) out.push({ part: 'cpu', level: 'warn', text: 'With only 1 core, your computer can feel slow.' });
+      if (pc.diskGb < 10) out.push({ part: 'disk', level: 'warn', text: 'Less than 10 GB of disk fills up fast.' });
+    }
+    if (!items.some((x) => x.kind === 'gpu')) out.push({ part: 'gpu', level: 'info', text: 'No graphics card. That is fine for most things.' });
+    if (!items.some((x) => x.kind === 'storage')) out.push({ part: 'storage', level: 'info', text: 'No storage. Add some to keep your files when your computer is off.' });
+    return out;
+  }
+  function cartView() {
+    const items = state.user ? cartItems().slice().sort((a, b) => CART_ORDER[a.kind] - CART_ORDER[b.kind]) : [];
+    return {
+      items: clone(items),
+      perHour: r2(items.reduce((a, x) => a + n(x.perHour), 0)),
+      oneTime: r2(items.reduce((a, x) => a + n(x.oneTime), 0)),
+      warnings: state.user ? cartWarnings(items) : [],
+    };
+  }
+  stateExtras.push(() => ({ cart: cartView() }));
+
+  // The PC of an assembled computer: Asking the host -> Making your disk -> (Getting Ubuntu ready) -> Starting ->
+  // Connecting -> ready. The other parts are ready together with it.
+  function startComputer(brain, parts) {
+    const list = state.rentals;
+    const alias = String(brain.host || '').replace(/^Host #/, '');
+    const steps = [['asking', 'Asking the host'], ['disk', 'Making your disk']];
+    if (brain.os === 'ubuntu' && !DESKTOP_READY[alias]) steps.push(['image', 'Getting Ubuntu ready']);
+    steps.push(['booting', 'Starting']);
+    steps.push(['connecting', 'Connecting']);
+    const began = Date.now();
+    const timer = setInterval(() => {
+      if (!brain.start || !['starting', 'booting'].includes(brain.state)) {
+        clearInterval(timer);
+        return;
+      }
+      const f = Math.min(1, (Date.now() - began) / START_MS);
+      if (f >= 1) {
+        clearInterval(timer);
+        Object.assign(brain, { state: 'active', start: null, message: '', usage: { cpuPct: 5, ramGb: 0.8, diskGb: 2.1 } });
+        for (const r of parts) {
+          if (r === brain || r.state !== 'starting') continue;
+          Object.assign(r, { state: 'active', message: '', usage: r.kind === 'gpu' ? { gpuSeconds: 0 } : { storedGb: 0 } });
+        }
+        push();
+        if (state.rentals === list) toast('success', 'Your computer is ready!');
+        return;
+      }
+      const [step, text] = steps[Math.min(steps.length - 1, Math.floor(f * steps.length))];
+      brain.start = { pct: Math.round(f * 100), step, text };
+      brain.state = ['asking', 'disk', 'image'].includes(step) ? 'starting' : 'booting';
+      push();
+    }, 250);
+  }
+
+  Object.assign(methods, {
+    'cart.add': (p) => {
+      needUser();
+      const kind = p.kind;
+      if (!CART_KIND[kind]) fail('You can add a PC, a graphics card or storage.');
+      const o = offerById(p.offerId);
+      if (p.offerId && !o) fail('That host is gone. Press Refresh on the Rent page.');
+      if (!o && kind !== 'storage') fail('Pick a host on the Rent page first.');
+      if (o && o.kind !== CART_KIND[kind]) fail('That offer is a different kind of part.');
+      if (o && !o.online) fail(`${o.host} is offline right now. Pick another host.`);
+      const items = cartItems();
+      if (kind === 'gpu' && items.some((x) => x.kind === 'gpu' && x.offerId === o.offerId)) fail('That graphics card is already in your cart.');
+      if (kind === 'storage' && items.some((x) => x.kind === 'storage')) fail('You already have storage in your cart. Change how much in My cart.');
+      const cap = (o && o.cap) || {};
+      let it = { id: id('c'), kind, offerId: o ? o.offerId : null, host: o ? o.host : null };
+      if (kind === 'pc') Object.assign(it, { cores: Math.min(2, n(cap.cores, 1)), ramGb: Math.min(4, n(cap.ramGb, 1)), diskGb: Math.min(20, n(cap.diskGb, 10)) });
+      if (kind === 'storage') it.gb = Math.min(10, o ? n(cap.gb, 10) : 10);
+      it = priceItem(withAmounts(it, p, o));
+      // Only one PC: a new one replaces the old one.
+      const old = kind === 'pc' ? items.findIndex((x) => x.kind === 'pc') : -1;
+      if (old >= 0) items.splice(old, 1, it);
+      else items.push(it);
+      push();
+      return cartView();
+    },
+    'cart.update': (p) => {
+      needUser();
+      const items = cartItems();
+      const i = items.findIndex((x) => x.id === p.id);
+      if (i < 0) fail('That is not in your cart any more.');
+      items[i] = priceItem(withAmounts(items[i], p, offerById(items[i].offerId)));
+      push();
+      return cartView();
+    },
+    'cart.remove': ({ id: itemId }) => {
+      needUser();
+      const items = cartItems();
+      const i = items.findIndex((x) => x.id === itemId);
+      if (i >= 0) items.splice(i, 1);
+      push();
+      return cartView();
+    },
+    'cart.clear': () => {
+      needUser();
+      cartItems().length = 0;
+      push();
+      return cartView();
+    },
+    'cart.assemble': ({ os, keepFiles, backup, agreeRules } = {}) => {
+      needUser();
+      checkRules(agreeRules);
+      if (!['terminal', 'ubuntu', 'alpine'].includes(os)) fail('Pick a system first: Terminal, Ubuntu Linux or Alpine Linux.');
+      const items = cartItems();
+      const pc = items.find((x) => x.kind === 'pc');
+      if (!pc) fail('Add a PC first. It is the brain of your computer.');
+      if (os === 'ubuntu' && pc.ramGb < 2) fail('Ubuntu needs at least 2 GB of memory. Give your PC 2 GB or more.');
+      for (const it of items) {
+        const o = offerById(it.offerId);
+        if (it.offerId && (!o || !o.online)) fail(`${it.host || 'A host'} is offline right now. Remove it from your cart or pick another host.`);
+      }
+      const total = cartView();
+      if (state.user.credits < total.oneTime + total.perHour * 0.1) fail('Not enough credits. Share your PC to earn more.');
+      const computerId = id('pc');
+      const now = new Date().toISOString();
+      const from = (host) => ({ host, hostName: hostNameOf(host) });
+      const brain = addRental(Object.assign({
+        kind: 'minipc', os, computerId, state: 'starting', spec: { cores: pc.cores, ramGb: pc.ramGb, diskGb: pc.diskGb }, backup: !!backup,
+        usage: {}, ratePerHour: r2(pc.perHour * (backup ? 1.25 : 1)), payWith: 'platform', purpose: 'minipc', startedAt: now, message: '',
+        start: { pct: 0, step: 'asking', text: 'Asking the host' },
+      }, from(pc.host)));
+      const parts = [brain];
+      for (const it of items.filter((x) => x.kind === 'gpu')) {
+        parts.push(addRental(Object.assign({ kind: 'gpu', computerId, state: 'starting', spec: {}, usage: {}, ratePerHour: it.perHour, payWith: 'platform', purpose: 'gpu', startedAt: now, message: '' }, from(it.host))));
+      }
+      const store = items.find((x) => x.kind === 'storage');
+      if (store) {
+        if (noStorageHosts) {
+          parts.push(addRental({ kind: 'storage', computerId, state: 'waiting', host: null, hostName: null, spec: { gb: store.gb }, usage: { storedGb: 0 }, ratePerHour: 0, purpose: 'storage', startedAt: now,
+            message: 'No storage host is online. Your files wait safely on your own PC until one is.' }));
+        } else {
+          // 2 copies on 2 hosts (the picked host first).
+          const hosts = offers('storage', { gb: store.gb }).filter((o) => o.online);
+          const first = hosts.find((o) => o.offerId === store.offerId) || hosts[0];
+          for (const o of [first, hosts.find((x) => x !== first)].filter(Boolean)) {
+            parts.push(addRental(Object.assign({ kind: 'storage', computerId, state: 'starting', spec: { gb: store.gb }, usage: { storedGb: 0 }, ratePerHour: 0, purpose: 'storage', startedAt: now, message: '' }, from(o.host))));
+          }
+        }
+        state.storage.quotaGb += store.gb;
+      }
+      spend(total.oneTime);
+      items.length = 0;
+      push();
+      toast('success', keepFiles === false ? 'Building your computer…' : 'Building your computer. Your files will be kept safe.');
+      startComputer(brain, parts);
+      return { computerId, rentalIds: parts.map((r) => r.id) };
+    },
+  });
+  // Offers and rentals show the host's username when the host set one (else "Host #A7F3").
+  {
+    const list = methods['market.list'];
+    methods['market.list'] = (p) => list(p).map((o) => Object.assign({}, o, { hostName: hostNameOf(o.host) }));
+  }
+  // A signed-in person with a full cart (PC + graphics card + storage): the My cart page.
+  SCENARIOS.cart = () => {
+    SCENARIOS.fresh();
+    methods['cart.add']({ kind: 'pc', offerId: 'minipc-E5D2', cores: 4, ramGb: 8, diskGb: 40 });
+    methods['cart.add']({ kind: 'gpu', offerId: 'gpu-A7F3' });
+    methods['cart.add']({ kind: 'storage', offerId: 'storage-C4B8', gb: 20 });
+  };
+  // An assembled Ubuntu computer that is running: PC + graphics card + storage (2 copies).
+  SCENARIOS.computer = () => {
+    SCENARIOS.fresh();
+    state.user.credits = 171.35;
+    const cid = id('pc');
+    const since = ago(14);
+    const from = (host) => ({ host, hostName: hostNameOf(host) });
+    addRental(Object.assign({ kind: 'minipc', os: 'ubuntu', computerId: cid, state: 'active', spec: { cores: 4, ramGb: 8, diskGb: 40 }, usage: { cpuPct: 23, ramGb: 2.6, diskGb: 6.1 }, ratePerHour: 10.92, spentCredits: 2.55, startedAt: since, purpose: 'minipc' }, from('Host #E5D2')));
+    addRental(Object.assign({ kind: 'gpu', os: null, computerId: cid, state: 'active', spec: {}, usage: { gpuSeconds: 42 }, ratePerHour: 48, spentCredits: 0.7, startedAt: since, purpose: 'gpu' }, from('Host #A7F3')));
+    for (const host of ['Host #C4B8', 'Host #B2C9']) {
+      addRental(Object.assign({ kind: 'storage', os: null, computerId: cid, state: 'active', spec: { gb: 20 }, usage: { storedGb: 1.2 }, ratePerHour: 0, startedAt: since, purpose: 'storage' }, from(host)));
+    }
+    state.storage.quotaGb = 20;
+  };
+
+  // ---------------------------------------------------------------- add-ons (window.fcMockAddOns, optional)
   for (const addOn of window.fcMockAddOns || []) {
     try {
       addOn({ methods, emit, push, toast, getState: () => state, addStateFields: (fn) => stateExtras.push(fn), scenario: SCENARIO });
@@ -1525,6 +1606,10 @@
       // The next Bonus-hours request is answered with "no".
       denyNext() {
         denyNext = true;
+      },
+      // cart.assemble: no storage host online, so the storage part waits (its files stay on this PC).
+      noStorageHosts(on) {
+        noStorageHosts = on !== false;
       },
       // The hub refuses (true) or takes again (false) the signed-in account: state.blocked like the engine.
       ban(on, message, kind) {

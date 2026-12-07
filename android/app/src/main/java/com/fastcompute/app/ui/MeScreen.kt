@@ -14,9 +14,16 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -29,11 +36,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.testTagsAsResourceId
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -86,6 +97,7 @@ fun MeScreen(vm: AppViewModel, openDeveloper: (() -> Unit)?, openHistory: () -> 
                 item { Banner("The hub needs an update to show your rentals and sharing.", modifier = Modifier.testTag("hub_needs_update")) }
             }
             item { ProfileCard(vm.current, profile) }
+            if (profile != null && vm.publicNameSupported) item { PublicNameCard(vm, profile) }
             if (profile != null && (profile.trust != null || profile.trustByKind.isNotEmpty())) item { TrustCard(profile, account.trustEvents) }
 
             if (overview != null) {
@@ -99,7 +111,8 @@ fun MeScreen(vm: AppViewModel, openDeveloper: (() -> Unit)?, openHistory: () -> 
                         items(renting) { RentingCard(it, onReport = report) }
                     }
                 }
-                val sharing = overview.sharing
+                // Old "Share a part" shares that are turned off are leftovers of older PC apps: not shown.
+                val sharing = overview.sharing?.filter { Kinds.isWholeShare(it.shareAs) || it.active != false }
                 // Requests for my computers wait on the Market tab, with Yes / No.
                 val hosting = overview.hosting?.filter { States.isLive(it.state) }
                 if (sharing != null || hosting != null) {
@@ -252,6 +265,111 @@ private fun ProfileCard(current: Account?, profile: Profile?) {
             profile?.cashHours?.let { hours ->
                 StatTile("Bonus hours", Format.hours(hours), Modifier.weight(1f), valueTag = "me_cash_hours", icon = R.drawable.ic_hourglass)
             }
+        }
+    }
+}
+
+/**
+ * "Show a username instead of my ID" (hub v10). Off: others see an ID like "Host #30BB". On: they see the username
+ * typed here (not the real name). Turning it off removes the username at once.
+ */
+@Composable
+private fun PublicNameCard(vm: AppViewModel, profile: Profile) {
+    val saved = profile.publicName
+    val state = vm.publicName
+    var on by rememberSaveable(saved) { mutableStateOf(saved != null) }
+    var text by rememberSaveable(saved) { mutableStateOf(saved.orEmpty()) }
+    val focus = LocalFocusManager.current
+    val save = {
+        focus.clearFocus()
+        vm.savePublicName(text)
+    }
+    FcCard(Modifier.testTag("public_name_card")) {
+        Text("Your name for others", style = MaterialTheme.typography.titleMedium, color = Fc.Text, modifier = Modifier.semantics { heading() })
+        Spacer(Modifier.height(Gap.Tiny))
+        Muted(
+            if (saved != null) "Others see you as $saved." else "Others see an ID like Host #30BB, not your name.",
+            Modifier.testTag("public_name_now"),
+            small = true,
+        )
+        Spacer(Modifier.height(Gap.Small))
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .toggleable(
+                    value = on,
+                    enabled = !state.saving,
+                    role = Role.Switch,
+                    onValueChange = { turnOn ->
+                        on = turnOn
+                        vm.clearPublicNameError()
+                        // Turning it off removes the username: others see the ID again.
+                        if (!turnOn && saved != null) vm.savePublicName("")
+                    },
+                )
+                .testTag("public_name_switch"),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("Show a username instead of my ID", style = MaterialTheme.typography.bodyLarge, color = Fc.Text, modifier = Modifier.weight(1f))
+            Spacer(Modifier.width(Gap.Small))
+            Switch(
+                checked = on,
+                onCheckedChange = null,
+                enabled = !state.saving,
+                colors = SwitchDefaults.colors(checkedTrackColor = Fc.AccentEmphasis, uncheckedTrackColor = Fc.Control, uncheckedBorderColor = Fc.Border),
+            )
+        }
+        if (on) {
+            Spacer(Modifier.height(Gap.Small))
+            OutlinedTextField(
+                value = text,
+                onValueChange = {
+                    if (it.length <= 30) text = it
+                    vm.clearPublicNameError()
+                },
+                label = { Text("Username") },
+                supportingText = { Text("3 to 20 letters, numbers or _. Do not use your real name.", modifier = Modifier.testTag("public_name_hint")) },
+                singleLine = true,
+                isError = state.error != null,
+                keyboardOptions = KeyboardOptions(
+                    autoCorrectEnabled = false,
+                    capitalization = KeyboardCapitalization.None,
+                    keyboardType = KeyboardType.Ascii,
+                    imeAction = ImeAction.Done,
+                ),
+                keyboardActions = KeyboardActions(onDone = { if (!state.saving) save() }),
+                shape = Corners.Control,
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedTextColor = Fc.Text,
+                    unfocusedTextColor = Fc.Text,
+                    focusedBorderColor = Fc.Accent,
+                    unfocusedBorderColor = Fc.Border,
+                    focusedLabelColor = Fc.AccentText,
+                    unfocusedLabelColor = Fc.Muted,
+                    focusedSupportingTextColor = Fc.Muted,
+                    unfocusedSupportingTextColor = Fc.Muted,
+                    cursorColor = Fc.Accent,
+                    focusedContainerColor = Fc.Background,
+                    unfocusedContainerColor = Fc.Background,
+                ),
+                modifier = Modifier.fillMaxWidth().testTag("public_name_field"),
+            )
+            state.error?.let {
+                Spacer(Modifier.height(Gap.Tiny))
+                Banner(it, Fc.Danger, Modifier.testTag("public_name_error"))
+            }
+            Spacer(Modifier.height(Gap.Small))
+            PrimaryButton(
+                if (state.saving) "Saving..." else "Save",
+                onClick = { save() },
+                enabled = !state.saving && text.trim().isNotEmpty() && text.trim() != saved,
+                busy = state.saving,
+                modifier = Modifier.fillMaxWidth().testTag("public_name_save"),
+            )
+        } else if (state.error != null) {
+            Spacer(Modifier.height(Gap.Small))
+            Banner(state.error, Fc.Danger, Modifier.testTag("public_name_error"))
         }
     }
 }
@@ -454,7 +572,7 @@ private fun RentingCard(r: RentingItem, onReport: (String) -> Unit) {
                     Dot(if (r.hostOnline) Fc.Success else Fc.Muted, 8.dp, if (r.hostOnline) "Online" else "Offline")
                     Spacer(Modifier.width(6.dp))
                 }
-                Text("From " + Format.host(r.host), style = MaterialTheme.typography.bodyLarge, color = Fc.Text)
+                Text("From " + Format.host(r.host, r.hostName), style = MaterialTheme.typography.bodyLarge, color = Fc.Text)
                 r.hostTrust?.let {
                     Spacer(Modifier.width(Gap.Small))
                     Muted("Trust $it", small = true)
@@ -465,7 +583,7 @@ private fun RentingCard(r: RentingItem, onReport: (String) -> Unit) {
             if (r.quitAt != null && r.state != "failover" && States.isLive(r.state)) {
                 Spacer(Modifier.height(Gap.Small))
                 Text(
-                    Describe.quitNotice(r.host, r.quitAt, Describe.Role.RENTER, moves = Describe.movesWhenHostLeaves(r.kind, r.purpose)),
+                    Describe.quitNotice(r.host, r.quitAt, Describe.Role.RENTER, moves = Describe.movesWhenHostLeaves(r.kind, r.purpose), hostName = r.hostName),
                     style = MaterialTheme.typography.bodyMedium,
                     color = Fc.Warning,
                     modifier = Modifier.testTag("quit_notice"),
@@ -543,7 +661,7 @@ private fun HostingCard(h: HostingItem, onReport: (String) -> Unit) {
             CardTop(h.kind, Kinds.purposeLabel(h.kind, h.purpose) + if (h.role == "standby") " (backup)" else "", h.state)
             Spacer(Modifier.height(Gap.Small))
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(Format.renter(h.renter), style = MaterialTheme.typography.bodyLarge, color = Fc.Text)
+                Text(Format.renter(h.renter, h.renterName), style = MaterialTheme.typography.bodyLarge, color = Fc.Text)
                 h.renterTrust?.let {
                     Spacer(Modifier.width(Gap.Small))
                     Muted("Trust $it", small = true)

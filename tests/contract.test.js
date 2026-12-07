@@ -18,9 +18,7 @@ require.cache[licensesModule] = {
 };
 
 const { METHODS, METHOD_NAMES, EVENT_NAMES } = require('../app/shared/contract');
-const computer = require('../app/shared/contract-computer');
 const { Engine } = require('../engine/engine');
-const { PackagesRole } = require('../engine/packages');
 const { startControlServer } = require('../engine/control');
 const { defaultRoot } = require('../engine/profile');
 
@@ -43,9 +41,6 @@ function hollowEngine() {
   return new Proxy({}, {
     get(_t, prop) {
       if (prop === 'renterRole' || prop === 'updater' || prop === 'bridge') return part;
-      if (prop === 'packages') {
-        return { handles: (m) => PackagesRole.prototype.handles.call(part, m), call: (m, p) => PackagesRole.prototype.call.call(part, m, p) };
-      }
       return prop === 'then' ? undefined : thrower;
     },
   });
@@ -72,8 +67,7 @@ function casesOf(file, signature) {
 }
 
 test('every method the app window may call is handled by the engine', async () => {
-  assert.ok(METHOD_NAMES.length >= 60, `only ${METHOD_NAMES.length} methods`);
-  for (const name of Object.keys(computer.METHODS)) assert.ok(METHOD_NAMES.includes(name), `${name} is merged into the allowlist`);
+  assert.ok(METHOD_NAMES.length >= 45, `only ${METHOD_NAMES.length} methods`);
   const unhandled = [];
   for (const method of METHOD_NAMES) {
     const e = await dispatchError(method, {});
@@ -81,15 +75,14 @@ test('every method the app window may call is handled by the engine', async () =
   }
   assert.deepEqual(unhandled, [], 'documented in the contract but the engine says "unknown method"');
   assert.match((await dispatchError('app.selfDestruct')).message, /^unknown method app\.selfDestruct$/, 'the check itself works');
-  assert.match((await dispatchError('computer.selfDestruct')).message, /^unknown method computer\.selfDestruct$/);
+  assert.match((await dispatchError('cart.selfDestruct')).message, /^unknown method cart\.selfDestruct$/);
 });
 
 test('every method the engine handles is in the allowlist, so nothing is unreachable or undocumented', () => {
   const handled = [
     ...casesOf(path.join(ENGINE_DIR, 'engine.js'), 'async dispatch(method'),
-    ...casesOf(path.join(ENGINE_DIR, 'packages', 'index.js'), 'async call(method'),
   ];
-  assert.ok(handled.length >= 60, `only ${handled.length} cases found`);
+  assert.ok(handled.length >= 45, `only ${handled.length} cases found`);
   assert.deepEqual(handled.filter((m) => !METHOD_NAMES.includes(m)), []);
   assert.deepEqual(METHOD_NAMES.filter((m) => !handled.includes(m)), [], 'the allowlist names a method with no case');
   for (const [name, doc] of Object.entries(METHODS)) assert.ok(typeof doc === 'string' && doc.length > 3, `${name} is described`);
@@ -106,10 +99,9 @@ test('every event the engine sends is one the app window forwards, and every doc
     for (const m of src.matchAll(re)) sent.add(m[1]);
   };
   add(read('engine.js'), /\bthis\.emit\('([\w.]+)'/g);
-  for (const file of ['roles/renter.js', 'roles/host.js', 'packages/index.js', 'turbo.js']) {
+  for (const file of ['roles/renter.js', 'roles/host.js', 'cart.js']) {
     add(read(...file.split('/')), /\b(?:this\.)?engine\.emit\('([\w.]+)'/g);
   }
-  add(read('turbo.js'), /\bthis\.emitEvent\('([\w.]+)'/g);
   assert.deepEqual([...sent].filter((e) => !EVENT_NAMES.includes(e)), [], 'sent by the engine but not forwarded to the UI');
   assert.deepEqual(EVENT_NAMES.filter((e) => !sent.has(e)), [], 'documented but never sent');
 });
@@ -216,11 +208,11 @@ test('the control server streams the engine events by name, and stops when close
   await until(() => text.includes(': hello\n\n'));
   engine.emit('toast', { kind: 'info', text: 'line one\nline two' });
   engine.emit('changed', { secret: 'internal events are not sent' });
-  engine.emit('turbo.output', { jobId: 'j1', data: 'hi' });
-  await until(() => text.includes('turbo.output'));
+  engine.emit('terminal.data', { termId: 't1', data: 'hi' });
+  await until(() => text.includes('terminal.data'));
   assert.equal(text, ': hello\n\n'
     + 'event: toast\ndata: {"kind":"info","text":"line one\\nline two"}\n\n'
-    + 'event: turbo.output\ndata: {"jobId":"j1","data":"hi"}\n\n');
+    + 'event: terminal.data\ndata: {"termId":"t1","data":"hi"}\n\n');
 
   const ended = new Promise((resolve) => res.once('end', resolve));
   control.close();

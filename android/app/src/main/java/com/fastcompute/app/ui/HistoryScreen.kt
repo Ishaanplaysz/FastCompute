@@ -128,15 +128,18 @@ fun HistoryScreen(vm: AppViewModel, openDeveloper: (() -> Unit)?) {
                     }
                 }
                 HistorySegment.Everyone -> {
-                    item { Muted("All rentals that finished in the last 7 days. People are shown by alias only.", small = true) }
+                    item { Muted("What people did on FastCompute. Names stay hidden unless someone chooses to show one.", Modifier.testTag("everyone_intro")) }
                     val rows = state.finished
                     when {
                         state.finishedNeedsUpdate -> item { Banner("The hub needs an update to show this.") }
                         rows == null -> item { if (firstLoad) LoadingCards(count = 3) else Muted("Not available right now.") }
                         rows.isEmpty() -> item {
-                            EmptyState("Nothing finished in the last 7 days", icon = R.drawable.ic_clock, modifier = Modifier.testTag("history_empty"))
+                            EmptyState("Nothing happened in the last 7 days", icon = R.drawable.ic_clock, modifier = Modifier.testTag("history_empty"))
                         }
-                        else -> items(rows) { ActivityItem(it, finished = true, myDevices = myDevices, now = now, hoursUsed = it.rentalId?.let(hoursUsed::get)) }
+                        else -> Describe.byDay(rows, now).forEach { (day, list) ->
+                            item(key = "day-" + day.tag) { SectionTitle(day.label, Modifier.testTag("everyone_" + day.tag)) }
+                            items(list) { EveryoneRow(it, Describe.roleOf(it, myDevices), now) }
+                        }
                     }
                 }
                 HistorySegment.Credits -> {
@@ -192,11 +195,36 @@ private fun CreditRow(entry: LedgerEntry, info: RentalInfo?, now: Long) {
     }
 }
 
+/** History > Everyone: one plain sentence ("Renter #9C2B rented a PC from Host #30BB for 2 hours.") and when. */
+@Composable
+private fun EveryoneRow(row: ActivityRow, role: Describe.Role, now: Long) {
+    val refused = States.neverRan(row.state, row.endReason)
+    FcCard(Modifier.semantics(mergeDescendants = true) {}.testTag("everyone_row")) {
+        Row(verticalAlignment = Alignment.Top) {
+            IconTile(kindIcon(row.kind), if (refused) Fc.Muted else Fc.AccentText, size = 36.dp)
+            Spacer(Modifier.width(Gap.Medium))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    Describe.everyoneSentence(row, role),
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = Fc.Text,
+                    modifier = Modifier.testTag("everyone_sentence"),
+                )
+                (row.endedAt ?: row.startedAt)?.let {
+                    Spacer(Modifier.height(2.dp))
+                    Muted(Describe.everyoneTime(it, now), Modifier.testTag("everyone_time"), small = true)
+                }
+            }
+        }
+    }
+}
+
 /**
  * One rental: "Renter #9C2B is using Host #A7F3" now, or "Renter #9C2B used Host #A7F3" with how long and why it
  * ended; Bonus-hours requests read "asked to use". My rows say "You" or "your computer" and get a "You" badge.
  * [myDevices] are my computers' aliases (null while they are still loading: then my rows use the neutral
- * aliases too). [hoursUsed]: Bonus hours this rental of mine used, when known.
+ * aliases too). [hoursUsed]: Bonus hours this rental of mine used, when known. People who chose a username
+ * (hub v10) show it instead of their ID.
  */
 @Composable
 fun ActivityItem(
@@ -207,13 +235,9 @@ fun ActivityItem(
     hoursUsed: Double? = null,
     onReport: ((String) -> Unit)? = null,
 ) {
-    val role = when {
-        !row.mine || myDevices == null -> Describe.Role.OTHER
-        row.host != null && row.host in myDevices -> Describe.Role.HOST
-        else -> Describe.Role.RENTER
-    }
-    val renter = if (role == Describe.Role.RENTER) "You" else Format.renter(row.renter)
-    val host = if (role == Describe.Role.HOST) "your computer (${Format.host(row.host)})" else Format.host(row.host)
+    val role = Describe.roleOf(row, myDevices)
+    val renter = if (role == Describe.Role.RENTER) "You" else Format.renter(row.renter, row.renterName)
+    val host = if (role == Describe.Role.HOST) "your computer (${Format.host(row.host)})" else Format.host(row.host, row.hostName)
     val waiting = States.isWaiting(row.state)
     val neverRan = States.neverRan(row.state, row.endReason)
     val verb = when {

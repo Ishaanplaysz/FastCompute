@@ -172,13 +172,10 @@ async function reset(w) {
       if (s.sharing?.[kind]?.enabled) await window.fc.call('sharing.update', { kind, enabled: false }).catch(() => {});
       if (s.sharing?.[kind]?.acceptCashHours) await window.fc.call('sharing.update', { kind, acceptCashHours: false }).catch(() => {});
     }
-    for (const part of ['ram', 'cpu', 'gpu', 'storage']) {
-      if (s.sharing?.parts?.[part]?.enabled) await window.fc.call('sharing.update', { part, enabled: false }).catch(() => {});
-    }
   });
 }
 
-// Rent & Share has three tabs at the top: market (Rent), share-pc (Share your PC) and share-part (Share a part).
+// Rent & Share has two tabs at the top: market (Rent) and share-pc (Share your PC).
 async function rentView(w, view) {
   await click(w, '#tab-rent');
   await click(w, `#rent-view-${view}`);

@@ -49,6 +49,7 @@ import com.fastcompute.app.data.MarketActivity
 import com.fastcompute.app.data.Offer
 import com.fastcompute.app.data.Overview
 import com.fastcompute.app.data.Profile
+import com.fastcompute.app.data.PublicName
 import com.fastcompute.app.data.SignedOutException
 import com.fastcompute.app.data.TermsDoc
 import com.fastcompute.app.data.Times
@@ -129,6 +130,9 @@ data class ActionState(
     val answering: String? = null,
 )
 
+/** Me > "Show a username instead of my ID": saving now, or what went wrong (the hub's words when they are plain). */
+data class PublicNameState(val saving: Boolean = false, val error: String? = null)
+
 /** [text] is the hub's own words. [connection]: the internet connection is blocked (it can end), not the account. */
 data class BlockNotice(val text: String, val connection: Boolean, val canSignOut: Boolean)
 
@@ -198,6 +202,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     var historySegment by mutableStateOf(HistorySegment.Mine)
     var actions by mutableStateOf(ActionState())
         private set
+    var publicName by mutableStateOf(PublicNameState())
+        private set
+
+    /** Usernames need hub v10 (its profile has public_name); older hubs hide the option. */
+    val publicNameSupported: Boolean
+        get() = account.profile?.hasPublicName == true || (hubInfo?.hub ?: 0) >= 10
 
     /** Hub time minus phone time, so countdowns follow the hub's clock. */
     var clockSkewMs by mutableStateOf(0L)
@@ -550,6 +560,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         account = AccountState()
         history = HistoryState()
         actions = ActionState()
+        publicName = PublicNameState()
         termsError = null
         blocked = null
         // Ads: the new account's own answer comes with its profile (and its timers start again).
@@ -956,8 +967,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * Everything shared right now, most trusted first: whole PCs and parts (hubs from v3 take p_share_as).
-     * Older hubs answer PGRST202 for p_share_as; then the plain call per kind is used.
+     * Everything shared right now, most trusted first: whole PCs, graphics cards and storage (hubs from v3 take
+     * p_share_as). Older hubs answer PGRST202 for p_share_as; then the plain call per kind is used.
      */
     private suspend fun loadOffers(acct: Account): List<Offer> = coroutineScope {
         fun args(kind: String) = JSONObject().put("p_kind", kind).put("p_need", JSONObject.NULL).put("p_limit", 50)
@@ -968,7 +979,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         } catch (e: HubNeedsUpdateException) {
             Kinds.ALL.map { kind -> async { Offer.parseList(hub.rpc("list_offers", args(kind), acct), kind) } }.awaitAll().flatten()
         }
-        all.distinctBy { it.offerId }.withIndex()
+        all.filter { Kinds.isWholeShare(it.shareAs) }.distinctBy { it.offerId }.withIndex()
             .sortedWith(compareByDescending<IndexedValue<Offer>> { it.value.trust ?: Long.MIN_VALUE }.thenBy { it.index })
             .map { it.value }
     }
@@ -1032,6 +1043,48 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             if (gen == generation) handleSignedOut(e)
         } catch (e: Exception) {
             if (gen == generation) account = account.copy(loading = false, error = friendly(e))
+        }
+    }
+
+    // ------------------------------------------------------------------ username (hub v10)
+
+    fun clearPublicNameError() {
+        if (!publicName.saving) publicName = PublicNameState()
+    }
+
+    /**
+     * "Show a username instead of my ID": [name] is the username others see instead of "Host #30BB" / "Renter #9C2B";
+     * "" removes it (they see the ID again). The hub checks it too (3-20 letters, numbers or _, not taken).
+     */
+    fun savePublicName(name: String) {
+        val acct = current ?: return
+        if (publicName.saving) return
+        val text = name.trim()
+        if (text.isNotEmpty()) PublicName.problem(text)?.let {
+            publicName = PublicNameState(error = it)
+            return
+        }
+        val gen = generation
+        publicName = PublicNameState(saving = true)
+        viewModelScope.launch {
+            try {
+                val r = hub.rpc("set_public_name", JSONObject().put("p_name", text), acct) as? JSONObject
+                if (gen != generation) return@launch
+                val saved = r?.let { Profile.parse(it) }
+                val newName = if (saved?.hasPublicName == true) saved.publicName else text.ifEmpty { null }
+                val old = account.profile ?: saved
+                if (old != null) account = account.copy(profile = old.copy(publicName = newName, hasPublicName = true))
+                publicName = PublicNameState()
+                say(if (newName == null) "Done. Others see your ID again." else "Saved. Others now see you as $newName.")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: SignedOutException) {
+                if (gen == generation) handleSignedOut(e)
+            } catch (e: HubNeedsUpdateException) {
+                if (gen == generation) publicName = PublicNameState(error = "The hub needs an update before you can show a username.")
+            } catch (e: Exception) {
+                if (gen == generation) publicName = PublicNameState(error = publicNameError(e))
+            }
         }
     }
 
@@ -1380,11 +1433,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         /** After a sign-in, how long the app stays awake at most while the browser is still in front. */
         private const val KEEP_AWAKE_AFTER_SIGN_IN_MS = 90_000L
 
-        /** What the market shows: whole PCs, then the parts people can add to their own computer. */
-        private val SHARE_TYPES = listOf(
-            Kinds.MINIPC to "pc", Kinds.MINIPC to "ram", Kinds.MINIPC to "cpu",
-            Kinds.GPU to "pc", Kinds.GPU to "gpu", Kinds.STORAGE to "pc", Kinds.STORAGE to "storage",
-        )
+        /** What the market shows: whole PCs, graphics cards and storage ("Share a part" is gone from the PC app). */
+        private val SHARE_TYPES = listOf(Kinds.MINIPC to "pc", Kinds.GPU to "pc", Kinds.STORAGE to "pc")
 
         private suspend fun <T> attempt(block: suspend () -> T): Result<T> = try {
             Result.success(block())
@@ -1392,6 +1442,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             throw e
         } catch (e: Exception) {
             Result.failure(e)
+        }
+
+        /** The hub's own words for a refused username ("That username is taken..."), unless they are database words. */
+        fun publicNameError(e: Throwable): String {
+            val said = (e as? HubException)?.takeIf { it.status in 400..499 && it.code?.startsWith("PGRST") != true }?.detail?.trim()
+            val technical = Regex("violates|constraint|function|permission denied|relation|column|syntax|null value|duplicate key", RegexOption.IGNORE_CASE)
+            return said?.takeIf { it.isNotEmpty() && it.length <= 200 && !technical.containsMatchIn(it) } ?: friendly(e)
         }
 
         fun friendly(e: Throwable): String {

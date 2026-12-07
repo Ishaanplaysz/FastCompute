@@ -33,10 +33,13 @@ test('settings saved by an older version are upgraded once, keeping what the per
     privateMode: false,
     sharing: {
       // v3: "Only RAM" was a switch on the whole-PC share; Cash credits had their own prices.
-      minipc: { enabled: true, ramOnly: true, cores: 6, ramGb: 6, accepts: ['cash'], cashPrices: { cpuCoreHour: 1 }, prices: { cpuCoreHour: 3 } },
-      storage: { enabled: true, gb: 25, acceptCashHours: true, accepts: ['cash'] },
-      gpu: { enabled: false, cashPrices: { gpuMinute: 1 }, acceptCashHours: true },
+      minipc: { enabled: true, ramOnly: true, cores: 6, ramGb: 6, accepts: ['cash'], cashPrices: { cpuCoreHour: 1 }, prices: { cpuCoreHour: 3, ramGbHour: 250 } },
+      // storage used to cost per GB-day: now per GB, paid once (10 x the old price, at most 100)
+      storage: { enabled: true, gb: 25, acceptCashHours: true, accepts: ['cash'], prices: { storageGbDay: 0.35 } },
+      gpu: { enabled: false, cashPrices: { gpuMinute: 1 }, acceptCashHours: true, prices: { gpuMinute: -2 } },
+      parts: { ram: { enabled: true, ramGb: 4 } },
     },
+    turbo: { folderEnabled: true },
   }));
   const s = p.loadSettings(MACHINE);
   assert.equal(s.privateMode, false, 'own choices stay');
@@ -44,20 +47,28 @@ test('settings saved by an older version are upgraded once, keeping what the per
   assert.equal(s.sharing.minipc.cores, 4, 'its cores go back to the default');
   assert.ok(!('ramOnly' in s.sharing.minipc));
   assert.equal(s.sharing.minipc.prices.cpuCoreHour, 3);
-  assert.deepEqual({ enabled: s.sharing.parts.ram.enabled, ramGb: s.sharing.parts.ram.ramGb }, { enabled: true, ramGb: 6 },
-    'the RAM it shared is now the "Share a part" RAM share');
+  assert.equal(s.sharing.minipc.prices.ramGbHour, 100, 'prices above the most (100 credits) are lowered to it');
+  assert.equal(s.sharing.gpu.prices.gpuMinute, 0, 'and never below 0');
+  assert.deepEqual(s.sharing.storage.prices, { storageGb: 3.5 }, 'storage: per GB, paid once');
+  assert.ok(!('parts' in s.sharing), '"Share a part" is gone');
+  assert.ok(!('turbo' in s), 'Turbo is gone');
   for (const share of [s.sharing.minipc, s.sharing.storage, s.sharing.gpu]) {
     assert.ok(!('accepts' in share) && !('cashPrices' in share), 'Cash-credit settings are gone');
   }
   assert.ok(!('acceptCashHours' in s.sharing.storage), 'storage is paid with credits only');
   assert.equal(s.sharing.gpu.acceptCashHours, true, 'Bonus hours stay where they are allowed');
   assert.equal(s.sharing.storage.gb, 25);
-  assert.equal(s.sharing.parts.cpu.cores, 2, 'new settings get their defaults');
   assert.deepEqual(readJson(p.path('settings.json')), s, 'the upgrade is saved');
 
-  // Loading again changes nothing (the RAM share is not moved twice).
+  // Loading again changes nothing.
   const again = new Profile({ name: 'upgrade', root: ROOT }).loadSettings(MACHINE);
   assert.deepEqual(again, s);
+
+  // A very high old storage price stops at the most; new profiles get 2 credits per GB.
+  const pricey = new Profile({ name: 'pricey', root: ROOT });
+  fs.writeFileSync(pricey.path('settings.json'), JSON.stringify({ sharing: { storage: { prices: { storageGbDay: 40 } } } }));
+  assert.deepEqual(pricey.loadSettings(MACHINE).sharing.storage.prices, { storageGb: 100 });
+  assert.deepEqual(new Profile({ name: 'fresh', root: ROOT }).loadSettings(MACHINE).sharing.storage.prices, { storageGb: 2 });
 });
 
 test('changing one setting keeps the others', () => {

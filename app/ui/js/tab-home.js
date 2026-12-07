@@ -6,10 +6,6 @@
   FC.tabs = FC.tabs || {};
   const t = {};
   const toSharePc = () => FC.goTab('rent', { view: 'share-pc' });
-  const toSharePart = () => FC.goTab('rent', { view: 'share-part' });
-  // Parts shared in "Share a part" (state.sharing.parts) and how hosting rows name them (hosting[].shareAs).
-  const PARTS = ['ram', 'cpu', 'gpu', 'storage'];
-  const PART_NAME = { ram: 'RAM part', cpu: 'CPU part', gpu: 'GPU part', storage: 'Storage part' };
   // Rentals and hosting rows in these states no longer run.
   const DONE = ['ended', 'out_of_credit', 'denied'];
   const LIVE = (x) => !DONE.includes(x.state) && x.state !== 'requested';
@@ -74,11 +70,8 @@
       storage: row('storage', 'Storage', toSharePc, 'home-share-storage'),
       gpu: row('gpu', 'Graphics card', toSharePc, 'home-share-gpu'),
     };
-    // Only the parts that are on are listed.
-    t.partRows = {};
-    for (const part of PARTS) t.partRows[part] = row(part, PART_NAME[part], toSharePart, `home-share-part-${part}`);
     shareCard.body.classList.add('card-list');
-    shareCard.body.append(t.rows.minipc.el, t.rows.storage.el, t.rows.gpu.el, ...PARTS.map((p) => t.partRows[p].el));
+    shareCard.body.append(t.rows.minipc.el, t.rows.storage.el, t.rows.gpu.el);
 
     const rentCard = ui.card({ icon: 'box', title: 'What you rent' });
     t.rentText = h('p', { class: 'card-text', id: 'home-rent-summary' });
@@ -87,9 +80,8 @@
 
     const rentBtn = ui.button('Find computer power', { kind: 'primary', icon: 'search', id: 'home-rent', onClick: () => FC.goRent('all') });
     const shareBtn = ui.button('Share your PC', { kind: 'soft', icon: 'share', id: 'home-share', onClick: toSharePc });
-    const jobBtn = ui.button('Send a job', { kind: 'soft', icon: 'send', id: 'home-send-job', onClick: () => FC.goTab('turbo') });
     t.signedIn = h('div', { class: 'home-grid', id: 'home-signed-in' },
-      h('div', { class: 'quick-actions' }, rentBtn, shareBtn, jobBtn),
+      h('div', { class: 'quick-actions' }, rentBtn, shareBtn),
       t.requestsCard.el, creditsCard.el, shareCard.el, rentCard.el);
 
     panel.append(t.welcome, t.signedIn);
@@ -134,7 +126,7 @@
   function updateRequest(el, x) {
     el.fcItem = x;
     el.dataset.rental = x.id;
-    const what = PART_NAME[x.shareAs] || KIND_NAME[x.kind] || 'your PC';
+    const what = KIND_NAME[x.kind] || 'your PC';
     setText(el.fcRefs.title, `${x.renter || 'Someone'} wants to use ${what}`);
     setText(el.fcRefs.sub, [specLine(x), `Their Trust Score: ${num(x.renterTrust)}`, fmt.timeLeft(x.requestExpiresAt)]
       .filter(Boolean).join(' · '));
@@ -155,23 +147,12 @@
     if (!sh.enabled) return ['Off', 'grey', 'Turn it on to earn credits.'];
     const st = fromStatus(sh.status);
     if (st) return st;
-    // Rows from Share a part (shareAs 'ram', 'cpu', ...) are counted on their own rows.
+    // Only rows from Share your PC count (old engines may still send other shareAs values).
     const users = s.hosting.filter((x) => x.kind === kind && (!x.shareAs || x.shareAs === 'pc') && LIVE(x)).length;
     return ['On', 'green', users ? `${fmt.plural(users, 'person is', 'people are')} using it.` : 'Waiting for someone to use it.'];
   }
 
-  function partState(part, s) {
-    const p = s.sharing.parts[part];
-    if (part === 'gpu' && s.machine.gpuSupported === false) return ['Not available', 'grey', 'This graphics card cannot be shared.'];
-    const st = fromStatus(p.status);
-    if (st) return st;
-    const users = p.guests !== undefined && p.guests !== null ? num(p.guests) : s.hosting.filter((x) => x.shareAs === part && LIVE(x)).length;
-    let detail = users ? `${fmt.plural(users, 'person is', 'people are')} using it.` : 'Waiting for someone to use it.';
-    if (part === 'gpu' && p.busy) detail = 'Running a job right now.';
-    return ['On', 'green', detail];
-  }
-
-  // "You rent 1 mini-PC, 1 RAM part and 2 storage copies."
+  // "You rent 1 mini-PC, 1 GPU and 2 storage copies."
   function rentSummary(rentals) {
     const live = rentals.filter(LIVE);
     const asking = rentals.filter((r) => r.state === 'requested').length;
@@ -180,9 +161,7 @@
     const add = (n, one, many) => {
       if (n) parts.push(fmt.plural(n, one, many));
     };
-    add(count((r) => r.kind === 'minipc' && r.purpose !== 'ram' && r.purpose !== 'cpu'), 'mini-PC', 'mini-PCs');
-    add(count((r) => r.kind === 'minipc' && r.purpose === 'ram'), 'RAM part', 'RAM parts');
-    add(count((r) => r.kind === 'minipc' && r.purpose === 'cpu'), 'CPU part', 'CPU parts');
+    add(count((r) => r.kind === 'minipc'), 'mini-PC', 'mini-PCs');
     add(count((r) => r.kind === 'gpu'), 'GPU', 'GPUs');
     add(count((r) => r.kind === 'storage'), 'storage copy', 'storage copies');
     if (!parts.length) return asking ? `You asked ${fmt.plural(asking, 'host', 'hosts')} to say yes to Bonus hours.` : "You're not renting anything yet.";
@@ -217,15 +196,6 @@
       const [label, tone, detail] = shareState(kind, s);
       t.rows[kind].label.set(label, tone);
       setText(t.rows[kind].detail, detail);
-    }
-    for (const part of PARTS) {
-      const r = t.partRows[part];
-      const on = !!s.sharing.parts[part].enabled;
-      show(r.el, on);
-      if (!on) continue;
-      const [label, tone, detail] = partState(part, s);
-      r.label.set(label, tone);
-      setText(r.detail, detail);
     }
     setText(t.rentText, rentSummary(s.rentals));
   }

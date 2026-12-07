@@ -349,7 +349,7 @@ body:not(.is-loading) .loading { opacity: 0; visibility: hidden; pointer-events:
 .list-row-icon { font-size: inherit; }
 .split-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
 
-/* GPU, Turbo, My stuff */
+/* GPU, My stuff */
 .gpu-actions { display: flex; gap: 8px; }
 .gpu-result { min-height: 200px; display: grid; place-items: center; overflow: hidden; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--inset); }
 .gpu-image { width: 100%; height: 100%; object-fit: cover; }
@@ -686,7 +686,7 @@ body.block-raised .dialog-layer > .dialog-backdrop:not(.is-raised) { display: no
 .segmented-item { height: 26px; padding: 0 12px; border: 0; border-radius: var(--radius); background: none; color: var(--muted); font-size: 14px; cursor: pointer; transition: background-color .12s, color .12s; }
 .segmented-item:hover { color: var(--fg); background: var(--nav-hover); }
 .segmented-item[aria-selected="true"] { background: var(--btn); color: var(--fg); font-weight: 600; box-shadow: 0 0 0 1px var(--border), var(--shadow-sm); }
-/* Rent & Share: the three big tabs at the top of the page (Rent | Share your PC | Share a part) */
+/* Rent & Share: the two big tabs at the top of the page (Rent | Share your PC) */
 .segmented-big { display: flex; width: 100%; padding: 4px; }
 .segmented-big .segmented-item { flex: 1; height: 36px; padding: 0 16px; font-weight: 600; }
 .rent-pane { display: flex; flex-direction: column; gap: 16px; }
@@ -734,6 +734,12 @@ body.block-raised .dialog-layer > .dialog-backdrop:not(.is-raised) { display: no
 .field-group-title { font-weight: 600; }
 .price-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
 .price-grid-1 { grid-template-columns: 1fr; }
+.price-most { color: var(--muted); font-size: 12px; white-space: nowrap; }
+.price-too-high { margin-top: 2px; }
+.num-input[aria-invalid="true"] { border-color: var(--danger); }
+.settings-name-box { display: flex; flex-direction: column; gap: 6px; }
+.settings-name-row { display: flex; gap: 8px; align-items: center; }
+.settings-name-input { flex: 1; min-width: 0; }
 .share-card .card-body > .field-row + .field-row { padding-top: 12px; border-top: 1px solid var(--border-muted); }
 .estimate { padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--inset); font-weight: 600; font-variant-numeric: tabular-nums; }
 .rent-form .field-row .select-wrap { width: 140px; }

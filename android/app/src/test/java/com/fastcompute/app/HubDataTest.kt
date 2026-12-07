@@ -9,6 +9,7 @@ import com.fastcompute.app.data.Offer
 import com.fastcompute.app.data.Overview
 import com.fastcompute.app.data.Pay
 import com.fastcompute.app.data.Profile
+import com.fastcompute.app.data.PublicName
 import com.fastcompute.app.data.RentalInfo
 import com.fastcompute.app.data.States
 import com.fastcompute.app.data.Times
@@ -100,18 +101,102 @@ class HubDataTest {
         assertEquals("A7F3", pc.host)
 
         val ram = offer("""{"offer_id":"o2","kind":"minipc","share_as":"ram","available":{"ram_gb":16},"prices":{"ram_gb_h":250000}}""")!!
-        assertEquals("RAM part: 16 GB", Describe.whatItIs(ram))
+        assertEquals("Memory: 16 GB", Describe.whatItIs(ram))
         val cpu = offer("""{"offer_id":"o3","kind":"minipc","share_as":"cpu","available":{"cores":4},"prices":{"cpu_core_h":500000}}""")!!
-        assertEquals("CPU part: 4 cores", Describe.whatItIs(cpu))
+        assertEquals("CPU cores: 4 cores", Describe.whatItIs(cpu))
         val gpu = offer(
             """{"offer_id":"o4","kind":"gpu","share_as":"gpu","gpu_name":"NVIDIA GeForce RTX 4090","available":{"slots":1},"prices":{"gpu_min":20000}}""",
             Kinds.GPU,
         )!!
-        assertEquals("GPU part: RTX 4090", Describe.whatItIs(gpu))
+        assertEquals("GPU: RTX 4090", Describe.whatItIs(gpu))
         assertEquals("1.2 credits per hour", Describe.price(gpu))
+        // Older hubs only send a daily storage price: the phone shows the once-per-GB price (10 times it).
         val disk = offer("""{"offer_id":"o5","kind":"storage","available":{"gb":500},"prices":{"gb_day":200000}}""", Kinds.STORAGE)!!
         assertEquals("Storage: 500 GB", Describe.whatItIs(disk))
-        assertEquals("0.2 credits per GB per day", Describe.price(disk))
+        assertEquals("2 credits per GB (paid once)", Describe.price(disk))
+    }
+
+    @Test
+    fun storageIsPaidOncePerGbNeverPerHour() {
+        val v10 = offer("""{"offer_id":"s1","kind":"storage","available":{"gb":100},"prices":{"gb":2500000,"gb_day":250000},"est_per_hour":99}""", Kinds.STORAGE)!!
+        assertEquals("2.5 credits per GB (paid once)", Describe.price(v10))
+        val noPrice = offer("""{"offer_id":"s2","kind":"storage","available":{"gb":100},"prices":{},"est_per_hour":99}""", Kinds.STORAGE)!!
+        assertNull(Describe.price(noPrice))
+    }
+
+    @Test
+    fun usernamesReplaceIdsOnlyWhenSet() {
+        assertEquals("Host #30BB", Format.host("30BB"))
+        assertEquals("Host #30BB", Format.host("30BB", null))
+        assertEquals("Host #30BB", Format.host("30BB", "  "))
+        assertEquals("CoolCat_7", Format.host("30BB", "CoolCat_7"))
+        assertEquals("Renter #9C2B", Format.renter("9C2B", ""))
+        assertEquals("Max_99", Format.renter("9C2B", "Max_99"))
+        // From the hub (v10): host_name / renter_name next to the IDs; older hubs send neither.
+        val row = MarketActivity.parse(
+            JSONObject(
+                """{"history":[{"kind":"minipc","host":"30BB","host_name":null,"renter":"9C2B","renter_name":"Max_99","state":"ended","minutes":120}]}""",
+            ),
+        ).history.single()
+        assertEquals("30BB", row.host)
+        assertNull(row.hostName)
+        assertEquals("Max_99", row.renterName)
+        val named = offer("""{"offer_id":"o9","kind":"minipc","host":"A7F3","host_name":"CoolCat_7","prices":{"cpu_core_h":1}}""")!!
+        assertEquals("CoolCat_7", Format.host(named.host, named.hostName))
+        val profile = Profile.parse(JSONObject("""{"id":"u1","public_name":null}"""))
+        assertTrue(profile.hasPublicName)
+        assertNull(profile.publicName)
+        assertFalse(Profile.parse(JSONObject("""{"id":"u1"}""")).hasPublicName)
+        assertEquals("CoolCat_7", Profile.parse(JSONObject("""{"id":"u1","public_name":"CoolCat_7"}""")).publicName)
+    }
+
+    @Test
+    fun usernamesAreCheckedBeforeSending() {
+        assertNull(PublicName.problem("Cool_Cat7"))
+        assertNull(PublicName.problem("abc"))
+        assertEquals("Use at least 3 letters or numbers.", PublicName.problem("ab"))
+        assertEquals("Use 20 letters or numbers at most.", PublicName.problem("a".repeat(21)))
+        assertEquals("Use only letters, numbers or _ (no spaces).", PublicName.problem("Cool Cat"))
+        assertEquals("Use only letters, numbers or _ (no spaces).", PublicName.problem("cat#1"))
+    }
+
+    @Test
+    fun everyoneRowsAreOnePlainSentence() {
+        fun row(json: String) = MarketActivity.parse(JSONObject("""{"history":[$json]}""")).history.single()
+        val pc = row("""{"kind":"minipc","host":"30BB","renter":"9C2B","state":"ended","minutes":130,"end_reason":"renter_stopped"}""")
+        assertEquals("Renter #9C2B rented a PC from Host #30BB for about 2 hours.", Describe.everyoneSentence(pc))
+        assertEquals("You rented a PC from Host #30BB for about 2 hours.", Describe.everyoneSentence(pc, Describe.Role.RENTER))
+        assertEquals("Renter #9C2B rented a PC from you for about 2 hours.", Describe.everyoneSentence(pc, Describe.Role.HOST))
+        val named = row("""{"kind":"gpu","host":"30BB","host_name":"CoolCat_7","renter":"9C2B","state":"ended","minutes":25}""")
+        assertEquals("Renter #9C2B rented a graphics card from CoolCat_7 for 25 minutes.", Describe.everyoneSentence(named))
+        val storage = row("""{"kind":"storage","host":"A7F3","renter":"41AA","state":"out_of_credit","spec":{"gb":50},"minutes":300,"end_reason":"out_of_credit"}""")
+        assertEquals("Renter #41AA rented 50 GB of storage from Host #A7F3 for 5 hours.", Describe.everyoneSentence(storage))
+        val memory = row("""{"kind":"minipc","purpose":"ram","host":"A7F3","renter":"41AA","state":"ended","spec":{"ram_gb":8},"minutes":45}""")
+        assertEquals("Renter #41AA rented 8 GB of memory from Host #A7F3 for 45 minutes.", Describe.everyoneSentence(memory))
+        val no = row("""{"kind":"minipc","host":"30BB","renter":"9C2B","state":"denied","end_reason":"host_denied","minutes":0}""")
+        assertEquals("Renter #9C2B asked Host #30BB for a PC, but the host said no.", Describe.everyoneSentence(no))
+        assertEquals("Renter #9C2B asked you for a PC, but you said no.", Describe.everyoneSentence(no, Describe.Role.HOST))
+        val late = row("""{"kind":"minipc","host":"30BB","renter":"9C2B","state":"denied","end_reason":"request_expired"}""")
+        assertEquals("Renter #9C2B asked Host #30BB for a PC, but got no answer.", Describe.everyoneSentence(late))
+        assertEquals("for less than a minute", Describe.forHowLong(0))
+        assertEquals("for 1 minute", Describe.forHowLong(1))
+        assertEquals("for 90 minutes", Describe.forHowLong(90))
+        assertEquals("for 3 hours", Describe.forHowLong(180))
+        assertEquals("for about 2 days", Describe.forHowLong(50 * 60))
+    }
+
+    @Test
+    fun everyoneRowsAreGroupedTodayYesterdayEarlier() {
+        val now = Times.parse("2026-12-05T15:00:00+00:00")!!
+        fun row(endedAt: String) = MarketActivity.parse(
+            JSONObject("""{"history":[{"kind":"gpu","host":"30BB","renter":"9C2B","state":"ended","ended_at":"$endedAt"}]}"""),
+        ).history.single()
+        val rows = listOf(row("2026-12-05T14:05:00+00:00"), row("2026-12-05T01:00:00+00:00"), row("2026-12-04T09:12:00+00:00"), row("2026-12-01T10:00:00+00:00"))
+        val groups = Describe.byDay(rows, now, ZoneOffset.UTC)
+        assertEquals(listOf(Describe.Day.TODAY, Describe.Day.YESTERDAY, Describe.Day.EARLIER), groups.map { it.first })
+        assertEquals(listOf(2, 1, 1), groups.map { it.second.size })
+        assertEquals("2:05 PM", Describe.everyoneTime(rows[0].endedAt!!, now, ZoneOffset.UTC, us).replace('\u202F', ' '))
+        assertEquals("Dec 1", Describe.everyoneTime(rows[3].endedAt!!, now, ZoneOffset.UTC, us))
     }
 
     @Test
@@ -259,7 +344,7 @@ class HubDataTest {
         assertEquals(listOf("rent", "ad_reward", "earn", "ad_reward"), grouped.map { it.reason })
         assertEquals(-3_200_000L, grouped[0].deltaMicro)
         assertEquals(Times.parse("2026-12-05T10:03:00+00:00"), grouped[0].at)
-        assertEquals("Rented a RAM part", Describe.ledgerTitle(grouped[0], RentalInfo(Kinds.MINIPC, "ram")))
+        assertEquals("Rented memory", Describe.ledgerTitle(grouped[0], RentalInfo(Kinds.MINIPC, "ram")))
         assertEquals("Rented a computer", Describe.ledgerTitle(grouped[0], RentalInfo(Kinds.MINIPC, null)))
         assertEquals("Paid for renting", Describe.ledgerTitle(grouped[0], null))
         assertEquals("Earned from sharing", Describe.ledgerTitle(grouped[2], null))
@@ -289,7 +374,7 @@ class HubDataTest {
         assertFalse(States.neverRan(a.history[0].state, a.history[0].endReason))
         val mine = a.history[0]
         assertTrue(mine.mine)
-        assertEquals("RAM part 8 GB", Describe.rentalWhat(mine.kind, mine.purpose, mine.spec))
+        assertEquals("Memory, 8 GB", Describe.rentalWhat(mine.kind, mine.purpose, mine.spec))
         assertEquals("CPU + RAM, 4 cores, 8 GB", a.renting[0].let { Describe.rentalWhat(it.kind, it.purpose, it.spec) })
         assertEquals("you stopped it", Describe.whyEnded(mine.state, mine.endReason, Describe.Role.RENTER))
         assertEquals("the renter stopped it", Describe.whyEnded(mine.state, mine.endReason, Describe.Role.HOST))

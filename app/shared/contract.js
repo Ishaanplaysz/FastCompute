@@ -65,7 +65,7 @@
 //     accel: 'whpx'|'tcg',                   // whpx = fast mini-PCs, tcg = slow (speed boost not enabled)
 //     diskFreeGb: number
 //   },
-//   sharing: {                               // prices are credits per unit; every share (and part) also has
+//   sharing: {                               // prices are credits per unit (0 to 100 each; more: "That price is too high. The most is 100 credits."); every share also has
 //                                            //   acceptCashHours: boolean (people may pay with Bonus hours; I say yes first)
 //                                            // and stoppingAt: string|null (ISO): I gave notice (sharing.stopWithNotice);
 //                                            //   the share takes no new renters and turns off by itself then
@@ -75,33 +75,35 @@
 //                used: { cores: number, ramGb: number, diskGb: number }, guests: number,
 //                desktop: { state: 'idle'|'building'|'ready'|'error', progress: number, text: string } },
 //                                            //   ^ the Ubuntu desktop renters can pick (made once, in the background)
-//     storage: { enabled: boolean, gb: number, folder: string, prices: { storageGbDay: number }, usedGb: number },
+//     storage: { enabled: boolean, gb: number, folder: string, prices: { storageGb: number }, usedGb: number },
+//                                            //   ^ storageGb: credits per GB, paid once when someone stores (no daily charge)
 //     gpu:     { enabled: boolean, prices: { gpuMinute: number }, busy: boolean },
 //                                            // ^ whole-PC shares ("Share your PC", rented on the Rent page)
-//     parts: {                               // "Share a part": separate offers for "Add to My Computer", own amounts/prices
-//       ram:     { enabled, ramGb, prices: { ramGbHour }, used: { ramGb, cores }, guests, status },   // +1 free core per 8 GB
-//       cpu:     { enabled, cores, prices: { cpuCoreHour }, used: { cores, ramGb }, guests, status, ramPerCoreGb: 2 },
-//       gpu:     { enabled, prices: { gpuMinute }, busy, guests, status },  // GPU on in both tabs: 2 jobs at once each
-//       storage: { enabled, gb, prices: { storageGbDay }, usedGb, guests, status }   // same folder as storage above
-//     },
 //     max: {                                 // the most each amount can be right now (other enabled shares subtracted)
-//       minipc: { cores, ramGb, diskGb }, storage: { gb },
-//       parts: { ram: { ramGb }, cpu: { cores }, storage: { gb } }
+//       minipc: { cores, ramGb, diskGb }, storage: { gb }
 //     },
 //     earnedToday: number, earnedTotal: number
 //   },
 //   rentals: [{                              // things I rent from others
 //     id: string, kind: 'minipc'|'storage'|'gpu',
-//     state: 'requested'|'starting'|'booting'|'active'|'failover'|'ended'|'denied'|'out_of_credit'|'error',
+//     state: 'requested'|'starting'|'booting'|'active'|'failover'|'ended'|'denied'|'out_of_credit'|'error'|'waiting',
 //                                            // requested = a Bonus-hours request waiting for the host (10 min)
+//                                            // waiting = storage from cart.assemble ("Keep my files") waiting for a storage
+//                                            //   host (only on this PC, tried again every few minutes; rental.end removes it)
 //     host: string,                          // e.g. 'Host #A7F3'
+//     hostName: string|null,                 // the host's username (hub v10+): show it instead of host when set
 //     spec: { cores?: number, ramGb?: number, diskGb?: number, gb?: number },
 //     backup: boolean,
 //     usage: { cpuPct?: number, ramGb?: number, diskGb?: number, storedGb?: number, gpuSeconds?: number },
 //     spentCredits: number, ratePerHour: number, startedAt: string /*ISO*/, message: string,
 //     purpose: 'minipc'|'ram'|'cpu'|'gpu'|'storage', hostTrust: number,
 //     payWith: 'platform'|'cash_hours', hoursUsed: number, requestExpiresAt: string|null,
-//     os: 'terminal'|'ubuntu'|null,          // mini-PCs: the small Linux (terminal) or the Ubuntu desktop (desktop.open)
+//     os: 'terminal'|'ubuntu'|'alpine'|null, // mini-PCs: the small Linux (terminal), the Ubuntu desktop (desktop.open) or
+//                                            //   Alpine (the same small Linux, with python3, git, nano, curl, htop ready)
+//     computerId: string|null,               // parts built together by cart.assemble share one id: show them as one computer
+//     start: null | { pct: number, step: 'asking'|'disk'|'image'|'booting'|'connecting', text: string },
+//                                            //   ^ only while a mini-PC starts: the progress bar (pct 0..100; image = the host
+//                                            //   still makes the Ubuntu desktop, ubuntu only); null when ready or stopped
 //     quitAt: string|null,                   // the host gave notice: at this time the rental moves or ends
 //     moving: boolean,                       // true = the mini-PC moves to another PC by itself then
 //     notice: string|null                    // ready-made sentence for the renter, e.g. 'The host is leaving at 14:30. ...'
@@ -109,22 +111,28 @@
 //   hosting: [{                              // things others rent from me
 //     id: string, kind: 'minipc'|'storage'|'gpu', state: string, role: 'main'|'standby',
 //     renter: string,                        // e.g. 'Renter #9C2B'
+//     renterName: string|null,               // the renter's username (hub v10+): show it instead of renter when set
 //     spec: object, usage: object, earnedCredits: number,
 //     purpose: string, renterTrust: number,
 //     payWith: 'platform'|'cash_hours',
 //     requestExpiresAt: string|null,         // state 'requested' = a Bonus-hours request waiting for my yes/no
-//     shareAs: 'pc'|'ram'|'cpu'|'gpu'|'storage', // which share it was rented from (whole PC or a part)
+//     shareAs: 'pc'|'ram'|'cpu'|'gpu'|'storage', // 'pc' (Share your PC); the others only for "Share a part" rentals from old versions
 //     quitAt: string|null                    // I gave notice: it moves (whole mini-PCs) or ends at this time
 //   }],
 //   storage: { files: [{ id: string, name: string, size: number /*bytes*/, uploadedAt: string, copies: number }],
 //              usedGb: number, quotaGb: number },
-//   turbo: {
-//     folder: string, folderEnabled: boolean, rightClick: boolean, cliCommand: string,
-//     jobs: [{ id: string, name: string, preset: string,
-//              state: 'queued'|'renting'|'uploading'|'running'|'downloading'|'done'|'failed',
-//              progress: number /*0..100*/, resultPath: string|null, message: string }]
+//   cart: {                                  // the Rent page cart: parts for ONE computer (kept on this PC per account)
+//     items: [{ id: string, kind: 'pc'|'gpu'|'storage', offerId: string|null, host: string|null,
+//               cores?: number, ramGb?: number, diskGb?: number, gb?: number,   // pc: cores/ramGb/diskGb; storage: gb
+//               perHour: number, oneTime: number }],   // credits (perHour if fully used; oneTime = storage, paid once)
+//                                            // only one pc item (the brain: cores + RAM + disk from one host's PC);
+//                                            // storage offerId null = the storage network picks the hosts (2 copies)
+//     perHour: number, oneTime: number,      // totals in credits
+//     warnings: [{ part: 'pc'|'cpu'|'ram'|'disk'|'gpu'|'storage', level: 'block'|'warn'|'info', text: string }]
+//                                            // block = cart.assemble refuses (no PC); warn = "a bit small"; info = just so you know
 //   },
-//   settings: { startWithWindows: boolean, privateMode: boolean }
+//   settings: { startWithWindows: boolean, privateMode: boolean,
+//               publicName: string|null }    // "Show a username instead of my ID" (null = off: others see the ID)
 // }
 
 const METHODS = {
@@ -147,27 +155,45 @@ const METHODS = {
   'auth.signOut': '() -> {}  signs the current account out on this PC only (its sharing and rentals here stop, like a switch) '
     + 'and removes it from state.accounts',
 
-  'sharing.update': '({ kind: "minipc"|"storage"|"gpu", enabled?, cores?, ramGb?, diskGb?, gb?, prices?, acceptCashHours?, agreeHost? } | { part: "ram"|"cpu"|"gpu"|"storage", enabled?, ramGb? (ram), cores? (cpu), gb? (storage), prices?, acceptCashHours?, agreeHost? }) -> State.sharing  (throws a plain-English error when an amount is already shared in the other tab). '
+  'sharing.update': '({ kind: "minipc"|"storage"|"gpu", enabled?, cores?, ramGb?, diskGb?, gb?, prices?, acceptCashHours?, agreeHost? }) -> State.sharing  (throws a plain-English error when an amount is already shared). '
     + 'Turning a share ON (enabled: true while it is off) needs agreeHost = state.legal.hostVersion, sent only after the person clicked Agree in the '
-    + 'host dialog (legal.get hostTitle/hostText), every time; without it: "Please agree to the host rules first."',
-  'sharing.stopWithNotice': '({ kind } | { part }, minutes: 10|30|60) -> { stoppingAt: string|null, rentals: number, trustChange: number }  '
+    + 'host dialog (legal.get hostTitle/hostText), every time; without it: "Please agree to the host rules first." '
+    + 'prices: each 0 to 100 credits (more: "That price is too high. The most is 100 credits."); storage: { storageGb } per GB, paid once',
+  'sharing.stopWithNotice': '({ kind }, minutes: 10|30|60) -> { stoppingAt: string|null, rentals: number, trustChange: number }  '
     + '"Stop sharing" while people use it: they are told now; whole mini-PCs move to another PC by itself at stoppingAt, '
     + 'other rentals end then; the share takes no new renters and turns off by itself. Trust Score: 60 min 0, 30 min -2, '
     + '10 min -4 (stopping right away with sharing.update enabled:false costs -5 per running rental). rentals 0 = nobody was '
-    + 'using it, so it turned off at once. Taking it back ("Keep sharing"): sharing.update({ kind|part, enabled: true })',
+    + 'using it, so it turned off at once. Taking it back ("Keep sharing"): sharing.update({ kind, enabled: true })',
   'sharing.chooseFolder': '() -> { folder|null }  folder picker for shared storage',
 
-  'market.list': '({ kind: "all"|"minipc"|"storage"|"gpu", need?, limit? (<=50) }) -> [{ offerId, kind, host, online, fast, cap, prices, acceptCashHours, trust, trustAll, reliability, internet, gpuName, cpuModel, desktopReady, estPerHour }]  most trusted first '
+  'market.list': '({ kind: "all"|"minipc"|"storage"|"gpu", need?, limit? (<=50) }) -> [{ offerId, kind, host, hostName, online, fast, cap, prices, acceptCashHours, trust, trustAll, reliability, internet, gpuName, cpuModel, desktopReady, estPerHour }]  most trusted first '
+    + '(hostName: the host\'s username or null: show it instead of host when set) '
+    + '(storage prices: { storageGb } credits per GB, paid once) '
     + '(desktopReady: mini-PCs whose host already has the Ubuntu desktop ready, so it starts in about a minute) '
     + '(internet: always true for hosts on this version, where mini-PCs use the renter\'s own internet; false only from old host apps)',
-  'rent.minipc': '({ offerId?, cores, ramGb, diskGb, backup, payWith?: "platform"|"cash_hours", purpose?: "minipc"|"ram"|"cpu", os?: "terminal"|"ubuntu", agreeRules }) -> { rentalId, state }  '
+  'rent.minipc': '({ offerId?, cores, ramGb, diskGb, backup, payWith?: "platform"|"cash_hours", os?: "terminal"|"ubuntu"|"alpine", agreeRules }) -> { rentalId, state }  '
     + 'agreeRules = state.legal.rulesVersion, sent only after the person clicked Agree in the rules dialog (every time, before every new PC); '
     + 'without it: "Please agree to the FastCompute rules first." '
     + 'cash_hours -> state "requested" until the host says yes (10 minutes; no backup; needs at least 0.25 Bonus hours). '
-    + 'os "ubuntu" = the Ubuntu desktop (needs ramGb >= 2; whole PCs only; the host may need a few minutes the first time)',
+    + 'os "ubuntu" = the Ubuntu desktop (needs ramGb >= 2; whole PCs only; the host may need a few minutes the first time); '
+    + 'os "alpine" = the small Linux with its handy tools (python3, git, nano, curl, htop), opened in the Terminal',
   'rent.storage': '({ gb, agreeRules }) -> { rentalIds }  (2 copies on 2 hosts; credits only; agreeRules like rent.minipc)',
   'rent.gpu': '({ offerId?, payWith?: "platform"|"cash_hours" }) -> { rentalId, state }',
-  'rental.end': '({ rentalId }) -> {}  (a waiting Bonus-hours request is cancelled; as the host: says no)',
+  'cart.add': '({ offerId, kind: "pc"|"gpu"|"storage", cores?, ramGb?, diskGb?, gb? }) -> State.cart  adds an offer from the Rent page. '
+    + 'Only one pc: adding a pc replaces the pc in the cart (ask "Replace the PC in your cart?" first). Amounts must fit what that host has '
+    + 'free (plain-English error otherwise; missing amounts get small defaults). storage: offerId may be null = the network picks the hosts',
+  'cart.update': '({ id, cores?, ramGb?, diskGb?, gb? }) -> State.cart  changes the amounts of one item (must still fit the host)',
+  'cart.remove': '({ id }) -> State.cart',
+  'cart.clear': '() -> State.cart',
+  'cart.assemble': '({ os: "terminal"|"ubuntu"|"alpine", keepFiles: boolean, backup?: boolean, payWith?, agreeRules }) -> { computerId, rentalIds }  '
+    + 'rents the cart as ONE computer: the pc (rent.minipc with os; backup when keepFiles or backup), then the gpu, then the storage; '
+    + 'all get state.rentals[].computerId = computerId. Empties the cart. No pc: "Add a PC first. It is the brain of your computer." '
+    + 'If a part can not be rented, the parts already started are stopped, the cart stays and the error says what happened. '
+    + 'keepFiles: stopping the computer (rental.end on its pc) keeps the storage as its own rental ("Your files"); if no storage host is '
+    + 'online, the computer still starts and the storage waits on this PC (state.rentals state "waiting") until one is. '
+    + 'agreeRules like rent.minipc',
+  'rental.end': '({ rentalId }) -> {}  (a waiting Bonus-hours request is cancelled; as the host: says no). The pc of an assembled '
+    + 'computer also stops its gpu and storage (storage stays with keepFiles); a "waiting" storage is just removed',
   'rental.answer': '({ rentalId, accept }) -> { state }  host says yes/no to a Bonus-hours request (earns Trust Score)',
 
   'desktop.open': '({ rentalId, width?, height? }) -> { url, width, height }  Ubuntu PCs only: starts the desktop and returns a private '
@@ -187,16 +213,12 @@ const METHODS = {
 
   'gpu.runDemo': '({ demo: "fractal"|"speedtest" }) -> { image?: dataURL, text, gpuSeconds, credits }',
 
-  'turbo.openFolder': '() -> {}',
-  'turbo.setFolderEnabled': '({ enabled }) -> {}',
-  'turbo.setRightClick': '({ enabled }) -> {}',
-  'turbo.sendJob': '({ files?, preset: "python"|"video-mp4"|"zip"|"custom", command?, baseDir?, resultDir? }) -> { jobId }  no files = picker; baseDir keeps sub-folders (fc run); resultDir = where results go (default Turbo\\Done)',
-  'turbo.openResult': '({ jobId }) -> {}',
-
   'connect.bridge': '({ rentalId }) -> { host, port, user, sshCommand, keyPath }',
   'connect.openVSCode': '({ rentalId }) -> {}',
 
-  'settings.update': '({ startWithWindows?, privateMode? }) -> State.settings',
+  'settings.update': '({ startWithWindows?, privateMode?, publicName? }) -> State.settings  publicName: "Show a username instead of my ID" '
+    + '(3-20 letters, numbers or _, not your real name, unique; "" or null turns it off). The hub checks it and its plain-English error is '
+    + 'passed on; with a hub older than v10: "This needs a newer hub. Try again later."',
   'settings.enableSpeedBoost': '() -> { ok, rebootNeeded }  turns on Windows Hypervisor Platform (asks for admin)',
 
   'update.check': '() -> State.update  checks GitHub for a newer FastCompute now (it also checks by itself at start and every 6 hours)',
@@ -220,16 +242,6 @@ const EVENTS = {
   toast: '{ kind: "info"|"success"|"warn"|"error", text }',
   'terminal.data': '{ termId, data }',
   'terminal.exit': '{ termId, code }',
-  'turbo.output': '{ jobId, data }  live text output of a running Turbo job',
 };
 
 module.exports = { METHODS, EVENTS, METHOD_NAMES: Object.keys(METHODS), EVENT_NAMES: Object.keys(EVENTS) };
-
-// "Add to My Computer" (rented parts + work packages) keeps its own list in contract-computer.js.
-{
-  const computer = require('./contract-computer');
-  Object.assign(METHODS, computer.METHODS);
-  Object.assign(EVENTS, computer.EVENTS);
-  module.exports.METHOD_NAMES = Object.keys(METHODS);
-  module.exports.EVENT_NAMES = Object.keys(EVENTS);
-}

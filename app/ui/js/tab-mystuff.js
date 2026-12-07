@@ -5,7 +5,6 @@
   FC.tabs = FC.tabs || {};
 
   const KIND = { minipc: ['cpu', 'Mini-PC'], storage: ['storage', 'Safe storage'], gpu: ['gpu', 'GPU'] };
-  const SHARE_ICON = { ram: 'ram', cpu: 'cpu', gpu: 'gpu', storage: 'storage' };
   // The small picture in front of a rental or a hosting row (only redrawn when it changes).
   function setIcon(el, name) {
     if (el.dataset.icon === name) return;
@@ -27,9 +26,6 @@
   };
   // Rentals in these states no longer run.
   const DONE = ['ended', 'out_of_credit', 'denied'];
-  const PURPOSE = { ram: 'RAM part', cpu: 'CPU part' };
-  // What I share, by the share it came from (hosting[].shareAs): parts from Share a part get their own names.
-  const SHARE_AS = { ram: 'RAM part', cpu: 'CPU part', gpu: 'GPU part', storage: 'Storage part' };
   const toSharePc = () => FC.goTab('rent', { view: 'share-pc' });
   const DEFAULT_MSG = {
     requested: 'Waiting for the host to say yes. They have 10 minutes.',
@@ -154,9 +150,9 @@
     const x = el.fcRefs;
     const [icon, name0] = kindOf(r.kind);
     const ubuntu = r.kind === 'minipc' && r.os === 'ubuntu';
-    const name = PURPOSE[r.purpose] || (ubuntu ? 'Ubuntu desktop' : name0);
-    setIcon(x.icon, ubuntu ? 'desktop' : PURPOSE[r.purpose] ? r.purpose : icon);
-    setText(x.title, r.host ? `${name} @ ${r.host}` : name);
+    const name = ubuntu ? 'Ubuntu desktop' : name0;
+    setIcon(x.icon, ubuntu ? 'desktop' : icon);
+    setText(x.title, r.hostName || r.host ? `${name} @ ${r.hostName || r.host}` : name);
     const hoursPay = r.payWith === 'cash_hours';
     const noHours = r.state === 'out_of_credit' && hoursPay;
     const st = noHours ? ['Out of Bonus hours', 'red', false] : STATE[r.state] || [String(r.state || '…'), 'grey', false];
@@ -251,10 +247,9 @@
   function updateHost(el, item) {
     el.fcItem = item;
     const x = el.fcRefs;
-    const [icon, kindName] = kindOf(item.kind);
-    const name = SHARE_AS[item.shareAs] || kindName;
+    const [icon, name] = kindOf(item.kind);
     const hoursPay = item.payWith === 'cash_hours';
-    setIcon(x.icon, SHARE_ICON[item.shareAs] || icon);
+    setIcon(x.icon, icon);
     setText(x.title, `${name} for ${item.renter || 'someone'}`);
     setText(x.sub, [specText(item.spec), hoursPay ? 'Pays with Bonus hours' : ''].filter(Boolean).join(' · '));
     if (item.state === 'requested') x.role.set('Waiting for you', 'amber');
@@ -269,14 +264,18 @@
     const signedIn = !!s.user;
     setText(t.earned, `Earned today: ${fmt.credits(s.sharing.earnedToday)} credits · All time: ${fmt.credits(s.sharing.earnedTotal)} credits`);
     show(t.earned, signedIn);
-    FC.syncList(t.rentals, s.rentals, (r) => r.id, createRental, updateRental);
+    // Parts assembled together (same computerId) show as one computer card (computers.js).
+    const items = FC.rentalItems ? FC.rentalItems(s.rentals) : s.rentals;
+    FC.syncList(t.rentals, items, (r) => r.id,
+      (r) => (r.isComputer ? FC.computerCard.create(r) : createRental(r)),
+      (el, r) => (r.isComputer ? FC.computerCard.update(el, r) : updateRental(el, r)));
     show(t.rentEmpty, signedIn && !s.rentals.length);
     show(t.rentSignedOut, !signedIn && !s.rentals.length);
 
     const sh = s.sharing;
     for (const kind of ['minipc', 'storage', 'gpu']) t.statusBoxes[kind].set(sh[kind].enabled ? sh[kind].status : null);
     FC.syncList(t.hosting, s.hosting, (x) => x.id, createHost, updateHost);
-    const sharingOn = [sh.minipc, sh.storage, sh.gpu, ...Object.values(sh.parts)].some((x) => x.enabled);
+    const sharingOn = [sh.minipc, sh.storage, sh.gpu].some((x) => x.enabled);
     const anyStatus = ['minipc', 'storage', 'gpu'].some((k) => sh[k].enabled && sh[k].status && sh[k].status.text);
     show(t.shareEmpty, !s.hosting.length && !sharingOn);
     show(t.shareWaiting, !s.hosting.length && sharingOn && !anyStatus);
@@ -284,5 +283,6 @@
     show(t.files.el, signedIn);
   }
 
+  FC.openConnect = (r) => openConnect(r);
   FC.tabs.mystuff = { mount, update };
 })();

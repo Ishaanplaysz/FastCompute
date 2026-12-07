@@ -22,7 +22,7 @@ Please **do not** write it on the Issues or Discussions pages (everyone can read
 **Support.FastCompute@gmail.com** with:
 
 * what the problem is and how to make it happen
-* which version (V0.0.1.6, for example) and which app (PC or phone)
+* which version (V0.0.1.7, for example) and which app (PC or phone)
 
 We will answer as soon as we can and fix real problems in the next version. Please give us time to fix it before
 you tell other people about it.

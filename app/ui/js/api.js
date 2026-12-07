@@ -19,8 +19,6 @@
   FC.isMock = wantMock;
   FC.apiReady = (async () => {
     if (wantMock) {
-      // Optional demo add-ons for newer pages register themselves in window.fcMockAddOns.
-      for (const addOn of ['mock-computer.js']) await FC.loadScript(addOn).catch(() => {});
       await FC.loadScript('mock-api.js');
       if (!window.fcMock) throw new Error('The demo API did not load');
       FC.api = window.fcMock;

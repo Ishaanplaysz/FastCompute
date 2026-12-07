@@ -1,8 +1,29 @@
 FastCompute Help
-Version 3
+Version 4
 
 Q: What is FastCompute?
-A: FastCompute lets people share their computer's power. You can rent a small computer (a mini-PC), space for files, or graphics power from other people and pay with credits. You can also share your own PC and earn credits.
+A: FastCompute lets people share their computer's power. You can rent parts from other people (a PC, a graphics card or space for files), put them in your cart and build your own computer. You pay with credits. You can also share your own PC and earn credits.
+
+Q: What is the cart?
+A: Your cart holds the parts you want to rent. On the Rent page, press Add to cart on a PC, a graphics card (GPU) or storage. Open My cart to change amounts, remove things and see the price. Nothing is rented until you press Assemble.
+
+Q: Why can my cart only have one PC?
+A: The PC is the brain of your computer: its cores (CPU), memory (RAM) and disk. The brain (CPU) and the memory (RAM) of a computer have to be in the same PC. If you add another PC, FastCompute asks if you want to replace the one in your cart. A graphics card and storage can come from other people.
+
+Q: How do I build my computer?
+A: Open My cart and press Assemble. Your cart needs a PC first. If your computer is a bit small, FastCompute tells you, and you can add more or build it anyway. Then pick a system, agree to the rules and watch the progress bar. When it is ready, press Open terminal or Open desktop.
+
+Q: Which system should I pick?
+A: Terminal is the fastest: just a text window where you type commands. Alpine Linux is the same small Linux, and it comes with Python, Git, nano, htop, ffmpeg and zip ready. Ubuntu Linux is a full desktop with windows and Firefox. It needs at least 2 GB of memory, and the first start can take a few minutes. To keep hosts safe, you can't install extra system programs.
+
+Q: What does "Keep my files" do?
+A: It is on at first. Your storage keeps your files on other people's PCs, so they are still there when your computer is off. If no storage host is online, your files wait safely on your own PC until one is.
+
+Q: How much does storage cost?
+A: Storage is paid once, when you store your files, not every day. Each host picks a price per GB: 2 credits at first, and never more than 100. Your files are kept on 2 PCs, so you pay both hosts.
+
+Q: Can people see my name?
+A: No. Other people see an ID like Host #30BB or Renter #9C2B, not your name. If you like, you can show a username instead: turn on "Show a username instead of my ID" (in Settings on the PC, or Me on the phone) and type one. Do not use your real name. Rude names get removed. Turn it off and your ID shows again.
 
 Q: How do I get credits?
 A: You get 200 free credits when you sign up. You earn more when people use what you share. In the phone app you can also watch an ad for 50 credits (one every 5 minutes, up to 35 in 3 hours).
@@ -26,13 +47,13 @@ Q: Can FastCompute promise that I am 100% safe?
 A: No, and no app can. We built in as much safety as we could: locked mini-PCs, encrypted connections and rules against cheating. But FastCompute can't guarantee that nothing bad will ever happen. Only share what you are okay with sharing, and never keep important or secret files on a rented PC.
 
 Q: What is the Trust Score?
-A: It shows how reliable someone is. Hosts get points when they stay online. Going offline while someone uses your PC costs 5 points. Stopping with 60 minutes of notice costs nothing.
+A: It shows how reliable someone is. Hosts get points when they stay online. Going offline while someone uses your PC costs 5 points. Stopping with 60 minutes of notice costs nothing. For storage, going offline costs nothing.
 
 Q: My mini-PC stopped. What happened?
 A: Its host may have gone offline. If you picked a backup, it moves to another PC by itself. You stop paying when it stops.
 
 Q: How do I stop sharing?
-A: Go to Share and press Stop. If someone is using it, pick how much notice to give them. 60 minutes of notice costs no Trust Score.
+A: Go to Share your PC and press Stop. If someone is using it, pick how much notice to give them. 60 minutes of notice costs no Trust Score. For storage, any notice costs nothing, and stopping right away costs at most 1 point.
 
 Q: How do I update FastCompute?
 A: When a new version is ready, FastCompute asks you. Press Install now. Your sign-in, settings and files stay. If someone is using your PC, you can wait until they are done.

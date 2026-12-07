@@ -89,14 +89,15 @@ test('bans: a banned account and a blocked internet connection are told apart', 
   assert.equal(hubError('P0001', '').message, 'The FastCompute hub had a problem.');
 });
 
-test('prices go to the hub in micro-credits, between 0 and 1000 credits', () => {
+test('prices go to the hub in micro-credits, between 0 and 100 credits', () => {
   assert.deepEqual(pricesToMicro('minipc', { cpuCoreHour: 1.5, ramGbHour: 0.29, diskGbDay: 0, netGb: 0.1 }),
     { cpu_core_h: 1_500_000, ram_gb_h: 290_000, disk_gb_day: 0, net_gb: 100_000 });
   assert.deepEqual(pricesToMicro('minipc', { cpuCoreHour: 5000, ramGbHour: -3, diskGbDay: 'lots', netGb: null }),
-    { cpu_core_h: 1_000_000_000, ram_gb_h: 0, disk_gb_day: 0, net_gb: 0 });
+    { cpu_core_h: 100_000_000, ram_gb_h: 0, disk_gb_day: 0, net_gb: 0 });
   assert.deepEqual(pricesToMicro('minipc', { cpuCoreHour: 2 }), { cpu_core_h: 2_000_000 }, 'prices not given are not sent');
-  assert.deepEqual(pricesToMicro('minipc', { gpuMinute: 1, storageGbDay: 1 }), {}, 'another kind\'s prices are ignored');
-  assert.deepEqual(pricesToMicro('storage', { storageGbDay: 0.2 }), { gb_day: 200_000 });
+  assert.deepEqual(pricesToMicro('minipc', { gpuMinute: 1, storageGb: 1 }), {}, 'another kind\'s prices are ignored');
+  // storage: per GB, paid once (hub v10 'gb'), plus a per-GB-day price (a tenth) for hubs older than v10
+  assert.deepEqual(pricesToMicro('storage', { storageGb: 2 }), { gb: 2_000_000, gb_day: 200_000 });
   assert.deepEqual(pricesToMicro('gpu', { gpuMinute: 0.1 }), { gpu_min: 100_000 });
   assert.deepEqual(pricesToMicro('gpu', undefined), {});
 });
@@ -105,11 +106,13 @@ test('prices and sizes from the hub are shown in credits (to the cent) and camel
   assert.deepEqual(pricesFromMicro('minipc', { cpu_core_h: 1_234_567, ram_gb_h: 500_000, disk_gb_day: 200_000, net_gb: 5_000 }),
     { cpuCoreHour: 1.23, ramGbHour: 0.5, diskGbDay: 0.2, netGb: 0.01 });
   assert.deepEqual(pricesFromMicro('gpu', { gpu_min: 100_000 }), { gpuMinute: 0.1 });
-  assert.deepEqual(pricesFromMicro('storage', {}), { storageGbDay: 0 });
+  assert.deepEqual(pricesFromMicro('storage', {}), { storageGb: 0 });
+  assert.deepEqual(pricesFromMicro('storage', { gb: 3_000_000, gb_day: 300_000 }), { storageGb: 3 });
+  assert.deepEqual(pricesFromMicro('storage', { gb_day: 200_000 }), { storageGb: 2 }, 'hubs before v10: 10 x the GB-day price');
   assert.equal(pricesFromMicro('minipc', null), null, 'an offer without prices (an old Cash-only offer) has none');
   assert.equal(pricesFromMicro('minipc', 'free'), null);
   // A round trip keeps every price the UI can set (2 decimals).
-  const ui = { cpuCoreHour: 12.34, ramGbHour: 0.01, diskGbDay: 999.99, netGb: 1000 };
+  const ui = { cpuCoreHour: 12.34, ramGbHour: 0.01, diskGbDay: 99.99, netGb: 100 };
   assert.deepEqual(pricesFromMicro('minipc', pricesToMicro('minipc', ui)), ui);
 
   assert.deepEqual(specFromDb({ cores: '2', ram_gb: 4, disk_gb: 10, gb: 0, slots: 2, extra: 9 }),

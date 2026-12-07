@@ -106,9 +106,13 @@ object Format {
     fun time(at: Long, zone: ZoneId = ZoneId.systemDefault(), locale: Locale = Locale.getDefault()): String =
         DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT).withLocale(locale).format(Instant.ofEpochMilli(at).atZone(zone))
 
-    fun host(alias: String?): String = if (alias.isNullOrBlank()) "Host" else "Host #$alias"
+    /** "Host #30BB", or the host's username when they chose to show one (hub v10). */
+    fun host(alias: String?, name: String? = null): String =
+        name?.trim()?.takeIf { it.isNotEmpty() } ?: if (alias.isNullOrBlank()) "Host" else "Host #$alias"
 
-    fun renter(alias: String?): String = if (alias.isNullOrBlank()) "Renter" else "Renter #$alias"
+    /** "Renter #9C2B", or the renter's username when they chose to show one (hub v10). */
+    fun renter(alias: String?, name: String? = null): String =
+        name?.trim()?.takeIf { it.isNotEmpty() } ?: if (alias.isNullOrBlank()) "Renter" else "Renter #$alias"
 
     fun gb(value: Double): String = number(value, 1) + " GB"
 }
@@ -122,7 +126,7 @@ object Describe {
 
     private fun coresText(v: Double) = Format.number(v, 1) + if (v == 1.0) " core" else " cores"
 
-    /** What a market offer is, e.g. "CPU + RAM: 8 cores, 32 GB", "RAM part: 16 GB", "GPU: RTX 4090". */
+    /** What a market offer is, e.g. "CPU + RAM: 8 cores, 32 GB", "Memory: 16 GB", "GPU: RTX 4090". */
     fun whatItIs(offer: Offer): String {
         val a = offer.available
         val label = Kinds.shareLabel(offer.kind, offer.shareAs)
@@ -147,22 +151,28 @@ object Describe {
         else -> null
     }
 
-    /** The price in credits, e.g. "from 1.5 credits per hour" or "0.2 credits per GB per day". */
+    /** Storage: micro-credits per GB, paid once (hub v10 "gb"; older hubs only send "gb_day": 10 times that). */
+    fun storagePerGbMicro(prices: Map<String, Double>): Long? =
+        prices["gb"]?.toLong() ?: prices["gb_day"]?.let { (it * 10).toLong() }
+
+    /** "2 credits per GB (paid once)". */
+    fun storagePrice(perGbMicro: Long): String = "${Format.price(perGbMicro)} credits per GB (paid once)"
+
+    /** The price in credits, e.g. "from 1.5 credits per hour" or "2 credits per GB (paid once)". */
     fun price(offer: Offer): String? {
-        if (offer.kind == Kinds.STORAGE) {
-            offer.prices["gb_day"]?.let { return "${Format.price(it.toLong())} credits per GB per day" }
-        }
+        // Storage is paid once per GB, never per hour.
+        if (offer.kind == Kinds.STORAGE) return storagePerGbMicro(offer.prices)?.let { storagePrice(it) }
         val hourly = offer.estPerHour ?: perHour(offer.kind, offer.prices) ?: return null
         val from = if (offer.kind == Kinds.MINIPC) "from " else ""
         return "$from${Format.price(hourly)} credits per hour"
     }
 
-    /** What a rental uses, e.g. "CPU + RAM, 4 cores, 8 GB" or "RAM part 8 GB". */
+    /** What a rental uses, e.g. "CPU + RAM, 4 cores, 8 GB" or "Memory, 8 GB". */
     fun rentalWhat(kind: String?, purpose: String?, spec: Map<String, Double>?): String {
         val s = spec.orEmpty()
         return when {
-            kind == Kinds.MINIPC && purpose == "ram" -> "RAM part" + (s["ram_gb"]?.let { " " + gbText(it) } ?: "")
-            kind == Kinds.MINIPC && purpose == "cpu" -> "CPU part" + (s["cores"]?.let { " " + coresText(it) } ?: "")
+            kind == Kinds.MINIPC && purpose == "ram" -> "Memory" + (s["ram_gb"]?.let { ", " + gbText(it) } ?: "")
+            kind == Kinds.MINIPC && purpose == "cpu" -> "CPU" + (s["cores"]?.let { ", " + coresText(it) } ?: "")
             kind == Kinds.MINIPC -> (listOf("CPU + RAM") + listOfNotNull(s["cores"]?.let { coresText(it) }, s["ram_gb"]?.let { gbText(it) }))
                 .joinToString(", ")
             kind == Kinds.STORAGE -> "Storage" + (s["gb"]?.let { " " + gbText(it) } ?: "")
@@ -252,19 +262,96 @@ object Describe {
      * When I am the host: "You are leaving at 14:30. Their PC will move to another host by itself."
      * Only a whole mini-PC moves by itself ([moves]); anything else just stops then.
      */
-    fun quitNotice(host: String?, quitAt: Long, role: Role, moves: Boolean = true, zone: java.time.ZoneId = java.time.ZoneId.systemDefault()): String {
+    fun quitNotice(host: String?, quitAt: Long, role: Role, moves: Boolean = true, zone: java.time.ZoneId = java.time.ZoneId.systemDefault(), hostName: String? = null): String {
         val time = Format.clock(quitAt, zone)
         return when {
             role == Role.HOST && moves -> "You are leaving at $time. Their PC will move to another host by itself."
             role == Role.HOST -> "You are leaving at $time. The renter was told."
-            moves -> "${Format.host(host)} is leaving at $time. Your PC will move to another host by itself."
-            else -> "${Format.host(host)} is leaving at $time. Save your work before then."
+            moves -> "${Format.host(host, hostName)} is leaving at $time. Your PC will move to another host by itself."
+            else -> "${Format.host(host, hostName)} is leaving at $time. Save your work before then."
         }
     }
 
     /** True for a whole mini-PC: the hub moves those to another host when their host leaves. */
     fun movesWhenHostLeaves(kind: String?, purpose: String?): Boolean =
         kind == Kinds.MINIPC && (purpose == null || purpose == Kinds.MINIPC)
+
+    /** Which side of [row] I was on ([myDevices]: my computers' IDs; null while they load = neutral words). */
+    fun roleOf(row: ActivityRow, myDevices: Set<String>?): Role = when {
+        !row.mine || myDevices == null -> Role.OTHER
+        row.host != null && row.host in myDevices -> Role.HOST
+        else -> Role.RENTER
+    }
+
+    /** History > Everyone: which day a row belongs to. */
+    enum class Day(val label: String, val tag: String) { TODAY("Today", "today"), YESTERDAY("Yesterday", "yesterday"), EARLIER("Earlier", "earlier") }
+
+    fun dayOf(at: Long?, now: Long, zone: java.time.ZoneId = java.time.ZoneId.systemDefault()): Day {
+        if (at == null) return Day.EARLIER
+        val day = java.time.Instant.ofEpochMilli(at).atZone(zone).toLocalDate()
+        val today = java.time.Instant.ofEpochMilli(now).atZone(zone).toLocalDate()
+        return when (day) {
+            today -> Day.TODAY
+            today.minusDays(1) -> Day.YESTERDAY
+            else -> if (day.isAfter(today)) Day.TODAY else Day.EARLIER
+        }
+    }
+
+    /** Rows grouped Today / Yesterday / Earlier, in the order they came (newest first). */
+    fun byDay(rows: List<ActivityRow>, now: Long, zone: java.time.ZoneId = java.time.ZoneId.systemDefault()): List<Pair<Day, List<ActivityRow>>> {
+        val groups = rows.groupBy { dayOf(it.endedAt ?: it.startedAt, now, zone) }
+        return Day.entries.mapNotNull { d -> groups[d]?.let { d to it } }
+    }
+
+    /** When, for the Everyone list: "2:05 PM" today and yesterday (the heading says the day), else "Dec 3". */
+    fun everyoneTime(at: Long, now: Long, zone: java.time.ZoneId = java.time.ZoneId.systemDefault(), locale: java.util.Locale = java.util.Locale.getDefault()): String =
+        if (dayOf(at, now, zone) == Day.EARLIER) java.time.format.DateTimeFormatter.ofPattern("MMM d", locale).format(java.time.Instant.ofEpochMilli(at).atZone(zone))
+        else Format.time(at, zone, locale)
+
+    /** "for 25 minutes", "for about 2 hours", "for 3 days" (simple, rounded words). */
+    fun forHowLong(minutes: Long): String {
+        val m = minutes.coerceAtLeast(0)
+        fun plural(n: Long, unit: String) = "$n $unit" + if (n == 1L) "" else "s"
+        return when {
+            m == 0L -> "for less than a minute"
+            m < 120 -> "for " + plural(m, "minute")
+            m < 48 * 60 -> (if (m % 60 == 0L) "for " else "for about ") + plural((m + 30) / 60, "hour")
+            else -> (if (m % (24 * 60) == 0L) "for " else "for about ") + plural((m + 12 * 60) / (24 * 60), "day")
+        }
+    }
+
+    /** What was rented, in a few plain words: "a PC", "a graphics card", "50 GB of storage", "8 GB of memory". */
+    private fun thing(kind: String?, purpose: String?, spec: Map<String, Double>?): String {
+        val s = spec.orEmpty()
+        return when {
+            kind == Kinds.MINIPC && purpose == "ram" -> s["ram_gb"]?.let { gbText(it) + " of memory" } ?: "memory"
+            kind == Kinds.MINIPC && purpose == "cpu" -> s["cores"]?.let { Format.number(it, 1) + if (it == 1.0) " CPU core" else " CPU cores" } ?: "CPU cores"
+            kind == Kinds.MINIPC -> "a PC"
+            kind == Kinds.GPU -> "a graphics card"
+            kind == Kinds.STORAGE -> s["gb"]?.let { gbText(it) + " of storage" } ?: "storage"
+            else -> "a computer"
+        }
+    }
+
+    /**
+     * History > Everyone: one plain sentence per rental, with IDs (or usernames people chose to show):
+     * "Renter #9C2B rented a PC from Host #30BB for 2 hours." My side reads "You" / "you".
+     */
+    fun everyoneSentence(row: ActivityRow, role: Role = Role.OTHER): String {
+        val renter = if (role == Role.RENTER) "You" else Format.renter(row.renter, row.renterName)
+        val host = if (role == Role.HOST) "you" else Format.host(row.host, row.hostName)
+        val what = thing(row.kind, row.purpose, row.spec)
+        val asked = "$renter asked $host for $what"
+        val reason = row.endReason ?: if (row.state == States.DENIED) "host_denied" else null
+        return when {
+            States.isWaiting(row.state) -> "$asked. Waiting for an answer."
+            reason == "host_denied" -> "$asked, but " + (if (role == Role.HOST) "you said no." else "the host said no.")
+            reason == "request_expired" -> "$asked, but " + (if (role == Role.HOST) "you did not answer in time." else "got no answer.")
+            reason == "renter_canceled" || reason == "renter_cancelled" -> "$asked, then canceled."
+            row.minutes == null -> "$renter rented $what from $host."
+            else -> "$renter rented $what from $host ${forHowLong(row.minutes)}."
+        }
+    }
 
     /** Why my Trust Score changed, in plain words. */
     fun trustReason(reason: String?, delta: Long): String = when (reason) {
@@ -285,8 +372,8 @@ object Describe {
         "backup_bonus" -> "Backup bonus"
         "rent" -> when {
             info == null -> if (entry.isHours) "Rented with Bonus hours" else "Paid for renting"
-            info.kind == Kinds.MINIPC && info.purpose == "ram" -> "Rented a RAM part"
-            info.kind == Kinds.MINIPC && info.purpose == "cpu" -> "Rented a CPU part"
+            info.kind == Kinds.MINIPC && info.purpose == "ram" -> "Rented memory"
+            info.kind == Kinds.MINIPC && info.purpose == "cpu" -> "Rented CPU cores"
             info.kind == Kinds.MINIPC -> "Rented a computer"
             info.kind == Kinds.GPU -> "Rented a GPU"
             info.kind == Kinds.STORAGE -> "Rented storage"

@@ -1,9 +1,18 @@
 FastCompute — Terms and Conditions, Acceptable Use Policy & Privacy Notice
-Version 0.1.1 (Testing / Pre-Release) | Effective Date: December 2026 | Plain-English User Agreement (Draft template — review with a parent/guardian and a qualified lawyer before public launch)
+Version 0.1.2 (Testing / Pre-Release) | Effective Date: 7 December 2026 | Plain-English User Agreement (Draft template — review with a parent/guardian and a qualified lawyer before public launch)
+
+What changed in version 0.1.2 (FastCompute V0.0.1.7):
+  - Renting now uses a cart: you add one PC (the brain of your computer) and, if you like, a graphics card and storage, then press Assemble to build one computer (section 1).
+  - Storage is priced per GB and paid once, not every day. Every price has an upper limit of 100 credits (section 2).
+  - Stopping a storage share costs at most 1 Trust Score point, and nothing with notice (section 2).
+  - You can show a username instead of your ID. It must not be your real name (sections 3 and 7).
+  - Turbo, "Share a part" and "Add to My Computer" were removed.
 
 Summary:
   - Peer-to-Peer Model
   - No Real Money Value
+  - Price Limits
+  - IDs Instead of Names
   - Strict Prohibitions
   - Network & Isolation
   - Hardware Responsibility
@@ -11,8 +20,8 @@ Summary:
 1. What FastCompute Is & Acceptance of Terms
 FastCompute is an open peer-to-peer compute and storage coordination system. The platform consists of a desktop client, an Android client, and an orchestration hub running on Supabase.
 
-  - Hosts: Users who allocate unused hardware resources (CPU cores, RAM, GPU power, and disk capacity) to the network.
-  - Renters: Users who reserve these shared resources to execute workloads inside isolated QEMU virtual machines ("mini-PCs") using end-to-end encrypted task containers.
+  - Hosts: Users who allocate unused hardware resources (CPU cores, RAM, GPU power, and disk capacity) to the network through "Share your PC".
+  - Renters: Users who rent these shared resources. A Renter adds parts to a cart and then assembles them into one computer. A cart holds one PC (CPU cores, RAM and disk, all from one Host, because the processor and the memory of a computer have to be in the same machine), and optionally graphics card (GPU) time and storage from other Hosts. The PC runs as an isolated QEMU virtual machine ("mini-PC") with the system the Renter picks: Terminal, Ubuntu Linux or Alpine Linux. Renters connect to it over end-to-end encrypted connections.
 
 By creating an account, authenticating via Google Sign-In, opening, installing, or operating FastCompute applications, you unconditionally agree to this agreement.
 Age Requirement and Parental Consent
@@ -22,10 +31,12 @@ FastCompute is intended for general audiences. If you are under 18 years of age,
 Platform Credits and Bonus Hours exist solely as functional counters within the FastCompute ecosystem to fairly allocate physical compute capacity.
 
   - Zero Monetary Equivalent: Platform Credits and Bonus Hours carry no monetary value, do not constitute currency, property, or legal tender, cannot be bought with fiat or cryptocurrency, cannot be redeemed or cashed out, and are non-transferable across accounts.
-  - Platform Fees & Balances: FastCompute deducts an automated 50% platform coordination fee on credit transfers during active rental sessions to support hub matchmaking and network reliability.
+  - Platform Fees & Balances: FastCompute deducts an automated 50% platform coordination fee on credit transfers for rentals to support hub matchmaking and network reliability.
+  - Prices Set by Hosts, With Limits: Each Host sets their own prices in Platform Credits. No price may be higher than 100 credits per unit: per CPU core per hour, per GB of memory (RAM) per hour, per GB of disk per day, per GB of internet data, per GPU minute, and per GB of storage. The hub refuses higher prices and may lower existing prices to this limit.
+  - Storage Is Paid Once: Storage is priced per GB and paid once, when the storage rental starts. There is no daily storage charge. Files are normally kept as 2 copies on 2 different Hosts, and the Renter pays each Host that keeps a copy.
   - Earning Bonus Hours: Bonus Hours are awarded organically through verified hosting (e.g., 500 earned sharing credits yields 1 Bonus Hour; maintaining active standby as a designated backup host grants +0.25 Bonus Hours per completed hour). Balances may be re-indexed or reset during pre-release testing updates.
   - Mobile Ads: Optional rewarded video advertisements served within the Android application are non-personalized, testing-stage placements used exclusively to grant basic in-app Platform Credits.
-  - Trust Score: The platform maintains an algorithmic Trust Score assessing node uptime, completed tasks, and proper session teardowns. FastCompute makes no guarantee of persistent network availability, sustained bandwidth, or continuous host connectivity.
+  - Trust Score: The platform maintains an algorithmic Trust Score assessing node uptime, completed tasks, and proper session teardowns. A Host who goes offline while a mini-PC or GPU rental is running loses Trust Score, and stopping a PC share that is in use costs 0 to 5 points depending on the notice given. Storage sharing has a milder rule: stopping a storage share right away costs at most 1 point, stopping it with any notice costs nothing, and a storage Host being offline costs nothing. FastCompute makes no guarantee of persistent network availability, sustained bandwidth, or continuous host connectivity.
 
 3. Acceptable Use Policy (Strictly Prohibited Activities)
 Every user remains strictly accountable for their behavior, code execution, and transferred files. FastCompute complies with applicable Indian legal standards, including the Information Technology Act, 2000, the Information Technology (Intermediary Guidelines and Digital Media Ethics Code) Amendment Rules, 2026, and the Bharatiya Nyaya Sanhita, 2023.
@@ -34,6 +45,7 @@ Prohibited Conduct
   - Virtualization Escapes & Intrusion: Any effort to exploit QEMU, bypass hypervisor containment, access a Host machine's native operating system, scan host local area networks (LAN), intercept neighboring memory sectors, or deploy denial-of-service (DDoS) tooling is strictly prohibited.
   - Unauthorized Devices & Workplaces: You must never run FastCompute host daemons or renter workloads on machines owned by schools, universities, employers, enterprise organizations, or third parties without written authorization from the system administrator.
   - System Manipulation: Sybil attacks, synthetic Trust Score manipulation, ad-network botting, multi-accounting exploits, and coordination hub tampering will trigger immediate blacklisting.
+  - Usernames: Showing a username is optional; by default other users only see your ID (such as "Host #30BB"). A username must not be your real name or anyone else's real name, and must not be rude, hateful, or pretend to be someone else. Rude or unsuitable usernames are removed, and repeated abuse can lead to a ban.
   - Ad Farming: Using bots, emulators, scripts, click farms, or many accounts or devices ("ad farms") to collect Platform Credits from rewarded ads is strictly prohibited. Ad farming leads to a permanent ban of the Google account used from FastCompute. If ad farming happens again from the same internet connection (IP address), that IP address is blocked from all of FastCompute for 90 days; if it happens again after that, the IP address is blocked permanently.
 
 Violations result in permanent account bans, client device fingerprint blocks, and preservation of relevant hub transaction metadata for submission to law enforcement when mandated by legal directives.
@@ -49,7 +61,7 @@ FastCompute employs strong architectural boundaries, but peer-to-peer compute ca
 FastCompute integrates specialized third-party components to deliver isolated virtualization:
 
   - Open-Source Infrastructure: FastCompute bundles distributions of QEMU, Alpine Linux, the Tor client, and Electron, and compiles local guest templates using Ubuntu. All bundled components remain subject to their respective open-source licenses (GPL, MIT, BSD), available inside the client application's licenses registry. Source code for the GPL components (such as QEMU and the Linux system inside the mini-PCs) is available on request for at least three years from Support.FastCompute@gmail.com.
-  - Microsoft Windows: FastCompute does not offer Windows mini-PCs. Microsoft's Windows license does not allow renting Windows out to other people over a network, so FastCompute offers Linux only (Alpine Linux and Ubuntu). FastCompute does not host, mirror, crack, or distribute Microsoft Windows installation media, and activation cracking scripts, KMS emulators, or license circumvention mechanisms are barred on FastCompute nodes.
+  - Microsoft Windows: FastCompute does not offer Windows mini-PCs. Microsoft's Windows license does not allow renting Windows out to other people over a network, so FastCompute offers Linux only: Terminal (a small Alpine Linux in a text window), Alpine Linux (the same small Alpine Linux, which comes with Python, Git, nano, htop, FFmpeg and zip ready), and Ubuntu Linux (a desktop with Firefox). To keep Hosts safe, Renters cannot install extra system programs. FastCompute does not host, mirror, crack, or distribute Microsoft Windows installation media, and activation cracking scripts, KMS emulators, or license circumvention mechanisms are barred on FastCompute nodes.
 
 6. Hardware Safety, Disclaimers & Limitation of Liability
   - As-Is Provision: FastCompute is distributed on an "as-is" and "as-available" basis without representations or warranties regarding stability, fault tolerance, merchantability, or continuous uptime.
@@ -61,13 +73,16 @@ FastCompute minimizes centralized identity retention by relying on peer-to-peer 
   - Data Retained on Supabase Hub:
       - Google OAuth profile basics: display name, verified email address, and avatar URL.
       - System identifiers: anonymous Host ID, Renter ID, and device session keys.
+      - Optional username: only if you turn on "Show a username instead of my ID". The username you type (3 to 20 letters, numbers or underscores) is shown to other users in place of your ID. Turning the option off deletes it from your profile.
       - Operational metadata: Platform Credit ledger, Bonus Hour tallies, Trust Score metrics, and active listing availability.
       - Device information: CPU model, number of cores, RAM size, GPU name, and whether the Ubuntu desktop is ready on a shared device (used to match renters with hosts).
       - Connection details of shared devices: a Tor onion address, or in Direct mode the device's IP address and port, shown only to the other side of a rental.
-      - Usage and billing records: what each rental used (CPU, RAM, disk, GPU time, storage), when, and the credits or Bonus Hours charged. For "Add to My Computer" work packages only sizes, times, and tool names are kept, never their contents.
+      - Usage and billing records: what each rental used (CPU, RAM, disk, GPU time, storage), when, and the credits or Bonus Hours charged.
       - Agreement records: which version of these Terms and of the FastCompute rules you agreed to and when, and whether you said you are 18 or older or under 18 with a parent's or guardian's consent.
       - Ad-farming checks: the IP address used when a rewarded-ad reward is claimed, kept for 90 days. Banned accounts and banned IP addresses stay on the ban list for as long as the ban lasts.
-  - Data FastCompute Never Sees: FastCompute central servers never intercept, read, or store virtual machine file systems, terminal logs, keystrokes, unencrypted network streams, or task payload bundles. Communication occurs directly between node IP addresses or onion circuits.
+  - Data FastCompute Never Sees: FastCompute central servers never intercept, read, or store virtual machine file systems, terminal logs, keystrokes, unencrypted network streams, or the contents of your stored files. Communication occurs directly between node IP addresses or onion circuits.
+  - Stored Files and "Keep my files": Storage files are cut into pieces and encrypted on the Renter's own PC before they are sent, and are kept on 2 Hosts who only see scrambled data. When "Keep my files" is on, the Renter's storage keeps the files of an assembled computer on other users' PCs even while that computer is off; if no storage Host is online, the files wait on the Renter's own PC until one is.
+  - Public Identifiers: Other users see your anonymous ID (such as "Host #30BB" or "Renter #9C2B"), or your username if you chose to show one. They never see your Google name, email address, or picture.
   - Advertising & Marketing Data: We do not market your personal data, construct advertising profiles, or provide access to data brokers.
   - Local Session Storage: Auth tokens and cryptographic keyrings are stored in your operating system's local application data folder. Always sign out before leaving a shared or public computer.
   - Data Erasure & Contact: To delete your FastCompute hub profile, clear historical records, or raise platform compliance concerns, contact the development and support desk at Support.FastCompute@gmail.com.

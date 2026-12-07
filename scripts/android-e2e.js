@@ -12,6 +12,8 @@
 //        [--ads]       hub v9 ad safety on the Wallet, "Check my connection", trying again by itself when back in
 //                      front after a connection problem, and sign-in staying awake for 60+ s
 //        [--only-new]  Terms update, licenses, bans, version / Help / Report
+//        [--names]     only the hub v10 screens: Market (no parts, storage paid once per GB, usernames), History >
+//                      Everyone (one plain sentence per rental) and Me > "Show a username instead of my ID"
 //        [--audit]     the layout checks again on a --tour folder's saved screens (no phone needed)
 //
 // Needs a running emulator/phone with the given serial. Google sign-in is only checked up to Google's own page
@@ -329,6 +331,148 @@ async function startSeededHub() {
   };
 }
 
+/** History > Everyone (already open): one plain sentence per finished rental, grouped by day, IDs or chosen usernames. */
+async function everyoneChecks(hub, activity) {
+  const { nodes } = await ui.waitFor((ns) => ui.findAll(ns, 'everyone_row').length > 2, { timeout: 30_000 });
+  check('"Everyone" starts with one simple line about names',
+    ui.textOf(nodes, 'everyone_intro') === 'What people did on FastCompute. Names stay hidden unless someone chooses to show one.',
+    ui.textOf(nodes, 'everyone_intro'));
+  shot('09-history-everyone.png');
+  const everyoneScreens = await collectScreens();
+  const everyone = everyoneScreens.flat();
+  const sentences = [...new Set(texts(everyone, 'everyone_sentence'))];
+  const who = '(You|Renter #\\w{4}|[A-Za-z0-9_]{3,20})';
+  const sentenceRe = new RegExp(`^${who} (rented .+ from (you|Host #\\w{4}|[A-Za-z0-9_]{3,20})( for .+)?|asked .+ for .+, (but .+|then canceled))\\.$`);
+  check('"Everyone" shows all finished rentals of the last 7 days, one plain sentence each',
+    sentences.length === activity.history.length && sentences.every((t) => sentenceRe.test(t)),
+    `${sentences.length} rows (hub ${activity.history.length}): ${sentences.filter((t) => !sentenceRe.test(t)).join(' | ') || sentences.slice(0, 3).join(' | ')}`);
+  check('other people keep their IDs ("Renter #9C2B rented ... from Host #30BB for ...")',
+    sentences.some((t) => /^Renter #\w{4} rented .+ from Host #\w{4} for (about )?\d+ (minutes?|hours?|days?)\.$/.test(t)), sentences.join(' | '));
+  check('my own rows say "You" or "you"', sentences.some((t) => /^You rented /.test(t)) && sentences.some((t) => / from you for /.test(t)),
+    sentences.filter((t) => /\b[Yy]ou\b/.test(t)).join(' | '));
+  check('a refused request is one plain sentence too', sentences.some((t) => /, but (the host said no|you said no)\.$/.test(t)),
+    sentences.filter((t) => / but /.test(t)).join(' | '));
+  check('rows are grouped Today / Yesterday / Earlier',
+    ui.find(everyone, 'everyone_today') && (ui.find(everyone, 'everyone_yesterday') || ui.find(everyone, 'everyone_earlier')),
+    ['everyone_today', 'everyone_yesterday', 'everyone_earlier'].filter((t) => ui.find(everyone, t)).join(', '));
+  check('no extra labels: no badges, end reasons or "Ended ..." lines',
+    !ui.find(everyone, 'history_row') && !ui.find(everyone, 'you_badge') && !ui.find(everyone, /^Ended /) && !ui.find(everyone, 'activity_detail'));
+  if (hub.ids?.carolName) {
+    check('a username someone chose shows instead of their ID', sentences.some((t) => t.includes(` from ${hub.ids.carolName} `)),
+      sentences.filter((t) => t.includes(hub.ids.carolName)).join(' | ') || 'not shown');
+  }
+  fs.writeFileSync(path.join(OUT, 'everyone-sentences.txt'), sentences.join('\n'));
+}
+
+/**
+ * --names: only the screens changed for hub v10 (shorter than the full run, for a busy PC): Market (no parts, storage
+ * paid once per GB, usernames), History > Everyone and Me > "Show a username instead of my ID".
+ */
+async function namesRun(hub, api) {
+  ui.adb(['shell', 'pm', 'clear', PKG]);
+  ui.adb(['shell', 'am', 'force-stop', 'com.android.chrome']);
+  ui.adb(['shell', 'settings', 'put', 'secure', 'immersive_mode_confirmations', 'confirmed']);
+  ui.adb(['shell', 'am', 'start', '-n', `${PKG}/.MainActivity`]);
+  await ui.waitFor((ns) => {
+    if (ui.find(ns, 'aerr_wait')) {
+      ui.tap(ns, 'aerr_wait');
+      return null;
+    }
+    return ui.find(ns, 'signin_google');
+  }, { timeout: 120_000 });
+  let { nodes } = await openDeveloper();
+  if (ui.textOf(nodes, 'dev_hub_url') !== DEVICE_HUB_URL) {
+    tapNow('dev_hub_url');
+    await ui.sleep(500);
+    ui.clearField(60);
+    ui.typeText(DEVICE_HUB_URL);
+    await ui.sleep(500);
+  }
+  tapNow('dev_use_local');
+  await ui.waitFor((ns) => /Local test hub/.test(ui.textOf(ns, 'dev_hub_now') || ''), { timeout: 30_000 });
+  await devLogin(APP_USER);
+  await ui.waitFor((ns) => ui.find(ns, 'sharing_row'), { timeout: 90_000 });
+  shot('04-market-sharing.png');
+  const market = (await collectScreens()).flat();
+  check('no "Share a part" leftovers on the Market (whole PCs, GPUs and storage only)',
+    !ui.find(market, / part\b|^Memory: |^CPU cores: /), texts(market, 'sharing_what').join(' | '));
+  check('storage is priced per GB, paid once', ui.find(market, /^[\d.,]+ credits per GB \(paid once\)$/), texts(market, /per GB/).join(' | '));
+  if (hub.ids?.carolName) {
+    check('a host who chose a username shows it instead of the ID (hub v10)',
+      texts(market, /^[A-Za-z0-9_]{3,20}$/).includes(hub.ids.carolName), texts(market, /^Host #|^[A-Za-z0-9_]{3,20}$/).slice(0, 10).join(' | '));
+  }
+  ({ nodes } = await scrollTo(/credits per GB \(paid once\)$/));
+  shot('05-market-storage.png');
+  await scrollTop();
+  const activity = await api.rpc(APP_USER, 'market_activity', { p_limit: 100 });
+  tapNow('tab_history');
+  await ui.waitFor('seg_everyone', { timeout: 30_000 });
+  tapNow('seg_everyone');
+  await everyoneChecks(hub, activity);
+  tapNow('tab_me');
+  await ui.waitFor((ns) => ui.textOf(ns, 'profile_name') === APP_USER, { timeout: 30_000 });
+  shot('13-me.png');
+  const meAll = (await collectScreens()).flat();
+  await usernameChecks(hub, api, meAll);
+}
+
+/**
+ * Me > "Show a username instead of my ID" (hub v10): off by default (others see an ID), a taken username gets the hub's
+ * own words, a new one is saved on the hub, and turning it off removes it. Older hubs: the option is hidden.
+ */
+async function usernameChecks(hub, api, meAll) {
+  if (!hub.ids?.carolName) {
+    check('Me hides "Show a username instead of my ID" on hubs before v10', !ui.find(meAll, 'public_name_card'));
+    return;
+  }
+  const profileName = async () => (await api.rpc(APP_USER, 'ensure_profile')).public_name ?? null;
+  await scrollTop();
+  let { nodes } = await scrollTo('public_name_switch');
+  check('Me offers "Show a username instead of my ID" (off: others see an ID)',
+    ui.find(nodes, 'Show a username instead of my ID') && ui.textOf(nodes, 'public_name_now') === 'Others see an ID like Host #30BB, not your name.'
+      && !ui.find(nodes, 'public_name_field'),
+    ui.textOf(nodes, 'public_name_now'));
+  tapNow('public_name_switch');
+  ({ nodes } = await ui.waitFor('public_name_field', { timeout: 10_000 }));
+  check('turning it on shows a username box that says not to use the real name',
+    ui.textOf(nodes, 'public_name_hint') === '3 to 20 letters, numbers or _. Do not use your real name.', ui.textOf(nodes, 'public_name_hint'));
+  shot('13b-me-username.png');
+  // Someone else has this username (another case): the hub says no, and the app shows the hub's own words.
+  const taken = hub.ids.carolName.toLowerCase();
+  let hubSaid = '';
+  try {
+    await api.rpc('Dave Renter', 'set_public_name', { p_name: taken });
+    await api.rpc('Dave Renter', 'set_public_name', { p_name: '' });
+  } catch (e) {
+    hubSaid = String(e.message).replace(/^\d+ /, '');
+  }
+  tapNow('public_name_field');
+  await ui.sleep(500);
+  ui.clearField(30);
+  ui.typeText(taken);
+  await ui.sleep(400);
+  ui.key('KEYCODE_ENTER');
+  ({ nodes } = await ui.waitFor('public_name_error', { timeout: 20_000 }));
+  check('a username someone else has: the app shows the hub\'s words', hubSaid && ui.textOf(nodes, 'public_name_error') === hubSaid,
+    `${ui.textOf(nodes, 'public_name_error')} (hub: ${hubSaid || 'it accepted the name'})`);
+  shot('13c-me-username-taken.png');
+  tapNow('public_name_field');
+  await ui.sleep(500);
+  ui.clearField(30);
+  ui.typeText('Sky_Rider7');
+  await ui.sleep(400);
+  ui.key('KEYCODE_ENTER');
+  ({ nodes } = await ui.waitFor((ns) => ui.textOf(ns, 'public_name_now') === 'Others see you as Sky_Rider7.', { timeout: 20_000 }));
+  const saved = await profileName();
+  check('Save: the hub has the username and Me says "Others see you as ..."', saved === 'Sky_Rider7', `hub: ${saved}`);
+  shot('13d-me-username-saved.png');
+  ({ nodes } = await scrollTo('public_name_switch'));
+  tapNow('public_name_switch');
+  ({ nodes } = await ui.waitFor((ns) => ui.textOf(ns, 'public_name_now') === 'Others see an ID like Host #30BB, not your name.', { timeout: 20_000 }));
+  const cleared = await profileName();
+  check('turning it off removes the username (others see the ID again)', cleared === null && !ui.find(nodes, 'public_name_field'), `hub: ${cleared}`);
+}
+
 /** The full check: every screen, ads, accounts, offline and the Google sign-in plumbing. */
 async function fullRun(hub, api, hubUrl) {
   // ------------------------------------------------------------------ start fresh
@@ -421,15 +565,14 @@ async function fullRun(hub, api, hubUrl) {
   check('Market has no number boxes or filters', !['stat_hosts', 'stat_cores', 'stat_ram', 'filter_all', 'filter_gpu'].some((t) => ui.find(nodes, t)));
   check('"Sharing now" lists hosts with what they share', ui.find(nodes, 'sharing_title') && ui.findAll(nodes, /^Host #/).length > 0,
     texts(nodes, 'sharing_what').slice(0, 4).join(' | '));
-  check('prices are in credits only', ui.findAll(nodes, /credits per (hour|GB per day)$/).length > 0 && !ui.find(nodes, /platform \/|cash \//i),
+  check('prices are in credits only', ui.findAll(nodes, /credits per (hour|GB \(paid once\))$/).length > 0 && !ui.find(nodes, /platform \/|cash \//i),
     texts(nodes, 'sharing_price').slice(0, 3).join(' | '));
   const badges = ui.findAll(nodes, 'recommended_badge').length;
   check('the most trusted rows have a Recommended badge', badges >= 1 && badges <= 3, `${badges} on screen`);
   shot('04-market-sharing.png');
-  ({ nodes } = await scrollTo(/^RAM part: /));
-  check('parts are listed (RAM part / CPU part / GPU part)', ui.find(nodes, /^RAM part: /) || ui.find(nodes, /^CPU part: /),
-    texts(nodes, /^(RAM|CPU|GPU) part: /).join(' | '));
-  shot('05-market-parts.png');
+  ({ nodes } = await scrollTo(/credits per GB \(paid once\)$/));
+  check('storage is priced per GB, paid once', ui.find(nodes, /^[\d.,]+ credits per GB \(paid once\)$/), texts(nodes, /per GB/).join(' | '));
+  shot('05-market-storage.png');
   ({ nodes } = await scrollTo('renting_row'));
   const activity = await api.rpc(APP_USER, 'market_activity', { p_limit: 30 });
   const renting = texts(nodes, / (is|are) using /);
@@ -452,6 +595,12 @@ async function fullRun(hub, api, hubUrl) {
     rentingBadges.map((r) => `${r.you ? '[You] ' : ''}${r.title}`).join(' | '));
   check('Market shows only "Sharing now" and "Renting now"',
     ui.find(market, 'sharing_title') && ui.find(market, 'renting_title') && !ui.find(market, 'history_title') && !ui.find(market, 'history_row'));
+  check('no "Share a part" leftovers on the Market (whole PCs, GPUs and storage only)',
+    !ui.find(market, / part\b|^Memory: |^CPU cores: /), texts(market, 'sharing_what').join(' | '));
+  if (hub.ids?.carolName) {
+    check('a host who chose a username shows it instead of the ID (hub v10)',
+      texts(market, /^[A-Za-z0-9_]{3,20}$/).includes(hub.ids.carolName), `${hub.ids.carolName}: ${texts(market, /^Host #|^[A-Za-z0-9_]{3,20}$/).slice(0, 8).join(' | ')}`);
+  }
   ({ nodes } = await scrollTo('renting_row'));
   shot('06-market-renting.png');
   await scrollTop();
@@ -498,28 +647,14 @@ async function fullRun(hub, api, hubUrl) {
   const hourRows = (await api.rpc(APP_USER, 'list_ledger', { p_limit: 500 })).filter((l) => l.currency === 'cash_hours');
   const rowWith = (amount) => creditList.find((r) => r.amount === amount) || {};
   check('Bonus hours spent show as hours ("-0.42 Bonus hours")',
-    hourRows.some((l) => l.reason === 'rent' && l.delta_micro < 0) && rowWith('-0.42 Bonus hours').title === 'Rented a RAM part',
+    hourRows.some((l) => l.reason === 'rent' && l.delta_micro < 0) && rowWith('-0.42 Bonus hours').title === 'Rented memory',
     `${hourRows.map((l) => `${l.reason} ${l.delta_micro}`).join(', ')} (milli-hours on the hub)`);
   check('a backup bonus shows as "Backup bonus +0.25 Bonus hours"',
     hourRows.some((l) => l.reason === 'backup_bonus' && l.delta_micro === 250) && rowWith('+0.25 Bonus hours').title === 'Backup bonus',
     `${rowWith('+0.25 Bonus hours').title || 'no +0.25 row'}`);
 
   tapNow('seg_everyone');
-  ({ nodes } = await ui.waitFor((ns) => ui.findAll(ns, 'history_row').length > 2, { timeout: 20_000 }));
-  const everyoneScreens = await collectScreens();
-  const everyone = everyoneScreens.flat();
-  const everyoneTitles = [...new Set(texts(everyone, / used | asked to use /))];
-  check('"Everyone" shows all finished rentals of the last 7 days',
-    everyoneTitles.length === activity.history.length && everyoneTitles.some((t) => /^Renter #\w+ used Host #\w+$/.test(t)),
-    `${everyoneTitles.length} rows (hub ${activity.history.length})`);
-  check('end reasons are plain words', ui.find(everyone, /the host stopped sharing$/) && ui.find(everyone, /ran out of credits$/));
-  check('a host who left after giving notice is said in plain words', ui.find(everyone, /· the host stopped sharing \(they told the renter before\)$/),
-    texts(everyone, /they told/).join(' | ') || 'not shown');
-  const historyBadges = everyoneScreens.flatMap((s) => rowsWithBadges(s, 'history_row'));
-  check('"You" badges mark only my rows',
-    historyBadges.some((r) => r.you) && historyBadges.some((r) => !r.you) && historyBadges.every((r) => r.you === /^You |your computer/.test(r.title)),
-    `${historyBadges.filter((r) => r.you).length} of ${historyBadges.length} rows seen`);
-  shot('09-history-everyone.png');
+  await everyoneChecks(hub, activity);
   tapNow('seg_mine');
   await ui.sleep(800);
 
@@ -656,6 +791,7 @@ async function fullRun(hub, api, hubUrl) {
     texts(nodes, /^Renter #/).join(', '));
   check('no request cards or Accept / Deny buttons on Me', !['request_card', 'request_yes', 'request_no', 'request_accept', 'my_history_title'].some((t) => ui.find(meAll, t)));
   shot('14-me-sharing.png');
+  await usernameChecks(hub, api, meAll);
   ({ nodes } = await scrollTo('open_history'));
   tapNow('open_history');
   // My rentals opens with "Now" first; the finished ones follow below it.
@@ -1995,6 +2131,7 @@ async function main() {
     if (args.includes('--tour')) await tourRun(hub);
     else if (args.includes('--ads')) await adsRun(hub);
     else if (args.includes('--only-new')) await newPartsRun(hub, api);
+    else if (args.includes('--names')) await namesRun(hub, api);
     else await fullRun(hub, api, hubUrl);
   } catch (e) {
     check('e2e run completed', false, e.message);

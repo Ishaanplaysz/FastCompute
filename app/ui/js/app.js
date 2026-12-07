@@ -8,10 +8,9 @@
 
   const TABS = [
     { id: 'home', icon: 'home', label: 'Home', title: 'Home', sub: 'Your credits, and everything you share and rent.' },
-    { id: 'rent', icon: 'cart', label: 'Rent & Share', title: 'Rent & Share', sub: 'Rent from others, or share your PC and its parts.' },
-    { id: 'computer', icon: 'cpu', label: 'Add to My Computer', title: 'Add to My Computer', sub: 'Rent RAM, CPU, GPU or storage as parts. Your PC sends them work packages and gets the results back.' },
+    { id: 'rent', icon: 'globe', label: 'Rent & Share', title: 'Rent & Share', sub: 'Rent from others, or share your PC.' },
+    { id: 'cart', icon: 'cart', label: 'My cart', title: 'My cart', sub: 'The parts of your new computer. Press Assemble to build it.' },
     { id: 'mystuff', icon: 'box', label: 'My stuff', title: 'My stuff', sub: 'What you rent, your files, and what you host.' },
-    { id: 'turbo', icon: 'turbo', label: 'Turbo', title: 'Turbo', sub: 'Heavy work runs on another computer. Results come back to you.', divider: true },
   ];
   // Pages that now live inside another page: FC.goTab('share') opens Rent & Share -> Share your PC.
   const MOVED = { share: { tab: 'rent', view: 'share-pc' } };
@@ -29,14 +28,6 @@
     return arr(v).map((x, i) => Object.assign({}, x, { id: str(x.id) || `${prefix}-${i}` }, extra ? extra(x) : null));
   }
   const withSpecUsage = (x) => ({ spec: obj(x.spec), usage: obj(x.usage), host: str(x.host), message: str(x.message) });
-
-  // A shared part (Share a part): prices always objects, plus extra nested objects (e.g. used).
-  function sharedPart(v, nested) {
-    const p = obj(v);
-    const out = Object.assign({}, p, { prices: obj(p.prices) });
-    for (const key of nested || []) out[key] = obj(p[key]);
-    return out;
-  }
 
   // Accounts saved on this PC, most recently used first (older engines send none). stopsRentals: how many of the
   // current account's rentals from this PC stop when it leaves (0 on the others).
@@ -60,12 +51,9 @@
     const minipc = obj(sharing.minipc);
     const storage = obj(sharing.storage);
     const gpu = obj(sharing.gpu);
-    const parts = obj(sharing.parts);
     const max = obj(sharing.max);
-    const maxParts = obj(max.parts);
     const privacy = obj(s.privacy);
     const myStorage = obj(s.storage);
-    const turbo = obj(s.turbo);
     const user = s.user && typeof s.user === 'object' ? s.user : null;
     return Object.assign({}, s, {
       hub: obj(s.hub),
@@ -77,18 +65,12 @@
         minipc: Object.assign({}, minipc, { prices: obj(minipc.prices), used: obj(minipc.used) }),
         storage: Object.assign({}, storage, { prices: obj(storage.prices) }),
         gpu: Object.assign({}, gpu, { prices: obj(gpu.prices) }),
-        parts: { ram: sharedPart(parts.ram, ['used']), cpu: sharedPart(parts.cpu, ['used']), gpu: sharedPart(parts.gpu), storage: sharedPart(parts.storage) },
         // The most each amount can be set to right now (empty objects when the engine does not say).
-        max: {
-          minipc: obj(max.minipc),
-          storage: obj(max.storage),
-          parts: { ram: obj(maxParts.ram), cpu: obj(maxParts.cpu), storage: obj(maxParts.storage) },
-        },
+        max: { minipc: obj(max.minipc), storage: obj(max.storage) },
       }),
       rentals: rows(s.rentals, 'rental', withSpecUsage),
       hosting: rows(s.hosting, 'hosting', (x) => ({ spec: obj(x.spec), usage: obj(x.usage) })),
       storage: Object.assign({}, myStorage, { files: rows(myStorage.files, 'file', (f) => ({ name: str(f.name) })) }),
-      turbo: Object.assign({}, turbo, { jobs: rows(turbo.jobs, 'job', (j) => ({ name: str(j.name), message: str(j.message) })) }),
       settings: obj(s.settings),
     });
   }
@@ -142,7 +124,7 @@
   }
 
   // FC.goTab(id, { view }) opens a page. view opens one part of it, e.g.
-  // FC.goTab('rent', { view: 'market' | 'share-pc' | 'share-part' }). The old id 'share' still works.
+  // FC.goTab('rent', { view: 'market' | 'share-pc' }). The old id 'share' still works.
   FC.goTab = function (tabId, opts) {
     const moved = MOVED[tabId];
     const id = moved ? moved.tab : tabId;

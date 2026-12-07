@@ -2,9 +2,9 @@
 // Terms and Privacy, the FastCompute rules, the host rules and the open-source licenses.
 // - FC.askTerms(): before every Google sign-in or test login. Resolves { version, ageGroup } or null (Cancel).
 // - Blocking Terms: when the signed-in account has not agreed to this version (state.legal.termsNeeded).
-// - FC.askRules(): before every PC start (renting a PC or storage, adding a RAM/CPU/storage part).
+// - FC.askRules(): before every PC start (renting a PC or storage, building a computer from the cart).
 //   Resolves the rules version or null (Cancel). Asked every time.
-// - FC.askHost(): every time a share is turned on (Share your PC, Share a part). Resolves the host rules version or null.
+// - FC.askHost(): every time a share is turned on (Share your PC). Resolves the host rules version or null.
 // - FC.showTerms() / FC.showRules() / FC.showLicenses(): read-only, from Settings.
 // The texts come from the engine (legal.get): plain text, lines starting with "  - " are bullets.
 (function () {
@@ -249,7 +249,7 @@
     return (await d.closed) === true ? version : null;
   };
 
-  // Every time a share is turned ON (Share your PC and Share a part). Resolves the host rules version, or null for
+  // Every time a share is turned ON (Share your PC). Resolves the host rules version, or null for
   // Cancel ('' when the engine has no host rules: then there is nothing to agree to).
   FC.askHost = async function (opts) {
     const legal = await loadOrSay();

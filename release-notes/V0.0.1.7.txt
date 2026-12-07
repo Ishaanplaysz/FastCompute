@@ -1,0 +1,59 @@
+FastCompute V0.0.1.7 (Alpha)
+
+This is the first Alpha: an early test version, so some things may not work
+yet. Please tell us when something goes wrong: in the app press Help, then
+Report a problem. You can also ask for new features on our GitHub
+Discussions page.
+
+What is new:
+
+- Build your own computer! On the Rent page, press Add to cart on a PC,
+  a graphics card or storage. Then open My cart and press Assemble.
+- Your cart can have one PC. The PC is the brain of your computer: its
+  cores (CPU) and its memory (RAM) have to be in the same PC.
+- Pick a system for your computer: Terminal (the fastest, just a text
+  window), Alpine Linux (the same small Linux, with Python, Git, nano,
+  htop, ffmpeg and zip ready) or Ubuntu Linux (a full desktop with
+  Firefox).
+- A progress bar shows each step while your computer starts.
+- Keep my files: your storage keeps your files on other people's PCs, so
+  they are still there when your computer is off.
+- Storage is now paid once per GB, not every day. It starts at 2 credits
+  per GB.
+- Prices have limits now, so nobody can ask too much: every price is at
+  most 100 credits (for example per core per hour, or per GB of storage).
+- Sharing storage is less risky: stopping right away costs at most 1 Trust
+  Score point, stopping with notice costs nothing, and being offline costs
+  nothing.
+- You can show a username instead of your ID (like Host #30BB): in
+  Settings on the PC, or Me on the phone. It is off at first. Please never
+  use your real name.
+- Phone app: the Everyone list in History is much simpler.
+- Turbo, Share a part and Add to My Computer are gone. Rent & Share now has
+  two tabs: Rent and Share your PC. Old Share a part shares are turned off
+  by themselves.
+- Fixed: on PCs without developer tools, mini-PCs could not start because
+  a file they need was missing.
+- Phone app: after you sign in with Google, your account now loads right
+  away, even on the newest Android phones.
+- Phone app: if it could not connect, it tries again by itself when you
+  come back to it.
+- Phone app: while you sign in, a note at the top of the phone says what is
+  going on. Tap it to go back to FastCompute.
+- PC app: installing an update now always finishes and opens FastCompute
+  again.
+- Help has new answers: the cart, building your computer, which system to
+  pick, Keep my files, storage prices, usernames, and "Can FastCompute
+  promise that I am 100% safe?"
+- FastCompute has a website with a tour of the app.
+- The Terms changed (cart, prices, storage, usernames), so everyone is
+  asked to read and agree to them again.
+
+A safety note:
+
+We built in as much safety as we could: locked mini-PCs, encrypted
+connections and rules against cheating. But no app can promise to be 100%
+safe, and FastCompute can not guarantee it either. Only share what you are
+okay with sharing, and never keep important or secret files on a rented PC.
+
+Your sign-in, settings and mini-PCs stay safe when you update.

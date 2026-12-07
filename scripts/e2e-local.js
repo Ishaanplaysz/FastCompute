@@ -139,48 +139,6 @@ async function main() {
       console.log(`  the mini-PC's internet went through bob's PC (${viaBob} bytes); alice runs no internet proxy`);
       if (/web=000/.test(out2) || !(viaBob > 0)) throw new Error("the mini-PC's internet did not go through the renter's PC");
       if ([...alice.hostRole.vms.values()].some((v) => v.proxy || v.internetOn)) throw new Error('the host still runs an internet proxy');
-
-      step('Turbo: bob sends a Python job to his mini-PC');
-      const jobDir = fs.mkdtempSync(path.join(root, 'job-'));
-      fs.writeFileSync(path.join(jobDir, 'hello.py'), 'import platform\nprint("hello from", platform.node())\nopen("result.txt", "w").write(str(6 * 7))\n');
-      const resultDir = fs.mkdtempSync(path.join(root, 'result-'));
-      let tout = '';
-      bob.on('turbo.output', (d) => { tout += d.data; });
-      const { jobId } = await bob.call('turbo.sendJob', { files: [path.join(jobDir, 'hello.py')], preset: 'python', resultDir });
-      const job = await waitFor(() => {
-        const j = bob.state().turbo.jobs.find((x) => x.id === jobId);
-        return j && ['done', 'failed'].includes(j.state) && j;
-      }, 180000, 'the Turbo job');
-      console.log(`  job ${job.state}: ${job.message}\n  output: ${tout.trim()}`);
-      const got = fs.readFileSync(path.join(resultDir, 'result.txt'), 'utf8');
-      if (job.state !== 'done' || got !== '42') throw new Error(`Turbo result wrong: ${job.state} ${got}`);
-      console.log(`  result.txt came back: ${got}`);
-
-      step('fc run: command line, results land in the current folder');
-      const { startControlServer } = require('../engine/control');
-      const ctl = startControlServer({ engine: bob, file: bob.profile.path('control.json') });
-      await ctl.ready;
-      const { spawn } = require('node:child_process');
-      // async spawn: the engine lives in this process and must keep answering while fc runs
-      const fcr = await new Promise((resolve) => {
-        const p = spawn(process.execPath, [path.join(__dirname, '..', 'bin', 'fc.js'), '--profile', 'bob', 'run', 'python3 hello.py && ls -la > listing.txt'], {
-          cwd: jobDir, env: { ...process.env, FASTCOMPUTE_ROOT: root },
-        });
-        let stdout = '';
-        let stderr = '';
-        p.stdout.on('data', (d) => { stdout += d; });
-        p.stderr.on('data', (d) => { stderr += d; });
-        const timer = setTimeout(() => p.kill(), 180000);
-        p.on('exit', (status) => {
-          clearTimeout(timer);
-          resolve({ status, stdout, stderr });
-        });
-      });
-      ctl.close();
-      console.log(`  fc exit ${fcr.status}\n  stdout: ${String(fcr.stdout).trim()}\n  stderr: ${String(fcr.stderr).trim().split('\n').slice(-2).join(' | ')}`);
-      if (fcr.status !== 0 || !fs.existsSync(path.join(jobDir, 'result.txt')) || !fs.existsSync(path.join(jobDir, 'listing.txt'))) {
-        throw new Error('fc run did not bring the files back');
-      }
     }
 
     step('billing: alice reports usage, credits move');
@@ -328,42 +286,58 @@ async function main() {
     console.log(`  bob's GPU rental: ${gpuRental?.state} ${gpuRental?.message}, spent ${gpuRental?.spentCredits}`);
     if (gpuRental) await bob.call('rental.end', { rentalId: gpuRental.id });
 
-    step('Share a part: alice shares a RAM part next to her whole PC; it never shows on the Rent page');
-    await alice.call('sharing.update', { part: 'ram', enabled: true, agreeHost: HOST, ramGb: 1 });
-    const partOffer = await waitFor(async () => {
-      await alice.freshSync();
-      return (alice.sync.offers || []).find((o) => o.kind === 'minipc' && o.share_as === 'ram' && o.active) || null;
-    }, 30000, 'alice to publish the RAM part');
-    bob.syncNow();
-    if ((await bob.call('market.list', { kind: 'minipc' })).some((o) => o.offerId === partOffer.id)) {
-      throw new Error('a RAM part showed up on the Rent page');
-    }
-    const ramParts = await bob.hub.rpc('list_offers', { p_kind: 'minipc', p_need: { cores: 1, ram_gb: 1, disk_gb: 1 }, p_limit: 10, p_share_as: 'ram' });
-    if (!ramParts.some((o) => o.offer_id === partOffer.id)) throw new Error('the RAM part is not listed for Add to My Computer');
-    const part = await bob.hub.rpc('create_rental', {
-      p_offer: partOffer.id, p_renter_device: bob.identity.deviceId, p_spec: { cores: 1, ram_gb: 1, disk_gb: 1 }, p_backup: false,
-      p_agreed_rules: RULES,
+    step('My cart: bob adds a PC, a graphics card and storage, presses Assemble (Alpine Linux, Keep my files), then stops it');
+    const pcOffer = (await bob.call('market.list', { kind: 'minipc' }))[0];
+    const gpuOffer = (await bob.call('market.list', { kind: 'gpu' }))[0];
+    if (!pcOffer || !gpuOffer) throw new Error('the market is missing the PC or the graphics card');
+    await bob.call('cart.add', { kind: 'pc', offerId: pcOffer.offerId, cores: 1, ramGb: 1, diskGb: 2 });
+    await bob.call('cart.add', { kind: 'gpu', offerId: gpuOffer.offerId });
+    let cart = await bob.call('cart.add', { kind: 'storage', gb: 1 });
+    console.log(`  cart: ${cart.items.map((i) => i.kind).join(' + ')}; ${cart.perHour} credits per hour, ${cart.oneTime} once; warnings: ${cart.warnings.map((w) => w.part).join(', ')}`);
+    if (cart.items.length !== 3 || !cart.warnings.some((w) => w.part === 'ram' && w.level === 'warn')) throw new Error('bad cart');
+    if (!(cart.oneTime > 0)) throw new Error('storage should be paid once on hub v10');
+    cart = await bob.call('cart.add', { kind: 'pc', offerId: pcOffer.offerId, cores: 1, ramGb: 1, diskGb: 3 });
+    if (cart.items.filter((i) => i.kind === 'pc').length !== 1 || cart.items.find((i) => i.kind === 'pc').diskGb !== 3) throw new Error('a second PC must replace the first');
+    await assertRejects(bob.call('cart.assemble', { os: 'ubuntu', keepFiles: true, agreeRules: RULES }), /at least 2 GB/, 'Ubuntu with 1 GB of memory');
+    const built = await bob.call('cart.assemble', { os: 'alpine', keepFiles: true, agreeRules: RULES });
+    const parts = () => bob.state().rentals.filter((r) => r.computerId === built.computerId);
+    const steps = new Set();
+    const pcPart = await waitFor(() => {
+      const pc = parts().find((r) => r.kind === 'minipc');
+      if (pc?.start) steps.add(pc.start.step);
+      if (pc?.state === 'error') throw new Error(pc.message);
+      return pc?.state === 'active' && pc;
+    }, REAL ? 6 * 60000 : 60000, 'the assembled computer to be ready');
+    await bob.freshSync();
+    const kinds = parts().map((r) => r.kind).sort().join(', ');
+    console.log(`  built computer ${built.computerId.slice(0, 8)}: ${kinds}; system ${pcPart.os}; start steps seen: ${[...steps].join(' > ') || '(too quick to see)'}`);
+    if (kinds !== 'gpu, minipc, storage' || pcPart.os !== 'alpine') throw new Error(`bad computer: ${kinds} / ${pcPart.os}`);
+    if (bob.state().cart.items.length !== 0) throw new Error('the cart should be empty after Assemble');
+    if (pcPart.start !== null) throw new Error('a ready computer should have no progress bar');
+    await bob.call('rental.end', { rentalId: pcPart.id });
+    const gpuPartId = parts().find((r) => r.kind === 'gpu')?.id;
+    const storagePart = bob.state().rentals.find((r) => built.rentalIds.includes(r.id) && r.kind === 'storage');
+    await waitFor(async () => {
+      await bob.freshSync();
+      return bob.state().rentals.find((r) => r.id === gpuPartId)?.state === 'ended';
+    }, 30000, 'the graphics card to stop with the computer');
+    const kept = bob.state().rentals.find((r) => r.id === storagePart.id);
+    console.log(`  stopped the PC: graphics card ended; storage (Keep my files) is ${kept.state}, its own rental now (computerId ${kept.computerId})`);
+    if (kept.state === 'ended' || kept.computerId !== null) throw new Error('Keep my files: the storage should stay as its own rental');
+    await bob.call('rental.end', { rentalId: kept.id });
+
+    step('Old "Share a part" shares are turned off by themselves (the feature was removed)');
+    // An older FastCompute on alice's PC shared a RAM part: the hub still lists it until alice's app syncs.
+    await alice.hub.rpc('upsert_offer', {
+      p_device: alice.identity.deviceId, p_kind: 'minipc', p_active: true, p_cap: { cores: 1, ram_gb: 1, disk_gb: 1 },
+      p_prices: {}, p_internet: true, p_share_as: 'ram',
     });
-    if (part.purpose !== 'ram') throw new Error(`expected a RAM part rental, got ${part.purpose}`);
     await waitFor(async () => {
       await alice.freshSync();
-      return alice.state().sharing.parts.ram.guests === 1;
-    }, REAL ? 6 * 60000 : 60000, 'alice to host the RAM part');
-    const hostedPart = alice.state().hosting.find((h) => h.id === part.rental_id);
-    const shared = alice.state().sharing;
-    console.log(`  RAM part: ${shared.parts.ram.status?.text} (hosting row: ${hostedPart?.shareAs}); whole PC: ${shared.minipc.guests} guests`);
-    if (hostedPart?.shareAs !== 'ram' || shared.minipc.guests !== 0) throw new Error('the RAM part was counted as a whole-PC rental');
-    let refused = '';
-    try {
-      await alice.call('sharing.update', { part: 'ram', ramGb: shared.max.parts.ram.ramGb + 1 });
-    } catch (e) {
-      refused = e.message;
-    }
-    console.log(`  too much RAM: "${refused}"`);
-    if (!/already shared in Share your PC/.test(refused)) throw new Error('alice could share the same RAM twice');
-    await bob.hub.rpc('end_rental', { p_rental: part.rental_id });
-    await alice.call('sharing.update', { part: 'ram', enabled: false });
-    if (!alice.state().sharing.minipc.enabled) throw new Error('turning off the RAM part turned off the whole PC');
+      return !(alice.sync.offers || []).some((o) => o.share_as === 'ram' && o.active);
+    }, 30000, 'the old RAM part to be turned off');
+    console.log('  the old RAM part offer is off at the hub');
+    if (!alice.state().sharing.minipc.enabled) throw new Error('turning off the old part turned off the whole PC');
 
     step(`ALL GOOD in ${stamp()}`);
   } finally {

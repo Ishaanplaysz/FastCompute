@@ -38,8 +38,8 @@ fun javaString(value: String): String =
 // -Pfastcompute.noGoogleClient builds without Google sign-in (to check the "not set up" screen).
 val googleClient = if (providers.gradleProperty("fastcompute.noGoogleClient").isPresent) null else readGoogleClient()
 
-// The app version: a.b.c.d -> versionCode a*1000000 + b*10000 + c*100 + d (0.0.1.6 -> 106).
-val appVersion = "0.0.1.6"
+// The app version: a.b.c.d -> versionCode a*1000000 + b*10000 + c*100 + d (0.0.1.7 -> 107).
+val appVersion = "0.0.1.7"
 fun versionCodeOf(v: String): Int = v.split('.').map { it.toInt() }.let { (a, b, c, d) -> a * 1_000_000 + b * 10_000 + c * 100 + d }
 
 // Release signing: only when %LOCALAPPDATA%\FastCompute\release-keys\android-signing.properties exists (keys
@@ -63,7 +63,7 @@ android {
 
         buildConfigField("String", "GOOGLE_CLIENT_ID", javaString(googleClient?.first ?: ""))
         buildConfigField("String", "GOOGLE_CLIENT_SECRET", javaString(googleClient?.second ?: ""))
-        // Google's official AdMob TEST ids (no real AdMob account yet).
+        // Google's official AdMob TEST ids: debug builds (emulator, tests) never show real ads.
         manifestPlaceholders["admobAppId"] = "ca-app-pub-3940256099942544~3347511713"
         buildConfigField("String", "ADMOB_REWARDED_UNIT_ID", javaString("ca-app-pub-3940256099942544/5224354917"))
     }
@@ -85,6 +85,9 @@ android {
             isMinifyEnabled = false
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             if (releaseSigning != null) signingConfig = signingConfigs.getByName("release")
+            // The real AdMob app and its rewarded ad unit "Get credits" (50 credits); see ADMOB.md.
+            manifestPlaceholders["admobAppId"] = "ca-app-pub-5413014537901773~6555602698"
+            buildConfigField("String", "ADMOB_REWARDED_UNIT_ID", javaString("ca-app-pub-5413014537901773/3943036744"))
         }
     }
 

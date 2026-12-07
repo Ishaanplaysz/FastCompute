@@ -6,7 +6,7 @@ const ENDED = new Set(['ended', 'out_of_credit', 'denied', 'requested']); // not
 
 const round2 = (n) => Math.round(Number(n || 0) * 100) / 100;
 
-// "Share a part" shares (people add them in "Add to My Computer") and the hub kind each one runs as.
+// "Share a part" shares from older versions (removed in V0.0.1.7) and the hub kind each one runs as.
 const PART_KINDS = { ram: 'minipc', cpu: 'minipc', gpu: 'gpu', storage: 'storage' };
 
 // Which share a hosted rental uses: 'pc' (the whole PC) or a part, found from the offer it was rented from.

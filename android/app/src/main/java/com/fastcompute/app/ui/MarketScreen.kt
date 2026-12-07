@@ -148,13 +148,13 @@ private fun OfferRow(offer: Offer, recommended: Boolean) {
                     Dot(if (online) Fc.Success else Fc.Muted, 8.dp, if (online) "Online" else "Offline")
                     Spacer(Modifier.width(6.dp))
                     Text(
-                        Format.host(offer.host),
+                        Format.host(offer.host, offer.hostName),
                         style = MaterialTheme.typography.titleMedium,
                         color = Fc.Text,
                         modifier = Modifier.weight(1f),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        onTextLayout = logIfCut(Format.host(offer.host)),
+                        onTextLayout = logIfCut(Format.host(offer.host, offer.hostName)),
                     )
                     offer.trust?.let {
                         Spacer(Modifier.width(6.dp))
@@ -191,7 +191,7 @@ private fun RequestCard(r: RentalRequest, hubNow: Long, busy: Boolean, answering
             Spacer(Modifier.width(Gap.Medium))
             Column(Modifier.weight(1f).semantics(mergeDescendants = true) {}) {
                 Text(
-                    "${Format.renter(r.renter)} wants to use your computer" + (r.device?.let { " (${Format.host(it)})" } ?: ""),
+                    "${Format.renter(r.renter, r.renterName)} wants to use your computer" + (r.device?.let { " (${Format.host(it)})" } ?: ""),
                     style = MaterialTheme.typography.titleMedium,
                     color = Fc.Text,
                     modifier = Modifier.testTag("request_title"),

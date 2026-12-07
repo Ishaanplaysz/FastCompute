@@ -19,6 +19,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const signing = require('./sign-windows.js');
+const qemuDeps = require('./qemu-deps.js');
 
 const ROOT = path.join(__dirname, '..');
 const LOCAL = path.join(process.env.LOCALAPPDATA, 'FastCompute');
@@ -237,8 +238,20 @@ function main() {
   const uefiFirmware = /[\\/]qemu[\\/]share[\\/]edk2-[^\\/]+$/i; // mini-PCs boot with SeaBIOS, not UEFI
   for (const dir of ['qemu', 'tor']) {
     if (!fs.existsSync(path.join(vendor, dir))) throw new Error(`${path.join(vendor, dir)} is missing`);
+  }
+  const addedDlls = qemuDeps.ensureOpenSsl3(path.join(vendor, 'qemu'));
+  if (addedDlls.length) console.log(`  added to vendor\\qemu: ${addedDlls.join(', ')}`);
+  for (const dir of ['qemu', 'tor']) {
     copyDir(path.join(vendor, dir), path.join(APP, 'vendor', dir), (s) => !otherTargets.test(s) && !uefiFirmware.test(s) && !JUNK.test(s));
   }
+  // Every DLL must be in the build: a PC without developer tools has nothing else in PATH (Problem_78).
+  for (const dir of [path.join(APP, 'vendor', 'qemu'), path.join(APP, 'vendor', 'tor', 'tor')]) {
+    const missing = qemuDeps.missingDlls(dir);
+    if (missing.length) throw new Error(`${dir} is missing ${missing.map((m) => `${m.dll} (needed by ${m.neededBy.join(', ')})`).join('; ')}`);
+  }
+  const qemuStart = qemuDeps.cleanPathCheck(path.join(APP, 'vendor', 'qemu'));
+  if (!qemuStart.ok) throw new Error(`QEMU does not start on a PC without developer tools (exit ${qemuStart.code})`);
+  console.log('  checked: all DLLs are there and QEMU starts with a clean PATH');
 
   step(`mini-PC base image ${IMAGE}`);
   fs.mkdirSync(path.join(APP, 'images'), { recursive: true });
