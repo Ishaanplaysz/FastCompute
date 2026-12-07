@@ -9,6 +9,7 @@ const { PGlite } = require('@electric-sql/pglite');
 
 const SETUP_SQL = path.join(__dirname, '..', 'supabase', 'setup.sql');
 const SHIM_SQL = path.join(__dirname, 'shim.sql');
+const APP_VERSION = require('../package.json').version;
 
 function sha256(text) {
   return crypto.createHash('sha256').update(text).digest('hex');
@@ -53,6 +54,8 @@ class HubDb {
 
   // Calls an API function as user `uid` (null = signed out, only anonApi functions) with named arguments (missing ones
   // are null). `headers` are the HTTP headers the function sees, like on Supabase (x-forwarded-for, x-fastcompute-version).
+  // Callers in this process (tests, seed scripts) are this version of the app, like the real apps (V0.0.1.4+) that
+  // always say it, unless they set x-fastcompute-version themselves (null = an app that does not say).
   async call(uid, fn, args = {}, headers = null) {
     const params = this.api.get(fn);
     if (!params) throw new Error(`unknown function ${fn}`);
@@ -69,7 +72,9 @@ class HubDb {
       return `${p.name} => $${values.length}::${p.type}`;
     });
     const h = {};
-    for (const [k, v] of Object.entries(headers || {})) if (v !== undefined && v !== null && v !== '') h[k.toLowerCase()] = String(v);
+    const given = headers || {};
+    const all = Object.keys(given).some((k) => k.toLowerCase() === 'x-fastcompute-version') ? given : { 'x-fastcompute-version': APP_VERSION, ...given };
+    for (const [k, v] of Object.entries(all)) if (v !== undefined && v !== null && v !== '') h[k.toLowerCase()] = String(v);
     return this.db.transaction(async (tx) => {
       if (uid) await tx.query(`select set_config('request.jwt.claim.sub', $1, true)`, [uid]);
       await tx.query(`select set_config('request.headers', $1, true)`, [JSON.stringify(h)]);

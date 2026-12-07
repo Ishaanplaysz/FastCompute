@@ -9,7 +9,8 @@
 //        [--tour]      every screen at normal, small (360 x 640 dp), tablet and big-text sizes, with layout checks
 //                      (48 dp buttons, TalkBack labels, overlapping or cut-off text); then
 //                      python scripts/android-contrast.py <folder> measures the text contrast on the screenshots
-//        [--ads]       hub v9 ad safety on the Wallet, "Check my connection", and sign-in staying awake for 60+ s
+//        [--ads]       hub v9 ad safety on the Wallet, "Check my connection", trying again by itself when back in
+//                      front after a connection problem, and sign-in staying awake for 60+ s
 //        [--only-new]  Terms update, licenses, bans, version / Help / Report
 //        [--audit]     the layout checks again on a --tour folder's saved screens (no phone needed)
 //
@@ -1840,6 +1841,40 @@ async function connectionCheckChecks() {
 }
 
 /**
+ * Back in front after a connection problem (V0.0.1.6): the app tries again by itself, without Refresh. Android 15+
+ * blocks the network of apps in the background, so loads that failed there must not stay failed.
+ */
+async function resumeRetryChecks() {
+  tapNow('tab_market');
+  await ui.waitFor('sharing_row', { timeout: 30_000 });
+  setNetwork(false);
+  networkOff = true;
+  await ui.sleep(4000);
+  await waitUntil('the offline message', async () => {
+    const ns = ui.dump();
+    if (ui.find(ns, /^Can't reach the FastCompute hub/)) return true;
+    if (ui.find(ns, 'Refresh')) ui.tap(ns, 'Refresh');
+    return false;
+  }, 60_000, 2500);
+  ui.adb(['logcat', '-c']);
+  ui.key('KEYCODE_HOME');
+  await ui.sleep(2000);
+  setNetwork(true);
+  networkOff = false;
+  await ui.sleep(8000); // the internet is back before the app is
+  // Like tapping the app's icon: the same screen comes back to the front.
+  ui.adb(['shell', 'am', 'start', '-a', 'android.intent.action.MAIN', '-c', 'android.intent.category.LAUNCHER', '-f', '0x10200000', '-n', `${PKG}/.MainActivity`]);
+  const fixed = await waitUntil('the message goes away without Refresh', () => {
+    const ns = ui.dump();
+    return !ui.find(ns, /^Can't reach the FastCompute hub/) && ui.find(ns, 'sharing_row');
+  }, 30_000, 2000).then(() => true, () => false);
+  const retried = /back in front after a hub problem: trying again/.test(ui.adb(['logcat', '-d', '-s', 'FastCompute:D']));
+  check('back in front after a connection problem: the app tries again by itself (no Refresh)', fixed && retried,
+    `message gone: ${fixed}, retry logged: ${retried}`);
+  shot('48-back-online-by-itself.png');
+}
+
+/**
  * The sign-in freeze fix: while Google sign-in is open in the Custom Tab for 60+ s, Android must not cache or freeze
  * the app (its 127.0.0.1 helper has to answer Google's redirect). Afterwards the sign-in service is gone.
  */
@@ -1932,6 +1967,7 @@ async function adsRun(hub) {
   await devLogin(APP_USER);
   await ui.waitFor('tab_market', { timeout: 40_000 });
   await connectionCheckChecks();
+  await resumeRetryChecks();
   if (!args.includes('--skip-google')) await signInStaysAwake();
   check('no emoji characters in the app', emojiSeen.length === 0, emojiSeen.slice(0, 3).join(' | '));
 }

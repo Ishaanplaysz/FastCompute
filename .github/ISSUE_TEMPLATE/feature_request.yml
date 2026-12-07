@@ -1,0 +1,35 @@
+name: I have an idea
+description: Ask for a new feature or a change in FastCompute.
+title: "[Idea] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for your idea! Tip: ideas on the Discussions page can get votes from other people:
+        https://github.com/Ishaanplaysz/FastCompute/discussions/categories/ideas
+  - type: textarea
+    id: idea
+    attributes:
+      label: What is your idea?
+      placeholder: Let me pick how many hours I want to rent before I start.
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why would it help?
+      description: What would be easier or better with it?
+    validations:
+      required: false
+  - type: dropdown
+    id: app
+    attributes:
+      label: Which part of FastCompute?
+      options:
+        - PC app (Windows)
+        - Phone app (Android)
+        - Website
+        - All of them
+    validations:
+      required: false

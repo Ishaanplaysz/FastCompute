@@ -20,6 +20,7 @@ const crypto = require('node:crypto');
 const path = require('node:path');
 
 const CREDIT = 1_000_000;
+const APP_VERSION = require('../package.json').version;
 
 /** The Terms version the apps show: legal/terms.txt, "Version 0.1.0 ..." (the same rule as the phone app). */
 let termsVersionCache;
@@ -47,7 +48,8 @@ class HubApi {
   }
 
   async post(p, body, token) {
-    const headers = { 'content-type': 'application/json', apikey: 'local-test-hub' };
+    // Like the apps (V0.0.1.4+): every request says which app version it is.
+    const headers = { 'content-type': 'application/json', apikey: 'local-test-hub', 'x-fastcompute-version': APP_VERSION };
     if (token) headers.authorization = `Bearer ${token}`;
     let res;
     for (let attempt = 1; ; attempt += 1) {

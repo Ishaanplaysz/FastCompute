@@ -47,13 +47,14 @@ function sendJson(res, status, body) {
 }
 
 // The headers hub functions see, like behind Supabase's proxy: the real socket address is added at the END of
-// x-forwarded-for (a client can only put things before it), plus the app version the client says it is.
+// x-forwarded-for (a client can only put things before it), plus the app version the client says it is (null when it
+// does not say: such an app counts as 0.0.1.3).
 function callHeaders(req) {
   const ip = String(req.socket?.remoteAddress || '').replace(/^::ffff:/, '');
   const fwd = String(req.headers['x-forwarded-for'] || '').trim();
   const out = { 'x-forwarded-for': fwd && ip ? `${fwd}, ${ip}` : fwd || ip };
   const version = req.headers['x-fastcompute-version'];
-  if (typeof version === 'string' && version.length <= 20) out['x-fastcompute-version'] = version;
+  out['x-fastcompute-version'] = typeof version === 'string' && version.length <= 20 ? version : null;
   return out;
 }
 

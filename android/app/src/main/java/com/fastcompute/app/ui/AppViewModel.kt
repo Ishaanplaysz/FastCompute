@@ -209,6 +209,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** +1 whenever the account (or hub) changes: answers for an older account are dropped. */
     private var generation = 0
     private var signInJob: Job? = null
+    /** After a sign-in: keeps the app awake until it is back in front, so it can load the new account (Android 15+). */
+    private var keepAwakeJob: Job? = null
+    /** The last automatic retry after the hub could not be reached (elapsedRealtime). */
+    private var lastOfflineRetryAt = 0L
     private var loopback: LoopbackServer? = null
     private var browserOpen = false
     private var marketJob: Job? = null
@@ -700,6 +704,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 // Debug builds only (automated tests send fake answers to the helper). The state works once; not in the app's notes.
                 if (BuildConfig.DEBUG) Log.d(TAG, "Sign-in state for tests: ${request.state}")
                 // Android freezes background apps within seconds: without this the helper can't answer Google's redirect.
+                keepAwakeJob?.cancel()
                 SignInService.start(getApplication())
                 browserOpen = true
                 openBrowser(request.authUrl(google, srv.redirectUri))
@@ -739,7 +744,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 browserOpen = false
                 server?.close()
                 loopback = null
-                SignInService.stop()
+                if (done) {
+                    SignInService.signedIn(getApplication())
+                    // Signed in, but the browser is still in front: Android 15+ blocks the network of apps in the
+                    // background, so the new account could not load ("Can't reach the FastCompute hub"). Stay awake
+                    // until the app is back in front (onActivityResumed), at most a minute and a half.
+                    keepAwakeJob = viewModelScope.launch {
+                        delay(KEEP_AWAKE_AFTER_SIGN_IN_MS)
+                        SignInService.stop()
+                    }
+                } else {
+                    SignInService.stop()
+                }
                 signInBusy = false
                 signInStatus = null
             }
@@ -762,6 +778,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Called when the app comes back to the front. Coming back from the browser without an answer = cancel. */
     fun onActivityResumed() {
+        // Back in front after a sign-in: the app may use the network again, so it no longer needs to stay awake.
+        if (keepAwakeJob?.isActive == true && !browserOpen && signInJob?.isActive != true) {
+            keepAwakeJob?.cancel()
+            SignInService.stop()
+        }
+        // Loads that failed while the app was in the background (or offline) are tried again by themselves.
+        if (signedIn && !signInBusy && (hubStatus == HubStatus.Offline || account.error != null)) retryAfterOffline()
         if (!browserOpen) return
         val server = loopback ?: return
         viewModelScope.launch {
@@ -778,6 +801,21 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
         }
+    }
+
+    /**
+     * The hub could not be reached (or the account did not load) and the app is in front again: try once more by
+     * itself. Covers loads that Android blocked while the app was in the background, and a network that came back.
+     */
+    private fun retryAfterOffline() {
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastOfflineRetryAt < 5_000) return
+        lastOfflineRetryAt = now
+        debug("back in front after a hub problem: trying again")
+        viewModelScope.launch { checkHub() }
+        refreshAccount()
+        if (market.error != null) refreshMarket()
+        if (history.error != null) refreshHistory()
     }
 
     /** Tries to come back from the browser by itself (Android may block this; the page also has a button). */
@@ -1339,6 +1377,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     companion object {
         private const val TAG = "FastCompute"
+        /** After a sign-in, how long the app stays awake at most while the browser is still in front. */
+        private const val KEEP_AWAKE_AFTER_SIGN_IN_MS = 90_000L
 
         /** What the market shows: whole PCs, then the parts people can add to their own computer. */
         private val SHARE_TYPES = listOf(

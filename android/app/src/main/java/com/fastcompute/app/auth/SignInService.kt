@@ -26,6 +26,9 @@ import com.fastcompute.app.R
  * browser just waits and the sign-in never finishes. A short foreground service keeps the app running
  * until the sign-in is done. Android allows a "short service" about 3 minutes; when that runs out the
  * service stops and the sign-in still finishes as soon as the person comes back to the app.
+ *
+ * After a successful sign-in it stays on until the app is back in front (at most 90 seconds): Android 15+
+ * blocks the network of background apps, and the new account loads while the browser is still showing.
  */
 class SignInService : Service() {
     private var foreground = false
@@ -113,7 +116,15 @@ class SignInService : Service() {
         fun start(context: Context) {
             wanted = true
             timedOut = false
-            if (running != null) return
+            if (running != null) {
+                // Still awake from the last sign-in: the notification says "Signing in" again.
+                try {
+                    context.getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification(context))
+                } catch (e: Exception) {
+                    Log.w(TAG, "could not update the sign-in notification: ${e.javaClass.simpleName}")
+                }
+                return
+            }
             try {
                 ContextCompat.startForegroundService(context, Intent(context, SignInService::class.java))
             } catch (e: Exception) {
@@ -127,7 +138,17 @@ class SignInService : Service() {
             running?.stopNow()
         }
 
-        private fun notification(context: Context): Notification {
+        /** Signed in: the notification now says so, and tapping it opens FastCompute (the easiest way back). */
+        fun signedIn(context: Context) {
+            if (running == null) return
+            try {
+                context.getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification(context, done = true))
+            } catch (e: Exception) {
+                Log.w(TAG, "could not update the sign-in notification: ${e.javaClass.simpleName}")
+            }
+        }
+
+        private fun notification(context: Context, done: Boolean = false): Notification {
             val manager = context.getSystemService(NotificationManager::class.java)
             if (manager.getNotificationChannel(CHANNEL_ID) == null) {
                 val channel = NotificationChannel(CHANNEL_ID, "Signing in", NotificationManager.IMPORTANCE_LOW)
@@ -143,8 +164,8 @@ class SignInService : Service() {
             )
             return NotificationCompat.Builder(context, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_stat_fastcompute)
-                .setContentTitle("Signing in to FastCompute")
-                .setContentText("Finish signing in with Google in the browser.")
+                .setContentTitle(if (done) "You're signed in" else "Signing in to FastCompute")
+                .setContentText(if (done) "Tap to open FastCompute." else "Finish signing in with Google in the browser.")
                 .setContentIntent(open)
                 .setOngoing(true)
                 .setSilent(true)

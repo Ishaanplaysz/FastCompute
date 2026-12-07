@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Ask a question
+    url: https://github.com/Ishaanplaysz/FastCompute/discussions/categories/q-a
+    about: Not sure how something works? Ask on the Discussions page.
+  - name: Vote for ideas
+    url: https://github.com/Ishaanplaysz/FastCompute/discussions/categories/ideas
+    about: See what other people asked for, and vote for the ideas you like.
+  - name: Email FastCompute (private things and security problems)
+    url: mailto:Support.FastCompute@gmail.com
+    about: For anything private, like your account, a ban or a security problem.

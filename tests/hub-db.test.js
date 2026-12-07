@@ -7,6 +7,8 @@ const path = require('node:path');
 const { HubDb } = require('../hub-local/db');
 
 const CREDIT = 1_000_000;
+// Calls from the tests say this app version (hub-local/db.js), like the real apps do.
+const APP_VERSION = require('../package.json').version;
 let db;
 
 async function user(name, { terms = true } = {}) {
@@ -1133,27 +1135,30 @@ test('ad farming: claims keep the IP, a ban blocks the account, the 2nd banned a
 test('app versions: the newest and the one before work, older apps are out of support', async () => {
   const info = await db.call(null, 'hub_info');
   assert.equal(info.hub, 9);
-  assert.equal(info.latest, '0.0.1.4');
-  assert.equal(info.min, '0.0.1.3');
+  assert.equal(info.latest, '0.0.1.6');
+  assert.equal(info.min, '0.0.1.4');
   assert.match(info.download, /^https:\/\/github\.com\/Ishaanplaysz\/FastCompute\/releases\/latest$/);
   assert.equal(info.support, 'Support.FastCompute@gmail.com');
   await assert.rejects(db.call(null, 'ensure_profile'), /not signed in/, 'only hub_info works signed out');
 
   const u = await user('versions');
-  const as = (v) => db.call(u, 'ensure_profile', {}, v === undefined ? null : { 'x-fastcompute-version': v });
-  for (const ok of ['0.0.1.4', 'V0.0.1.4', '0.0.1.3', '0.0.2', undefined, 'not-a-version']) assert.ok(await as(ok), `${ok} works`);
-  await assert.rejects(as('0.0.1.2'), /This version of FastCompute \(V0\.0\.1\.2\) is out of support\. Please update to the newest version \(V0\.0\.1\.4\)/);
+  const as = (v) => db.call(u, 'ensure_profile', {}, { 'x-fastcompute-version': v === undefined ? null : v });
+  for (const ok of ['0.0.1.4', 'V0.0.1.4', '0.0.1.6', '0.0.2']) assert.ok(await as(ok), `${ok} works`);
+  await assert.rejects(as('0.0.1.2'), /This version of FastCompute \(V0\.0\.1\.2\) is out of support\. Please update to the newest version \(V0\.0\.1\.6\)/);
   await assert.rejects(as('0.0.0.9'), /out of support/);
+  // Apps that don't say their version (or say nonsense) count as 0.0.1.3: out of support since V0.0.1.6.
+  await assert.rejects(as(undefined), /\(V0\.0\.1\.3\) is out of support.*releases\/latest/);
+  await assert.rejects(as('0.0.1.3'), /out of support/);
+  await assert.rejects(as('not-a-version'), /out of support/);
 
-  // The next release (0.0.1.5) moves the window on: 0.0.1.3 and apps that don't say their version stop working.
-  await db.query(`update hub_meta set latest_app = '0.0.1.5', min_app = '0.0.1.4'`);
+  // The next release (0.0.1.7) moves the window on: 0.0.1.4 stops working.
+  await db.query(`update hub_meta set latest_app = '0.0.1.7', min_app = '0.0.1.6'`);
   try {
-    await assert.rejects(as(undefined), /\(V0\.0\.1\.3\) is out of support.*releases\/latest/);
-    await assert.rejects(as('0.0.1.3'), /out of support/);
-    assert.ok(await as('0.0.1.4'));
-    assert.ok(await as('0.0.1.5'));
+    await assert.rejects(as('0.0.1.4'), /\(V0\.0\.1\.4\) is out of support\. Please update to the newest version \(V0\.0\.1\.7\)/);
+    assert.ok(await as('0.0.1.6'));
+    assert.ok(await as('0.0.1.7'));
   } finally {
-    await db.query(`update hub_meta set latest_app = '0.0.1.4', min_app = '0.0.1.3'`);
+    await db.query(`update hub_meta set latest_app = '0.0.1.6', min_app = '0.0.1.4'`);
   }
 });
 
@@ -1179,8 +1184,8 @@ test('Help: problem reports and user reports get a ticket number; the reporter n
   const rows = (await db.query('select code, kind, reason, reported_user, app_version, platform, logs from support_tickets where user_id in ($1, $2) order by id', [renter, host])).rows;
   assert.deepEqual(rows.map((x) => [x.code, x.kind, x.reason, x.reported_user, x.app_version, x.platform, x.logs]), [
     [t.ticket, 'problem', null, null, '0.0.1.4', 'pc', 'line 1'],
-    [report.ticket, 'report', 'rude', host, null, '', null],
-    [back.ticket, 'report', 'mining', renter, null, '', null],
+    [report.ticket, 'report', 'rude', host, APP_VERSION, '', null],
+    [back.ticket, 'report', 'mining', renter, APP_VERSION, '', null],
   ]);
   for (let i = 0; i < 3; i++) await db.call(renter, 'submit_ticket', { p_kind: 'problem', p_text: `again ${i}` });
   await assert.rejects(db.call(renter, 'submit_ticket', { p_kind: 'problem', p_text: 'one more' }), /5 reports in the last hour/);

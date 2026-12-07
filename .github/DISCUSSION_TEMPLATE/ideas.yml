@@ -1,0 +1,20 @@
+title: "[Idea] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Share your idea for FastCompute! Other people can vote for it with the up arrow.
+        Please look first: maybe someone already had the same idea. Then you can just vote for it.
+  - type: textarea
+    id: idea
+    attributes:
+      label: What is your idea?
+      placeholder: Let me pick how many hours I want to rent before I start.
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why would it help?
+    validations:
+      required: false

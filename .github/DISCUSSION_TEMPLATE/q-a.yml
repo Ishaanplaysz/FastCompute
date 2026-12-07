@@ -1,0 +1,25 @@
+title: "[Question] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Ask anything about FastCompute. Other people (and the FastCompute team) can answer.
+        Please do not write passwords, codes or other private things here: everyone can read this page.
+        For private things, like your account or a ban, email Support.FastCompute@gmail.com.
+  - type: textarea
+    id: question
+    attributes:
+      label: Your question
+    validations:
+      required: true
+  - type: dropdown
+    id: app
+    attributes:
+      label: Is it about the PC app or the phone app?
+      options:
+        - PC app (Windows)
+        - Phone app (Android)
+        - Both
+        - Something else
+    validations:
+      required: false

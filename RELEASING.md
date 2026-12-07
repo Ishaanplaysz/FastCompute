@@ -8,6 +8,18 @@
 - So every hub change in `supabase/setup.sql` must only add things. Never remove or rename a function, a
   parameter or a returned field that the previous app uses, and give every new parameter a default.
 
+## Stages
+
+1. **Alpha** (now, from V0.0.1.6): friends and early testers. Things may break and credits may be reset.
+   Publish it as a normal release named `FastCompute V<version> (Alpha)`, **not** as a GitHub "pre-release": the
+   apps' updater and the website download buttons use `releases/latest`, which skips pre-releases.
+2. **Beta**: open to everyone, still free credits only.
+3. **Official release** (V1.0.0.0): only when at least **1,000 people** use FastCompute every week. A market
+   like this needs enough hosts and renters; with fewer people, renters find no PCs and hosts earn nothing.
+
+Every stage keeps the safety note: we built in as much safety as we could, but FastCompute can not guarantee a
+completely safe workspace (see `SECURITY.md` and `legal/terms.txt`).
+
 ## Release steps
 
 1. Bump the version in `package.json` (`"version"`) and in `android/app/build.gradle.kts` (`appVersion`).

@@ -3,6 +3,28 @@
 Share your PC's spare **CPU, RAM, GPU and storage** with other people for credits, or rent theirs, peer to peer.
 Everyone gets **200 free credits** when they sign up with Google.
 
+> **Alpha (V0.0.1.6):** FastCompute is an early test version. Things may break, and credits may be reset before
+> the official release. We will make the official release once at least **1,000 people** use FastCompute, so
+> there are enough hosts and renters for everyone.
+>
+> **Safety:** we built in as much safety as we could (see [Layers of protection](#layers-of-protection)), but
+> FastCompute **can not guarantee** a completely safe workspace for hosts or renters. Use it at your own risk:
+> only share what you are okay with sharing, and never keep important or secret files on a rented PC.
+
+## Download
+
+* **Website (a short tour of the app):** https://ishaanplaysz.github.io/FastCompute/
+* **PC (Windows 10/11, 64-bit) and phone (Android 8 or newer):**
+  [latest release](https://github.com/Ishaanplaysz/FastCompute/releases/latest)
+
+## Help and ideas
+
+* Questions and ideas (you can vote for ideas): [Discussions](https://github.com/Ishaanplaysz/FastCompute/discussions)
+* Something is broken: [report a problem](https://github.com/Ishaanplaysz/FastCompute/issues/new/choose), or in
+  the app press Help, then Report a problem
+* Private things (your account, a ban, a security problem): Support.FastCompute@gmail.com
+  (see [SECURITY.md](SECURITY.md))
+
 ## How it works
 
 ```mermaid

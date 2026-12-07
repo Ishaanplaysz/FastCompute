@@ -1,5 +1,5 @@
 FastCompute Help
-Version 2
+Version 3
 
 Q: What is FastCompute?
 A: FastCompute lets people share their computer's power. You can rent a small computer (a mini-PC), space for files, or graphics power from other people and pay with credits. You can also share your own PC and earn credits.
@@ -17,10 +17,13 @@ Q: What are Bonus hours?
 A: Free rental hours you earn by sharing: 1 hour for every 500 credits you earn, and 0.25 hours for every full hour your PC waits as a backup. The host says yes first.
 
 Q: Is it safe to share my PC?
-A: Yes. People get a locked box (a mini-PC) on your PC. They can't see your files and you can't see theirs. Only share a PC that is yours and stays cool.
+A: We made it as safe as we could. People get a locked box (a mini-PC) on your PC. They can't see your files and you can't see theirs. Only share a PC that is yours and stays cool.
 
 Q: Can the host see what I do on my mini-PC?
 A: No. Your mini-PC is locked and its connection is encrypted. The host can't look inside it, and you never learn who the host is.
+
+Q: Can FastCompute promise that I am 100% safe?
+A: No, and no app can. We built in as much safety as we could: locked mini-PCs, encrypted connections and rules against cheating. But FastCompute can't guarantee that nothing bad will ever happen. Only share what you are okay with sharing, and never keep important or secret files on a rented PC.
 
 Q: What is the Trust Score?
 A: It shows how reliable someone is. Hosts get points when they stay online. Going offline while someone uses your PC costs 5 points. Stopping with 60 minutes of notice costs nothing.
@@ -48,6 +51,9 @@ A: Accounts that break the rules (for example using ad farms, bots or auto-click
 
 Q: How do I report someone?
 A: Open the rental and press Report. Tell us what happened. We never tell them who reported them.
+
+Q: Where can I ask for a new feature?
+A: On the FastCompute Discussions page: github.com/Ishaanplaysz/FastCompute/discussions. You can also vote for other people's ideas there. To tell us about a problem, press Report a problem.
 
 Q: How do I contact you?
 A: Press Report a problem (you get a ticket number), or email Support.FastCompute@gmail.com.

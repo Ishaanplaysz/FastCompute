@@ -38,8 +38,8 @@ fun javaString(value: String): String =
 // -Pfastcompute.noGoogleClient builds without Google sign-in (to check the "not set up" screen).
 val googleClient = if (providers.gradleProperty("fastcompute.noGoogleClient").isPresent) null else readGoogleClient()
 
-// The app version: a.b.c.d -> versionCode a*1000000 + b*10000 + c*100 + d (0.0.1.4 -> 104).
-val appVersion = "0.0.1.4"
+// The app version: a.b.c.d -> versionCode a*1000000 + b*10000 + c*100 + d (0.0.1.6 -> 106).
+val appVersion = "0.0.1.6"
 fun versionCodeOf(v: String): Int = v.split('.').map { it.toInt() }.let { (a, b, c, d) -> a * 1_000_000 + b * 10_000 + c * 100 + d }
 
 // Release signing: only when %LOCALAPPDATA%\FastCompute\release-keys\android-signing.properties exists (keys

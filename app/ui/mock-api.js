@@ -50,7 +50,7 @@
 
   // Updates (update.*): the demo's newer version, and how the download goes.
   const noUpdate = () => ({ state: 'none', version: null, notes: null, sizeMb: null, progress: 0, message: null, later: false, busyHosting: 0 });
-  const NEXT = { version: '0.0.1.5', sizeMb: 92, notes: 'Rented PCs start faster.\nThe Rent page shows more hosts at once.\nFixed: the wallet sometimes showed 0 credits for a moment.' };
+  const NEXT = { version: '0.0.1.7', sizeMb: 92, notes: 'Rented PCs start faster.\nThe Rent page shows more hosts at once.\nFixed: the wallet sometimes showed 0 credits for a moment.' };
   let newer = null; // the version update.check finds (null = this is the newest)
   let updateWhen = 'now';
   let downloadStep = 20; // percent per second (0 = stays where it is, for screenshots)
@@ -67,9 +67,9 @@
   function baseState() {
     return {
       ready: false,
-      app: { version: '0.0.1.4' },
+      app: { version: '0.0.1.6' },
       hub: { mode: 'local', connected: true, status: 'ok', version: 3 },
-      support: { state: 'ok', latest: '0.0.1.4', min: '0.0.1.3', message: null },
+      support: { state: 'ok', latest: '0.0.1.6', min: '0.0.1.4', message: null },
       update: noUpdate(),
       whatsNew: null,
       notices: [],
@@ -790,7 +790,7 @@
     whatsnew() {
       signIn('Sam Rivera', 'sam.rivera@gmail.com');
       torReady();
-      state.whatsNew = { version: '0.0.1.4', notes: 'A status light shows if FastCompute is working.\nHelp is in the top bar: questions, Report a problem and Email us.\nYou can report a host or a renter.' };
+      state.whatsNew = { version: '0.0.1.6', notes: 'This is the first Alpha: thank you for testing FastCompute!\nInstalling an update now always finishes and opens FastCompute again.\nHelp has a new answer: Can FastCompute promise that I am 100% safe?' };
     },
     // Signed out on a PC that kept three accounts: the sign-in dialog and Home show "Continue as" rows.
     returning() {

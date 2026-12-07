@@ -4,6 +4,7 @@
 // `gh release create` command for the owner to run.
 //
 //   node scripts\dev.mjs node scripts\release.js [--installer <exe>] [--apk <apk>] [--notes <file>] [--out <dir>]
+//        [--title <release title>]   (default "FastCompute V<version>", plus " (Alpha)" while the version is 0.x)
 //
 // Defaults: installer %LOCALAPPDATA%\FastCompute\installer\output\FastCompute-Setup-V<version>.exe, the release APK
 // FastCompute-V<version>.apk (skipped with a warning if there is none), notes release-notes\V<version>.txt, output
@@ -137,8 +138,9 @@ function main() {
   for (const n of files) console.log(`  ${n} (${fs.statSync(path.join(out, n)).size} bytes)`);
   console.log(`  hub: latest ${hub.latest}, oldest still working ${hub.min}${apk ? `, Android versionCode ${code}` : ''}`);
   console.log('  latest.json.sig verified with update-signing-public.pem');
+  const title = arg('--title') || `FastCompute ${tag}${/^0\./.test(version) ? ' (Alpha)' : ''}`;
   console.log('\nTo publish, run (with your own GitHub account):');
-  console.log(`gh release create ${tag} ${files.map((n) => quote(path.join(out, n))).join(' ')} --repo ${REPO} --title "FastCompute ${tag}" --notes-file ${quote(notesFile)}`);
+  console.log(`gh release create ${tag} ${files.map((n) => quote(path.join(out, n))).join(' ')} --repo ${REPO} --title "${title}" --notes-file ${quote(notesFile)}`);
 }
 
 try {

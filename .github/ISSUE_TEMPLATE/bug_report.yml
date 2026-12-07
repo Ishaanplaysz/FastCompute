@@ -1,0 +1,59 @@
+name: Something is not working
+description: Tell us about a problem in the FastCompute PC app, phone app or website.
+title: "[Problem] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for helping us make FastCompute better!
+        Please do not write passwords, codes or other private things here: everyone can read this page.
+        If it is about a person breaking the rules, use Report in the app instead. Security problems go to Support.FastCompute@gmail.com.
+  - type: dropdown
+    id: app
+    attributes:
+      label: Where is the problem?
+      options:
+        - PC app (Windows)
+        - Phone app (Android)
+        - Website
+        - Not sure
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Which version?
+      description: In the PC app, open Settings. In the phone app, open Me. It looks like V0.0.1.6.
+      placeholder: V0.0.1.6
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What did you do, and what went wrong? Short and simple is fine.
+      placeholder: I pressed Rent, and then the app said "Can't reach the FastCompute hub".
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect to happen?
+    validations:
+      required: false
+  - type: input
+    id: ticket
+    attributes:
+      label: Ticket number (if you have one)
+      description: If you also pressed Help, then Report a problem, the app gave you a ticket number like FC-104729.
+      placeholder: FC-104729
+    validations:
+      required: false
+  - type: textarea
+    id: device
+    attributes:
+      label: Your PC or phone
+      description: For example Windows 11 with 16 GB RAM, or Samsung Galaxy A54 with Android 15.
+    validations:
+      required: false

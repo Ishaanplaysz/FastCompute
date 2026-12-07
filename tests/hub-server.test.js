@@ -13,6 +13,7 @@ const { compareVersions } = require('../engine/version');
 
 const SUPPORT = 'Support.FastCompute@gmail.com';
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const APP_VERSION = require('../package.json').version;
 let hub;
 let base;
 
@@ -25,10 +26,17 @@ test.after(async () => {
   await hub.close();
 });
 
+// Like the apps (V0.0.1.4+), requests say this app version unless a test sets x-fastcompute-version (null = not at all).
+function appHeaders(headers) {
+  const all = { 'x-fastcompute-version': APP_VERSION, ...headers };
+  for (const k of Object.keys(all)) if (all[k] === null || all[k] === undefined) delete all[k];
+  return all;
+}
+
 async function post(path, body = {}, headers = {}) {
   const res = await fetch(base + path, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', ...headers },
+    headers: { 'content-type': 'application/json', ...appHeaders(headers) },
     body: typeof body === 'string' ? body : JSON.stringify(body),
   });
   const text = await res.text();
@@ -63,7 +71,7 @@ async function withVersions({ min, latest }, fn) {
 // A WebSocket client speaking the hub protocol: send({ op, ... }) resolves with the hub's answer.
 function connect(headers = {}) {
   return new Promise((resolve, reject) => {
-    const ws = new WebSocket(hub.url, { headers });
+    const ws = new WebSocket(hub.url, { headers: appHeaders(headers) });
     const waiting = new Map();
     const notes = [];
     let next = 1;
@@ -291,7 +299,7 @@ test('bad request bodies get PostgREST error codes; a function that fails gives 
 test('an app version the hub no longer serves is out of support (x-fastcompute-version)', async () => {
   const s = await devLogin('Olga');
   const call = (version) => post('/rest/v1/rpc/ensure_profile', {}, {
-    ...bearer(s.access_token), ...(version === undefined ? {} : { 'x-fastcompute-version': version }),
+    ...bearer(s.access_token), 'x-fastcompute-version': version === undefined ? null : version,
   });
   await withVersions({ min: '0.0.1.4', latest: '0.0.1.5' }, async () => {
     for (const version of ['0.0.1.3', 'V0.0.1.2', undefined, 'not-a-version']) {
@@ -357,7 +365,8 @@ test('a ticket records the app version the app says it is', async () => {
   const a = await send('V0.0.1.4');
   assert.equal(a.status, 200, a.text);
   assert.match(a.json.ticket, /^FC-\d{6}$/);
-  const b = await send('banana');
+  // An app that says nonsense counts as 0.0.1.3: the hub serves it here (min 0.0.1.3) to see what its ticket records.
+  const b = await withVersions({ min: '0.0.1.3', latest: '0.0.1.6' }, () => send('banana'));
   assert.equal(b.status, 200, b.text);
   const { rows } = await hub.db.query('select code, app_version, platform, kind, text from support_tickets where user_id = $1 order by id', [s.user.id]);
   assert.deepEqual(rows.map((r) => [r.code, r.app_version, r.platform, r.kind, r.text]), [

@@ -1,0 +1,28 @@
+FastCompute V0.0.1.6 (Alpha)
+
+This is the first Alpha: an early test version, so some things may not work
+yet. Please tell us when something goes wrong: in the app press Help, then
+Report a problem. You can also ask for new features on our GitHub
+Discussions page.
+
+What is new:
+
+- Phone app: after you sign in with Google, your account now loads right
+  away, even on the newest Android phones.
+- Phone app: if it could not connect, it tries again by itself when you
+  come back to it.
+- Phone app: while you sign in, a note at the top of the phone says what is
+  going on. Tap it to go back to FastCompute.
+- PC app: installing an update now always finishes and opens FastCompute
+  again.
+- Help has a new answer: Can FastCompute promise that I am 100% safe?
+- FastCompute has a website with a tour of the app.
+
+A safety note:
+
+We built in as much safety as we could: locked mini-PCs, encrypted
+connections and rules against cheating. But no app can promise to be 100%
+safe, and FastCompute can not guarantee it either. Only share what you are
+okay with sharing, and never keep important or secret files on a rented PC.
+
+Your sign-in, settings and mini-PCs stay safe when you update.

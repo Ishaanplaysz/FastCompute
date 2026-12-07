@@ -1,0 +1,316 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src https://api.github.com; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>FastCompute: share your computer's spare power</title>
+<meta name="description" content="FastCompute lets you share your PC's spare CPU, RAM, GPU and storage, or rent more from other people. You pay with credits. Free for Windows and Android. Alpha version.">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#0d1117">
+<meta property="og:title" content="FastCompute">
+<meta property="og:description" content="Share your computer's spare power. Rent more when you need it.">
+<link rel="icon" type="image/png" sizes="32x32" href="img/mark-32.png">
+<link rel="icon" type="image/png" sizes="64x64" href="img/mark-64.png">
+<link rel="apple-touch-icon" href="img/mark-256.png">
+<link rel="stylesheet" href="css/site.css">
+<script src="js/site.js"></script>
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+
+<header class="site-header">
+  <div class="wrap header-inner">
+    <a class="brand" href="#main">
+      <img src="img/mark-64.png" width="32" height="32" alt="FastCompute logo">
+      <span>FastCompute</span>
+    </a>
+    <nav class="top-nav" aria-label="Main">
+      <a class="hide-sm" href="#tour">How it works</a>
+      <a class="hide-sm" href="#safety">Safety</a>
+      <a class="nav-cta" href="#download">Download</a>
+    </nav>
+  </div>
+</header>
+
+<main id="main" tabindex="-1">
+
+  <section class="hero" aria-labelledby="hero-title">
+    <div class="wrap hero-inner">
+      <div class="hero-logo-wrap">
+        <img class="hero-logo" src="img/wordmark.webp" width="800" height="547" alt="FastCompute" fetchpriority="high">
+      </div>
+      <p class="badge badge-alpha hero-badge">Alpha <span class="badge-sep" aria-hidden="true"></span> <span data-version>V0.0.1.6</span></p>
+      <h1 id="hero-title" class="hero-title">Share your computer's spare power. Rent more when you need it.</h1>
+      <p class="hero-lead">FastCompute is like a torrent, but for computer power. Share the parts of your PC you are not using. Rent more from other people. Pay with credits.</p>
+      <div class="hero-actions">
+        <a class="btn btn-primary btn-lg" href="#download">Download</a>
+        <a class="btn btn-lg" href="#tour">See how it works</a>
+      </div>
+      <p class="hero-note">Free for Windows and Android.</p>
+    </div>
+  </section>
+
+  <section class="tour" id="tour" aria-labelledby="tour-title">
+    <div class="wrap">
+      <div class="section-head reveal">
+        <p class="eyebrow">How it works</p>
+        <h2 id="tour-title">A quick tour, step by step</h2>
+        <p>Scroll down. Each step shows a screen from the app.</p>
+      </div>
+
+      <div class="tour-grid">
+        <div class="stage" id="stage" data-device="pc">
+          <div class="stage-devices">
+            <div class="device laptop">
+              <div class="laptop-lid">
+                <div class="screen">
+                  <img class="shot is-active" data-shot="1" src="img/pc-home.webp" width="1100" height="760" decoding="async" alt="The FastCompute Home screen with 200 credits, Bonus hours and a Trust Score">
+                  <img class="shot" data-shot="2" src="img/pc-sign-in.webp" width="1100" height="760" loading="lazy" decoding="async" alt="The sign in window with a Continue with Google button and a note about 200 free credits">
+                  <img class="shot" data-shot="3" src="img/pc-rent.webp" width="1100" height="760" loading="lazy" decoding="async" alt="The rent window, where you pick a Terminal or an Ubuntu desktop">
+                  <img class="shot" data-shot="4" src="img/pc-share.webp" width="1100" height="760" loading="lazy" decoding="async" alt="The Share your PC page with cores, memory, disk space and prices">
+                  <img class="shot" data-shot="5" src="img/pc-parts.webp" width="1100" height="786" loading="lazy" decoding="async" alt="The Add to My Computer page with a rented 16 GB memory part">
+                  <img class="shot" data-shot="6" src="img/pc-wallet.webp" width="1100" height="760" loading="lazy" decoding="async" alt="The Wallet with credits, Bonus hours and Trust Score">
+                  <img class="shot" data-shot="8" src="img/pc-safety.webp" width="1100" height="760" loading="lazy" decoding="async" alt="Settings with Private mode turned on, which hides your IP address">
+                  <img class="shot" data-shot="9" src="img/pc-help.webp" width="1100" height="760" loading="lazy" decoding="async" alt="The Help window with questions, Report a problem and Email us">
+                  <img class="shot" data-shot="10" src="img/pc-start.webp" width="1100" height="760" loading="lazy" decoding="async" alt="The first FastCompute screen with a Continue with Google button">
+                </div>
+              </div>
+              <div class="laptop-base"></div>
+            </div>
+            <div class="device phone">
+              <div class="screen">
+                <img class="shot" data-shot="7" src="img/phone-wallet.webp" width="540" height="1200" loading="lazy" decoding="async" alt="The phone app Wallet with a Watch an ad button that gives 50 credits">
+              </div>
+            </div>
+          </div>
+
+          <nav class="progress" aria-label="Tour steps">
+            <p class="progress-label">Step <span id="progress-num">1</span> of 10<span class="progress-title-sep">:</span> <span id="progress-title">What is FastCompute?</span></p>
+            <ol class="progress-list">
+              <li><a href="#what" aria-current="step"><span class="sr-only">Step 1: What is FastCompute?</span></a></li>
+              <li><a href="#sign-in"><span class="sr-only">Step 2: Sign in and get 200 free credits</span></a></li>
+              <li><a href="#rent"><span class="sr-only">Step 3: Rent a mini-PC</span></a></li>
+              <li><a href="#share"><span class="sr-only">Step 4: Share your PC and earn</span></a></li>
+              <li><a href="#parts"><span class="sr-only">Step 5: Add parts to your computer</span></a></li>
+              <li><a href="#wallet"><span class="sr-only">Step 6: Credits, Bonus hours and Trust Score</span></a></li>
+              <li><a href="#phone"><span class="sr-only">Step 7: The phone app and ads</span></a></li>
+              <li><a href="#safety"><span class="sr-only">Step 8: Safety</span></a></li>
+              <li><a href="#help"><span class="sr-only">Step 9: Help and community</span></a></li>
+              <li><a href="#get-it"><span class="sr-only">Step 10: Download</span></a></li>
+            </ol>
+          </nav>
+        </div>
+
+        <ol class="steps">
+          <li class="step reveal is-active" id="what" data-step="1" data-device="pc">
+            <p class="step-kicker">Step 1 of 10</p>
+            <h3>What is FastCompute?</h3>
+            <p>FastCompute is like a torrent, but for computer power.</p>
+            <p>Many PCs sit around and do almost nothing. With FastCompute, people share that spare power. Other people rent it and pay with credits.</p>
+            <p>You can share or rent four things:</p>
+            <ul class="ticks">
+              <li><strong>CPU</strong>: the brain of the computer.</li>
+              <li><strong>RAM</strong>: memory for the work it is doing now.</li>
+              <li><strong>GPU</strong>: the graphics card.</li>
+              <li><strong>Storage</strong>: space for your files.</li>
+            </ul>
+            <p>It has three pieces:</p>
+            <ul class="ticks">
+              <li><strong>The Windows app.</strong> Share, rent and use parts.</li>
+              <li><strong>The Android app.</strong> See who shares and rents. Watch ads for credits.</li>
+              <li><strong>The online hub.</strong> It keeps accounts, credits and rentals. It never sees your files.</li>
+            </ul>
+          </li>
+
+          <li class="step reveal" id="sign-in" data-step="2" data-device="pc">
+            <p class="step-kicker">Step 2 of 10</p>
+            <h3>Sign in and get 200 free credits</h3>
+            <p>Sign in with your Google account. That is all you need.</p>
+            <p>New accounts get <strong>200 free credits</strong>. Use them to rent your first mini-PC.</p>
+          </li>
+
+          <li class="step reveal" id="rent" data-step="3" data-device="pc">
+            <p class="step-kicker">Step 3 of 10</p>
+            <h3>Rent a mini-PC</h3>
+            <p>A mini-PC is a small, private computer. It runs inside someone else's PC, and it is locked.</p>
+            <p>Pick the kind you want:</p>
+            <ul class="ticks">
+              <li><strong>Terminal</strong>: you type commands. Small and fast.</li>
+              <li><strong>Ubuntu desktop</strong>: a full desktop with windows and Firefox.</li>
+            </ul>
+            <p>Its disk is locked with a secret key. Only you have the key.</p>
+          </li>
+
+          <li class="step reveal" id="share" data-step="4" data-device="pc">
+            <p class="step-kicker">Step 4 of 10</p>
+            <h3>Share your PC and earn</h3>
+            <p>Turn on sharing. Pick how much others can use: cores, memory and disk. Then set your prices.</p>
+            <p>When someone rents from you, you earn credits.</p>
+            <p>Before you share, you make two promises:</p>
+            <ul class="ticks">
+              <li>This is your own PC.</li>
+              <li>It stays cool while it works.</li>
+            </ul>
+            <p>Renters use their own internet, not yours.</p>
+          </li>
+
+          <li class="step reveal" id="parts" data-step="5" data-device="pc">
+            <p class="step-kicker">Step 5 of 10</p>
+            <h3>Add parts to your computer</h3>
+            <p>Need more power for one job? Open <strong>Add to My Computer</strong> and rent just one part: RAM, CPU, GPU or storage.</p>
+            <p>Then send it jobs:</p>
+            <ul class="ticks">
+              <li>Run a program.</li>
+              <li>Change a video to a new format.</li>
+              <li>Pack files to make them smaller.</li>
+              <li>Draw pictures with a GPU.</li>
+              <li>Keep files safe on 2 computers.</li>
+            </ul>
+            <p>The results come back to your PC.</p>
+          </li>
+
+          <li class="step reveal" id="wallet" data-step="6" data-device="pc">
+            <p class="step-kicker">Step 6 of 10</p>
+            <h3>Credits, Bonus hours and Trust Score</h3>
+            <p>Your Wallet shows three things.</p>
+            <dl class="terms">
+              <div class="term">
+                <dt>Credits</dt>
+                <dd>The money of FastCompute. When you rent, the host gets half of what you pay. The other half is the platform fee.</dd>
+              </div>
+              <div class="term">
+                <dt>Bonus hours</dt>
+                <dd>Free hours of renting. You earn them by sharing.</dd>
+              </div>
+              <div class="term">
+                <dt>Trust Score</dt>
+                <dd>It shows who you can count on. Hosts who stay online get points. Going offline during a rental costs points.</dd>
+              </div>
+            </dl>
+          </li>
+
+          <li class="step reveal" id="phone" data-step="7" data-device="phone">
+            <p class="step-kicker">Step 7 of 10</p>
+            <h3>The phone app and ads</h3>
+            <p>On your phone, see who is sharing and who is renting, right now.</p>
+            <p>Watch a short ad and get <strong>50 credits</strong>.</p>
+            <ul class="ticks">
+              <li>You can watch 1 ad every 5 minutes.</li>
+              <li>You can watch up to 35 ads in 3 hours.</li>
+            </ul>
+            <p>No bots, please. If a bot or an auto-clicker watches ads, the ads stop for a while. If it happens again, the account is blocked.</p>
+          </li>
+
+          <li class="step reveal" id="safety" data-step="8" data-device="pc">
+            <p class="step-kicker">Step 8 of 10</p>
+            <h3>Safety</h3>
+            <p>We put many locks on FastCompute:</p>
+            <ul class="ticks">
+              <li><strong>Tor</strong> hides IP addresses. An IP address is like your computer's home address on the internet.</li>
+              <li>Everything travels through an <strong>encrypted tunnel</strong>. Encrypted means scrambled, so nobody else can read it. SSH adds one more lock inside.</li>
+              <li>The mini-PC can't see the host's files or home network.</li>
+              <li>The mini-PC uses the renter's own internet connection, not the host's.</li>
+            </ul>
+            <p><strong>An honest limit:</strong> a very determined host could still peek into the memory of a running mini-PC.</p>
+            <aside class="note-card" aria-labelledby="note-title">
+              <svg class="note-icon" viewBox="0 0 24 24" width="28" height="28" aria-hidden="true" focusable="false"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" d="M12 2.5 4 5.5v6c0 5 3.4 8.9 8 10 4.6-1.1 8-5 8-10v-6l-8-3Z"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M12 7.5v6"/><circle cx="12" cy="16.8" r="1.25" fill="currentColor"/></svg>
+              <div>
+                <h4 id="note-title">Please read this</h4>
+                <p>FastCompute cannot guarantee a completely safe workspace. We built in as much safety as we could, but no system is perfect: don't put secrets on a computer you don't trust, and don't share a work or school PC.</p>
+              </div>
+            </aside>
+          </li>
+
+          <li class="step reveal" id="help" data-step="9" data-device="pc">
+            <p class="step-kicker">Step 9 of 10</p>
+            <h3>Help and community</h3>
+            <p>Stuck? Open <strong>Help</strong> in the app. There you can:</p>
+            <ul class="ticks">
+              <li>Read questions and answers.</li>
+              <li>Use <strong>Report a problem</strong>.</li>
+              <li>Use <strong>Report a user</strong>.</li>
+              <li>Tap <strong>Check my connection</strong> on the phone.</li>
+            </ul>
+            <p>Have an idea or a question? Ask in <a href="https://github.com/Ishaanplaysz/FastCompute/discussions">GitHub Discussions</a>.</p>
+            <p>Found a bug? Tell us in <a href="https://github.com/Ishaanplaysz/FastCompute/issues/new/choose">GitHub Issues</a>.</p>
+          </li>
+
+          <li class="step reveal" id="get-it" data-step="10" data-device="pc">
+            <p class="step-kicker">Step 10 of 10</p>
+            <h3>Download</h3>
+            <p>Ready? FastCompute is free for Windows and Android.</p>
+            <p>This is an early test version, so expect some bugs.</p>
+            <p><a class="btn btn-primary btn-lg" href="#download">Go to downloads</a></p>
+          </li>
+        </ol>
+      </div>
+    </div>
+  </section>
+
+  <section class="download" id="download" aria-labelledby="download-title">
+    <div class="wrap">
+      <div class="section-head reveal">
+        <p class="eyebrow">Download</p>
+        <h2 id="download-title">Get FastCompute</h2>
+        <p>Free for Windows and Android.</p>
+      </div>
+
+      <div class="dl-grid">
+        <div class="dl-card reveal">
+          <svg class="dl-icon" viewBox="0 0 24 24" width="40" height="40" aria-hidden="true" focusable="false"><rect x="4" y="4" width="16" height="11" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M2 18.5h20" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+          <h3>Windows</h3>
+          <a class="btn btn-primary btn-xl" id="dl-windows" href="https://github.com/Ishaanplaysz/FastCompute/releases">Download for Windows</a>
+          <p class="dl-meta" id="dl-windows-meta" data-state="soon">Coming soon</p>
+          <p class="dl-req">Needs Windows 10 or 11, 64-bit.</p>
+        </div>
+        <div class="dl-card reveal">
+          <svg class="dl-icon" viewBox="0 0 24 24" width="40" height="40" aria-hidden="true" focusable="false"><rect x="6.5" y="2.5" width="11" height="19" rx="2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M10.5 18.5h3" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+          <h3>Android</h3>
+          <a class="btn btn-primary btn-xl" id="dl-android" href="https://github.com/Ishaanplaysz/FastCompute/releases">Download for Android</a>
+          <p class="dl-meta" id="dl-android-meta" data-state="soon">Coming soon</p>
+          <p class="dl-req">Needs Android 8 or newer.</p>
+        </div>
+      </div>
+
+      <div class="alpha-note reveal">
+        <span class="badge badge-alpha">Alpha</span>
+        <p>Expect bugs. Tell us in <a href="https://github.com/Ishaanplaysz/FastCompute/discussions">Discussions</a>.</p>
+      </div>
+
+      <div class="tips reveal">
+        <h3>Install tips</h3>
+        <ul class="ticks">
+          <li><strong>Windows</strong> may say "Windows protected your PC". Click <strong>More info</strong>, then <strong>Run anyway</strong>.</li>
+          <li><strong>Android</strong> Play Protect may say it hasn't seen this app before. Tap <strong>More details</strong>, then <strong>Install anyway</strong>.</li>
+          <li>If Android says "App not installed", uninstall the old test version first. Then try again.</li>
+        </ul>
+        <p class="tips-more">All versions and their checksums are on the <a href="https://github.com/Ishaanplaysz/FastCompute/releases">Releases page</a>.</p>
+      </div>
+    </div>
+  </section>
+
+</main>
+
+<footer class="site-footer">
+  <div class="wrap footer-inner">
+    <p class="footer-brand">
+      <img src="img/mark-64.png" width="28" height="28" alt="FastCompute logo">
+      <span>FastCompute</span>
+      <span class="badge badge-alpha">Alpha</span>
+    </p>
+    <nav aria-label="Footer">
+      <ul class="footer-links">
+        <li><a href="https://github.com/Ishaanplaysz/FastCompute">GitHub</a></li>
+        <li><a href="https://github.com/Ishaanplaysz/FastCompute/discussions">Discussions</a></li>
+        <li><a href="https://github.com/Ishaanplaysz/FastCompute/issues/new/choose">Report a problem</a></li>
+        <li><a href="https://github.com/Ishaanplaysz/FastCompute/blob/main/legal/terms.txt">Terms and Privacy</a></li>
+        <li>Email: <a href="mailto:Support.FastCompute@gmail.com">Support.FastCompute@gmail.com</a></li>
+      </ul>
+    </nav>
+    <p class="footer-note">FastCompute is distributed as-is.</p>
+  </div>
+</footer>
+</body>
+</html>
