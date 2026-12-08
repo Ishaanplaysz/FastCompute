@@ -78,7 +78,58 @@
   function setState(s) {
     if (!s || typeof s !== 'object') return;
     FC.state = normalize(s);
+    openNewBoots(FC.state);
     scheduleRender();
+  }
+
+  // ---- The "Starting your computer" window (opened by app/main/main.js; the window itself is boot.html + js/boot.js)
+
+  // FC.openBoot(rental): opens (or brings to the front) the window that shows a mini-PC while it starts.
+  FC.openBoot = function (rental, opts) {
+    if (!rental || !rental.id) return;
+    FC.appWindow('openBoot', { rentalId: String(rental.id) }).then((ok) => {
+      if (!ok && !(opts && opts.auto)) FC.toast('info', 'Your computer is starting. You can watch it here in My stuff.');
+    }, () => {});
+  };
+
+  // Right after this window starts a mini-PC (Assemble in My cart, or renting a PC on the Rent page), its window opens
+  // by itself as soon as the new computer shows up in the state.
+  const bootSoon = new Map(); // rentalId -> when it was rented (ms)
+  const plainCall = FC.call;
+  FC.call = async function (method, callParams, opts) {
+    const result = await plainCall(method, callParams, opts);
+    if (result && typeof result === 'object' && (method === 'cart.assemble' || method === 'rent.minipc')) {
+      const ids = method === 'cart.assemble' ? (Array.isArray(result.rentalIds) ? result.rentalIds : []) : [result.rentalId];
+      for (const id of ids) if (typeof id === 'string' && id) bootSoon.set(id, Date.now());
+      if (FC.state) openNewBoots(FC.state);
+    }
+    return result;
+  };
+
+  function openNewBoots(s) {
+    for (const [id, at] of bootSoon) {
+      const r = s.rentals.find((x) => x.id === id);
+      if (!r) {
+        if (Date.now() - at > 60000) bootSoon.delete(id);
+        continue;
+      }
+      bootSoon.delete(id);
+      if (r.kind === 'minipc' && (r.start || ['requested', 'starting', 'booting'].includes(r.state))) FC.openBoot(r, { auto: true });
+    }
+  }
+
+  // That window says the computer is ready: open it here, like its Open terminal / Open desktop button.
+  let openWanted = null;
+  function openWantedComputer() {
+    if (!openWanted || !FC.state || !FC.state.ready) return;
+    const r = FC.state.rentals.find((x) => x.id === openWanted.id);
+    if (!r || r.state !== 'active' || r.start) {
+      if (Date.now() - openWanted.at > 60000 || (r && ['ended', 'out_of_credit', 'denied', 'error'].includes(r.state))) openWanted = null;
+      return;
+    }
+    openWanted = null;
+    if (r.os === 'ubuntu' && FC.openDesktop) FC.openDesktop(r);
+    else if (FC.openTerminal) FC.openTerminal(r);
   }
 
   FC.patchState = function (partial) {
@@ -121,6 +172,7 @@
       }
     }
     show(document.getElementById('net-banner'), ready && s.hub.connected === false);
+    openWantedComputer();
   }
 
   // FC.goTab(id, { view }) opens a page. view opens one part of it, e.g.
@@ -200,6 +252,11 @@
     FC.on('state', setState);
     FC.on('toast', (t) => {
       if (t && t.text) FC.toast(t.kind, t.text);
+    });
+    FC.on('app.openComputer', (m) => {
+      if (!m || typeof m.rentalId !== 'string') return;
+      openWanted = { id: m.rentalId, at: Date.now() };
+      openWantedComputer();
     });
     FC.goTab('home');
 

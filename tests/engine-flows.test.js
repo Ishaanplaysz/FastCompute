@@ -167,6 +167,36 @@ test('turning sharing on needs the host promise every time, and the share shows 
   await assert.rejects(hank.call('sharing.update', { kind: 'minipc', enabled: true }), /host rules first/, 'asked again next time');
 });
 
+test('People at the same time: the PC is split into equal places at the hub (v11) and in the market', async () => {
+  const { rows: [meta] } = await hub.db.query('select hub_version from hub_meta where id = 1');
+  await hub.db.query('update hub_meta set hub_version = greatest(hub_version, 11) where id = 1');
+  await hank.checkHub();
+  try {
+    await assert.rejects(hank.call('sharing.update', { kind: 'minipc', slots: 5 }), /between 1 and 4/);
+    const sharing = await hank.call('sharing.update', { kind: 'minipc', enabled: true, agreeHost: HOST, cores: 4, ramGb: 8, diskGb: 40, slots: 2 });
+    assert.equal(sharing.minipc.slots, 2);
+    const offer = await waitFor(async () => {
+      const o = await offerOf(hank);
+      return o?.active && o.slots === 2 ? o : null;
+    }, 20000, 'the places at the hub');
+    const listed = await waitFor(async () => (await rita.call('market.list', { kind: 'minipc' })).find((o) => o.offerId === offer.id),
+      20000, 'the split PC in the market');
+    assert.deepEqual([listed.slots, listed.slotsFree], [2, 2]);
+    assert.deepEqual(listed.slotCap, { cores: 2, ramGb: 4, diskGb: 20 });
+    assert.deepEqual(listed.cap, { cores: 2, ramGb: 4, diskGb: 20 }, 'one person never gets more than one place');
+
+    // Sharing fewer cores than people lowers the people; picking more people than cores is refused.
+    assert.equal((await hank.call('sharing.update', { kind: 'minipc', cores: 1 })).minipc.slots, 1);
+    await assert.rejects(hank.call('sharing.update', { kind: 'minipc', slots: 2 }), { message: 'Each person needs at least 1 core and 1 GB of memory. Pick up to 1 person.' });
+    await waitFor(async () => (await offerOf(hank))?.slots === 1, 20000, 'one place at the hub');
+  } finally {
+    await hank.call('sharing.update', { kind: 'minipc', enabled: false }).catch(() => {});
+    await hub.db.query('update offers set slots = null where device_id = $1', [hank.identity.deviceId]);
+    await hub.db.query('update hub_meta set hub_version = $1 where id = 1', [meta.hub_version]);
+    await hank.checkHub();
+  }
+});
+
 test('a share turned off right after it was first turned on is off at the hub too', async (t) => {
   // Until its next sync (and until the hub's answer to publishing it arrives) this PC has not seen its new offer;
   // turning it off must still reach the hub, or the market keeps showing a PC whose app says it is not sharing.

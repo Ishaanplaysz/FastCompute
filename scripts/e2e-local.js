@@ -1,4 +1,5 @@
 'use strict';
+process.env.FASTCOMPUTE_PREPARE_IMAGES = process.env.FASTCOMPUTE_PREPARE_IMAGES || '0'; // tests never start the background system downloads
 // End-to-end check on one PC: a local hub plus two engines, "alice" (hosts) and "bob" (rents),
 // connected directly over TCP. Uses a pretend mini-PC unless --real-vm is given.
 //   node scripts/dev.mjs node scripts/e2e-local.js [--real-vm] [--keep]

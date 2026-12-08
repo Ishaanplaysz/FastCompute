@@ -362,7 +362,7 @@ test('a ticket records the app version the app says it is', async () => {
   await post('/rest/v1/rpc/ensure_profile', {}, bearer(s.access_token));
   const send = (version) => post('/rest/v1/rpc/submit_ticket', { p_kind: 'problem', p_text: 'The app froze.', p_platform: 'phone' },
     { ...bearer(s.access_token), 'x-fastcompute-version': version });
-  const a = await send('V0.0.1.4');
+  const a = await send('V0.0.1.7');
   assert.equal(a.status, 200, a.text);
   assert.match(a.json.ticket, /^FC-\d{6}$/);
   // An app that says nonsense counts as 0.0.1.3: the hub serves it here (min 0.0.1.3) to see what its ticket records.
@@ -370,7 +370,7 @@ test('a ticket records the app version the app says it is', async () => {
   assert.equal(b.status, 200, b.text);
   const { rows } = await hub.db.query('select code, app_version, platform, kind, text from support_tickets where user_id = $1 order by id', [s.user.id]);
   assert.deepEqual(rows.map((r) => [r.code, r.app_version, r.platform, r.kind, r.text]), [
-    [a.json.ticket, '0.0.1.4', 'phone', 'problem', 'The app froze.'],
+    [a.json.ticket, '0.0.1.7', 'phone', 'problem', 'The app froze.'],
     [b.json.ticket, null, 'phone', 'problem', 'The app froze.'],
   ]);
 });

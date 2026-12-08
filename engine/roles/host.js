@@ -15,10 +15,31 @@ const { SSH_ED25519_PUBLIC: SSH_KEY_RE } = require('../identity');
 const REPORT_MS = 60 * 1000;
 const BACKUP_EVERY_MS = 10 * 60 * 1000;
 const MOVE_BACKUP_EVERY_MS = 4 * 60 * 1000;
-const KIND_FOR = { ssh: 'minipc', storage: 'storage', gpu: 'gpu' };
+const KIND_FOR = { ssh: 'minipc', console: 'minipc', storage: 'storage', gpu: 'gpu' };
 const KINDS = ['minipc', 'storage', 'gpu'];
 const OS_CHOICES = ['terminal', 'ubuntu'];
 const UBUNTU_MIN_RAM_GB = 2;
+const PREP_DELAY_MS = 90 * 1000;
+const PREP_MIN_FREE_BYTES = 6e9; // the Ubuntu download (0.6 GB), the setup (up to 3 GB) and the finished system (0.9 GB)
+
+/** Why this PC can't run mini-PCs (null if it can). The mini-PC program and system files are for 64-bit Intel/AMD. */
+function imagesUnsupported() {
+  const cpu = `${process.env.PROCESSOR_IDENTIFIER || ''} ${require('node:os').cpus()[0]?.model || ''}`;
+  if (process.arch !== 'x64' || /\bARM|Snapdragon|Qualcomm|Microsoft SQ/i.test(cpu)) {
+    return 'Mini-PCs need a 64-bit Intel or AMD processor. This PC can still rent computers and share storage.';
+  }
+  return null;
+}
+
+function freeDiskBytes(dir) {
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    const st = fs.statfsSync(dir);
+    return Number(st.bavail) * Number(st.bsize);
+  } catch {
+    return null;
+  }
+}
 
 function addUsage(a, b) {
   const out = { ...a };
@@ -110,11 +131,49 @@ class HostRole extends EventEmitter {
     for (const kind of KINDS) if (this.kindOn(kind)) this.ensureRunning(kind);
     this.stopReports = every(REPORT_MS, () => this.reportAll());
     this.stopBackups = every(60 * 1000, () => this.backupTick());
+    // A little after the app starts (so it starts fast), get the mini-PC systems ready in the background.
+    this.prepTimer = setTimeout(() => this.prepareImages(), PREP_DELAY_MS);
+    this.prepTimer.unref?.();
+  }
+
+  /**
+   * The user asked: "download the systems in the background", so a renter never waits for a download or setup.
+   * Even when this PC does not share yet, the small Linux (Alpine) and the Ubuntu desktop are made ready once, in the
+   * background: only on PCs that can run them (64-bit Intel or AMD; that is what the mini-PC program and the system
+   * files are made for) with enough free disk space. A failed try is repeated (up to 3 times per app start).
+   */
+  prepareImages(attempt = 1) {
+    this.prepTimer = null;
+    if (!this.started || this.engine.config.fakeVm || process.env.FASTCOMPUTE_PREPARE_IMAGES === '0') return;
+    const why = imagesUnsupported();
+    if (why) {
+      this.ubuntuImage = { state: 'unsupported', progress: 0, text: why };
+      this.log(`not preparing mini-PC systems: ${why}`);
+      this.emit('changed');
+      return;
+    }
+    const free = freeDiskBytes(require('../vm/paths').imagesDir());
+    if (free !== null && free < PREP_MIN_FREE_BYTES && !require('../vm/ubuntu-image').ubuntuImageReady()) {
+      this.ubuntuImage = { state: 'error', progress: 0, text: `Not enough free disk space for the Ubuntu desktop (needs ${PREP_MIN_FREE_BYTES / 1e9} GB).` };
+      this.log(`not preparing Ubuntu: only ${(free / 1e9).toFixed(1)} GB free`);
+      this.emit('changed');
+      return;
+    }
+    this.ensureBaseImage()
+      .then(() => this.ensureUbuntu())
+      .then(() => this.engine.syncNow?.(), (e) => {
+        if (!this.started || attempt >= 3) return;
+        this.log(`mini-PC systems not ready (try ${attempt} of 3): ${e.message.split('\n')[0]}; trying again in ${attempt * 3} min`);
+        this.prepTimer = setTimeout(() => this.prepareImages(attempt + 1), attempt * 3 * 60_000);
+        this.prepTimer.unref?.();
+      });
   }
 
   // App quit or sign-out: stop mini-PCs but keep their disks (rentals continue after a restart).
   async stop() {
     this.started = false;
+    if (this.prepTimer) clearTimeout(this.prepTimer);
+    this.prepTimer = null;
     if (this.stopReports) this.stopReports();
     if (this.stopBackups) this.stopBackups();
     this.stopReports = null;
@@ -307,6 +366,17 @@ class HostRole extends EventEmitter {
       sock.pipe(stream);
       return;
     }
+    if (purpose.kind === 'console') {
+      // The renter's "Starting your computer" window: the mini-PC's screen while it starts.
+      const e = this.vms.get(rental.rental_id);
+      if (!e || e.retired) {
+        refuse('Your mini-PC is not started yet.', true);
+        return;
+      }
+      sendStatus(stream, { ok: true });
+      await this.streamConsole(stream, e);
+      return;
+    }
     if (purpose.kind === 'storage') {
       const store = this.ensureStore();
       if (!store) {
@@ -329,6 +399,59 @@ class HostRole extends EventEmitter {
   }
 
   // ------------------------------------------------------------------ mini-PCs
+
+  /**
+   * Sends a starting mini-PC's screen (its serial console: what it prints while it boots) to the renter: the last
+   * 64 KB first, then new text as it comes, until it runs (plus 3 s), fails, stops, or 15 minutes pass. While this
+   * PC is still setting up the Ubuntu desktop (one time), it sends that setup's screen first.
+   */
+  async streamConsole(stream, e) {
+    let closed = false;
+    stream.on('close', () => { closed = true; });
+    stream.on('error', () => { closed = true; });
+    const vmLog = path.join(this.engine.profile.path('vms', e.id), 'serial.log');
+    const setupLog = () => {
+      const { VERSION } = require('../vm/ubuntu-image');
+      return path.join(require('../vm/paths').imagesDir(), `${VERSION}.build`, 'serial.log');
+    };
+    const started = Date.now();
+    let file = null;
+    let offset = 0;
+    let runningSince = 0;
+    while (!closed && !e.retired && Date.now() - started < 15 * 60_000) {
+      const now = e.state === 'preparing' && e.os === 'ubuntu' && this.ubuntuImage?.state === 'building' ? setupLog() : vmLog;
+      if (now !== file) {
+        if (file) stream.write('\n');
+        file = now;
+        offset = -1;
+      }
+      let size = -1;
+      try { size = fs.statSync(file).size; } catch { /* not there yet */ }
+      if (size >= 0) {
+        // First look (or the file started again after a restart): begin with its last 64 KB.
+        if (offset < 0 || size < offset) offset = Math.max(0, size - 64 * 1024);
+        if (size > offset) {
+          const len = Math.min(size - offset, 256 * 1024);
+          const buf = Buffer.alloc(len);
+          const fd = fs.openSync(file, 'r');
+          try {
+            fs.readSync(fd, buf, 0, len, offset);
+          } finally {
+            fs.closeSync(fd);
+          }
+          offset += len;
+          if (!closed) stream.write(buf);
+        }
+      }
+      if (e.state === 'running') {
+        runningSince = runningSince || Date.now();
+        if (Date.now() - runningSince > 3000) break;
+      }
+      if ((e.state === 'error' && !e.booting) || e.stopping) break;
+      await sleep(400);
+    }
+    if (!closed) stream.end();
+  }
 
   ensureBaseImage() {
     if (this.engine.config.fakeVm) {

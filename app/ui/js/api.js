@@ -19,6 +19,7 @@
   FC.isMock = wantMock;
   FC.apiReady = (async () => {
     if (wantMock) {
+      await FC.loadScript('js/boot-mock.js'); // demo "Starting your computer" screen (a mock add-on)
       await FC.loadScript('mock-api.js');
       if (!window.fcMock) throw new Error('The demo API did not load');
       FC.api = window.fcMock;
@@ -46,6 +47,14 @@
   FC.on = function (event, cb) {
     const off = FC.api.on(event, cb);
     return typeof off === 'function' ? off : () => {};
+  };
+
+  // The app's own windows (not the engine): FC.appWindow('openBoot' | 'openComputer' | 'close', args).
+  // Resolves false when there are none (the demo in a browser or the preview).
+  FC.appWindow = async function (op, args) {
+    if (!FC.api || typeof FC.api.window !== 'function') return false;
+    await FC.api.window(op, args || {});
+    return true;
   };
 
   window.addEventListener('unhandledrejection', (ev) => {

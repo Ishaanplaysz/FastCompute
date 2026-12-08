@@ -23,6 +23,7 @@ function defaultSettings(machine, profileDir) {
         cores: Math.max(1, Math.floor(cores / 2)),
         ramGb: Math.max(1, Math.floor(ramGb / 4)),
         diskGb: 20,
+        slots: 1, // "People at the same time": the shared amount is split equally between them (hub v11)
         internet: true,
         prices: { cpuCoreHour: 1, ramGbHour: 0.5, diskGbDay: 0.2, netGb: 0.5 },
         acceptCashHours: false,

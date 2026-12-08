@@ -80,6 +80,7 @@
 .computer-start[hidden] { display: none; }
 .computer-step { display: flex; justify-content: space-between; gap: 8px; font-size: var(--text-md); font-weight: 600; }
 .computer-step-pct { color: var(--muted); }
+.computer-watch { display: flex; justify-content: flex-start; margin-top: 2px; }
 .computer-progress { height: 10px; border-radius: 5px; }
 .computer-progress .progress-fill { background: var(--accent-emphasis); }
 .computer-parts { list-style: none; margin: 4px 0 8px; padding: 0; display: flex; flex-direction: column; gap: 6px; }

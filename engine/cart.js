@@ -11,6 +11,7 @@ const legal = require('./legal');
 const KINDS = { pc: 'minipc', gpu: 'gpu', storage: 'storage' };
 const PART_NAME = { pc: 'The PC', gpu: 'The graphics card', storage: 'The storage' };
 const OS_CHOICES = ['terminal', 'ubuntu', 'alpine'];
+const UBUNTU_NOT_READY = 'This PC is still getting Ubuntu ready. Pick Alpine, or another PC.';
 const WAIT_RETRY_MS = 3 * 60 * 1000;
 const WAIT_TEXT = 'Waiting for a storage host. Your files stay on this PC.';
 const round2 = (n) => Math.round(Number(n || 0) * 100) / 100;
@@ -185,9 +186,11 @@ class Cart {
       if (defaults && item.cores === undefined) item.cores = Math.max(1, Math.min(2, free('cores')));
       if (defaults && item.ramGb === undefined) item.ramGb = Math.max(1, Math.min(2, free('ramGb')));
       if (defaults && item.diskGb === undefined) item.diskGb = Math.max(1, Math.min(10, free('diskGb')));
-      if (item.cores > free('cores')) throw new Error(`That PC has only ${free('cores')} cores free.`);
-      if (item.ramGb > free('ramGb')) throw new Error(`That PC has only ${free('ramGb')} GB of memory free.`);
-      if (item.diskGb > free('diskGb')) throw new Error(`That PC has only ${free('diskGb')} GB of disk free.`);
+      // A PC split into places (hub v11): its cap is already what one person may use.
+      const most = (n, what) => (Number(offer.slots) > 1 ? `Each person can use at most ${n} ${what} on that PC.` : `That PC has only ${n} ${what} free.`);
+      if (item.cores > free('cores')) throw new Error(most(free('cores'), free('cores') === 1 ? 'core' : 'cores'));
+      if (item.ramGb > free('ramGb')) throw new Error(most(free('ramGb'), 'GB of memory'));
+      if (item.diskGb > free('diskGb')) throw new Error(most(free('diskGb'), 'GB of disk'));
       const pr = offer.prices || {};
       item.perHour = round2(item.cores * (pr.cpuCoreHour || 0) + item.ramGb * (pr.ramGbHour || 0) + (item.diskGb * (pr.diskGbDay || 0)) / 24);
       item.oneTime = 0;
@@ -223,6 +226,11 @@ class Cart {
     const pc = d.items.find((i) => i.kind === 'pc');
     if (!pc) throw new Error('Add a PC first. It is the brain of your computer.');
     if (os === 'ubuntu' && pc.ramGb < 2) throw new Error('The Ubuntu desktop needs at least 2 GB of RAM.');
+    if (os === 'ubuntu') {
+      // Ubuntu only on a PC whose host already has it ready (hosts that don't say count as not ready).
+      const offer = (await e.marketList({ kind: 'minipc', limit: 50 })).find((o) => o.offerId === pc.offerId);
+      if (offer && offer.desktopReady !== true) throw new Error(UBUNTU_NOT_READY);
+    }
     this.busy = true;
     const started = [];
     let part = 'pc';

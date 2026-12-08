@@ -1141,30 +1141,31 @@ test('ad farming: claims keep the IP, a ban blocks the account, the 2nd banned a
 test('app versions: the newest and the one before work, older apps are out of support', async () => {
   const info = await db.call(null, 'hub_info');
   assert.equal(info.hub, 11);
-  assert.equal(info.latest, '0.0.1.7');
-  assert.equal(info.min, '0.0.1.4');
+  assert.equal(info.latest, '0.0.1.8');
+  assert.equal(info.min, '0.0.1.7');
   assert.match(info.download, /^https:\/\/github\.com\/Ishaanplaysz\/FastCompute\/releases\/latest$/);
   assert.equal(info.support, 'Support.FastCompute@gmail.com');
   await assert.rejects(db.call(null, 'ensure_profile'), /not signed in/, 'only hub_info works signed out');
 
   const u = await user('versions');
   const as = (v) => db.call(u, 'ensure_profile', {}, { 'x-fastcompute-version': v === undefined ? null : v });
-  for (const ok of ['0.0.1.4', 'V0.0.1.4', '0.0.1.6', '0.0.1.7', '0.0.2']) assert.ok(await as(ok), `${ok} works`);
-  await assert.rejects(as('0.0.1.2'), /This version of FastCompute \(V0\.0\.1\.2\) is out of support\. Please update to the newest version \(V0\.0\.1\.7\)/);
+  for (const ok of ['0.0.1.7', 'V0.0.1.7', '0.0.1.8', '0.0.2']) assert.ok(await as(ok), `${ok} works`);
+  await assert.rejects(as('0.0.1.2'), /This version of FastCompute \(V0\.0\.1\.2\) is out of support\. Please update to the newest version \(V0\.0\.1\.8\)/);
+  await assert.rejects(as('0.0.1.6'), /\(V0\.0\.1\.6\) is out of support/, 'V0.0.1.8 serves V0.0.1.7 and newer');
   await assert.rejects(as('0.0.0.9'), /out of support/);
   // Apps that don't say their version (or say nonsense) count as 0.0.1.3: out of support since V0.0.1.6.
   await assert.rejects(as(undefined), /\(V0\.0\.1\.3\) is out of support.*releases\/latest/);
   await assert.rejects(as('0.0.1.3'), /out of support/);
   await assert.rejects(as('not-a-version'), /out of support/);
 
-  // A later release (0.0.1.8, serving 0.0.1.7 and newer) moves the window on: 0.0.1.4 stops working.
-  await db.query(`update hub_meta set latest_app = '0.0.1.8', min_app = '0.0.1.7'`);
+  // A later release (0.0.1.9, serving 0.0.1.8 and newer) moves the window on: 0.0.1.7 stops working.
+  await db.query(`update hub_meta set latest_app = '0.0.1.9', min_app = '0.0.1.8'`);
   try {
-    await assert.rejects(as('0.0.1.4'), /\(V0\.0\.1\.4\) is out of support\. Please update to the newest version \(V0\.0\.1\.8\)/);
-    assert.ok(await as('0.0.1.7'));
+    await assert.rejects(as('0.0.1.7'), /\(V0\.0\.1\.7\) is out of support\. Please update to the newest version \(V0\.0\.1\.9\)/);
     assert.ok(await as('0.0.1.8'));
+    assert.ok(await as('0.0.1.9'));
   } finally {
-    await db.query(`update hub_meta set latest_app = '0.0.1.7', min_app = '0.0.1.4'`);
+    await db.query(`update hub_meta set latest_app = '0.0.1.8', min_app = '0.0.1.7'`);
   }
 });
 
@@ -1179,7 +1180,7 @@ test('Help: problem reports and user reports get a ticket number; the reporter n
 
   await assert.rejects(db.call(renter, 'submit_ticket', { p_kind: 'problem', p_text: ' ' }), /a few words/);
   const t = await db.call(renter, 'submit_ticket', { p_kind: 'problem', p_text: 'My PC did not start', p_logs: 'line 1', p_platform: 'pc' },
-    { 'x-fastcompute-version': '0.0.1.4' });
+    { 'x-fastcompute-version': '0.0.1.7' });
   assert.match(t.ticket, /^FC-\d{6}$/);
   const report = await db.call(renter, 'submit_ticket', { p_kind: 'report', p_text: '', p_rental: r.rental_id, p_reason: 'rude' });
   assert.deepEqual(Object.keys(report), ['ticket'], 'only the ticket number comes back');
@@ -1189,7 +1190,7 @@ test('Help: problem reports and user reports get a ticket number; the reporter n
 
   const rows = (await db.query('select code, kind, reason, reported_user, app_version, platform, logs from support_tickets where user_id in ($1, $2) order by id', [renter, host])).rows;
   assert.deepEqual(rows.map((x) => [x.code, x.kind, x.reason, x.reported_user, x.app_version, x.platform, x.logs]), [
-    [t.ticket, 'problem', null, null, '0.0.1.4', 'pc', 'line 1'],
+    [t.ticket, 'problem', null, null, '0.0.1.7', 'pc', 'line 1'],
     [report.ticket, 'report', 'rude', host, APP_VERSION, '', null],
     [back.ticket, 'report', 'mining', renter, APP_VERSION, '', null],
   ]);
@@ -1465,7 +1466,16 @@ test('ad safety: admin tools list strikes, clear them, and unbanning lifts a 90-
 const NEW_APP = { 'x-fastcompute-version': '0.0.1.7' };
 const OLD_APP = { 'x-fastcompute-version': '0.0.1.6' };
 
-test('v10 prices: 100 credits is the most; more is refused in plain words, older apps are lowered to it', async () => {
+// Apps older than V0.0.1.7 are out of support since V0.0.1.8. The hub still has their rules, so these tests let them
+// in again for the length of the test.
+async function allowOldApps(t) {
+  const { rows: [m] } = await db.query('select min_app from hub_meta where id = 1');
+  await db.query(`update hub_meta set min_app = '0.0.1.4' where id = 1`);
+  t.after(() => db.query('update hub_meta set min_app = $1 where id = 1', [m.min_app]));
+}
+
+test('v10 prices: 100 credits is the most; more is refused in plain words, older apps are lowered to it', async (t) => {
+  await allowOldApps(t);
   const host = await user('cap-host');
   const hostDev = await device(host, 'pc-cap-host');
   const caps = { minipc: { cores: 2, ram_gb: 4, disk_gb: 10 }, gpu: { slots: 1 }, storage: { gb: 10 } };
@@ -1489,7 +1499,8 @@ test('v10 prices: 100 credits is the most; more is refused in plain words, older
   assert.deepEqual([off.active, off.prices.cpu_core_h], [false, most], 'turning a share off always works (the price is lowered)');
 });
 
-test('v10 storage: priced per GB and paid once when it starts, never per day; older apps send and see gb_day', async () => {
+test('v10 storage: priced per GB and paid once when it starts, never per day; older apps send and see gb_day', async (t) => {
+  await allowOldApps(t);
   const host = await user('store-host');
   const hostDev = await device(host, 'pc-store-host');
   const store = (prices, headers = NEW_APP) => db.call(host, 'upsert_offer', {

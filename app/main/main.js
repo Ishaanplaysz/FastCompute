@@ -503,6 +503,93 @@ ipcMain.handle('fc:call', async (event, method, params) => {
   return callEngine(method, params);
 });
 
+// ---------------------------------------------------------------------------- "Starting your computer" windows
+
+// One small window per starting mini-PC (boot.html?id=<rentalId>): its start progress and its screen while it starts.
+// When it is ready, the main window opens the computer (terminal or Ubuntu desktop) and the small window closes.
+// Closing it does not stop the computer. Ops (window.fc.window(op, args)):
+//   openBoot { rentalId }      opens (or brings to the front) the window for that mini-PC
+//   openComputer { rentalId }  shows the main window and asks it to open that computer (event 'app.openComputer')
+//   close                      closes the calling "Starting your computer" window
+const bootWins = new Map(); // rentalId -> BrowserWindow
+const cleanRentalId = (v) => (typeof v === 'string' && /^[\w-]{1,80}$/.test(v) ? v : null);
+
+function openBootWindow(rentalId) {
+  const old = bootWins.get(rentalId);
+  if (old && !old.isDestroyed()) {
+    if (old.isMinimized()) old.restore();
+    old.show();
+    old.focus();
+    return;
+  }
+  const bw = new BrowserWindow({
+    width: 900,
+    height: 640,
+    minWidth: 620,
+    minHeight: 480,
+    show: false,
+    backgroundColor: '#0d1117',
+    title: 'Starting your computer',
+    icon: logoIcon(256) || appIcon(64),
+    autoHideMenuBar: true,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      sandbox: true,
+      contextIsolation: true,
+      nodeIntegration: false,
+      spellcheck: false,
+    },
+  });
+  bw.removeMenu();
+  bw.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  bw.webContents.on('will-navigate', (e, url) => {
+    if (!url.startsWith('fc://app/')) e.preventDefault();
+  });
+  bw.once('ready-to-show', () => bw.show());
+  bw.on('closed', () => {
+    if (bootWins.get(rentalId) === bw) bootWins.delete(rentalId);
+  });
+  bootWins.set(rentalId, bw);
+  bw.loadURL(`fc://app/boot.html?id=${encodeURIComponent(rentalId)}`);
+}
+
+function openComputerInMain(rentalId) {
+  const fresh = !win || win.isDestroyed();
+  showWindow();
+  const send = () => {
+    if (win && !win.isDestroyed()) win.webContents.send('fc:event', 'app.openComputer', { rentalId });
+  };
+  if (fresh || win.webContents.isLoading()) win.webContents.once('did-finish-load', send);
+  else send();
+}
+
+ipcMain.handle('fc:window', async (event, op, args) => {
+  const url = event.senderFrame?.url || '';
+  if (!url.startsWith('fc://app/')) throw new Error('not allowed');
+  const a = args && typeof args === 'object' ? args : {};
+  switch (op) {
+    case 'openBoot': {
+      const id = cleanRentalId(a.rentalId);
+      if (!id) throw new Error('unknown computer');
+      openBootWindow(id);
+      return null;
+    }
+    case 'openComputer': {
+      const id = cleanRentalId(a.rentalId);
+      if (!id) throw new Error('unknown computer');
+      openComputerInMain(id);
+      return null;
+    }
+    case 'close': {
+      const bw = BrowserWindow.fromWebContents(event.sender);
+      if (bw && [...bootWins.values()].includes(bw)) setTimeout(() => !bw.isDestroyed() && bw.close(), 0);
+      return null;
+    }
+    default:
+      throw new Error(`unknown window op ${op}`);
+  }
+});
+
 // ---------------------------------------------------------------------------- removed features
 
 // Turbo (removed in V0.0.1.7) could add "Compute on FastCompute" to the Explorer right-click menu of every file.

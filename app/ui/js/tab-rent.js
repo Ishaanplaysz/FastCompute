@@ -38,7 +38,17 @@
   let polling = false;
   let timer = 0;
 
-  const capOf = (o) => (o.cap && typeof o.cap === 'object' ? o.cap : {});
+  // A PC split into places (slots, hub v11): one person can never rent more than one place (slotCap).
+  const capOf = (o) => {
+    const c = o.cap && typeof o.cap === 'object' ? o.cap : {};
+    const s = o.slotCap && typeof o.slotCap === 'object' ? o.slotCap : null;
+    if (!s) return c;
+    const out = Object.assign({}, c);
+    for (const k of ['cores', 'ramGb', 'diskGb']) if (out[k] !== undefined && s[k] !== undefined) out[k] = Math.min(num(out[k]), num(s[k]));
+    return out;
+  };
+  // "2 of 3 places free" for PCs shared with more than one person at the same time.
+  const placesText = (o) => (o.kind === 'minipc' && num(o.slots) > 1 ? `${num(o.slotsFree)} of ${num(o.slots)} places free` : '');
   const pricesOf = (o) => (o.prices && typeof o.prices === 'object' ? o.prices : {});
   function estimate(o, p) {
     if (o.kind === 'gpu') return num(p.gpuMinute) * 60;
@@ -69,7 +79,7 @@
     const c = capOf(o);
     if (o.kind === 'storage') return `${fmt.gb(c.gb)} free`;
     if (o.kind === 'gpu') return [o.gpuName || 'Graphics card', c.slots ? fmt.plural(num(c.slots), 'slot', 'slots') : ''].filter(Boolean).join(' · ');
-    return [c.cores !== undefined ? fmt.plural(num(c.cores), 'core', 'cores') : '', c.ramGb !== undefined ? `${num(c.ramGb)} GB RAM` : '', c.diskGb !== undefined ? `${num(c.diskGb)} GB disk` : ''].filter(Boolean).join(' · ');
+    return [c.cores !== undefined ? fmt.plural(num(c.cores), 'core', 'cores') : '', c.ramGb !== undefined ? `${num(c.ramGb)} GB RAM` : '', c.diskGb !== undefined ? `${num(c.diskGb)} GB disk` : '', placesText(o)].filter(Boolean).join(' · ');
   }
 
   function haystack(o) {
@@ -261,9 +271,9 @@
   // Hosts can let renters pay with Bonus hours (never for storage: credits only).
   const takesHours = (o) => !!o.acceptCashHours && o.kind !== 'storage';
   const HOURS_BADGE = ['Takes Bonus hours', 'blue'];
-  // Mini-PCs whose Ubuntu desktop is ready: it starts in about a minute (others can take 10 to 15 minutes the first time).
+  // Mini-PCs whose Ubuntu desktop is ready: only those can start Ubuntu (it starts in about a minute). Hosts that don't
+  // say (older apps) count as not ready.
   const hasDesktop = (o) => o.kind === 'minipc' && o.desktopReady === true;
-  const desktopOk = (o) => o.desktopReady !== false;
   const DESKTOP_BADGE = ['Desktop', 'grey'];
 
   function trustBadge(o) {
@@ -551,8 +561,8 @@
   }
   const HOURS_NOTE = 'The host has 10 minutes to say yes. You can see the answer in My stuff.';
 
-  // "What kind of PC?" A terminal, or an Ubuntu desktop (needs 2 GB of RAM or more; hosts without the desktop
-  // ready yet make it the first time).
+  // "What kind of PC?" A terminal, or an Ubuntu desktop (needs 2 GB of RAM or more, and only on a PC whose host
+  // already has the desktop ready).
   const UBUNTU_MIN_RAM = 2;
   function osRow(maxRam, desktopReady) {
     const make = (value, title, sub, disabled) => {
@@ -566,9 +576,8 @@
     const term = make('terminal', 'Terminal', 'A command line. Small and fast.');
     let sub = 'A full Linux desktop with Firefox. Needs 2 GB of RAM or more.';
     if (!fits) sub = 'This host does not have the 2 GB of RAM Ubuntu needs.';
-    // Not ready yet is fine: the host makes the desktop the first time (10 to 15 minutes).
-    else if (!desktopReady) sub = 'Needs 2 GB of RAM or more. This host may need 10 to 15 minutes to get the desktop ready the first time.';
-    const ubuntu = make('ubuntu', 'Ubuntu desktop', sub, !fits);
+    else if (!desktopReady) sub = 'This PC is still getting Ubuntu ready. Pick Terminal, or another PC.';
+    const ubuntu = make('ubuntu', 'Ubuntu desktop', sub, !fits || !desktopReady);
     term.input.checked = true;
     const el = h('fieldset', { class: 'os-row', id: 'rent-os' },
       h('legend', { class: 'field-label', text: 'What kind of PC?' }),
@@ -606,7 +615,7 @@
       const disk = selectRow('rent-disk', 'Disk', diskList, 'GB', last(diskList));
       const backup = ui.checkbox({ label: 'Keep a backup host (+25%)', sub: 'If this host goes offline, the backup takes over.', id: 'rent-backup', checked: true });
       pay = payRow(o, u);
-      const osPick = osRow(last(ramList), desktopOk(o));
+      const osPick = osRow(last(ramList), hasDesktop(o));
       const ramNote = h('p', { class: 'dialog-note', id: 'rent-ram-note', hidden: true });
       const calc = () => {
         // Ubuntu needs 2 GB of RAM or more: smaller amounts can't be picked, and a smaller pick goes up to 2 GB.

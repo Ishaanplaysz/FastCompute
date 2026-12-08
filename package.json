@@ -1,7 +1,7 @@
 {
   "name": "fastcompute",
   "productName": "FastCompute",
-  "version": "0.0.1.7",
+  "version": "0.0.1.8",
   "description": "Share and rent CPU, RAM, GPU and storage with credits, peer to peer.",
   "private": true,
   "main": "app/main/main.js",

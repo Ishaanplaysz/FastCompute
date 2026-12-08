@@ -77,7 +77,7 @@
       privacy: { privateMode: true, tor: { state: 'starting', progress: 0, message: 'Connecting to Tor…' } },
       machine: { cpuModel: 'AMD Ryzen 7 7840HS', cores: 8, ramGb: 16, gpuName: 'NVIDIA GeForce RTX 4060 Laptop GPU', gpuSupported: true, accel: 'tcg', diskFreeGb: 412 },
       sharing: {
-        minipc: { enabled: false, cores: 3, ramGb: 6, diskGb: 40, acceptCashHours: false, prices: { cpuCoreHour: 1.2, ramGbHour: 0.3, diskGbDay: 0.05 }, used: { cores: 0, ramGb: 0, diskGb: 0 }, guests: 0, status: null,
+        minipc: { enabled: false, cores: 3, ramGb: 6, diskGb: 40, slots: 1, acceptCashHours: false, prices: { cpuCoreHour: 1.2, ramGbHour: 0.3, diskGbDay: 0.05 }, used: { cores: 0, ramGb: 0, diskGb: 0 }, guests: 0, status: null,
           stoppingAt: null, desktop: { state: 'idle', progress: 0, text: '' } },
         storage: { enabled: false, gb: 50, folder: `${HOME}\\FastCompute\\Shared`, prices: { storageGb: 2 }, usedGb: 0, status: null, stoppingAt: null },
         gpu: { enabled: false, prices: { gpuMinute: 0.5 }, acceptCashHours: false, busy: false, status: null, stoppingAt: null },
@@ -240,15 +240,34 @@
   // Each demo host's Trust Score for this kind of sharing, and the hosts that take Bonus hours (not for storage).
   const TRUST = { A7F3: 14, '7A6C': 2, C4B8: 6, B2C9: 9, '9F0A': 0, E5D2: 21 };
   const CASH_HOURS = { A7F3: true, C4B8: true, E5D2: true };
-  // Hosts whose Ubuntu desktop is ready to rent (the others are still getting it ready).
+  // Hosts whose Ubuntu desktop is ready to rent (only those can start Ubuntu).
   const DESKTOP_READY = { A7F3: true, C4B8: true, E5D2: true };
+  // Demo PCs split into places (hub v11 slots): how many people at once, and how many places are taken.
+  const PLACES = { B2C9: { slots: 3, taken: 1 }, E5D2: { slots: 2, taken: 0 } };
+  const UBUNTU_NOT_READY = 'This PC is still getting Ubuntu ready. Pick Alpine or Terminal, or another PC.';
+  // What one person may rent from a demo PC: an equal part of a PC split into places (whole cores and GB, at least 1).
+  function slotCapOf(h) {
+    const p = PLACES[h.alias];
+    if (!p) return null;
+    const part = (v) => Math.max(1, Math.floor(v / p.slots));
+    return { cores: part(h.cores), ramGb: part(h.ramGb), diskGb: part(h.diskGb) };
+  }
+  function capFor(h) {
+    const s = slotCapOf(h);
+    return s ? { cores: Math.min(h.cores, s.cores), ramGb: Math.min(h.ramGb, s.ramGb), diskGb: Math.min(h.diskGb, s.diskGb) }
+      : { cores: h.cores, ramGb: h.ramGb, diskGb: h.diskGb };
+  }
   // A Bonus-hours request in the demo: the host says yes after a few seconds (debug.denyNext() makes it say no).
   let denyNext = false;
 
   function offerFor(kind, h) {
     // internet: true for every host on this version (a rented mini-PC uses the renter's own internet).
     const base = { offerId: `${kind}-${h.alias}`, kind, host: `Host #${h.alias}`, online: h.online, fast: h.fast, reliability: h.rel, internet: true, gpuName: h.gpu ? `NVIDIA GeForce ${h.gpu}`.replace('NVIDIA GeForce RX', 'AMD Radeon RX') : null, cpuModel: CPU_MODEL[h.alias] || null, trust: TRUST[h.alias] || 0, trustAll: (TRUST[h.alias] || 0) + 3, acceptCashHours: kind !== 'storage' && !!CASH_HOURS[h.alias] };
-    if (kind === 'minipc') return Object.assign(base, { desktopReady: !!DESKTOP_READY[h.alias], cap: { cores: h.cores, ramGb: h.ramGb, diskGb: h.diskGb }, prices: { cpuCoreHour: h.cpu, ramGbHour: h.ram, diskGbDay: h.disk }, estPerHour: r2(hourly(h, { cores: 2, ramGb: 4, diskGb: 20 }, false)) });
+    if (kind === 'minipc') {
+      const places = PLACES[h.alias];
+      return Object.assign(base, { desktopReady: !!DESKTOP_READY[h.alias], cap: capFor(h), prices: { cpuCoreHour: h.cpu, ramGbHour: h.ram, diskGbDay: h.disk }, estPerHour: r2(hourly(h, { cores: 2, ramGb: 4, diskGb: 20 }, false)),
+        slots: places ? places.slots : null, slotsFree: places ? places.slots - places.taken : null, slotCap: slotCapOf(h) });
+    }
     if (kind === 'storage') return Object.assign(base, { cap: { gb: h.sGb }, prices: { storageGb: r2(h.sDay * 100) }, estPerHour: r2((h.sDay * 10 * 2) / 24) });
     return Object.assign(base, { cap: { slots: 1 }, prices: { gpuMinute: h.gpuMinute }, estPerHour: r2(h.gpuMinute * 60) });
   }
@@ -260,8 +279,13 @@
     const out = [];
     for (const k of kinds) {
       let list = HOSTS.slice();
-      if (k === 'minipc') list = list.filter((h) => h.cores >= n(q.cores, 1) && h.ramGb >= n(q.ramGb, 1) && h.diskGb >= n(q.diskGb, 1));
-      else if (k === 'storage') list = list.filter((h) => h.sGb > 0 && h.sGb >= n(q.gb, 1));
+      if (k === 'minipc') {
+        list = list.filter((h) => {
+          const c = capFor(h);
+          const p = PLACES[h.alias];
+          return (!p || p.taken < p.slots) && c.cores >= n(q.cores, 1) && c.ramGb >= n(q.ramGb, 1) && c.diskGb >= n(q.diskGb, 1);
+        });
+      } else if (k === 'storage') list = list.filter((h) => h.sGb > 0 && h.sGb >= n(q.gb, 1));
       else list = list.filter((h) => h.gpu);
       for (const h of list) out.push(offerFor(k, h));
     }
@@ -900,6 +924,13 @@
       }
       if (p.kind === 'storage' && p.gb !== undefined) next.gb = clampInt(p.gb, 1, Math.max(1, m.diskFreeGb - 10));
       if (p.enabled !== undefined ? p.enabled : s.enabled) Object.assign(next, checkFits(p.kind, Object.assign({}, s, next), p));
+      if (p.kind === 'minipc') {
+        // "People at the same time" (1 to 4): each person needs at least 1 core and 1 GB, like the engine.
+        const c = Object.assign({}, s, next);
+        const most = Math.max(1, Math.min(4, Math.floor(n(c.cores, 1)), Math.floor(n(c.ramGb, 1)), Math.floor(n(c.diskGb, 1))));
+        if (p.slots !== undefined && clampInt(p.slots, 1, 4) > most) fail(`Each person needs at least 1 core and 1 GB of memory. Pick up to ${most} ${most === 1 ? 'person' : 'people'}.`);
+        next.slots = Math.min(most, p.slots !== undefined ? clampInt(p.slots, 1, 4) : clampInt(c.slots, 1, 4));
+      }
       Object.assign(s, next);
       if (p.enabled !== undefined) switchedByHand({ kind: p.kind }, !!p.enabled);
       if (p.enabled !== undefined && !!p.enabled !== s.enabled) {
@@ -965,6 +996,7 @@
       if (!offer) fail('No computer this big is free right now');
       const os = ['ubuntu', 'alpine'].includes(p.os) ? p.os : 'terminal';
       if (os === 'ubuntu' && need.ramGb < 2) fail('Ubuntu needs at least 2 GB of RAM. Pick 2 GB or more.');
+      if (os === 'ubuntu' && !offer.desktopReady) fail(UBUNTU_NOT_READY);
       if (p.payWith === 'cash_hours') return askWithHours(offer, { kind: 'minipc', spec: need, os, purpose: p.purpose || 'minipc' });
       const rate = r2(hourly(hostOf(offer.offerId), need, !!p.backup));
       if (state.user.credits < rate * 0.1) fail('Not enough credits. Share your PC to earn more.');
@@ -1489,6 +1521,7 @@
       const pc = items.find((x) => x.kind === 'pc');
       if (!pc) fail('Add a PC first. It is the brain of your computer.');
       if (os === 'ubuntu' && pc.ramGb < 2) fail('Ubuntu needs at least 2 GB of memory. Give your PC 2 GB or more.');
+      if (os === 'ubuntu' && !(offerById(pc.offerId) || {}).desktopReady) fail('This PC is still getting Ubuntu ready. Pick Alpine, or another PC.');
       for (const it of items) {
         const o = offerById(it.offerId);
         if (it.offerId && (!o || !o.online)) fail(`${it.host || 'A host'} is offline right now. Remove it from your cart or pick another host.`);

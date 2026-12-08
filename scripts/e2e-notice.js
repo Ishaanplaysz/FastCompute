@@ -1,4 +1,5 @@
 'use strict';
+process.env.FASTCOMPUTE_PREPARE_IMAGES = process.env.FASTCOMPUTE_PREPARE_IMAGES || '0'; // tests never start the background system downloads
 // "Stop sharing" with notice: alice hosts bob's mini-PC (no paid backup), carol also shares. Alice gives notice, takes it
 // back ("Keep sharing"), then gives 30 minutes of notice again: carol is picked as the new PC, alice copies bob's disk
 // there right away, and when the time is up the mini-PC moves to carol by itself, bob reconnects with his files, and

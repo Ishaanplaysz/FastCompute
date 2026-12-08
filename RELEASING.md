@@ -56,12 +56,21 @@ $env:GH_TOKEN = '<a token with repo and workflow access>'
 node scripts\upload-release-parts.js <path to FastCompute-Setup-V<version>.exe> --repo Ishaanplaysz/FastCompute --release <release id>
 ```
 
-It uploads 16 parts at once to a helper draft release, then starts the **Join release parts** workflow
+It cuts the file into parts of about 4 MB (at most 100 parts, so bigger parts for big files) and uploads 24 parts at
+once to a helper draft release, each part on its own new connection. When one part is done, that upload takes the
+next one. The last parts get smaller (down to 1/8 of the size), so all uploads finish close together, and a part
+that is much slower than the others is stopped and sent again on a new connection. Every 3 seconds it prints the
+progress, the speed and the time left. Then it starts the **Join release parts** workflow
 (`.github/workflows/join-release-parts.yml`). On GitHub that workflow joins the parts, checks the size and the
-SHA-256, attaches the whole file to the release and deletes the helper draft. The release id is the number in
+SHA-256, attaches the whole file to the release and deletes the helper draft. `--concurrency <1-64>` and
+`--part-mb <MB>` change the defaults. The release id is the number in
 `gh api repos/Ishaanplaysz/FastCompute/releases --jq ".[] | {id, tag_name, draft}"`. If something stops halfway,
 run the same command again with `--helper <helper id>` (the script prints it): parts that are already uploaded
 are skipped. Upload the small files (`latest.json`, `latest.json.sig`, `SHA256SUMS.txt`, the APK) the normal way.
+
+On the home Wi-Fi (2026-12-08) a 200 MB test file took 145 s to upload (1.4 MB/s) plus about 1 minute for the
+workflow. The old way (16 big parts) uploaded the 385 MB installer at 1.0 MB/s because the last big parts crawled
+on single slow connections. More than about 24 uploads at once did not make it faster there.
 
 ## One-time setup: the hub secret
 

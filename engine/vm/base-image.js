@@ -6,6 +6,7 @@
 
 const crypto = require('node:crypto');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 const paths = require('./paths');
@@ -128,7 +129,8 @@ async function verifySource(log) {
 }
 
 /** Boots the builder VM and waits until it has provisioned itself and powered off. */
-function runBuilder({ accel, root, cidata, serialLog, log, progress, memMb = 1536, timeoutMs = BUILD_TIMEOUT_MS, what = 'base-image' }) {
+function runBuilder({ accel, root, cidata, serialLog, log, progress, memMb = 1536, timeoutMs = BUILD_TIMEOUT_MS, what = 'base-image',
+  stallMs = 12 * 60_000 }) {
   return new Promise((resolve, reject) => {
     const args = [
       '-nodefaults', '-no-user-config', '-display', 'none', '-vga', 'none', '-monitor', 'none',
@@ -143,6 +145,8 @@ function runBuilder({ accel, root, cidata, serialLog, log, progress, memMb = 153
       '-device', 'virtio-rng-pci',
     ];
     const child = spawn(paths.qemuSystemExe(), args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    // A background job: the host's own programs come first.
+    try { os.setPriority(child.pid, os.constants.priority.PRIORITY_BELOW_NORMAL); } catch { /* not allowed: fine */ }
     let stderr = '';
     child.stdout.on('data', () => {});
     child.stderr.on('data', (d) => { stderr = (stderr + d.toString('utf8')).slice(-4000); });
@@ -154,6 +158,8 @@ function runBuilder({ accel, root, cidata, serialLog, log, progress, memMb = 153
     let failed = null;
     let doneAt = 0;
     let settled = false;
+    let grewAt = Date.now();
+    let lastStep = 'starting';
 
     const readSerial = () => {
       let fd;
@@ -161,6 +167,7 @@ function runBuilder({ accel, root, cidata, serialLog, log, progress, memMb = 153
         fd = fs.openSync(serialLog, 'r');
         const st = fs.fstatSync(fd);
         if (st.size > offset) {
+          grewAt = Date.now();
           const buf = Buffer.alloc(st.size - offset);
           fs.readSync(fd, buf, 0, buf.length, offset);
           offset = st.size;
@@ -173,7 +180,7 @@ function runBuilder({ accel, root, cidata, serialLog, log, progress, memMb = 153
             if ((m = /^FCB:(\d+):(.*)$/.exec(line))) {
               const pct = Number(m[1]);
               if (pct >= 100) { done = true; doneAt = Date.now(); }
-              else progress(10 + Math.round(pct * 0.7), m[2]);
+              else { lastStep = m[2]; progress(10 + Math.round(pct * 0.7), m[2]); }
             } else if ((m = /^FCB-ERROR:(.*)$/.exec(line))) {
               failed = m[1];
             } else if ((m = /^FCPKG:(\S+)$/.exec(line))) {
@@ -201,6 +208,11 @@ function runBuilder({ accel, root, cidata, serialLog, log, progress, memMb = 153
       if ((done || failed) && Date.now() - (doneAt || started) > 120_000) child.kill();
       if (Date.now() - started > timeoutMs) {
         failed = failed || `build timed out after ${timeoutMs / 60_000} min`;
+        child.kill();
+      }
+      // Installing packages prints a line every few seconds; nothing for a long time means it is stuck.
+      if (!done && !failed && Date.now() - grewAt > stallMs) {
+        failed = `nothing happened for ${Math.round(stallMs / 60_000)} minutes (stuck at: ${lastStep})`;
         child.kill();
       }
     }, 1000);

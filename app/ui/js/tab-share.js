@@ -273,7 +273,25 @@
   // ---------------------------------------------------------------- the Share your PC view
   const DISK_STEPS = [5, 10, 20, 40, 60, 80, 120, 160, 200, 300, 500, 1000];
   const STORAGE_STEPS = [5, 10, 20, 50, 100, 200, 500, 1000, 2000];
+  const PEOPLE_MAX = 4;
   let PC = null;
+
+  // What one person gets when the PC is split between `people` (like the hub: whole cores and GB, at least 1 each).
+  function eachGets(cores, ramGb, diskGb, people) {
+    const part = (v) => Math.max(1, Math.floor(num(v) / Math.max(1, people)));
+    return { cores: part(cores), ramGb: part(ramGb), diskGb: part(diskGb) };
+  }
+  // Each person needs at least 1 core, 1 GB of memory and 1 GB of disk, so never more people than that (and 4 at most).
+  const peopleMax = (cores, ramGb, diskGb) => Math.max(1, Math.min(PEOPLE_MAX, Math.floor(num(cores, 1)), Math.floor(num(ramGb, 1)), Math.floor(num(diskGb, 1))));
+
+  // "Each person gets up to 4 cores, 8 GB memory and 50 GB disk." Follows the dropdowns right away (before saving).
+  function paintEach() {
+    if (!t.mpEach) return;
+    const people = Math.max(1, Math.round(num(t.mpPeople.get(), 1)));
+    const e = eachGets(t.mpCores.get(), t.mpRam.get(), t.mpDisk.get(), people);
+    const what = `${fmt.plural(e.cores, 'core', 'cores')}, ${e.ramGb} GB memory and ${e.diskGb} GB disk.`;
+    setText(t.mpEach, people === 1 ? `One person at a time gets up to ${what}` : `Each person gets up to ${what}`);
+  }
 
   function mount(panel) {
     PC = { minipc: target({ kind: 'minipc' }), storage: target({ kind: 'storage' }), gpu: target({ kind: 'gpu' }) };
@@ -286,6 +304,10 @@
     t.mpCores = ui.selectField({ id: 'share-cores', label: 'CPU cores', sub: 'How many cores others can use', onCommit: (v) => PC.minipc.update({ cores: num(v) }) });
     t.mpRam = ui.selectField({ id: 'share-ram', label: 'Memory', sub: 'How much RAM others can use', onCommit: (v) => PC.minipc.update({ ramGb: num(v) }) });
     t.mpDisk = ui.selectField({ id: 'share-disk', label: 'Disk space', sub: 'Space for the mini-PCs you host', onCommit: (v) => PC.minipc.update({ diskGb: num(v) }) });
+    // "People at the same time": the cores, memory and disk are split equally between them (hub v11 places).
+    t.mpPeople = ui.selectField({ id: 'share-people', label: 'People at the same time', sub: 'How many people can rent your PC at once', onCommit: (v) => PC.minipc.update({ slots: num(v) }) });
+    t.mpEach = h('p', { class: 'card-note', id: 'share-minipc-each' });
+    for (const f of [t.mpPeople, t.mpCores, t.mpRam, t.mpDisk]) f.select.addEventListener('change', paintEach);
     t.mpPriceCore = priceField(PC.minipc, 'cpuCoreHour', 'share-price-core');
     t.mpPriceRam = priceField(PC.minipc, 'ramGbHour', 'share-price-ram');
     t.mpPriceDisk = priceField(PC.minipc, 'diskGbDay', 'share-price-disk');
@@ -295,7 +317,7 @@
     t.mpPrices = h('div', { class: 'field-group', id: 'share-minipc-prices' }, h('div', { class: 'field-group-title', text: 'Your prices' }),
       h('div', { class: 'price-grid' }, t.mpPriceCore.el, t.mpPriceRam.el, t.mpPriceDisk.el));
     t.mpHours = cashHoursBox(PC.minipc);
-    t.mp.card.body.append(t.mpNote, t.mpCores.el, t.mpRam.el, t.mpDisk.el, t.mpPrices, t.mpHours.el, t.mpNet, t.mpDesktop, t.mpUsing);
+    t.mp.card.body.append(t.mpNote, t.mpCores.el, t.mpRam.el, t.mpDisk.el, t.mpPeople.el, t.mpEach, t.mpPrices, t.mpHours.el, t.mpNet, t.mpDesktop, t.mpUsing);
 
     // Storage
     t.st = section(PC.storage, 'storage', 'Storage', 'Others keep files in a folder you choose.');
@@ -348,17 +370,22 @@
     t.mpCores.set(coresNow, { options: withCurrent(range(1, Math.max(1, maxCores)), coresNow).map((v) => ({ value: v, label: fmt.plural(v, 'core', 'cores') })), disabled: !canShare });
     t.mpRam.set(ramNow, { options: opt(withCurrent(range(1, Math.max(1, maxRam)), ramNow), 'GB'), disabled: !canShare });
     t.mpDisk.set(diskNow, { options: opt(choices(DISK_STEPS, maxDisk, diskNow), 'GB'), disabled: !canShare });
+    const peopleNow = Math.max(1, Math.round(num(mp.slots, 1)));
+    const peopleList = withCurrent(range(1, peopleMax(coresNow, ramNow, diskNow)), peopleNow);
+    t.mpPeople.set(peopleNow, { options: peopleList.map((v) => ({ value: v, label: fmt.plural(v, 'person', 'people') })), disabled: !canShare });
+    paintEach();
     t.mpPriceCore.set(num(mp.prices.cpuCoreHour), { disabled: !canShare });
     t.mpPriceRam.set(num(mp.prices.ramGbHour), { disabled: !canShare });
     t.mpPriceDisk.set(num(mp.prices.diskGbDay), { disabled: !canShare });
     t.mpHours.set(mp.acceptCashHours);
-    for (const el of [t.mpCores.el, t.mpRam.el, t.mpDisk.el, t.mpPrices, t.mpHours.el, t.mpNet]) show(el, canShare);
+    for (const el of [t.mpCores.el, t.mpRam.el, t.mpDisk.el, t.mpPeople.el, t.mpEach, t.mpPrices, t.mpHours.el, t.mpNet]) show(el, canShare);
     // The Ubuntu desktop that renters can pick (made once on this PC).
     const desk = mp.desktop && typeof mp.desktop === 'object' ? mp.desktop : {};
     let deskText = '';
     if (desk.state === 'building') deskText = `Ubuntu desktop: getting ready (${Math.round(clamp(num(desk.progress), 0, 100))}%)`;
     else if (desk.state === 'ready') deskText = 'Ubuntu desktop: ready';
     else if (desk.state === 'error') deskText = `Ubuntu desktop: ${desk.text || 'it could not get ready.'}`;
+    else if (desk.state === 'unsupported') deskText = desk.text || 'Mini-PCs need a 64-bit Intel or AMD processor.';
     setText(t.mpDesktop, deskText);
     t.mpDesktop.dataset.state = desk.state || '';
     show(t.mpDesktop, canShare && !!deskText);

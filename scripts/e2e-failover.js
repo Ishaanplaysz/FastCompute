@@ -1,4 +1,5 @@
 'use strict';
+process.env.FASTCOMPUTE_PREPARE_IMAGES = process.env.FASTCOMPUTE_PREPARE_IMAGES || '0'; // tests never start the background system downloads
 // Backup host check: alice hosts bob's mini-PC, carol is the backup host. Alice keeps a locked copy of
 // bob's private disk on carol; then alice disappears and carol takes over with bob's files.
 //   node scripts/dev.mjs node scripts/e2e-failover.js [--real-vm]

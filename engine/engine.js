@@ -75,6 +75,18 @@ function shareNeeds(share) {
   return { cores: 0, ramGb: 0, gb: 0 };
 }
 
+// "People at the same time" on the whole-PC share (hub v11 places, offers.slots): 1 to 4, and never more than the
+// cores, GB of memory or GB of disk shared, because each person gets an equal part with at least 1 of each.
+const PEOPLE_MAX = 4;
+function peopleMax(c = {}) {
+  const n = (v) => Math.max(1, Math.floor(Number(v) || 1));
+  return Math.max(1, Math.min(PEOPLE_MAX, n(c.cores), n(c.ramGb), n(c.diskGb)));
+}
+function peopleOf(c = {}) {
+  return clamp(Math.round(Number(c.slots) || 1), 1, peopleMax(c));
+}
+const UBUNTU_NOT_READY = 'This PC is still getting Ubuntu ready. Pick Alpine or Terminal, or another PC.';
+
 function specFromDb(spec = {}) {
   const out = {};
   for (const [ui, db] of Object.entries(SPEC_KEYS)) if (spec[db] !== undefined) out[ui] = Number(spec[db]);
@@ -839,6 +851,7 @@ class Engine extends EventEmitter {
       if (p.cores !== undefined) next.cores = intIn(p.cores, 1, Math.max(1, this.machine.cores - 1), 'Cores');
       if (p.ramGb !== undefined) next.ramGb = intIn(p.ramGb, 1, Math.max(1, this.machine.ramGb - 4), 'RAM');
       if (p.diskGb !== undefined) next.diskGb = intIn(p.diskGb, 1, Math.max(1, this.machine.diskFreeGb - 10), 'Disk');
+      if (p.slots !== undefined) next.slots = intIn(p.slots, 1, PEOPLE_MAX, 'People at the same time');
     } else if (kind === 'storage') {
       if (p.gb !== undefined) next.gb = intIn(p.gb, 1, Math.max(1, this.machine.diskFreeGb - 5), 'Storage');
     }
@@ -852,6 +865,14 @@ class Engine extends EventEmitter {
     }
     if (p.acceptCashHours !== undefined && kind !== 'storage') next.acceptCashHours = !!p.acceptCashHours; // storage: credits only
     this.fitShare(kind, next, p);
+    if (kind === 'minipc') {
+      // Each person needs at least 1 core and 1 GB: picking too many people is refused; sharing less lowers it.
+      const most = peopleMax(next);
+      if (p.slots !== undefined && next.slots > most) {
+        throw new Error(`Each person needs at least 1 core and 1 GB of memory. Pick up to ${most} ${most === 1 ? 'person' : 'people'}.`);
+      }
+      next.slots = peopleOf(next);
+    }
     if (p.enabled === true && cur.stoppingAt) await this.cancelNotice(kind, 'pc');
     if (p.enabled === true || !next.enabled) next.stoppingAt = null;
     if (cur.enabled && !next.enabled) await this.hostRole.releaseAll(kind, 'pc');
@@ -1020,6 +1041,9 @@ class Engine extends EventEmitter {
   async publishOffers() {
     if (!this.user || !this.identity?.deviceId) return;
     const sharing = this.profile.settings.sharing;
+    // Places ("People at the same time", p_slots) need hub v11; older hubs don't know the parameter.
+    if (!this.hubInfo && sharing.minipc?.enabled) await this.checkHub();
+    const places = Number(this.hubInfo?.hub) >= 11;
     let failed = null;
     for (const sh of sharesOf(sharing)) {
       const cfg = sh.cfg;
@@ -1039,6 +1063,7 @@ class Engine extends EventEmitter {
         p_prices: pricesToMicro(sh.kind, prices), p_internet: true, // mini-PCs use the renter's own internet
         p_accept_cash_hours: sh.kind !== 'storage' && !!cfg.acceptCashHours,
       };
+      if (sh.id === 'minipc' && places) args.p_slots = peopleOf(cfg);
       const promise = this.pendingHost;
       if (active && promise && (promise.id === sh.id || promise.id === '*')) args.p_agreed_host = promise.version;
       this.publishedOffers.add(key); // before the answer: a share turned off while it is on its way is turned off too
@@ -1124,6 +1149,11 @@ class Engine extends EventEmitter {
       gpuName: o.gpu_name || null,
       cpuModel: o.cpu_model || null,
       desktopReady: o.kind === 'minipc' && !!o.desktop_ready, // the Ubuntu desktop is ready on that PC (starts in a minute)
+      // A PC split into places (hub v11): how many people may rent it at once (null: not split), how many places are
+      // free, and the most one person may rent (cap is never more than that).
+      slots: o.kind === 'minipc' && Number(o.slots) > 0 ? Number(o.slots) : null,
+      slotsFree: o.kind === 'minipc' && Number(o.slots) > 0 ? Math.max(0, Number(o.slots_free) || 0) : null,
+      slotCap: o.kind === 'minipc' && o.slot_cap && typeof o.slot_cap === 'object' ? specFromDb(o.slot_cap) : null,
       estPerHour: o.est_per_hour === null || o.est_per_hour === undefined ? null : toCredits(o.est_per_hour),
     }));
   }
@@ -1154,9 +1184,17 @@ class Engine extends EventEmitter {
     let offer = offerId;
     if (!offer) {
       const list = await this.hub.rpc('list_offers', { p_kind: 'minipc', p_need: spec, p_limit: 20 });
-      const ok = list.find((o) => o.prices && (pay !== 'cash_hours' || o.accept_cash_hours));
-      if (!ok) throw new Error(pay === 'cash_hours' ? 'No host that takes Bonus hours has that much free right now.' : 'No host has that much free right now. Try smaller numbers.');
+      const ok = list.find((o) => o.prices && (pay !== 'cash_hours' || o.accept_cash_hours) && (system !== 'ubuntu' || o.desktop_ready === true));
+      if (!ok) {
+        throw new Error(system === 'ubuntu' ? 'No host with Ubuntu ready has that much free right now. Pick Alpine or Terminal, or try smaller numbers.'
+          : pay === 'cash_hours' ? 'No host that takes Bonus hours has that much free right now.' : 'No host has that much free right now. Try smaller numbers.');
+      }
       offer = ok.offer_id;
+    } else if (system === 'ubuntu') {
+      // Ubuntu only starts on a PC whose host already has it ready (hosts that don't say count as not ready).
+      const list = await this.hub.rpc('list_offers', { p_kind: 'minipc', p_need: spec, p_limit: 50 });
+      const listed = list.find((o) => o.offer_id === offer);
+      if (listed && listed.desktop_ready !== true) throw new Error(UBUNTU_NOT_READY);
     }
     const r = await this.hub.rpc('create_rental', {
       p_offer: offer, p_renter_device: this.identity.deviceId, p_spec: spec, p_backup: !!backup && pay === 'platform',
@@ -1532,6 +1570,7 @@ class Engine extends EventEmitter {
       case 'cart.assemble': return this.cart.assemble(p);
       case 'rental.end': return this.endRental(p);
       case 'rental.answer': return this.answerRequest(p);
+      case 'rental.bootConsole': this.requireUser(); return this.renterRole.bootConsole(p.rentalId);
       case 'desktop.open': this.requireUser(); return this.renterRole.openDesktop(p);
       case 'desktop.close': return this.renterRole.closeDesktop(p);
       case 'wallet.history': return this.walletHistory();

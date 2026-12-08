@@ -71,6 +71,8 @@
 //                                            //   the share takes no new renters and turns off by itself then
 //     minipc:  { enabled: boolean, cores: number, ramGb: number, diskGb: number,   // (a rented mini-PC always uses the
 //                                                                              //  RENTER's own internet, never mine)
+//                slots: number,              // "People at the same time" (1 to 4, hub v11): the cores, memory and disk
+//                                            //   are split equally between them (whole cores/GB, at least 1 each)
 //                prices: { cpuCoreHour: number, ramGbHour: number, diskGbDay: number },
 //                used: { cores: number, ramGb: number, diskGb: number }, guests: number,
 //                desktop: { state: 'idle'|'building'|'ready'|'error', progress: number, text: string } },
@@ -155,7 +157,8 @@ const METHODS = {
   'auth.signOut': '() -> {}  signs the current account out on this PC only (its sharing and rentals here stop, like a switch) '
     + 'and removes it from state.accounts',
 
-  'sharing.update': '({ kind: "minipc"|"storage"|"gpu", enabled?, cores?, ramGb?, diskGb?, gb?, prices?, acceptCashHours?, agreeHost? }) -> State.sharing  (throws a plain-English error when an amount is already shared). '
+  'sharing.update': '({ kind: "minipc"|"storage"|"gpu", enabled?, cores?, ramGb?, diskGb?, slots?, gb?, prices?, acceptCashHours?, agreeHost? }) -> State.sharing  (throws a plain-English error when an amount is already shared). '
+    + 'slots (minipc): people at the same time, 1 to 4, at most the cores and GB of memory shared ("Each person needs at least 1 core and 1 GB of memory. Pick up to 2 people."). '
     + 'Turning a share ON (enabled: true while it is off) needs agreeHost = state.legal.hostVersion, sent only after the person clicked Agree in the '
     + 'host dialog (legal.get hostTitle/hostText), every time; without it: "Please agree to the host rules first." '
     + 'prices: each 0 to 100 credits (more: "That price is too high. The most is 100 credits."); storage: { storageGb } per GB, paid once',
@@ -166,10 +169,11 @@ const METHODS = {
     + 'using it, so it turned off at once. Taking it back ("Keep sharing"): sharing.update({ kind, enabled: true })',
   'sharing.chooseFolder': '() -> { folder|null }  folder picker for shared storage',
 
-  'market.list': '({ kind: "all"|"minipc"|"storage"|"gpu", need?, limit? (<=50) }) -> [{ offerId, kind, host, hostName, online, fast, cap, prices, acceptCashHours, trust, trustAll, reliability, internet, gpuName, cpuModel, desktopReady, estPerHour }]  most trusted first '
+  'market.list': '({ kind: "all"|"minipc"|"storage"|"gpu", need?, limit? (<=50) }) -> [{ offerId, kind, host, hostName, online, fast, cap, prices, acceptCashHours, trust, trustAll, reliability, internet, gpuName, cpuModel, desktopReady, slots, slotsFree, slotCap, estPerHour }]  most trusted first '
     + '(hostName: the host\'s username or null: show it instead of host when set) '
     + '(storage prices: { storageGb } credits per GB, paid once) '
-    + '(desktopReady: mini-PCs whose host already has the Ubuntu desktop ready, so it starts in about a minute) '
+    + '(desktopReady: mini-PCs whose host already has the Ubuntu desktop ready; only those can start Ubuntu, others: "This PC is still getting Ubuntu ready...") '
+    + '(slots: a PC split into places, hub v11: people at the same time, or null; slotsFree: free places; slotCap: { cores, ramGb, diskGb } the most one person may rent; cap is never more than slotCap; PCs with no free place are not listed) '
     + '(internet: always true for hosts on this version, where mini-PCs use the renter\'s own internet; false only from old host apps)',
   'rent.minipc': '({ offerId?, cores, ramGb, diskGb, backup, payWith?: "platform"|"cash_hours", os?: "terminal"|"ubuntu"|"alpine", agreeRules }) -> { rentalId, state }  '
     + 'agreeRules = state.legal.rulesVersion, sent only after the person clicked Agree in the rules dialog (every time, before every new PC); '
@@ -195,6 +199,10 @@ const METHODS = {
   'rental.end': '({ rentalId }) -> {}  (a waiting Bonus-hours request is cancelled; as the host: says no). The pc of an assembled '
     + 'computer also stops its gpu and storage (storage stays with keepFiles); a "waiting" storage is just removed',
   'rental.answer': '({ rentalId, accept }) -> { state }  host says yes/no to a Bonus-hours request (earns Trust Score)',
+  'rental.bootConsole': '({ rentalId }) -> { found, state, ready, start, os, host, hostName, message, startedAt, screen: "live"|"waiting"|"none", '
+    + 'lines: string[] }  the "Starting your computer" window (asks about every second): the mini-PC\'s start progress (like '
+    + 'state.rentals[].start) and its screen while it starts (the last 400 plain-text lines it printed; untrusted, show as text only). '
+    + 'screen none = this host can not show it (older version) or nothing to show; found false = not one of my mini-PCs (any more)',
 
   'desktop.open': '({ rentalId, width?, height? }) -> { url, width, height }  Ubuntu PCs only: starts the desktop and returns a private '
     + 'ws://127.0.0.1:<port>/<secret> address carrying its screen (VNC/RFB, e.g. for noVNC). Size 800x600..3840x2160, default 1600x900',

@@ -1,6 +1,7 @@
 'use strict';
 // "Your computers" in My stuff: rentals that were assembled together (same computerId) show as ONE computer card
-// that lists its parts. While the PC starts (rentals[].start) the card shows a progress bar with the step; when it
+// that lists its parts. While the PC starts (rentals[].start) the card shows a progress bar with the step and
+// "Watch it start" (opens the "Starting your computer" window, js/boot.js); when it
 // is ready: Open terminal (Terminal, Alpine) or Open desktop (Ubuntu).
 (function () {
   const { h, setText, show, num, fmt, ui } = FC;
@@ -87,7 +88,9 @@
     const stepPct = h('span', { class: 'computer-step-pct num' });
     const fill = h('span', { class: 'progress-fill' });
     const bar = h('div', { class: 'progress computer-progress', role: 'progressbar', aria: { valuemin: '0', valuemax: '100', label: 'Starting' } }, fill);
-    const start = h('div', { class: 'computer-start', hidden: true }, h('div', { class: 'computer-step' }, stepText, stepPct), bar);
+    const watch = ui.button('Watch it start', { kind: 'soft', size: 'sm', icon: 'play', data: { act: 'watch' } });
+    const start = h('div', { class: 'computer-start', hidden: true }, h('div', { class: 'computer-step' }, stepText, stepPct), bar,
+      h('div', { class: 'computer-watch' }, watch));
     const parts = h('ul', { class: 'computer-parts', aria: { label: 'Parts' } });
     const quit = h('div', { class: 'flash flash-warn rental-quit', hidden: true });
     const meters = { cpu: ui.meter({ label: 'CPU', icon: '' }), ram: ui.meter({ label: 'Memory', icon: '' }), disk: ui.meter({ label: 'Disk', icon: '' }) };
@@ -103,9 +106,10 @@
       h('div', { class: 'rental-head' }, icon, h('div', { class: 'rental-titles' }, title, sub), badge.el),
       quit, start, parts, msg, meterBox, money,
       h('div', { class: 'rental-actions' }, desk, term, conn, stop, report));
-    el.fcRefs = { icon, title, sub, badge, start, stepText, stepPct, fill, bar, parts, quit, meters, meterBox, msg, money, desk, term, conn, stop, report };
+    el.fcRefs = { icon, title, sub, badge, start, stepText, stepPct, fill, bar, watch, parts, quit, meters, meterBox, msg, money, desk, term, conn, stop, report };
     desk.addEventListener('click', () => FC.openDesktop(el.fcBrain));
     term.addEventListener('click', () => FC.openTerminal(el.fcBrain));
+    watch.addEventListener('click', () => (FC.openBoot ? FC.openBoot(el.fcBrain) : null));
     conn.addEventListener('click', () => (FC.openConnect ? FC.openConnect(el.fcBrain) : null));
     stop.addEventListener('click', () => stopComputer(el.fcComputer, stop));
     return el;

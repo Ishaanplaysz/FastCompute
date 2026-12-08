@@ -5,6 +5,8 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('fc', {
   call: (method, params) => ipcRenderer.invoke('fc:call', String(method), params ?? {}),
+  // App windows (not the engine): openBoot / openComputer / close, see app/main/main.js
+  window: (op, args) => ipcRenderer.invoke('fc:window', String(op), args ?? {}),
   on: (event, cb) => {
     if (typeof cb !== 'function') return () => {};
     const handler = (_e, name, data) => {

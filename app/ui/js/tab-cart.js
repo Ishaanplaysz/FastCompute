@@ -226,7 +226,7 @@
     {
       os: 'ubuntu', name: 'Ubuntu Linux', icon: 'desktop', short: 'A desktop with windows.',
       what: 'A full desktop with windows and Firefox. Needs at least 2 GB of memory.',
-      start: 'The first start can take a few minutes.',
+      start: 'Only on a PC that already has Ubuntu ready. It starts in about a minute.',
       good: 'Good for browsing the web and apps with windows.',
     },
     {
@@ -273,9 +273,11 @@
 
   // "Pick a system": 3 big cards (a radio group: arrows move, click or Enter/Space picks). The box under them
   // tells about the card under the mouse or with the keyboard focus (else the picked one).
+  // Ubuntu needs 2 GB of memory and a PC whose host already has Ubuntu ready (desktopReady).
   // Resolves { os, keepFiles } or null.
-  function pickSystem(pc) {
-    const ubuntuOk = num(pc.ramGb) >= 2;
+  const UBUNTU_NOT_READY = 'This PC is still getting Ubuntu ready. Pick Alpine, or another PC.';
+  function pickSystem(pc, desktopReady) {
+    const bigEnough = num(pc.ramGb) >= 2;
     let picked = 'terminal';
     let showing = null;
     const cards = [];
@@ -286,7 +288,7 @@
     const infoNo = h('p', { class: 'sys-info-line sys-info-no', hidden: true });
     const info = h('div', { class: 'sys-info', id: 'sys-info', role: 'status', aria: { live: 'polite' } }, infoName, infoWhat, infoStart, infoGood, infoNo);
     const sysOf = (os) => SYSTEMS.find((x) => x.os === os);
-    const blocked = (os) => os === 'ubuntu' && !ubuntuOk;
+    const blocked = (os) => os === 'ubuntu' && (!bigEnough || !desktopReady);
     function paintInfo() {
       const sys = sysOf(showing || picked);
       setText(infoName, sys.name);
@@ -294,7 +296,8 @@
       setText(infoStart, sys.start || '');
       show(infoStart, !!sys.start);
       setText(infoGood, sys.good);
-      const no = blocked(sys.os) ? `Your PC has ${num(pc.ramGb)} GB of memory. Change it to 2 GB or more in My cart to pick Ubuntu.` : '';
+      let no = '';
+      if (blocked(sys.os)) no = bigEnough ? UBUNTU_NOT_READY : `Your PC has ${num(pc.ramGb)} GB of memory. Change it to 2 GB or more in My cart to pick Ubuntu.`;
       setText(infoNo, no);
       show(infoNo, !!no);
       info.dataset.os = sys.os;
@@ -317,7 +320,7 @@
       },
       h('span', { class: 'sys-icon', aria: { hidden: 'true' } }, FC.icon(sys.icon)),
       h('span', { class: 'sys-name', text: sys.name }),
-      h('span', { class: 'sys-short', text: off ? 'Needs 2 GB of memory' : sys.short }));
+      h('span', { class: 'sys-short', text: off ? (bigEnough ? 'Not ready on this PC yet' : 'Needs 2 GB of memory') : sys.short }));
       if (off) card.classList.add('is-off');
       card.addEventListener('click', () => pick(sys.os));
       card.addEventListener('mouseenter', () => { showing = sys.os; paintInfo(); });
@@ -360,6 +363,18 @@
   }
 
   let assembling = false;
+  // Does the cart's PC have Ubuntu ready? A fresh look at the market (the Rent page's list if that fails).
+  // Hosts that don't say (older apps) count as not ready.
+  async function desktopReadyOf(pc) {
+    let o = null;
+    try {
+      const list = await FC.call('market.list', { kind: 'minipc', limit: 50 }, { quiet: true });
+      o = Array.isArray(list) ? list.find((x) => x && x.offerId === pc.offerId) || null : null;
+    } catch (_) {
+      o = FC.offerById ? FC.offerById(pc.offerId) : null;
+    }
+    return !!o && o.desktopReady === true;
+  }
   async function assemble(btn) {
     if (assembling) return;
     if (!FC.requireAccount('Sign in to build a computer.')) return;
@@ -384,7 +399,7 @@
         if (answer === 'more') goRentPcs();
         if (answer !== 'build') return;
       }
-      const choice = await pickSystem(pc);
+      const choice = await pickSystem(pc, await desktopReadyOf(pc));
       if (!choice) return;
       // The FastCompute rules, every time before a computer starts.
       const rules = await FC.askRules();

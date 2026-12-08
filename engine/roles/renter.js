@@ -52,6 +52,59 @@ function startStep(hostText) {
   return { ...START.asking };
 }
 
+// The "Starting your computer" window shows a starting mini-PC's screen: the text it prints while it boots (its serial
+// console, sent by the host). The host is not trusted: only plain text lines are kept (no colour codes or other control
+// characters), at most CONSOLE_LINES lines of at most CONSOLE_LINE_CHARS characters.
+const CONSOLE_LINES = 400;
+const CONSOLE_LINE_CHARS = 500;
+const CONSOLE_IDLE_MS = 30000; // no window asked for the screen this long: close its tunnel and forget the text
+const CONSOLE_RETRY_MS = 3000;
+
+function cleanConsoleLine(raw, partial = false) {
+  let t = String(raw);
+  // A sequence cut in half at the end of what came so far: the rest comes later.
+  if (partial) t = t.replace(/\x1b(?:\[[0-?]*[ -/]*|\][^\x07\x1b]*|[P^_X][^\x1b]*|[ -/]*)$/, '');
+  t = t
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '') // OSC (window titles, links)
+    .replace(/\x1b[P^_X][^\x1b]*\x1b\\/g, '') // DCS, PM, APC, SOS strings
+    .replace(/(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]/g, '') // CSI (colours, cursor moves)
+    .replace(/\x1b[ -/]*[0-~]/g, ''); // other escapes
+  // A carriage return starts the line again (progress counters): keep what was written last.
+  const parts = t.split('\r').filter((p) => p.length);
+  t = parts.length ? parts[parts.length - 1] : '';
+  // Other control characters (tab stays), C1 controls and direction overrides.
+  t = t.replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '');
+  return t.length > CONSOLE_LINE_CHARS ? t.slice(0, CONSOLE_LINE_CHARS) : t;
+}
+
+// Collects a console stream (bytes or text) into clean lines, keeping the last `max`.
+class ConsoleText {
+  constructor(max = CONSOLE_LINES) {
+    this.max = max;
+    this.lines = [];
+    this.partial = '';
+    this.decoder = new StringDecoder('utf8');
+  }
+
+  write(chunk) {
+    const text = typeof chunk === 'string' ? chunk : this.decoder.write(chunk);
+    const parts = (this.partial + text).split('\n');
+    this.partial = parts.pop();
+    // A very long line without an end: show it as it is instead of growing forever.
+    if (this.partial.length > CONSOLE_LINE_CHARS * 8) {
+      parts.push(this.partial);
+      this.partial = '';
+    }
+    for (const p of parts) this.lines.push(cleanConsoleLine(p));
+    if (this.lines.length > this.max) this.lines.splice(0, this.lines.length - this.max);
+  }
+
+  snapshot() {
+    const tail = cleanConsoleLine(this.partial, true);
+    return (tail ? [...this.lines, tail] : this.lines.slice()).slice(-this.max);
+  }
+}
+
 // Most a rental can cost per hour (if it used everything it reserved), in credits.
 function maxRatePerHour(r) {
   const p = r.prices || {};
@@ -356,6 +409,8 @@ class RenterRole extends EventEmitter {
     this.desktops = new Map(); // rentalId -> { wss, token, port } (Ubuntu desktop screens)
     this.osCache = new Map(); // rentalId -> 'terminal' | 'ubuntu' | 'alpine'
     this.startedCache = new Map(); // rentalId -> true once its mini-PC was ready here (no start progress after that)
+    this.consoles = new Map(); // rentalId -> a starting mini-PC's screen for the "Starting your computer" window
+    this.consoleSweep = null;
     this.storage = null;
     this.gpuClient = null;
     this.cliPath = null;
@@ -390,6 +445,7 @@ class RenterRole extends EventEmitter {
     this.terms.clear();
     for (const s of this.sessions.values()) s.close();
     this.sessions.clear();
+    for (const id of [...this.consoles.keys()]) this.dropConsole(id);
     for (const b of this.bridges.values()) b.server.close();
     this.bridges.clear();
     for (const id of [...this.desktops.keys()]) this.closeDesktop({ rentalId: id });
@@ -608,6 +664,122 @@ class RenterRole extends EventEmitter {
           // already closed
         }
       }
+    }
+  }
+
+  // ------------------------------------------------------------------ the "Starting your computer" window
+
+  // What that window shows for one of my mini-PCs (it asks about every second): the start progress and the mini-PC's
+  // screen while it starts. Keeps ONE 'console' tunnel to the host per starting mini-PC while a window keeps asking,
+  // reconnects if it drops while the mini-PC still starts, and closes it when the mini-PC is ready or stopped, or when
+  // no window asked for 30 s. Hosts older than this window answer no: then there is only the progress (screen 'none').
+  bootConsole(rentalId) {
+    const id = String(rentalId || '');
+    const row = this.renting.find((x) => x.rental_id === id && x.kind === 'minipc') || null;
+    if (!row) {
+      return {
+        found: false, state: 'ended', ready: false, start: null, os: null, host: '', hostName: null,
+        message: 'This computer is not in your list any more.', startedAt: null, screen: 'none', lines: [],
+      };
+    }
+    const ui = this.rentalsState([row])[0];
+    const starting = !!ui.start && ui.state !== 'requested';
+    let c = this.consoles.get(id);
+    if (!c && starting) {
+      c = { text: new ConsoleText(), stream: null, connecting: false, unsupported: false, closed: false, retryAt: 0, failures: 0, askedAt: 0 };
+      this.consoles.set(id, c);
+      this.startConsoleSweep();
+    }
+    if (c) {
+      c.askedAt = Date.now();
+      // 'connecting': the mini-PC already runs and this PC is logging in, so there is nothing more to see.
+      if (starting && ui.start.step !== 'connecting') this.connectConsole(id, c);
+      else if (!ui.start) this.closeConsoleStream(c);
+    }
+    return {
+      found: true, state: ui.state, ready: ui.state === 'active' && !ui.start, start: ui.start, os: ui.os,
+      host: ui.host, hostName: ui.hostName, message: ui.message, startedAt: ui.startedAt,
+      screen: c && !c.unsupported ? (c.stream ? 'live' : 'waiting') : 'none',
+      lines: c ? c.text.snapshot() : [],
+    };
+  }
+
+  connectConsole(id, c) {
+    if (c.stream || c.connecting || c.unsupported || c.closed || Date.now() < c.retryAt) return;
+    const row = this.renting.find((x) => x.rental_id === id);
+    if (!row || ENDED.has(row.state) || row.state === 'requested' || row.host?.online === false) return;
+    c.connecting = true;
+    this.openTunnel(row, { kind: 'console' }, 20000).then((stream) => {
+      c.connecting = false;
+      if (c.closed || this.consoles.get(id) !== c) {
+        stream.destroy();
+        return;
+      }
+      c.stream = stream;
+      c.failures = 0;
+      let fresh = true;
+      stream.on('data', (d) => {
+        // Every connection starts with the last part of the screen again: start the text over.
+        if (fresh) {
+          fresh = false;
+          c.text = new ConsoleText();
+        }
+        c.text.write(d);
+      });
+      const gone = () => {
+        if (c.stream !== stream) return;
+        c.stream = null;
+        c.retryAt = Date.now() + CONSOLE_RETRY_MS;
+      };
+      stream.on('end', () => {
+        gone();
+        stream.destroy();
+      });
+      stream.on('close', gone);
+      stream.on('error', gone);
+    }, (e) => {
+      c.connecting = false;
+      if (e.retry === false) {
+        // The host answered no (an older host does not know this window): show only the progress.
+        c.unsupported = true;
+        this.log(`boot screen ${id.slice(0, 8)}: ${e.message}`);
+        return;
+      }
+      // e.retry: the mini-PC is not made yet on the host; anything else: the host could not be reached (try slower)
+      c.failures += 1;
+      c.retryAt = Date.now() + (e.retry ? CONSOLE_RETRY_MS : Math.min(30000, CONSOLE_RETRY_MS * c.failures));
+    });
+  }
+
+  closeConsoleStream(c) {
+    const s = c.stream;
+    c.stream = null;
+    if (s) s.destroy();
+  }
+
+  dropConsole(id) {
+    const c = this.consoles.get(id);
+    if (!c) return;
+    c.closed = true;
+    this.consoles.delete(id);
+    this.closeConsoleStream(c);
+    if (!this.consoles.size && this.consoleSweep) {
+      clearInterval(this.consoleSweep);
+      this.consoleSweep = null;
+    }
+  }
+
+  startConsoleSweep() {
+    if (this.consoleSweep) return;
+    this.consoleSweep = setInterval(() => this.sweepConsoles(), 5000);
+    this.consoleSweep.unref?.();
+  }
+
+  sweepConsoles(now = Date.now()) {
+    for (const [id, c] of [...this.consoles]) {
+      const row = this.renting.find((x) => x.rental_id === id);
+      if (!row || now - c.askedAt > CONSOLE_IDLE_MS) this.dropConsole(id);
+      else if (c.stream && !this.startOf(row)) this.closeConsoleStream(c);
     }
   }
 
@@ -940,4 +1112,4 @@ class RenterRole extends EventEmitter {
   }
 }
 
-module.exports = { RenterRole, startStep };
+module.exports = { RenterRole, startStep, cleanConsoleLine, ConsoleText, CONSOLE_LINES };

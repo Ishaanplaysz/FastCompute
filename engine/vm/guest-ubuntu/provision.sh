@@ -4,14 +4,23 @@
 # same "cidata" disk; fc-unlock, fc-lock, fc-seed-apply, sshd_config, proxy.sh and sudoers-fc are shared with the
 # Alpine image (engine/vm/guest). Progress goes to the serial console as "FCB:<percent>:<text>"; the host watches
 # for "FCB:100:done" (or "FCB-ERROR:") and waits for the power-off.
+#
+# The login prompt on the serial console (serial-getty) "hangs up" the console when it starts. If that happened
+# after this script opened the console, every later write failed and the script died without a word (the build
+# then hung at "stopping automatic updates", 8 Dec 2026). So: no login prompt on the console (a mini-PC never needs
+# one), switched off before the console is opened.
+systemctl mask --now serial-getty@ttyS0.service >/dev/null 2>&1 || true
 exec </dev/null >/dev/ttyS0 2>&1
 set -eu
 export DEBIAN_FRONTEND=noninteractive
-APT="apt-get -y -q -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold"
+APT="apt-get -y -q -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold -o Acquire::Retries=3"
 
 ok=0
 finish() {
-	if [ "$ok" = 1 ]; then echo "FCB:100:done"; else echo "FCB-ERROR:provisioning failed, see the log above"; fi
+	rc=$?
+	# Never stop half way here: the host waits for this power-off.
+	set +e
+	if [ "$ok" = 1 ]; then echo "FCB:100:done"; else echo "FCB-ERROR:provisioning failed (exit $rc), see the log above"; fi
 	sync
 	(sleep 5; poweroff) </dev/null >/dev/null 2>&1 &
 }
@@ -24,12 +33,32 @@ mkdir -p "$SRC"
 mount -t vfat -o ro LABEL=cidata "$SRC" 2>/dev/null || mount -t vfat -o ro LABEL=CIDATA "$SRC"
 
 step 14 "stopping automatic updates"
-systemctl stop unattended-upgrades.service apt-daily.service apt-daily-upgrade.service 2>/dev/null || true
-for t in apt-daily.timer apt-daily-upgrade.timer motd-news.timer; do systemctl disable --now "$t" 2>/dev/null || true; done
-while fuser /var/lib/dpkg/lock-frontend /var/lib/apt/lists/lock >/dev/null 2>&1; do sleep 2; done
+# Ubuntu's own updater may be running right after the first boot. Stopping it can take up to 30 minutes (its
+# services wait for it), so: mask it, give it 20 seconds, then kill it, wait at most 2 minutes for the package
+# locks, kill whatever still holds them, and let dpkg repair a half-finished install.
+systemctl mask apt-daily.service apt-daily-upgrade.service apt-daily.timer apt-daily-upgrade.timer \
+	unattended-upgrades.service motd-news.timer >/dev/null 2>&1 || true
+timeout 20 systemctl stop apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service apt-daily.service \
+	apt-daily-upgrade.service >/dev/null 2>&1 || true
+systemctl kill --signal=SIGKILL apt-daily.service apt-daily-upgrade.service unattended-upgrades.service >/dev/null 2>&1 || true
+pkill -9 -f unattended-upgrade >/dev/null 2>&1 || true
+pkill -9 -f apt.systemd.daily >/dev/null 2>&1 || true
+LOCKS="/var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock /var/cache/apt/archives/lock"
+waited=0
+while fuser $LOCKS >/dev/null 2>&1 && [ "$waited" -lt 120 ]; do
+	[ $((waited % 20)) -eq 0 ] && step 14 "waiting for Ubuntu's own updates to stop ($waited s)"
+	sleep 2
+	waited=$((waited + 2))
+done
+if fuser $LOCKS >/dev/null 2>&1; then
+	step 14 "stopping Ubuntu's own updates"
+	fuser -k -KILL $LOCKS >/dev/null 2>&1 || true
+	sleep 2
+fi
+dpkg --configure -a
 
 step 15 "updating the package index"
-apt-get update -q
+apt-get -o Acquire::Retries=3 update -q
 
 step 20 "installing the base packages"
 $APT install --no-install-recommends openssh-server sudo cryptsetup cryptsetup-bin e2fsprogs util-linux psmisc \

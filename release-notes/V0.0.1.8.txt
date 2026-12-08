@@ -1,0 +1,35 @@
+FastCompute V0.0.1.8 (Alpha)
+
+This is an Alpha: an early test version, so some things may not work yet.
+Please tell us when something goes wrong: in the app press Help, then
+Report a problem.
+
+What is new:
+
+- Watch your computer start! When you start a computer, a window opens
+  and shows its real screen while it starts, with a progress bar and about
+  how long it will take. It is free until it is ready: your credits only
+  start when your computer is on.
+- Fixed: the Ubuntu desktop could stop at 29% while a PC got it ready (and
+  your computer then waited at 32%). It now finishes. If something gets
+  stuck, the app notices, stops it and tries again by itself.
+- Computers that share now get the systems (Alpine and Ubuntu) ready in the
+  background, a little after the app opens. So when you rent, they are
+  already there. Ubuntu only shows up on PCs where it is ready.
+- Places: when you share your PC, you can pick how many people can use it
+  at the same time (1 to 4). Your PC is split fairly: with 2 places, each
+  person gets half.
+- The Rent page shows how many places are free on a PC.
+- Phone app: Me now has Delete my account. It opens a page that says how
+  to delete your account and your data.
+- A new web page tells you how to delete your account, and the Privacy
+  page now says who else gets some of your data and how long we keep it.
+
+A safety note:
+
+We built in as much safety as we could: locked mini-PCs, encrypted
+connections and rules against cheating. But no app can promise to be 100%
+safe, and FastCompute can not guarantee it either. Only share what you are
+okay with sharing, and never keep important or secret files on a rented PC.
+
+Your sign-in, settings and mini-PCs stay safe when you update.

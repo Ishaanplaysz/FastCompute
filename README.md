@@ -89,10 +89,12 @@ Want a short tour first? See [the website](https://ishaanplaysz.github.io/FastCo
 * **Pick a system.**
   * **Terminal**: the fastest, just a text window.
   * **Alpine Linux**: the same small Linux, with Python, Git, nano, htop, ffmpeg and zip ready.
-  * **Ubuntu Linux**: a full desktop with windows and Firefox. It needs 2 GB of memory or more, and the first
-    start can take a few minutes.
+  * **Ubuntu Linux**: a full desktop with windows and Firefox. It needs 2 GB of memory or more. It is only offered
+    on PCs that already have it ready, so you never wait for a download.
 
-  A progress bar shows each step. Then press **Open terminal** or **Open desktop**. **Keep my files** keeps your
+  A window opens and shows your computer's real screen while it starts, with a progress bar and about how long it
+  will take. It is free until it is ready: credits only start when your computer is on. Then press
+  **Open terminal** or **Open desktop**. **Keep my files** keeps your
   files in your storage, on other people's PCs, even when your computer is off.
 * **Share your PC.** Let others use your spare cores, memory, disk, graphics card and storage. You pick the
   prices (at most 100 credits each) and earn credits.
@@ -156,10 +158,14 @@ flowchart LR
   Git, nano, htop, ffmpeg and zip ready. To keep hosts safe, renters can't install extra system programs.
   **Ubuntu Linux** is Ubuntu 24.04 with XFCE and Firefox (2 GB RAM
   or more). Its screen is a private VNC screen inside the mini-PC (127.0.0.1 only); your app reaches it through
-  SSH inside the encrypted tunnel (`desktop.open`). Hosts build the Ubuntu image once, in the background, when
-  they share their PC (download about 620 MB + setup, about 15 minutes);
+  SSH inside the encrypted tunnel (`desktop.open`). Every PC with the app (64-bit Intel or AMD, at least 6 GB free)
+  makes the systems ready once, in the background, about 90 seconds after it starts, even before it shares
+  (Ubuntu: download about 620 MB + setup, about 12 to 15 minutes; a stuck setup is stopped after 12 minutes without
+  progress and tried again, up to 3 times). Renters only get Ubuntu on PCs where it is ready.
   `node scripts\dev.mjs node scripts\build-ubuntu-image.js` builds it by hand. Windows is not offered (its license
   does not allow renting it out).
+* **Start window**: while a mini-PC starts, the renter's app shows its real screen (the host sends the mini-PC's
+  serial console through the tunnel, `console` request), with the steps, a progress bar and the time left.
 * **Private disk**: your files live on a LUKS-encrypted disk inside the mini-PC. The key is made on your PC and
   never leaves it, so the host only ever stores scrambled data.
 * **Storage**: files are cut into chunks, encrypted on your PC (AES-256-GCM) and kept on 2 hosts. Hosts only see
@@ -287,6 +293,11 @@ FastCompute app must be open).
    the same fields as before). New admin tools: `admin_ad_strikes(days)`, `admin_clear_ad_strikes(email)`.
    **Hub v10 (V0.0.1.7: price limits, storage paid once, usernames):** run `setup.sql` FIRST, then publish the
    apps. Nothing is lost and the V0.0.1.4 apps keep working; prices above the new limit are lowered to it.
+   **Hub v11 (places / "slots"):** a host can split a whole-PC share into 1 to 4 equal places ("People at the same
+   time" on the Share page; `upsert_offer(..., p_slots)`, column `offers.slots`). At most that many people rent it at
+   once, each with at most an equal part of the cores, memory and disk. `list_offers` adds `slots`, `slots_free` and
+   `slot_cap`, and hides PCs whose places are all taken; backup copies don't take a place. Older apps send no
+   `p_slots`: new shares are not split (like before) and saved shares keep their places. Run `setup.sql` FIRST.
    AdMob server-side verification (optional, needs your own AdMob ad unit):
    [supabase/functions/admob-ssv/README.md](supabase/functions/admob-ssv/README.md).
    Releases and the GitHub workflow that updates the hub by itself: see [RELEASING.md](RELEASING.md).

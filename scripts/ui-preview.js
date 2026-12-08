@@ -144,7 +144,7 @@ function pageAudit() {
   else if (visibleNow('#block-layer').length && !document.body.classList.contains('block-raised')) roots = visibleNow('#block-layer .block-card');
   else if (visibleNow('#terminal-layer').length) roots = visibleNow('#terminal-layer');
   else if (visibleNow('.dialog-backdrop:not(.leaving) .dialog').length) roots = visibleNow('.dialog-backdrop:not(.leaving) .dialog').slice(-1);
-  else roots = visibleNow('#app').concat(visibleNow('.popover:not(.leaving)'));
+  else roots = visibleNow('#app, #boot').concat(visibleNow('.popover:not(.leaving)')); // #boot: the "Starting your computer" window
   roots = roots.concat(visibleNow('#toasts'));
   res.layer = roots.map((r) => r.id || r.className.split(' ')[0]).join('+');
   const inRoots = (el) => roots.some((r) => r.contains(el));
@@ -231,7 +231,7 @@ function pageAudit() {
   res.texts.sort((a, b) => a.y - b.y || a.x - b.x);
   res.emoji = res.texts.filter((t) => /\p{Extended_Pictographic}/u.test(t.text)).map((t) => t.text).slice(0, 10);
 
-  const layerOf = (el) => el.closest('.block-card, .dialog, .popover, .toasts, .terminal-layer, .loading, #app');
+  const layerOf = (el) => el.closest('.block-card, .dialog, .popover, .toasts, .terminal-layer, .loading, #app, #boot');
   for (const b of document.querySelectorAll('.btn-primary, .btn-register')) {
     if (!shown(b)) continue;
     const r = b.getBoundingClientRect();
@@ -1265,6 +1265,43 @@ async function tour() {
     await shot('81-sparse-share');
     await tab('home');
     await shot('82-sparse-home');
+  });
+
+  // The "Starting your computer" window (boot.html, demo add-on js/boot-mock.js) at its own size: before the screen
+  // shows anything, Alpine starting, Ubuntu's one-time setup, a host too old to show its screen, a failed start, ready.
+  await step('boot', async () => {
+    win.setContentSize(900, 640);
+    const bootPage = async (id, at) => {
+      await win.loadURL(`fc://app/boot.html?mock=1&id=${id}&at=${at}`);
+      await waitFor(`(document.getElementById('boot-pct') && document.getElementById('boot-pct').textContent !== '0%')
+        || (document.getElementById('boot-problem') && !document.getElementById('boot-problem').hidden)`, `boot window ${id}`, 8000);
+      await sleep(1300);
+    };
+    try {
+      await bootPage('demo-alpine', 0);
+      report.checks.bootWaiting = await js(`document.getElementById('boot-screen-wait').textContent`);
+      await shot('90-boot-waiting', 'Starting your computer: before the screen shows anything');
+      await bootPage('demo-alpine', 7);
+      report.checks.bootLines = await js(`document.getElementById('boot-screen-text').textContent.split('\\n').length`);
+      report.checks.bootEta = await js(`document.getElementById('boot-eta').textContent`);
+      report.checks.bootFree = await js(`document.getElementById('boot-free').textContent`);
+      await shot('91-boot-screen', 'Alpine starting: progress, time left, free note, its screen');
+      await bootPage('demo-ubuntu', 4);
+      report.checks.bootUbuntuEta = await js(`document.getElementById('boot-eta').textContent`);
+      await shot('92-boot-ubuntu-setup', 'Ubuntu: Getting Ubuntu ready (one time) with a real %');
+      await bootPage('demo-old', 7);
+      report.checks.bootOldHost = await js(`document.getElementById('boot-screen-wait').textContent`);
+      await shot('93-boot-old-host', 'a host too old to show its screen: progress only');
+      await bootPage('demo-fail', 8);
+      report.checks.bootFail = await js(`document.getElementById('boot-problem').textContent`);
+      await shot('94-boot-failed', 'it could not start: simple message + Close');
+      await bootPage('demo-alpine', 20);
+      await waitShown('#boot-open');
+      report.checks.bootReady = await js(`document.getElementById('boot-title').textContent`);
+      await shot('95-boot-ready', 'ready: Your computer is ready! + Open my computer');
+    } finally {
+      win.setContentSize(WIDTH, HEIGHT);
+    }
   });
 }
 

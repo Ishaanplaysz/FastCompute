@@ -1,0 +1,28 @@
+/* "Starting your computer" window (boot.html, js/boot.js): progress, time left, the mini-PC's screen while it starts */
+body.boot-page { overflow: hidden; }
+.boot { display: flex; flex-direction: column; gap: 14px; height: 100%; box-sizing: border-box; padding: 20px 24px; }
+.boot-head { display: flex; align-items: center; gap: 14px; }
+.boot-icon { display: flex; align-items: center; justify-content: center; flex: none; width: 44px; height: 44px; border-radius: var(--radius-md); background: var(--accent-subtle); color: var(--accent); }
+.boot-icon svg { width: 24px; height: 24px; }
+.boot-titles { min-width: 0; }
+.boot-title { margin: 0; font: 600 var(--text-2xl)/1.25 var(--font-display); color: var(--fg); }
+.boot-sub { margin: 2px 0 0; color: var(--muted); font-size: 15px; }
+.boot-sub:empty { display: none; }
+.boot-status { display: flex; flex-direction: column; gap: 8px; }
+.boot-step-row { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; font-size: var(--text-lg); }
+.boot-step { font-weight: 600; }
+.boot-pct { font-weight: 600; color: var(--fg); }
+.boot-progress { height: 10px; border-radius: 5px; }
+.boot-progress.is-done .progress-fill { background: var(--success); }
+.boot-progress.is-failed .progress-fill { background: var(--danger); }
+.boot-eta { margin: 0; min-height: 22px; font-size: 15px; color: var(--fg); }
+.boot-detail { margin: 0; font-size: 15px; color: var(--muted); }
+.boot-free { margin: 0; padding: 10px 14px; border: 1px solid var(--success-muted); border-radius: var(--radius-md); background: var(--success-subtle); color: var(--fg); font-size: 15px; }
+.boot-problem { padding: 10px 14px; border: 1px solid var(--danger-muted); border-radius: var(--radius-md); background: var(--danger-subtle); color: var(--fg); font-size: 15px; }
+.boot-screen { flex: 1 1 auto; min-height: 120px; overflow: auto; box-sizing: border-box; padding: 12px 14px; border: 1px solid var(--border); border-radius: var(--radius-md); background: #000; }
+.boot-screen:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.boot-screen-text { margin: 0; font: 14px/1.45 var(--mono); color: #d0d7de; white-space: pre-wrap; overflow-wrap: anywhere; }
+.boot-screen-wait { margin: 0; font: 15px/1.5 var(--mono); color: #b1bac4; }
+.boot-foot { display: flex; align-items: center; gap: 16px; }
+.boot-note { flex: 1; margin: 0; font-size: 15px; color: var(--muted); }
+.boot-actions { display: flex; flex: none; gap: 8px; }
