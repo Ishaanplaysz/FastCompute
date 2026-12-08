@@ -137,22 +137,65 @@
     }
   }
 
+  // The visitor's system, from the browser's own description. Only used to suggest the right download.
+  function detectPlatform() {
+    var ua = (window.navigator && window.navigator.userAgent) || '';
+    if (/Android/i.test(ua)) return 'android';
+    if (/iPhone|iPad|iPod/i.test(ua)) return 'ios';
+    if (/Windows NT/i.test(ua) && !/Windows Phone/i.test(ua)) return 'windows';
+    return 'other';
+  }
+
+  function byId(id) {
+    return document.getElementById(id);
+  }
+
   // Download buttons: they point at the Releases page until the newest release says which files to use.
+  // The hero button downloads the file for this device (Windows or Android) once it is known.
   function setupDownloads() {
+    var platform = detectPlatform();
+    if (platform === 'android' || platform === 'ios') document.documentElement.classList.add('is-phone');
     var targets = [
-      { id: 'dl-windows', match: function (name) { return /^FastCompute-Setup.*\.exe$/i.test(name); } },
-      { id: 'dl-android', match: function (name) { return /\.apk$/i.test(name); } }
+      { key: 'windows', label: 'Download for Windows', match: function (name) { return /^FastCompute-Setup.*\.exe$/i.test(name); } },
+      { key: 'android', label: 'Download for Android', match: function (name) { return /\.apk$/i.test(name); } }
     ].map(function (t) {
-      return { link: document.getElementById(t.id), meta: document.getElementById(t.id + '-meta'), match: t.match };
+      var id = 'dl-' + t.key;
+      return { key: t.key, label: t.label, match: t.match, link: byId(id), meta: byId(id + '-meta'), check: byId(id + '-check'),
+        sha: byId(id + '-sha'), forMe: byId(id + '-for'), card: byId('dl-card-' + t.key), asset: null };
     }).filter(function (t) {
       return t.link && t.meta;
     });
     if (!targets.length) return;
+    var hero = byId('hero-download');
+    var heroLabel = byId('hero-download-label');
+    var heroNote = byId('hero-note');
+    var released = byId('dl-released');
+    var notes = byId('dl-notes');
+    var mine = null;
+    targets.forEach(function (t) {
+      if (t.key === platform) mine = t;
+    });
+    if (mine) {
+      if (mine.forMe) mine.forMe.hidden = false;
+      if (mine.card) mine.card.classList.add('is-mine');
+      if (heroLabel) heroLabel.textContent = mine.label;
+    }
 
     function comingSoon(t) {
       t.link.href = RELEASES_URL;
       t.meta.textContent = 'Coming soon';
       t.meta.setAttribute('data-state', 'soon');
+      t.asset = null;
+      if (t.check) t.check.hidden = true;
+    }
+
+    // GitHub could not be asked (busy, offline, an old browser): the button opens the newest release on GitHub.
+    function unknown(t) {
+      t.link.href = RELEASES_URL + '/latest';
+      t.meta.textContent = 'Opens the download page on GitHub';
+      t.meta.setAttribute('data-state', 'unknown');
+      t.asset = null;
+      if (t.check) t.check.hidden = true;
     }
 
     function sizeText(bytes) {
@@ -160,10 +203,30 @@
       return Math.max(1, Math.round(bytes / 1024)) + ' KB';
     }
 
+    function dateText(d) {
+      try {
+        return d.toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' });
+      } catch (e) {
+        return d.toISOString().slice(0, 10);
+      }
+    }
+
     function usable(asset) {
       return !!asset && typeof asset.name === 'string' && typeof asset.browser_download_url === 'string' &&
         asset.browser_download_url.indexOf(DOWNLOAD_PREFIX) === 0 && typeof asset.size === 'number' &&
         isFinite(asset.size) && asset.size > 0;
+    }
+
+    // The hero button: the file for this device when there is one, otherwise the download section.
+    function updateHero(tag, state) {
+      if (!hero) return;
+      if (mine && mine.asset) {
+        hero.href = mine.asset.browser_download_url;
+        if (heroNote) heroNote.textContent = 'Free' + (tag ? ' \u00b7 Version ' + tag : '') + ' \u00b7 ' + sizeText(mine.asset.size);
+      } else {
+        hero.href = '#download';
+        if (heroNote) heroNote.textContent = mine && state === 'soon' ? 'Coming soon. Free for Windows and Android.' : 'Free for Windows and Android.';
+      }
     }
 
     function apply(release) {
@@ -182,19 +245,58 @@
           comingSoon(t);
           return;
         }
+        t.asset = asset;
         t.link.href = asset.browser_download_url;
         t.meta.textContent = (tag ? 'Version ' + tag + ' \u00b7 ' : '') + sizeText(asset.size);
         t.meta.setAttribute('data-state', 'ready');
+        var digest = typeof asset.digest === 'string' && /^sha256:[0-9a-f]{64}$/.test(asset.digest) ? asset.digest.slice(7) : '';
+        if (t.check && t.sha && digest) {
+          t.sha.textContent = digest;
+          t.check.hidden = false;
+        }
       });
+      updateHero(tag, 'soon');
       if (tag) {
         toArray(document.querySelectorAll('[data-version]')).forEach(function (el) { el.textContent = tag; });
       }
+      var when = release && typeof release.published_at === 'string' ? new Date(release.published_at) : null;
+      if (released && tag && when && !isNaN(when.getTime()) && targets.some(function (t) { return t.asset; })) {
+        released.textContent = 'Version ' + tag + ' came out on ' + dateText(when) + '.';
+        released.hidden = false;
+      }
+      if (notes && release && typeof release.html_url === 'string' && release.html_url.indexOf(RELEASES_URL + '/tag/') === 0) {
+        notes.href = release.html_url;
+      }
     }
 
-    function fail() {
-      targets.forEach(comingSoon);
+    // No release yet (GitHub says 404): "Coming soon". Anything else that went wrong: link to the newest release.
+    function fail(err) {
+      var none = !!(err && err.noRelease);
+      targets.forEach(none ? comingSoon : unknown);
+      updateHero('', none ? 'soon' : 'unknown');
     }
 
+    // The answer is kept for 10 minutes in this tab, so moving around the site does not ask GitHub again.
+    // (GitHub allows only 60 questions an hour from one internet address.)
+    var CACHE_KEY = 'fastcompute-latest-release';
+    function cached() {
+      try {
+        var c = JSON.parse(window.sessionStorage.getItem(CACHE_KEY) || 'null');
+        if (c && typeof c.t === 'number' && Date.now() - c.t >= 0 && Date.now() - c.t < 10 * 60 * 1000 && c.r && typeof c.r === 'object') return c.r;
+      } catch (e) { /* no storage: just ask GitHub */ }
+      return null;
+    }
+    function remember(release) {
+      try {
+        window.sessionStorage.setItem(CACHE_KEY, JSON.stringify({ t: Date.now(), r: release }));
+      } catch (e) { /* no storage */ }
+    }
+
+    var saved = cached();
+    if (saved) {
+      apply(saved);
+      return;
+    }
     if (typeof window.fetch !== 'function') {
       fail();
       return;
@@ -208,15 +310,24 @@
     try {
       window.fetch(API_URL, options)
         .then(function (res) {
+          if (res.status === 404) {
+            var none = new Error('No release yet');
+            none.noRelease = true;
+            throw none;
+          }
           if (!res.ok) throw new Error('GitHub answered ' + res.status);
           return res.json();
         })
-        .then(apply, fail)
+        .then(function (release) {
+          if (!release || typeof release !== 'object') throw new Error('Not a release');
+          remember(release);
+          apply(release);
+        })
         .catch(fail)
         .then(function () { clearTimeout(timer); });
     } catch (e) {
       clearTimeout(timer);
-      fail();
+      fail(e);
     }
   }
 

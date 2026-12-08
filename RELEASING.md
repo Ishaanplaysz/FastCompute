@@ -40,9 +40,28 @@ completely safe workspace (see `SECURITY.md` and `legal/terms.txt`).
    then `node scripts\dev.mjs node scripts\update-e2e.js <new setup.exe> <folder>\FastCompute-Setup-V<next>.exe`
    (installs into a temp folder, keeps your own install's registration, and checks download, signature, setup, reopen,
    sign-in kept and "What's new").
-8. Run that command with your own GitHub account (`gh auth login` once first).
+8. Run that command with your own GitHub account (`gh auth login` once first). To check everything before people
+   can see it, add `--draft`, then publish the draft on GitHub (Releases, Edit, untick "Set as a pre-release",
+   **Publish release**).
 9. Publishing the release starts the **Update the hub** workflow (Actions tab). It runs `supabase/setup.sql` on the
    live hub and checks that `hub_info()` now says the new version. Then the apps see the update.
+
+### When the installer upload is too slow
+
+On some connections one big upload is very slow (about 30 KB/s, so hours for the installer) while many uploads at
+once are fast. Then upload the installer in parts:
+
+```
+$env:GH_TOKEN = '<a token with repo and workflow access>'
+node scripts\upload-release-parts.js <path to FastCompute-Setup-V<version>.exe> --repo Ishaanplaysz/FastCompute --release <release id>
+```
+
+It uploads 16 parts at once to a helper draft release, then starts the **Join release parts** workflow
+(`.github/workflows/join-release-parts.yml`). On GitHub that workflow joins the parts, checks the size and the
+SHA-256, attaches the whole file to the release and deletes the helper draft. The release id is the number in
+`gh api repos/Ishaanplaysz/FastCompute/releases --jq ".[] | {id, tag_name, draft}"`. If something stops halfway,
+run the same command again with `--helper <helper id>` (the script prints it): parts that are already uploaded
+are skipped. Upload the small files (`latest.json`, `latest.json.sig`, `SHA256SUMS.txt`, the APK) the normal way.
 
 ## One-time setup: the hub secret
 
