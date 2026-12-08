@@ -1,0 +1,120 @@
+name: Join release parts
+
+# Joins a big file that was uploaded in parts and attaches it to a release. Use it when one big upload from the
+# PC is too slow: one upload stream can be slow while many at once are fast (see RELEASING.md).
+# Started by hand only (Actions tab or `gh workflow run`). The parts sit in a separate helper DRAFT release as
+# <name>.part001, <name>.part002, ... The joined file must match the given size and SHA-256 before it is attached,
+# and the helper draft is deleted afterwards.
+
+on:
+  workflow_dispatch:
+    inputs:
+      parts_release_id:
+        description: ID of the helper draft release that holds the parts
+        required: true
+      target_release_id:
+        description: ID of the release to attach the joined file to
+        required: true
+      name:
+        description: File name, for example FastCompute-Setup-V0.0.1.7.exe
+        required: true
+      sha256:
+        description: SHA-256 of the whole file
+        required: true
+      size:
+        description: Size of the whole file in bytes
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: join-release-parts
+  cancel-in-progress: false
+
+jobs:
+  join:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      PARTS_ID: ${{ inputs.parts_release_id }}
+      TARGET_ID: ${{ inputs.target_release_id }}
+      NAME: ${{ inputs.name }}
+      SHA: ${{ inputs.sha256 }}
+      SIZE: ${{ inputs.size }}
+    steps:
+      - name: Check the inputs
+        run: |
+          set -euo pipefail
+          [[ "$PARTS_ID" =~ ^[0-9]+$ && "$TARGET_ID" =~ ^[0-9]+$ ]] || { echo "::error::Release IDs must be numbers."; exit 1; }
+          [[ "$PARTS_ID" != "$TARGET_ID" ]] || { echo "::error::The parts must be in a separate helper release."; exit 1; }
+          [[ "$NAME" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::Bad file name."; exit 1; }
+          [[ "$SHA" =~ ^[0-9a-fA-F]{64}$ ]] || { echo "::error::The SHA-256 must be 64 hex characters."; exit 1; }
+          [[ "$SIZE" =~ ^[0-9]+$ ]] || { echo "::error::The size must be a number."; exit 1; }
+          [[ "$(gh api "repos/$REPO/releases/$PARTS_ID" --jq .draft)" == "true" ]] || { echo "::error::The helper release must be a draft."; exit 1; }
+
+      - name: Download and join the parts
+        run: |
+          set -euo pipefail
+          gh api "repos/$REPO/releases/$PARTS_ID/assets?per_page=100" > parts.json
+          other="$(jq --arg p "$NAME.part" '[.[] | select(.name | startswith($p) | not)] | length' parts.json)"
+          [[ "$other" == "0" ]] || { echo "::error::The helper release holds other files too, so it is not used."; exit 1; }
+          jq -r 'sort_by(.name) | .[] | "\(.id) \(.name) \(.size) \(.state)"' parts.json > parts.txt
+          [[ -s parts.txt ]] || { echo "::error::No parts found."; exit 1; }
+          : > "$NAME"
+          n=0
+          while read -r id name size state; do
+            n=$((n + 1))
+            want="$(printf '%s.part%03d' "$NAME" "$n")"
+            [[ "$name" == "$want" ]] || { echo "::error::Expected $want but found $name (a part is missing)."; exit 1; }
+            [[ "$state" == "uploaded" ]] || { echo "::error::$name is not fully uploaded ($state)."; exit 1; }
+            curl -sSfL --retry 5 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/octet-stream" \
+              "https://api.github.com/repos/$REPO/releases/assets/$id" -o part.bin
+            [[ "$(stat -c %s part.bin)" == "$size" ]] || { echo "::error::$name has the wrong size."; exit 1; }
+            cat part.bin >> "$NAME"
+            echo "joined $name ($size bytes)"
+          done < parts.txt
+          rm -f part.bin
+          got_size="$(stat -c %s "$NAME")"
+          got_sha="$(sha256sum "$NAME" | cut -d' ' -f1)"
+          echo "joined file: $got_size bytes, sha256 $got_sha"
+          [[ "$got_size" == "$SIZE" ]] || { echo "::error::The joined file is $got_size bytes, expected $SIZE."; exit 1; }
+          [[ "$got_sha" == "${SHA,,}" ]] || { echo "::error::The joined file's SHA-256 does not match."; exit 1; }
+
+      - name: Attach the joined file
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            gh api "repos/$REPO/releases/$TARGET_ID/assets?per_page=100" > target.json
+            old="$(jq -r --arg n "$NAME" '.[] | select(.name == $n) | "\(.id) \(.state) \(.size) \(.digest // "")"' target.json)"
+            if [[ -n "$old" ]]; then
+              read -r old_id old_state old_size old_digest <<< "$old"
+              if [[ "$old_state" == "uploaded" && "$old_size" == "$SIZE" && "$old_digest" == "sha256:${SHA,,}" ]]; then
+                echo "The release already has this exact file (asset $old_id)."
+                exit 0
+              fi
+              echo "Removing an older or broken copy (asset $old_id, $old_state)."
+              gh api -X DELETE "repos/$REPO/releases/assets/$old_id"
+            fi
+            if curl -sS --fail-with-body -X POST -T "$NAME" \
+                -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+                -H "Content-Type: application/octet-stream" \
+                "https://uploads.github.com/repos/$REPO/releases/$TARGET_ID/assets?name=$NAME" > uploaded.json; then
+              jq '{name, size, state, digest}' uploaded.json
+              digest="$(jq -r '.digest // ""' uploaded.json)"
+              if [[ "$(jq -r .state uploaded.json)" == "uploaded" && "$(jq -r .size uploaded.json)" == "$SIZE" ]] \
+                  && [[ -z "$digest" || "$digest" == "sha256:${SHA,,}" ]]; then
+                echo "Attached $NAME."
+                exit 0
+              fi
+            fi
+            echo "Attempt $attempt failed."
+            sleep 15
+          done
+          echo "::error::Could not attach the file."
+          exit 1
+
+      - name: Delete the helper draft
+        run: gh api -X DELETE "repos/$REPO/releases/$PARTS_ID"
