@@ -161,8 +161,16 @@ fun OutOfSupportScreen(vm: AppViewModel, onHelp: () -> Unit, onLongPressTitle: (
     InstallPermissionDialog(vm)
 }
 
-/** The checked update if there is one; otherwise the release page in the browser. */
+/** The checked update if there is one; otherwise the release page in the browser. Store builds: the store's page. */
 private fun updateNow(vm: AppViewModel, context: Context) {
+    if (!BuildConfig.SELF_UPDATE) {
+        try {
+            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(Updates.storePage(context.packageName))).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        } catch (e: ActivityNotFoundException) {
+            openCustomTab(context, Updates.WEBSITE)
+        }
+        return
+    }
     if (vm.updateOffer != null) vm.installUpdate(context) else openCustomTab(context, vm.hubInfo?.download ?: Updates.RELEASES_PAGE)
 }
 

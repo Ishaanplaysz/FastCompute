@@ -377,8 +377,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** latest.json and its signature from GitHub Releases. Anything that does not verify is ignored. */
+    /** latest.json and its signature from GitHub Releases. Anything that does not verify is ignored.
+     *  Store builds never look: the app store installs their updates. */
     private suspend fun checkForUpdate() {
+        if (!BuildConfig.SELF_UPDATE) return
         val m = withContext(Dispatchers.IO) {
             try {
                 val (s1, json) = Updates.get(Updates.LATEST_JSON, 256 * 1024)
@@ -441,6 +443,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** "Install now": downloads into the app's cache, checks size and SHA-256, then asks Android to install it. */
     fun installUpdate(context: android.content.Context) {
+        if (!BuildConfig.SELF_UPDATE) return
         val m = updateOffer ?: return
         if (update.downloading) return
         if (!context.packageManager.canRequestPackageInstalls()) {

@@ -24,6 +24,12 @@ object Updates {
     const val RELEASES_PAGE = "https://github.com/$REPO/releases/latest"
     const val NOTICES = "https://raw.githubusercontent.com/$REPO/main/status/notices.json"
 
+    /** The FastCompute website. Store builds open it when the phone has no app store that can show the app's page. */
+    const val WEBSITE = "https://ishaanplaysz.github.io/FastCompute/"
+
+    /** Store builds: this app's page in the phone's app store (on Xiaomi phones GetApps opens it). */
+    fun storePage(packageName: String): String = "market://details?id=$packageName"
+
     /** The release-signing public key (X.509 SubjectPublicKeyInfo, EC P-256). */
     const val PUBLIC_KEY =
         "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEhZNRXe8bPBPovaCV37RXjBIs622p1G49MAOdRLacjLwgCPvhWdzJc0SU0RRFLZmBR10xH37iGA8hFnfAlNwEEw=="

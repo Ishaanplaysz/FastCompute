@@ -1,11 +1,12 @@
 # AdMob for FastCompute: setup and staying safe
 
-The phone app pays **50 credits for a rewarded ad** (one every 5 minutes, up to 35 in 3 hours). Right now it uses
-**Google's test ads** (`android/app/build.gradle.kts`), so nobody is paid real money yet. This page says how to
-switch to real ads and how to keep the AdMob account from being limited or closed.
+The phone app pays **50 credits for a rewarded ad** (one every 5 minutes, up to 35 in 3 hours). Since V0.0.1.7 the
+**release** build uses the real AdMob app `ca-app-pub-5413014537901773~6555602698` and its rewarded unit
+`ca-app-pub-5413014537901773/3943036744`. **Debug** builds keep **Google's test ads** (`android/app/build.gradle.kts`).
+This page says how the setup works and how to keep the AdMob account from being limited or closed.
 
-Facts checked on 7 Dec 2026 against Google's and Amazon's own help pages (see the links). Things Google does not
-say clearly are marked *(not sure)*.
+Facts checked on 7 and 8 Dec 2026 against Google's, Xiaomi's and Amazon's own help pages (see the links). Things
+they do not say clearly are marked *(not sure)*.
 
 ## Before you start: 3 important things
 
@@ -14,12 +15,14 @@ say clearly are marked *(not sure)*.
 2. **Only one AdMob account, ever.** A second account gets closed (sometimes both). Your country can't be changed
    later. ([AdMob policies](https://support.google.com/admob/answer/2753860))
 3. **An APK from GitHub only gets "limited" ads.** AdMob only fully serves ads to apps listed in a supported store
-   (Google Play, Samsung Galaxy Store, Xiaomi, OPPO, vivo, Amazon). Until then it shows few ads, so you earn very
-   little. ([App readiness](https://support.google.com/admob/answer/10564477),
+   (Google Play, Amazon, Samsung Galaxy Store, Xiaomi GetApps, OPPO, vivo). Until then it shows few ads, so you
+   earn very little. ([Supported stores](https://support.google.com/admob/answer/9989980),
+   [App readiness](https://support.google.com/admob/answer/10564477),
    [Link to a store](https://support.google.com/admob/answer/10037806))
 
 ## Setup, step by step
 
+Steps 1, 2, 3 and 5 are done. Step 4 needs your Supabase and AdMob logins (about 15 minutes).
 1. **Sign up** at [admob.google.com](https://admob.google.com) with the account that will own it (see above).
    Verify the phone number. Payment details: choose **Individual**, write your name **exactly** as at the bank, and
    an address that gets post (Google mails a PIN).
@@ -35,22 +38,31 @@ say clearly are marked *(not sure)*.
 5. **Give the two IDs to the app:** they go into the release build (`android/app/build.gradle.kts`). Debug builds
    keep Google's test IDs forever.
 6. **Privacy:**
-   - FastCompute needs a **privacy policy** that says ads may use cookies and device IDs, with a link to
+   - The privacy policy is https://ishaanplaysz.github.io/FastCompute/privacy.html (`docs/privacy.html`). It says
+     ads may use the advertising ID and cookies, and links to
      [How Google uses data](https://policies.google.com/technologies/partner-sites).
    - Europe, the UK and Switzerland need a consent popup (Google's **UMP**, set up under Privacy & messaging).
      Until it is added, the simplest safe choice is to show **no ads** to people there.
      ([Consent rules](https://support.google.com/admob/answer/13554116))
    - Under-18 accounts: ads must be marked for kids or teens (no personalised ads).
      ([Age treatment](https://support.google.com/admob/answer/6219315))
-7. **app-ads.txt:** AdMob looks for it at the **top** of the website in your store listing, so for
-   `ishaanplaysz.github.io/FastCompute/` it must be at `https://ishaanplaysz.github.io/app-ads.txt`. That needs a
-   second GitHub repo named exactly **`Ishaanplaysz.github.io`** with the `app-ads.txt` line from AdMob in it.
-   ([app-ads.txt](https://support.google.com/admob/answer/9363762))
-8. **Get into a store** (for full ads). The cheapest real way is **Google Play**: a one-time **US$25** fee, then a
-   closed test with **12 testers for 14 days** (new personal accounts), then publish. This also covers Google's
-   developer verification that comes for all Android apps in 2027.
-   ([Play testing rule](https://support.google.com/googleplay/android-developer/answer/14151465))
-   Then in AdMob: Apps > your app > **Add store**, and wait for the review (2-3 days).
+7. **app-ads.txt:** not needed while the app is only in Xiaomi GetApps: AdMob does not ask for it for apps listed
+   only in other stores, and its crawler only checks apps on Google Play and the App Store
+   ([app-ads.txt](https://support.google.com/admob/answer/9363762),
+   [other stores](https://support.google.com/admob/answer/14538460)). Later, for Google Play: AdMob looks for it at
+   the **top** of the website in your store listing, so for `ishaanplaysz.github.io/FastCompute/` it must be at
+   `https://ishaanplaysz.github.io/app-ads.txt`. That needs a second GitHub repo named exactly
+   **`Ishaanplaysz.github.io`** with the `app-ads.txt` line from AdMob in it.
+8. **Get into a store** (for full ads).
+   - **Now: Xiaomi GetApps** (free). Upload the **store build** of the phone app (`-Pfastcompute.store=getapps`, see
+     `android/README.md`): stores don't allow apps that update themselves. A grown-up must own the Xiaomi developer
+     account. When the app is "Online": AdMob > Apps > View all apps > FastCompute > App settings >
+     **Add app store details** > Xiaomi GetApps (pick it; searching does not find GetApps apps) > package name
+     `com.fastcompute.app`. AdMob then reviews the app (a few days).
+     ([Link to a store](https://support.google.com/admob/answer/10037806))
+   - **Later: Google Play**: a one-time **US$25** fee, then a closed test with **12 testers for 14 days** (new personal
+     accounts), then publish. This also covers Google's developer verification that comes for all Android apps in
+     2027. ([Play testing rule](https://support.google.com/googleplay/android-developer/answer/14151465))
 9. **Getting paid:** at US$10 you verify your identity (45 days), then a PIN comes by post (about 3 weeks; enter it
    within 4 months). Google pays around the 21st of the month once you have **US$100**.
    ([Getting paid](https://support.google.com/admob/answer/3001017))
@@ -75,7 +87,7 @@ say clearly are marked *(not sure)*.
   does this, and the ad can be skipped.
 - Always give the reward when the ad was watched (SSV makes this exact).
 - Keep FastCompute's own limits on: one ad every 5 minutes, 35 in 3 hours, and the bot strikes (hub v9).
-- Keep Alpha builds on **test ads**. Switch to real ads only for a public release in a store.
+- Test with debug builds (test ads) or with your phone added as a **test device**, never with real ads.
 - Check AdMob's **Policy center** every week and fix anything it shows quickly.
 - Watch for sudden jumps in ad views from one country or one Wi-Fi: it can look like invalid traffic.
 
@@ -85,10 +97,13 @@ host earns credits. Before switching to real ads, ask AdMob support if that is O
 credits from ads can only pay the platform part, or are kept as separate "ad credits".
 ([Rewarded ads policy](https://support.google.com/admob/answer/7313578))
 
-## Amazon Appstore
+## Other stores
 
-The Amazon Appstore **for Android phones was shut down on 20 Aug 2025**
-([Amazon](https://developer.amazon.com/apps-and-games/blogs/2025/02/upcoming-changes-to-amazon-appstore-for-android-devices-and-coins-program)).
-It now only reaches Fire tablets and Fire TV, which have no Google Play services (Google sign-in and AdMob are not
-officially supported there). So it would not bring phone users or ad money. **Not worth it now.** Better places
-for the phone app: Google Play first, later maybe Samsung Galaxy Store (both count for AdMob).
+- **Xiaomi GetApps**: the current plan (step 8). Its developer site is https://global.developer.mi.com (the
+  international one; dev.mi.com is for China). AdMob in GetApps apps is allowed
+  ([Xiaomi: AdMob](https://global.developer.mi.com/document?doc=appManagement.adMobDisplayIssueGuide)).
+- **Samsung Galaxy Store**: also counts for AdMob (seller.samsungapps.com). Maybe later.
+- **Amazon Appstore**: the Amazon Appstore **for Android phones was shut down on 20 Aug 2025**
+  ([Amazon](https://developer.amazon.com/apps-and-games/blogs/2025/02/upcoming-changes-to-amazon-appstore-for-android-devices-and-coins-program)).
+  It now only reaches Fire tablets and Fire TV, which have no Google Play services (Google sign-in and AdMob are not
+  officially supported there). **Not worth it now.**

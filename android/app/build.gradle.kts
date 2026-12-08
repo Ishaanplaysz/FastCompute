@@ -38,6 +38,12 @@ fun javaString(value: String): String =
 // -Pfastcompute.noGoogleClient builds without Google sign-in (to check the "not set up" screen).
 val googleClient = if (providers.gradleProperty("fastcompute.noGoogleClient").isPresent) null else readGoogleClient()
 
+// -Pfastcompute.store=getapps builds the phone app for an app store (Xiaomi GetApps). App stores install the updates,
+// so the app's own updater and its permission to install apps are left out (src/store/AndroidManifest.xml), and
+// "Update now" opens the store. Without it, this is the GitHub build, which updates itself.
+val storeName: String? = providers.gradleProperty("fastcompute.store").orNull
+    ?.also { require(Regex("^[a-z]{2,20}$").matches(it)) { "fastcompute.store must be a short lowercase name, for example getapps" } }
+
 // The app version: a.b.c.d -> versionCode a*1000000 + b*10000 + c*100 + d (0.0.1.7 -> 107).
 val appVersion = "0.0.1.7"
 fun versionCodeOf(v: String): Int = v.split('.').map { it.toInt() }.let { (a, b, c, d) -> a * 1_000_000 + b * 10_000 + c * 100 + d }
@@ -63,6 +69,8 @@ android {
 
         buildConfigField("String", "GOOGLE_CLIENT_ID", javaString(googleClient?.first ?: ""))
         buildConfigField("String", "GOOGLE_CLIENT_SECRET", javaString(googleClient?.second ?: ""))
+        // The GitHub build updates itself; store builds leave updates to the store.
+        buildConfigField("Boolean", "SELF_UPDATE", (storeName == null).toString())
         // Google's official AdMob TEST ids: debug builds (emulator, tests) never show real ads.
         manifestPlaceholders["admobAppId"] = "ca-app-pub-3940256099942544~3347511713"
         buildConfigField("String", "ADMOB_REWARDED_UNIT_ID", javaString("ca-app-pub-3940256099942544/5224354917"))
@@ -110,14 +118,21 @@ android {
         getByName("main") {
             assets.srcDirs("../../legal", "../../support")
         }
+        // Store builds: this manifest takes out the updater's permission and file provider.
+        if (storeName != null) {
+            getByName("debug") { manifest.srcFile("src/store/AndroidManifest.xml") }
+            getByName("release") { manifest.srcFile("src/store/AndroidManifest.xml") }
+        }
     }
 }
 
-// Release builds are named FastCompute-V<version>.apk (debug builds keep app-debug.apk for the test scripts).
+// Release builds are named FastCompute-V<version>.apk, store builds FastCompute-V<version>-<store>.apk
+// (debug builds keep app-debug.apk for the test scripts).
 android.applicationVariants.configureEach {
     if (buildType.name == "release") {
         outputs.configureEach {
-            (this as com.android.build.gradle.internal.api.BaseVariantOutputImpl).outputFileName = "FastCompute-V$versionName.apk"
+            (this as com.android.build.gradle.internal.api.BaseVariantOutputImpl).outputFileName =
+                if (storeName == null) "FastCompute-V$versionName.apk" else "FastCompute-V$versionName-$storeName.apk"
         }
     }
 }

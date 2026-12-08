@@ -341,8 +341,9 @@ cd android; $env:JAVA_HOME = 'C:\Program Files\Android\Android Studio\jbr'; .\gr
 adb install -r "$env:LOCALAPPDATA\FastCompute\android-build\app\outputs\apk\debug\app-debug.apk"
 ```
 
-Ads use Google's test ids. Build, install, the local test hub and the emulator test are in
-[`android/README.md`](android/README.md).
+Debug builds (like the one above) use Google's test ad ids; release builds use the real AdMob ids (see
+[`ADMOB.md`](ADMOB.md)). Build, install, the local test hub, the emulator test and the app store build (Xiaomi
+GetApps) are in [`android/README.md`](android/README.md).
 
 </details>
 

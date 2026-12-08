@@ -97,6 +97,24 @@ unsigned. Output: `%LOCALAPPDATA%\FastCompute\android-build\app\outputs\apk\rele
 Check it with `apksigner verify --print-certs <apk>` (Android SDK build-tools). Debug and release APKs
 use different keys, so one cannot update over the other.
 
+### Store build (Xiaomi GetApps)
+
+App stores install the updates themselves and do not allow apps that download and install their own
+updates. For a store, build with `-Pfastcompute.store=<store>` (a short lowercase name):
+
+```
+.\gradlew.bat :app:assembleRelease "-Pfastcompute.store=getapps"
+```
+
+This build has no updater: `BuildConfig.SELF_UPDATE` is false (no `latest.json` check, no "Install now"),
+`src/store/AndroidManifest.xml` takes out the `REQUEST_INSTALL_PACKAGES` permission and the file
+provider, and "Update now" on the "Please update FastCompute" screen opens the store's page
+(`market://details?id=com.fastcompute.app`, or the website if no store app can open it). It uses its
+own build folder, `%LOCALAPPDATA%\FastCompute\android-build-getapps`, and makes
+`FastCompute-V<version>-getapps.apk`. It is signed with the same release key, has the same package
+name and version, and shows the same (real) ads. Upload it to the store; the GitHub release keeps the
+normal build. Check the permissions with `aapt2 dump permissions <apk>`.
+
 ### Updates, notices and help
 
 - At start the app asks the hub (`hub_info`, works signed out). If this version is older than the hub's

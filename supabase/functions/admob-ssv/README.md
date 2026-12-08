@@ -12,14 +12,15 @@ once per ad, using the same rules as the app's own claims:
 Nobody can fake a reward by calling the hub directly, because the payment comes from Google.
 
 Until you turn SSV on, the app's own claim (claim_ad_reward) pays as before, and the safety rules still
-apply. Google's TEST ad units (the ones the app uses now) cannot call this function. SSV needs your own
+apply. Google's TEST ad units (the ones debug builds use) cannot call this function. SSV needs your own
 AdMob account and ad unit.
 
 Set it up (about 15 minutes, once)
 ----------------------------------
-1. AdMob:
+1. AdMob (DONE in V0.0.1.7):
    - make the real app and a "Rewarded" ad unit: reward 50, item "credits";
-   - put the real app id and unit id in android/app/build.gradle.kts (they replace Google's test ids).
+   - put the real app id and unit id in android/app/build.gradle.kts (release builds; debug builds keep Google's
+     test ids).
 2. Deploy this function (needs Node.js; you log in to Supabase once):
      npx supabase login
      npx supabase functions deploy admob-ssv --no-verify-jwt --project-ref sdnypykulblmaeqqhjkp
