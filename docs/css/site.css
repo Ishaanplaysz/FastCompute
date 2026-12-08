@@ -231,16 +231,17 @@ main:focus { outline: none; }
 .faq-item h3 { color: var(--fg); font: 600 18px/1.35 var(--font); }
 .faq-item p { padding: 0 20px 18px; color: var(--text); }
 
-/* Plain text pages: Privacy and "page not found" */
+/* Plain text pages: Privacy, Delete your account and "page not found" */
 .doc { padding: 56px 0 88px; }
 .doc .wrap { max-width: 820px; }
 .doc h1 { font: 700 clamp(30px, 3.4vw, 42px)/1.15 var(--font-display); letter-spacing: -.02em; }
 .doc-lead { margin-top: 12px; color: var(--text); font-size: 18px; }
 .doc-updated { margin-top: 8px; color: var(--muted); font-size: 15px; }
 .doc h2 { margin-top: 40px; font: 700 24px/1.25 var(--font-display); letter-spacing: -.01em; }
-.doc h2 + p, .doc h2 + ul, .doc p + p, .doc p + ul, .doc ul + p { margin-top: 12px; }
+.doc h2 + p, .doc h2 + ul, .doc h2 + ol, .doc p + p, .doc p + ul, .doc ul + p, .doc ol + p { margin-top: 12px; }
 .doc p { color: var(--text); }
 .doc .ticks { color: var(--text); }
+.doc-steps { display: flex; flex-direction: column; gap: 8px; padding-left: 24px; color: var(--text); }
 .doc-actions { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 40px; }
 
 @media (min-width: 821px) {

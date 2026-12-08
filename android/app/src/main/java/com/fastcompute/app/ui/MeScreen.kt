@@ -1,5 +1,9 @@
 package com.fastcompute.app.ui
 
+import android.content.ActivityNotFoundException
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -36,6 +40,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
@@ -50,6 +55,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.fastcompute.app.BuildConfig
 import com.fastcompute.app.R
+import com.fastcompute.app.auth.SignInException
 import com.fastcompute.app.data.Account
 import com.fastcompute.app.data.Describe
 import com.fastcompute.app.data.Format
@@ -61,6 +67,7 @@ import com.fastcompute.app.data.RentingItem
 import com.fastcompute.app.data.SharingItem
 import com.fastcompute.app.data.States
 import com.fastcompute.app.data.TrustEvent
+import com.fastcompute.app.data.Updates
 import com.fastcompute.app.ui.theme.Corners
 import com.fastcompute.app.ui.theme.Digits
 import com.fastcompute.app.ui.theme.Fc
@@ -72,6 +79,7 @@ private const val DOT = " \u00B7 "
 @Composable
 fun MeScreen(vm: AppViewModel, openDeveloper: (() -> Unit)?, openHistory: () -> Unit, openTerms: () -> Unit, openLicenses: () -> Unit, openHelp: () -> Unit) {
     LaunchedEffect(Unit) { vm.refreshAccount() }
+    val context = LocalContext.current
     val account = vm.account
     val profile = account.profile
     val overview = account.overview
@@ -148,6 +156,7 @@ fun MeScreen(vm: AppViewModel, openDeveloper: (() -> Unit)?, openHistory: () -> 
                     TermsRow(vm.termsVersion, profile?.termsAcceptedAt, openTerms)
                     NavRow("Help", "Questions and answers, report a problem, write to us", R.drawable.ic_help, "open_help", openHelp)
                     NavRow("Open-source licenses", "The programs FastCompute is built with", R.drawable.ic_code, "open_licenses", openLicenses)
+                    NavRow("Delete my account", "How to delete your account and its data", R.drawable.ic_delete, "open_delete_account", { openDeleteAccount(context, vm.supportEmail) })
                 }
             }
             item {
@@ -382,6 +391,23 @@ private fun TermsRow(version: String?, agreedAt: Long?, onOpen: () -> Unit) {
         agreedAt?.let { "you agreed " + Format.dayAndTime(it, System.currentTimeMillis()) },
     ).joinToString(DOT)
     NavRow("Terms and Privacy", line.ifEmpty { null }, R.drawable.ic_document, "open_terms", onOpen, first = true)
+}
+
+/** App stores ask for this: the website page that says how to delete your account. No web browser: the email instead. */
+private fun openDeleteAccount(context: Context, supportEmail: String) {
+    try {
+        openCustomTab(context, Updates.DELETE_ACCOUNT)
+    } catch (noBrowser: SignInException) {
+        val mail = Intent(Intent.ACTION_SENDTO, Uri.parse("mailto:")).apply {
+            putExtra(Intent.EXTRA_EMAIL, arrayOf(supportEmail))
+            putExtra(Intent.EXTRA_SUBJECT, "Delete my FastCompute account")
+        }
+        try {
+            context.startActivity(mail)
+        } catch (noMailApp: ActivityNotFoundException) {
+            // No browser and no email app: Help shows the email address to write to.
+        }
+    }
 }
 
 @Composable

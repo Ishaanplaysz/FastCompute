@@ -281,6 +281,8 @@ FastCompute app must be open).
    apps while it runs. Shares whose owner never made the host promise take no new renters until it is made in
    the new app. Admin tools (SQL editor only): `admin_ad_farm_report()`, `admin_ban_account(email, reason)`,
    `admin_unban_account(email)`, `admin_unban_ip(ip)`, and the `support_tickets` table (Help reports).
+   `admin_delete_account(email)` deletes an account and all its data when the person asks
+   ([docs/delete-account.html](docs/delete-account.html)); banned or blocked accounts stay until the ban ends.
    **Hub v9 (rewarded-ad safety):** run `setup.sql` again; nothing is lost and older apps keep working (they get
    the same fields as before). New admin tools: `admin_ad_strikes(days)`, `admin_clear_ad_strikes(email)`.
    **Hub v10 (V0.0.1.7: price limits, storage paid once, usernames):** run `setup.sql` FIRST, then publish the
@@ -342,8 +344,8 @@ adb install -r "$env:LOCALAPPDATA\FastCompute\android-build\app\outputs\apk\debu
 ```
 
 Debug builds (like the one above) use Google's test ad ids; release builds use the real AdMob ids (see
-[`ADMOB.md`](ADMOB.md)). Build, install, the local test hub, the emulator test and the app store build (Xiaomi
-GetApps) are in [`android/README.md`](android/README.md).
+[`ADMOB.md`](ADMOB.md)). Build, install, the local test hub, the emulator test and the app store build (Google
+Play and other stores) are in [`android/README.md`](android/README.md).
 
 </details>
 

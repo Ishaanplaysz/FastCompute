@@ -53,6 +53,11 @@ the license text (`assets/licenses/`). The list is made at build time from Gradl
 library's POM file (task `generate<Variant>LicenseList` in `app/build.gradle.kts`). Google Mobile Ads and Play
 services are not open source: they are listed apart, with a link to Google's terms.
 
+**Delete my account** (Me): opens https://ishaanplaysz.github.io/FastCompute/delete-account.html
+(`Updates.DELETE_ACCOUNT`, `docs/delete-account.html`), which says how to ask (an email from the sign-in Gmail
+address), what is deleted and what is kept. On a phone without a web browser it opens that email instead. Google
+Play asks every app with sign-in for a way to delete the account from inside the app and on the web.
+
 Renting and sharing themselves still happen in the FastCompute app on a PC. The phone app reads the
 market and your account, answers Bonus-hours requests and claims ad rewards.
 
@@ -97,23 +102,28 @@ unsigned. Output: `%LOCALAPPDATA%\FastCompute\android-build\app\outputs\apk\rele
 Check it with `apksigner verify --print-certs <apk>` (Android SDK build-tools). Debug and release APKs
 use different keys, so one cannot update over the other.
 
-### Store build (Xiaomi GetApps)
+### Store build (Google Play and other stores)
 
 App stores install the updates themselves and do not allow apps that download and install their own
-updates. For a store, build with `-Pfastcompute.store=<store>` (a short lowercase name):
+updates. For a store, build with `-Pfastcompute.store=<store>` (a short lowercase name). Google Play
+wants an app bundle (`.aab`); other stores (Samsung Galaxy Store, Xiaomi GetApps) take an APK:
 
 ```
-.\gradlew.bat :app:assembleRelease "-Pfastcompute.store=getapps"
+.\gradlew.bat :app:bundleRelease "-Pfastcompute.store=play"
+.\gradlew.bat :app:assembleRelease "-Pfastcompute.store=galaxy"
 ```
 
 This build has no updater: `BuildConfig.SELF_UPDATE` is false (no `latest.json` check, no "Install now"),
 `src/store/AndroidManifest.xml` takes out the `REQUEST_INSTALL_PACKAGES` permission and the file
 provider, and "Update now" on the "Please update FastCompute" screen opens the store's page
 (`market://details?id=com.fastcompute.app`, or the website if no store app can open it). It uses its
-own build folder, `%LOCALAPPDATA%\FastCompute\android-build-getapps`, and makes
-`FastCompute-V<version>-getapps.apk`. It is signed with the same release key, has the same package
+own build folder, `%LOCALAPPDATA%\FastCompute\android-build-<store>`, and makes
+`FastCompute-V<version>-<store>.apk` (in `app\outputs\apk\release`) or `app-release.aab` (in
+`app\outputs\bundle\release`). It is signed with the same release key, has the same package
 name and version, and shows the same (real) ads. Upload it to the store; the GitHub release keeps the
-normal build. Check the permissions with `aapt2 dump permissions <apk>`.
+normal build. Check the permissions with `aapt2 dump permissions <apk>`. Google Play: when it asks how to
+sign the app, upload our own app signing key (Play's "export and upload a key" tool), so the Play version and
+the GitHub APK have the same signature and can update each other.
 
 ### Updates, notices and help
 

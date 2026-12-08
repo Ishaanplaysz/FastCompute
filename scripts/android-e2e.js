@@ -1197,6 +1197,10 @@ async function termsLicensesAndBans(hub, api) {
 
   // ------------------------------------------------------------------ 32 open-source licenses
   tapNow('tab_me');
+  ({ nodes } = await scrollTo('open_delete_account'));
+  check('Me has a "Delete my account" row (app stores ask for it)',
+    ui.textOf(nodes, 'open_delete_account') === 'Delete my account | How to delete your account and its data',
+    ui.textOf(nodes, 'open_delete_account'));
   ({ nodes } = await scrollTo('open_licenses'));
   tapNow('open_licenses');
   ({ nodes } = await ui.waitFor('licenses_screen', { timeout: 15_000 }));

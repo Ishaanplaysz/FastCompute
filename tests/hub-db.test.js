@@ -1650,6 +1650,66 @@ test('v10 usernames: others see host_name / renter_name next to the IDs (null un
   assert.equal((await names()).hostNames[0], null, 'turned off: only the ID again');
 });
 
+test('admin_delete_account: ends the rentals, deletes the account and its data, keeps the other side\'s credits', async () => {
+  const leaver = await user('leaver');
+  const host = await user('leaver-host');
+  const hostDev = await device(host, 'pc-leaver-host');
+  const leaverDev = await device(leaver, 'pc-leaver');
+  const offer = await share(host, hostDev, { cores: 4, ram_gb: 8, disk_gb: 50 }, { cpu_core_h: 2 * CREDIT });
+  const leaverOffer = await share(leaver, leaverDev, { cores: 2, ram_gb: 4, disk_gb: 10 });
+  const r = await db.call(leaver, 'create_rental', { p_offer: offer.id, p_renter_device: leaverDev, p_spec: spec, p_backup: false });
+  await rewind(r.rental_id, 60);
+  await db.call(host, 'report_usage', { p_rental: r.rental_id, p_device: hostDev, p_usage: { cpu_core_s: 60 } });
+  await db.call(leaver, 'set_public_name', { p_name: 'Leaver_1' });
+  await db.call(leaver, 'submit_ticket', { p_kind: 'problem', p_text: 'hello' });
+  const hostCredits = await credits(host);
+  const hostLedger = (await db.query('select count(*)::int as n from ledger where user_id = $1', [host])).rows[0].n;
+  assert.ok(hostCredits > 200 * CREDIT, 'the host earned something');
+
+  await assert.rejects(db.call(host, 'admin_delete_account', { p_who: 'leaver@local.test' }), /unknown function/,
+    'apps cannot call it');
+  const done = (await db.query(`select admin_delete_account('Leaver@local.test') as j`)).rows[0].j;
+  assert.deepEqual([done.deleted, done.account, done.email, done.rentals_ended, done.sign_in_deleted],
+    [true, leaver, 'leaver@local.test', 1, true]);
+
+  const count = async (sql) => (await db.query(sql, [leaver])).rows[0].n;
+  for (const [what, sql] of [
+    ['sign-in account', 'select count(*)::int as n from auth.users where id = $1'],
+    ['profile', 'select count(*)::int as n from profiles where id = $1'],
+    ['devices', 'select count(*)::int as n from devices where owner = $1'],
+    ['shares', `select count(*)::int as n from offers where id = '${leaverOffer.id}' or device_id in (select id from devices where owner = $1)`],
+    ['rentals', 'select count(*)::int as n from rentals where renter = $1'],
+    ['credit history', 'select count(*)::int as n from ledger where user_id = $1'],
+    ['Terms agreements', 'select count(*)::int as n from consents where user_id = $1'],
+    ['reports', 'select count(*)::int as n from support_tickets where user_id = $1'],
+    ['username history', 'select count(*)::int as n from public_name_log where user_id = $1'],
+  ]) assert.equal(await count(sql), 0, `${what} deleted`);
+  assert.equal(await credits(host), hostCredits, 'the host keeps what it earned');
+  assert.equal((await db.query('select count(*)::int as n from ledger where user_id = $1', [host])).rows[0].n, hostLedger,
+    'and its credit history');
+  assert.deepEqual(await offerUsed(offer.id), { cores: 0, ram_gb: 0, disk_gb: 0 }, 'the host\'s space is free again');
+  await assert.rejects(db.query(`select admin_delete_account('leaver@local.test')`), /no account leaver@local.test/);
+
+  // Signing in again later with the same Google account starts a new, empty account.
+  const back = await user('leaver');
+  assert.notEqual(back, leaver);
+  assert.equal(await credits(back), 200 * CREDIT);
+
+  // Banned or blocked accounts stay until the ban ends (so a ban can't be dodged), unless the admin says so.
+  const cheat = await user('leaver-cheat');
+  await db.query(`select admin_ban_account('leaver-cheat@local.test', 'hosting illegal content')`);
+  const kept = (await db.query(`select admin_delete_account('leaver-cheat@local.test') as j`)).rows[0].j;
+  assert.deepEqual([kept.deleted, kept.reason], [false, 'banned for good: hosting illegal content']);
+  assert.ok(await profile(cheat), 'still there');
+  const blocked = await user('leaver-blocked');
+  await db.query(`update profiles set ban_until = now() + interval '90 days' where id = $1`, [blocked]);
+  assert.match((await db.query(`select admin_delete_account('leaver-blocked@local.test') as j`)).rows[0].j.reason,
+    /^blocked until \d\d \w{3} \d{4}$/);
+  const forced = (await db.query(`select admin_delete_account('leaver-cheat@local.test', true) as j`)).rows[0].j;
+  assert.equal(forced.deleted, true);
+  assert.equal(await profile(cheat), undefined);
+});
+
 // Last: runs setup.sql (the hub update) on this database.
 test('v10 upgrade: prices above the limits are lowered, storage gets a price per GB, and running it again changes nothing', async () => {
   const host = await user('v10up-host');

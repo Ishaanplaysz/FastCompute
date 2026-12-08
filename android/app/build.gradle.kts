@@ -38,7 +38,7 @@ fun javaString(value: String): String =
 // -Pfastcompute.noGoogleClient builds without Google sign-in (to check the "not set up" screen).
 val googleClient = if (providers.gradleProperty("fastcompute.noGoogleClient").isPresent) null else readGoogleClient()
 
-// -Pfastcompute.store=getapps builds the phone app for an app store (Xiaomi GetApps). App stores install the updates,
+// -Pfastcompute.store=play builds the phone app for an app store (Google Play, Samsung, Xiaomi). App stores install the updates,
 // so the app's own updater and its permission to install apps are left out (src/store/AndroidManifest.xml), and
 // "Update now" opens the store. Without it, this is the GitHub build, which updates itself.
 val storeName: String? = providers.gradleProperty("fastcompute.store").orNull

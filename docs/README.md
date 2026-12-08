@@ -8,6 +8,9 @@ no frameworks, no build step, no web fonts, no trackers.
 - `privacy.html`: a short, plain version of the Privacy Notice in `legal/terms.txt` (section 7). App stores ask
   for a privacy policy web address: use https://ishaanplaysz.github.io/FastCompute/privacy.html. When the
   Privacy Notice changes, change this page too.
+- `delete-account.html`: how to delete a FastCompute account (by email from the sign-in Gmail address), what is
+  deleted and what is kept. Google Play asks for this web address in the Data safety form, and the phone app
+  opens it from Me > Delete my account. When the hub keeps or deletes different things, change this page too.
 - `404.html`: the "page not found" page. GitHub Pages shows it for any address that does not exist. Its links
   start with `/FastCompute/` so they work from any folder.
 - `css/site.css`: the look. The colours come from the app (`app/ui/styles.css`).

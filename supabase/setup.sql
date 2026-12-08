@@ -2460,6 +2460,8 @@ end $$;
 --   select * from admin_ad_strikes(30);                   -- v9: bot/auto-clicker strikes and warnings (last 30 days)
 --   select admin_clear_ad_strikes('someone@gmail.com');   -- v9: forget their ad strikes and lift a 6-hour ad pause
 --   update hub_meta set ads_ssv = true;                   -- v9: only AdMob's verified callbacks pay (after AdMob setup)
+--   select admin_delete_account('someone@gmail.com');     -- deletes an account and its data when the person asks
+--                                                            (docs/delete-account.html); answer them when it is done
 -- An ad-farming ban also counts an offence for every IP the account claimed ads from (last 90 days). The 2nd banned
 -- account on an IP blocks that IP from FastCompute for 90 days; any later one blocks it for good.
 -- ===========================================================================
@@ -2529,6 +2531,53 @@ begin
                       ad_ban_until = null, next_ad_at = null
    where id = uid;
   return jsonb_build_object('cleared', uid);
+end $$;
+
+-- Deletes an account and its data when the person asks (docs/delete-account.html says what is deleted and kept).
+-- Its running rentals (renting and hosting) end first. Deleting the sign-in account (auth.users) deletes the profile and
+-- everything that belongs to it: devices, shares, rentals, credits and their history, Terms agreements, ad records,
+-- reports and username history. Other people keep their own credit history (without the rental it came from).
+-- Accounts banned or blocked for breaking the rules are kept until the ban ends, so a ban can't be dodged with a new
+-- account: the answer then says deleted = false and why (p_even_if_banned => true deletes it anyway).
+create or replace function public.admin_delete_account(p_who text, p_even_if_banned boolean default false) returns jsonb
+language plpgsql volatile security definer set search_path = public, pg_temp as $$
+declare
+  uid uuid := _admin_find_user(p_who);
+  p profiles;
+  r record;
+  ended int := 0;
+  sign_in_deleted boolean := false;
+begin
+  if uid is null then
+    raise exception 'no account %', p_who;
+  end if;
+  select * into p from profiles where id = uid for update;
+  if not p_even_if_banned and (p.banned_at is not null or p.ban_until > now()) then
+    return jsonb_build_object('deleted', false, 'account', uid,
+      'reason', case when p.banned_at is not null then 'banned for good: ' || coalesce(p.ban_reason, '')
+                     else 'blocked until ' || to_char(p.ban_until, 'DD Mon YYYY') end);
+  end if;
+  for r in select id from rentals
+            where state not in ('ended', 'out_of_credit', 'denied')
+              and (renter = uid or host_device in (select id from devices where owner = uid)) loop
+    perform _end_rental(r.id, 'ended', 'account_deleted');
+    ended := ended + 1;
+  end loop;
+  -- (A rental that only keeps its backup copy on this account's PC goes on without a backup: the database clears
+  -- standby_device and standby_offer when the device is deleted.)
+  begin
+    delete from auth.users where id = uid;
+    sign_in_deleted := found;
+  exception when insufficient_privilege then
+    sign_in_deleted := false;
+  end;
+  if not sign_in_deleted then
+    -- No right to delete sign-in accounts here: delete the profile (and with it all FastCompute data). Then also delete
+    -- the user in Supabase > Authentication > Users.
+    delete from profiles where id = uid;
+  end if;
+  return jsonb_build_object('deleted', true, 'account', uid, 'email', p.email, 'rentals_ended', ended,
+                            'sign_in_deleted', sign_in_deleted);
 end $$;
 
 -- Lifts an IP block and forgets its offences.
