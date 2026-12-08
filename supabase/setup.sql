@@ -306,6 +306,15 @@ create table if not exists public.public_name_log (
   created_at timestamptz not null default now()
 );
 
+-- v11: places ("slots"). A host can split a whole-PC share (minipc, share_as 'pc') into 1 to 4 equal places: at most
+-- that many people rent it at the same time, and each person gets at most an equal part of the cores, memory and disk
+-- (see _slot_cap). null = like before v11: any number of people while the amounts fit (older apps send nothing).
+-- Backup copies kept on the PC for other people's mini-PCs do not take a place.
+alter table public.offers add column if not exists slots int;
+alter table public.offers drop constraint if exists offers_slots_check;
+alter table public.offers add constraint offers_slots_check
+  check (slots is null or (slots between 1 and 4 and kind = 'minipc' and share_as = 'pc'));
+
 create index if not exists devices_owner_idx on public.devices (owner);
 create index if not exists offers_kind_idx on public.offers (kind) where active;
 create index if not exists rentals_host_idx on public.rentals (host_device);
@@ -317,6 +326,8 @@ create index if not exists ledger_rental_idx on public.ledger (rental_id);
 create index if not exists inbox_user_idx on public.inbox (user_id, id);
 create index if not exists rentals_requested_idx on public.rentals (request_expires_at) where state = 'requested';
 create index if not exists rentals_quit_idx on public.rentals (quit_at) where quit_at is not null;
+create index if not exists rentals_host_offer_live_idx on public.rentals (host_offer)
+  where state in ('requested', 'starting', 'active', 'failover');
 create index if not exists consents_user_idx on public.consents (user_id, created_at desc);
 create index if not exists ad_claims_user_idx on public.ad_claims (user_id, created_at desc);
 create index if not exists ad_claims_ip_idx on public.ad_claims (ip, created_at desc);
@@ -664,6 +675,31 @@ language sql immutable as $$
   select coalesce(bool_and(coalesce((used ->> k)::numeric, 0) + coalesce((need ->> k)::numeric, 0)
                            <= coalesce((cap ->> k)::numeric, 0)), true)
   from jsonb_object_keys(need) k
+$$;
+
+-- v11: the most one person may rent from a whole-PC share split into p_slots places: an equal part of each amount,
+-- in whole cores and GB (never below 1). null when the share is not split (p_slots null).
+create or replace function public._slot_cap(cap jsonb, p_slots int) returns jsonb
+language sql immutable as $$
+  select case when p_slots is null or p_slots < 1 then null else jsonb_build_object(
+    'cores', greatest(1, floor(coalesce((cap ->> 'cores')::numeric, 0) / p_slots))::int,
+    'ram_gb', greatest(1, floor(coalesce((cap ->> 'ram_gb')::numeric, 0) / p_slots))::int,
+    'disk_gb', greatest(1, floor(coalesce((cap ->> 'disk_gb')::numeric, 0) / p_slots))::int) end
+$$;
+
+-- v11: places of an offer in use: its main rentals that are waiting for a yes or running (backup copies don't count).
+create or replace function public._slots_used(p_offer uuid) returns int
+language sql stable set search_path = public, pg_temp as $$
+  select count(*)::int from rentals
+  where host_offer = p_offer and state in ('requested', 'starting', 'active', 'failover')
+$$;
+
+-- v11: the smaller amount of a and b, per key of a (b null: a).
+create or replace function public._spec_min(a jsonb, b jsonb) returns jsonb
+language sql immutable as $$
+  select case when b is null then a else coalesce((
+    select jsonb_object_agg(k, least(coalesce((a ->> k)::numeric, 0), coalesce((b ->> k)::numeric, (a ->> k)::numeric, 0)))
+    from jsonb_object_keys(coalesce(a, '{}'::jsonb)) k), '{}'::jsonb) end
 $$;
 
 -- Estimated micro-credits per hour if the request were fully used (for sorting offers). Storage (v10: paid once per GB)
@@ -1187,6 +1223,9 @@ begin
     and d.owner <> r.renter and d.owner <> host_owner
     and d.last_seen > now() - interval '90 seconds'
     and _fits(o2.cap, o2.used, r.spec)
+    -- v11: a PC split into places needs a free place, and the mini-PC must fit in one place (backups don't take one,
+    -- but the mini-PC takes one when it moves there)
+    and (o2.slots is null or (_slots_used(o2.id) < o2.slots and _fits(_slot_cap(o2.cap, o2.slots), '{}'::jsonb, r.spec)))
     -- a rental paid with Bonus hours only moves to hosts that take Bonus hours
     and (r.pay_with <> 'cash_hours' or o2.accept_cash_hours)
   -- PCs that already have the Ubuntu desktop ready come first, so a moved desktop starts quickly
@@ -1336,6 +1375,18 @@ language plpgsql volatile set search_path = public, pg_temp as $$
 begin
   perform _deny_request(r.id, 'request_expired')
   from rentals r where r.state = 'requested' and r.request_expires_at < now();
+end $$;
+
+-- Deletes what the Privacy page (docs/privacy.html) promises to keep only for a while: ad-reward IP addresses and old
+-- usernames after 90 days, hub messages after 7 days, work-package logs after 30 days. device_sync (PCs) and
+-- account_overview (phones) run it now and then, so it also happens when nobody watches ads or changes a username.
+create or replace function public._delete_old_records() returns void
+language plpgsql volatile set search_path = public, pg_temp as $$
+begin
+  delete from ad_claims where created_at < now() - interval '90 days';
+  delete from public_name_log where created_at < now() - interval '90 days';
+  delete from inbox where created_at < now() - interval '7 days';
+  delete from package_log where created_at < now() - interval '30 days';
 end $$;
 
 -- Moves a rental to its standby host. Returns false if there is no online standby.
@@ -1583,7 +1634,7 @@ begin
     end if;
   end if;
   if random() < 0.02 then
-    delete from inbox where user_id = uid and created_at < now() - interval '7 days';
+    perform _delete_old_records();
   end if;
   perform _expire_requests();
   perform _process_quits();
@@ -1617,20 +1668,24 @@ end $$;
 -- p_share_as: 'pc' = whole PC for the Rent page, or a part for "Add to My Computer" ('ram' | 'cpu' | 'gpu' | 'storage').
 -- p_agreed_host: the host-rules version the person just agreed to in the app (sent when they turn sharing on); sharing
 -- needs that promise at least once. Older apps leave it out (new parameters always get a default).
+-- v11: p_slots splits a whole-PC share into 1 to 4 equal places ("People at the same time", see offers.slots); only for
+-- minipc 'pc' shares. Left out (older apps), the share keeps the places it has (a new share: not split, like before).
 drop function if exists public.upsert_offer(uuid, text, boolean, jsonb, jsonb, boolean);
 drop function if exists public.upsert_offer(uuid, text, boolean, jsonb, jsonb, boolean, text);
 drop function if exists public.upsert_offer(uuid, text, boolean, jsonb, jsonb, boolean, text, jsonb, boolean);
 drop function if exists public.upsert_offer(uuid, text, boolean, jsonb, jsonb, boolean, text, jsonb, boolean, text);
 drop function if exists public.upsert_offer(uuid, text, boolean, jsonb, jsonb, boolean, boolean, text);
+drop function if exists public.upsert_offer(uuid, text, boolean, jsonb, jsonb, boolean, boolean, text, text);
 create or replace function public.upsert_offer(p_device uuid, p_kind text, p_active boolean, p_cap jsonb, p_prices jsonb, p_internet boolean,
                                                p_accept_cash_hours boolean default false, p_share_as text default 'pc',
-                                               p_agreed_host text default null)
+                                               p_agreed_host text default null, p_slots int default null)
 returns jsonb
 language plpgsql volatile security definer set search_path = public, pg_temp as $$
 declare
   uid uuid := _me();
   o offers;
   share text := coalesce(p_share_as, 'pc');
+  places int;
 begin
   perform 1 from devices where id = p_device and owner = uid;
   if not found then
@@ -1642,6 +1697,12 @@ begin
   if not _share_as_ok(p_kind, share) then
     raise exception 'bad share type';
   end if;
+  if p_kind = 'minipc' and share = 'pc' then
+    places := p_slots;
+    if places is not null and (places < 1 or places > 4) then
+      raise exception 'Pick 1, 2, 3 or 4 people.';
+    end if;
+  end if;
   if coalesce(p_active, true) then  -- (turning a share OFF always works)
     perform _require_terms(uid);
     if nullif(trim(coalesce(p_agreed_host, '')), '') is not null then
@@ -1649,21 +1710,26 @@ begin
     end if;
     perform _require_host_rules(uid);
   end if;
-  insert into offers (device_id, kind, share_as, active, cap, used, prices, internet, accept_cash_hours, updated_at)
+  insert into offers (device_id, kind, share_as, active, cap, used, prices, internet, accept_cash_hours, slots, updated_at)
   values (p_device, p_kind, share, coalesce(p_active, true), _clean_spec(p_kind, p_cap, true), _zero_spec(p_kind),
           -- (v10: a price above the limit can't stop a share being turned off: it is lowered instead)
           _clean_prices(p_kind, case when coalesce(p_active, true) then p_prices else _lower_to_caps(p_prices) end),
-          coalesce(p_internet, true), coalesce(p_accept_cash_hours, false), now())
+          coalesce(p_internet, true), coalesce(p_accept_cash_hours, false), places, now())
   on conflict (device_id, kind, share_as) do update
     set active = excluded.active, cap = excluded.cap, prices = excluded.prices,
-        internet = excluded.internet, accept_cash_hours = excluded.accept_cash_hours, updated_at = now()
+        internet = excluded.internet, accept_cash_hours = excluded.accept_cash_hours,
+        slots = coalesce(excluded.slots, offers.slots), updated_at = now()
   returning * into o;
   return jsonb_build_object('id', o.id, 'kind', o.kind, 'share_as', o.share_as, 'active', o.active, 'cap', o.cap, 'used', o.used,
-                            'prices', o.prices, 'internet', o.internet, 'accept_cash_hours', o.accept_cash_hours);
+                            'prices', o.prices, 'internet', o.internet, 'accept_cash_hours', o.accept_cash_hours,
+                            'slots', o.slots);
 end $$;
 
 -- Online offers that can fit the request, most trusted hosts first, then cheapest. Never shows your own devices.
 -- p_share_as picks whole-PC shares ('pc', the default) or one kind of part.
+-- v11: a PC split into places (slots) shows its places (slots), the free ones (slots_free) and the most one person may
+-- rent (slot_cap); its "available" is never more than one place. A PC whose places are all taken is not listed.
+-- (slots, slots_free and slot_cap are null for offers that are not split.)
 drop function if exists public.list_offers(text, jsonb, int);
 create or replace function public.list_offers(p_kind text, p_need jsonb, p_limit int, p_share_as text default 'pc') returns jsonb
 language plpgsql stable security definer set search_path = public, pg_temp as $$
@@ -1689,7 +1755,10 @@ begin
         'offer_id', o.id, 'kind', o.kind, 'share_as', o.share_as, 'host', d.alias, 'online', true,
         'host_name', _public_name(d.owner),
         'fast', coalesce(d.info ->> 'accel', '') = 'whpx',
-        'available', _spec_add(o.cap, o.used, -1),
+        'available', _spec_min(_spec_add(o.cap, o.used, -1), _slot_cap(o.cap, o.slots)),
+        'slots', o.slots,
+        'slots_free', case when o.slots is not null then greatest(0, o.slots - _slots_used(o.id)) end,
+        'slot_cap', _slot_cap(o.cap, o.slots),
         'prices', o.prices,
         'accept_cash_hours', o.accept_cash_hours,
         'internet', o.internet,
@@ -1704,6 +1773,7 @@ begin
       where o.kind = p_kind and o.share_as = share and o.active and d.owner <> uid
         and d.last_seen > now() - interval '90 seconds'
         and _fits(o.cap, o.used, need)
+        and (o.slots is null or (_slots_used(o.id) < o.slots and _fits(_slot_cap(o.cap, o.slots), '{}'::jsonb, need)))
       order by _host_trust(d.owner, o.kind) desc, _est_price(o.kind, o.prices, need), d.alias
       limit least(greatest(coalesce(p_limit, 10), 1), 50)
     ) s), '[]'::jsonb);
@@ -1781,6 +1851,21 @@ begin
   spec := _clean_spec(o.kind, p_spec, false);
   if purpose = 'ram' then
     spec := jsonb_build_object('cores', 1, 'ram_gb', spec -> 'ram_gb', 'disk_gb', 1);
+  end if;
+  -- v11: a PC split into places takes at most that many people at once, each with at most one place.
+  if o.slots is not null and purpose = 'minipc' then
+    if _slots_used(o.id) >= o.slots then
+      if o.slots = 1 then
+        raise exception 'Someone is using this PC right now. Try again later or pick another PC.';
+      end if;
+      raise exception 'All % places on this PC are being used right now. Try again later or pick another PC.', o.slots;
+    end if;
+    if not _fits(_slot_cap(o.cap, o.slots), '{}'::jsonb, spec) then
+      raise exception 'Each person can use at most % %, % GB of memory and % GB of disk on this PC.',
+        _slot_cap(o.cap, o.slots) ->> 'cores',
+        case when (_slot_cap(o.cap, o.slots) ->> 'cores')::int = 1 then 'core' else 'cores' end,
+        _slot_cap(o.cap, o.slots) ->> 'ram_gb', _slot_cap(o.cap, o.slots) ->> 'disk_gb';
+    end if;
   end if;
   if not _fits(o.cap, o.used, spec) then
     raise exception 'that host does not have enough free space';
@@ -2263,6 +2348,9 @@ language plpgsql volatile security definer set search_path = public, pg_temp as 
 declare
   uid uuid := _me();
 begin
+  if random() < 0.02 then
+    perform _delete_old_records();
+  end if;
   perform _expire_requests();
   perform _process_quits();
   return jsonb_build_object(
@@ -2699,7 +2787,7 @@ update public.rentals r
 --   new parameters always get a default; only add things; min_app = the release before latest_app.
 -- ===========================================================================
 insert into public.hub_meta (id, hub_version, latest_app, min_app, download_url)
-values (1, 10, '0.0.1.7', '0.0.1.4', 'https://github.com/Ishaanplaysz/FastCompute/releases/latest')
+values (1, 11, '0.0.1.7', '0.0.1.4', 'https://github.com/Ishaanplaysz/FastCompute/releases/latest')
 on conflict (id) do update
   set hub_version = excluded.hub_version, latest_app = excluded.latest_app, min_app = excluded.min_app,
       download_url = excluded.download_url, updated_at = now();
@@ -2718,7 +2806,7 @@ grant execute on function public.accept_terms(text, text, text) to authenticated
 grant execute on function public.set_public_name(text) to authenticated;
 grant execute on function public.register_device(text, text, jsonb) to authenticated;
 grant execute on function public.device_sync(uuid, jsonb, jsonb, bigint) to authenticated;
-grant execute on function public.upsert_offer(uuid, text, boolean, jsonb, jsonb, boolean, boolean, text, text) to authenticated;
+grant execute on function public.upsert_offer(uuid, text, boolean, jsonb, jsonb, boolean, boolean, text, text, int) to authenticated;
 grant execute on function public.list_offers(text, jsonb, int, text) to authenticated;
 grant execute on function public.create_rental(uuid, uuid, jsonb, boolean, text, text, text) to authenticated;
 grant execute on function public.answer_rental_request(uuid, boolean) to authenticated;

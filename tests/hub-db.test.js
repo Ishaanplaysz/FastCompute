@@ -315,7 +315,7 @@ test('credits: hosts keep half of what renters pay, and every 500 credits earned
   const hostDev = await device(host, 'pc-one-host');
   // 100 credits per core-hour is the most a host may ask (v10)
   const offer = await share(host, hostDev, { cores: 10, ram_gb: 10, disk_gb: 50 }, { cpu_core_h: 100 * CREDIT, ram_gb_h: 40 * CREDIT, disk_gb_day: 0 });
-  assert.deepEqual(Object.keys(offer).sort(), ['accept_cash_hours', 'active', 'cap', 'id', 'internet', 'kind', 'prices', 'share_as', 'used']);
+  assert.deepEqual(Object.keys(offer).sort(), ['accept_cash_hours', 'active', 'cap', 'id', 'internet', 'kind', 'prices', 'share_as', 'slots', 'used']);
   assert.equal(offer.accept_cash_hours, false, 'Cash hours are off unless the host turns them on');
   const renter = await user('one-renter');
   const renterDev = await device(renter, 'pc-one-renter');
@@ -518,7 +518,7 @@ test('upgrading a hub that had Cash credits (v2/v3) keeps accounts, credits and 
       where n.nspname = 'public' and proname in ('wallet_test_buy', 'answer_rental_request', '_fee', 'upsert_offer', 'create_rental', '_pay')
       order by proname`);
     assert.deepEqual(fns.map((f) => `${f.proname}/${f.pronargs}`),
-      ['_fee/0', '_pay/4', 'answer_rental_request/2', 'create_rental/7', 'upsert_offer/9']);
+      ['_fee/0', '_pay/4', 'answer_rental_request/2', 'create_rental/7', 'upsert_offer/10']);
 
     const state = async (id) => (await old.query('select state, end_reason from rentals where id = $1', [id])).rows[0];
     assert.deepEqual(await state(keep.rental_id), { state: 'starting', end_reason: null });
@@ -1140,7 +1140,7 @@ test('ad farming: claims keep the IP, a ban blocks the account, the 2nd banned a
 
 test('app versions: the newest and the one before work, older apps are out of support', async () => {
   const info = await db.call(null, 'hub_info');
-  assert.equal(info.hub, 10);
+  assert.equal(info.hub, 11);
   assert.equal(info.latest, '0.0.1.7');
   assert.equal(info.min, '0.0.1.4');
   assert.match(info.download, /^https:\/\/github\.com\/Ishaanplaysz\/FastCompute\/releases\/latest$/);
@@ -1710,6 +1710,157 @@ test('admin_delete_account: ends the rentals, deletes the account and its data, 
   assert.equal(await profile(cheat), undefined);
 });
 
+test('old records are deleted when the Privacy page says: ad IPs and old usernames after 90 days, hub messages after 7', async () => {
+  const u = await user('tidy');
+  const other = await user('tidy-other');
+  await db.query(`insert into ad_claims (user_id, ip, created_at)
+                  values ($1, '10.9.9.1', now() - interval '91 days'), ($1, '10.9.9.2', now() - interval '89 days')`, [u]);
+  await db.query(`insert into public_name_log (user_id, public_name, created_at)
+                  values ($1, 'Old_Name', now() - interval '91 days'), ($1, 'New_Name', now() - interval '89 days')`, [u]);
+  await db.query(`insert into inbox (user_id, kind, created_at)
+                  values ($1, 'old', now() - interval '8 days'), ($2, 'old', now() - interval '8 days'),
+                         ($1, 'new', now() - interval '6 days')`, [u, other]);
+  await assert.rejects(db.call(u, '_delete_old_records', {}), /unknown function/, 'apps cannot call it');
+
+  await db.query('select _delete_old_records()');
+  assert.deepEqual((await db.query('select host(ip) as ip from ad_claims where user_id = $1', [u])).rows.map((r) => r.ip), ['10.9.9.2']);
+  assert.deepEqual((await db.query('select public_name from public_name_log where user_id = $1', [u])).rows.map((r) => r.public_name),
+    ['New_Name']);
+  assert.deepEqual((await db.query('select kind from inbox where user_id in ($1, $2)', [u, other])).rows.map((r) => r.kind), ['new'],
+    'for every account, not only the one whose app asked');
+});
+
+// v11 places ("People at the same time"): a whole PC split into equal parts.
+const slotShare = (uid, dev, cap, slots, extra = {}) => db.call(uid, 'upsert_offer', {
+  p_device: dev, p_kind: 'minipc', p_active: true, p_cap: cap, p_prices: {}, p_internet: true, ...extra,
+  ...(slots === undefined ? {} : { p_slots: slots }),
+});
+const rentSpec = (uid, dev, offerId, s, extra = {}) => db.call(uid, 'create_rental', {
+  p_offer: offerId, p_renter_device: dev, p_spec: s, p_backup: false, ...extra,
+});
+async function slotRenter(name) {
+  const uid = await user(name);
+  return { uid, dev: await device(uid, `pc-${name}`) };
+}
+
+test('slots: a PC split for 2 people takes 2 renters, refuses a 3rd and anything bigger than half', async () => {
+  const host = await user('slot-host');
+  const hostDev = await device(host, 'pc-slot-host');
+  const offer = await slotShare(host, hostDev, { cores: 8, ram_gb: 16, disk_gb: 100 }, 2);
+  assert.equal(offer.slots, 2);
+  const [a, b, c] = [await slotRenter('slot-a'), await slotRenter('slot-b'), await slotRenter('slot-c')];
+
+  const first = await rentSpec(a.uid, a.dev, offer.id, { cores: 4, ram_gb: 8, disk_gb: 50 });
+  assert.equal(first.state, 'starting');
+  await assert.rejects(rentSpec(b.uid, b.dev, offer.id, { cores: 5, ram_gb: 1, disk_gb: 1 }),
+    /Each person can use at most 4 cores, 8 GB of memory and 50 GB of disk on this PC\./);
+  await assert.rejects(rentSpec(b.uid, b.dev, offer.id, { cores: 1, ram_gb: 9, disk_gb: 1 }), /at most 4 cores, 8 GB of memory/);
+  await rentSpec(b.uid, b.dev, offer.id, { cores: 4, ram_gb: 8, disk_gb: 50 });
+  await assert.rejects(rentSpec(c.uid, c.dev, offer.id, { cores: 1, ram_gb: 1, disk_gb: 1 }),
+    /All 2 places on this PC are being used right now\. Try again later or pick another PC\./);
+
+  // A Bonus-hours request waiting for the host holds a place too; a finished rental gives its place back.
+  await db.call(a.uid, 'end_rental', { p_rental: first.rental_id });
+  await db.query('update profiles set cash_hours_milli = 2000 where id = $1', [c.uid]);
+  await db.call(host, 'upsert_offer', { p_device: hostDev, p_kind: 'minipc', p_active: true, p_cap: { cores: 8, ram_gb: 16, disk_gb: 100 },
+    p_prices: {}, p_internet: true, p_accept_cash_hours: true });
+  assert.equal((await rentSpec(c.uid, c.dev, offer.id, spec, { p_pay_with: 'cash_hours' })).state, 'requested');
+  await assert.rejects(rentSpec(a.uid, a.dev, offer.id, spec), /All 2 places/);
+
+  // Split for 1 person: one renter at a time, who may use all of it.
+  const solo = await user('slot-solo');
+  const soloDev = await device(solo, 'pc-slot-solo');
+  const one = await slotShare(solo, soloDev, { cores: 4, ram_gb: 8, disk_gb: 40 }, 1);
+  await rentSpec(a.uid, a.dev, one.id, { cores: 4, ram_gb: 8, disk_gb: 40 });
+  await assert.rejects(rentSpec(b.uid, b.dev, one.id, spec), /Someone is using this PC right now\. Try again later or pick another PC\./);
+});
+
+test('slots: list_offers shows the places and the most per person, and hides a PC whose places are all taken', async () => {
+  const host = await user('slot-list-host');
+  const hostDev = await device(host, 'pc-slot-list-host');
+  const offer = await slotShare(host, hostDev, { cores: 8, ram_gb: 16, disk_gb: 100 }, 2);
+  const plain = await user('slot-list-plain');
+  const plainOffer = await slotShare(plain, await device(plain, 'pc-slot-list-plain'), { cores: 8, ram_gb: 16, disk_gb: 100 });
+  const looker = await slotRenter('slot-list-looker');
+  const list = async (need = null) => db.call(looker.uid, 'list_offers', { p_kind: 'minipc', p_need: need, p_limit: 50 });
+  const find = async (id, need) => (await list(need)).find((o) => o.offer_id === id);
+
+  const listed = await find(offer.id);
+  assert.equal(listed.slots, 2);
+  assert.equal(listed.slots_free, 2);
+  assert.deepEqual(listed.slot_cap, { cores: 4, ram_gb: 8, disk_gb: 50 });
+  assert.deepEqual(listed.available, { cores: 4, ram_gb: 8, disk_gb: 50 }, 'free space is never more than one place');
+  assert.equal(await find(offer.id, { cores: 5, ram_gb: 1, disk_gb: 1 }), undefined, 'bigger than one place: not listed');
+  assert.ok(await find(offer.id, { cores: 4, ram_gb: 8, disk_gb: 50 }));
+
+  const unsplit = await find(plainOffer.id, { cores: 5, ram_gb: 1, disk_gb: 1 });
+  assert.equal(unsplit.slots, null);
+  assert.equal(unsplit.slots_free, null);
+  assert.equal(unsplit.slot_cap, null);
+  assert.deepEqual(unsplit.available, { cores: 8, ram_gb: 16, disk_gb: 100 }, 'not split: like before');
+
+  const r1 = await slotRenter('slot-list-r1');
+  await rentSpec(r1.uid, r1.dev, offer.id, { cores: 3, ram_gb: 4, disk_gb: 10 });
+  const half = await find(offer.id);
+  assert.equal(half.slots_free, 1);
+  assert.deepEqual(half.available, { cores: 4, ram_gb: 8, disk_gb: 50 });
+  const r2 = await slotRenter('slot-list-r2');
+  await rentSpec(r2.uid, r2.dev, offer.id, spec);
+  assert.equal(await find(offer.id), undefined, 'all places taken: not listed');
+  assert.equal(await find(offer.id, spec), undefined);
+});
+
+test('slots: old apps (no p_slots) work like before, and saving again without p_slots keeps the places', async () => {
+  const host = await user('slot-old-host');
+  const hostDev = await device(host, 'pc-slot-old-host');
+  const cap = { cores: 8, ram_gb: 16, disk_gb: 100 };
+  const offer = await share(host, hostDev, cap); // what apps before v11 send
+  assert.equal(offer.slots, null);
+  for (const name of ['slot-old-1', 'slot-old-2', 'slot-old-3']) {
+    const r = await slotRenter(name);
+    await rentSpec(r.uid, r.dev, offer.id, { cores: 2, ram_gb: 2, disk_gb: 10 }); // any number of people while it fits
+  }
+  const big = await slotRenter('slot-old-big');
+  await rentSpec(big.uid, big.dev, offer.id, { cores: 2, ram_gb: 10, disk_gb: 10 }); // more than half: fine without places
+
+  assert.equal((await slotShare(host, hostDev, cap, 3)).slots, 3);
+  assert.equal((await share(host, hostDev, cap)).slots, 3, 'an old app saving again keeps the places');
+  assert.equal((await slotShare(host, hostDev, cap, null, { p_active: false })).slots, 3, 'turning it off keeps them too');
+  const { rows } = await db.query('select slots from offers where id = $1', [offer.id]);
+  assert.equal(rows[0].slots, 3);
+  await assert.rejects(slotShare(host, hostDev, cap, 5), /Pick 1, 2, 3 or 4 people\./);
+  await assert.rejects(slotShare(host, hostDev, cap, 0), /Pick 1, 2, 3 or 4 people\./);
+  const store = await db.call(host, 'upsert_offer', {
+    p_device: hostDev, p_kind: 'storage', p_active: true, p_cap: { gb: 20 }, p_prices: {}, p_internet: true, p_slots: 2,
+  });
+  assert.equal(store.slots, null, 'only whole PCs are split into places');
+});
+
+test('slots: a backup copy does not take a place, and a PC without a free place is never picked as the backup', async () => {
+  // Big mini-PCs (250 cores) so no other test's share can be the backup. The PCs that must be skipped are the cheapest.
+  const big = { cores: 250, ram_gb: 16, disk_gb: 100 };
+  const mk = async (name, slots, cpu = CREDIT) => {
+    const uid = await user(name);
+    const dev = await device(uid, `pc-${name}`);
+    return { uid, dev, offer: await slotShare(uid, dev, big, slots, { p_prices: { cpu_core_h: cpu } }) };
+  };
+  const main = await mk('slot-bk-main');
+  const full = await mk('slot-bk-full', 1, 0);
+  await mk('slot-bk-small', 2, 0); // one place is 125 cores: too small for this mini-PC
+  const free = await mk('slot-bk-free', 1, 5 * CREDIT);
+  const filler = await slotRenter('slot-bk-filler');
+  await rentSpec(filler.uid, filler.dev, full.offer.id, spec);
+
+  const renter = await slotRenter('slot-bk-renter');
+  const r = await rentSpec(renter.uid, renter.dev, main.offer.id, { cores: 200, ram_gb: 1, disk_gb: 1 }, { p_backup: true });
+  const row = await rental(r.rental_id);
+  assert.equal(row.standby_device, free.dev, 'only the PC with a free place big enough is the backup');
+  const looker = await slotRenter('slot-bk-looker');
+  const listed = (await db.call(looker.uid, 'list_offers', { p_kind: 'minipc', p_need: null, p_limit: 50 }))
+    .find((o) => o.offer_id === free.offer.id);
+  assert.equal(listed?.slots_free, 1, 'the backup copy does not take its place');
+});
+
 // Last: runs setup.sql (the hub update) on this database.
 test('v10 upgrade: prices above the limits are lowered, storage gets a price per GB, and running it again changes nothing', async () => {
   const host = await user('v10up-host');
@@ -1742,5 +1893,5 @@ test('v10 upgrade: prices above the limits are lowered, storage gets a price per
     assert.deepEqual(await prices('offers', store.id), { gb: 2.5 * CREDIT, gb_day: 250000 }, 'storage: 10 days of the old price');
     assert.deepEqual(await prices('rentals', s.rental_id), { gb: 2.5 * CREDIT, gb_day: 250000 });
   }
-  assert.equal((await db.call(null, 'hub_info')).hub, 10);
+  assert.equal((await db.call(null, 'hub_info')).hub, 11);
 });
