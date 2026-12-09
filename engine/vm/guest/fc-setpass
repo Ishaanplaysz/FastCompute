@@ -1,0 +1,29 @@
+#!/bin/sh
+# Sets the password of the renter's user fc for this rental. The FastCompute app makes a new one for every rental on
+# the RENTER's own PC and sends it here over the private SSH login (so the host never sees it). The renter needs it
+# for sudo (installing programs) and for anything else that asks for fc's password. SSH logins never take a
+# password (sshd_config), so it can't be used to get in from outside.
+#   printf '%s\n' "$PASSWORD" | sudo -n /usr/local/sbin/fc-setpass
+# Reads one line from stdin: 8 to 64 letters, digits or "-". Prints "set". Exit 0 = success, 2 = a bad password.
+set -u
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+pw=""
+IFS= read -r pw || true
+pw=${pw%"$(printf '\r')"}
+case "$pw" in
+	*[!A-Za-z0-9-]*) echo "fc-setpass: only letters, digits and - please" >&2; exit 2 ;;
+esac
+if [ "${#pw}" -lt 8 ] || [ "${#pw}" -gt 64 ]; then
+	echo "fc-setpass: 8 to 64 characters please" >&2
+	exit 2
+fi
+
+# Alpine's chpasswd (BusyBox) would pick its default hash; musl's crypt (used by Alpine's sudo) knows SHA-512.
+# Ubuntu's chpasswd uses its own default (yescrypt), which its sudo (PAM) knows.
+if chpasswd --help 2>&1 | grep -qi busybox; then
+	printf 'fc:%s\n' "$pw" | chpasswd -c sha512 || { echo "fc-setpass: chpasswd failed" >&2; exit 1; }
+else
+	printf 'fc:%s\n' "$pw" | chpasswd || { echo "fc-setpass: chpasswd failed" >&2; exit 1; }
+fi
+echo set

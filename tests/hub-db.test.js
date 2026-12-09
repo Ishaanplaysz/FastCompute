@@ -1140,7 +1140,7 @@ test('ad farming: claims keep the IP, a ban blocks the account, the 2nd banned a
 
 test('app versions: the newest and the one before work, older apps are out of support', async () => {
   const info = await db.call(null, 'hub_info');
-  assert.equal(info.hub, 12);
+  assert.equal(info.hub, 13);
   assert.equal(info.latest, '0.0.1.7');
   assert.equal(info.min, '0.0.1.4');
   assert.match(info.download, /^https:\/\/github\.com\/Ishaanplaysz\/FastCompute\/releases\/latest$/);
@@ -1903,7 +1903,7 @@ test('v10 upgrade: prices above the limits are lowered, storage gets a price per
     assert.deepEqual(await prices('offers', store.id), { gb: 2.5 * CREDIT, gb_day: 250000 }, 'storage: 10 days of the old price');
     assert.deepEqual(await prices('rentals', s.rental_id), { gb: 2.5 * CREDIT, gb_day: 250000 });
   }
-  assert.equal((await db.call(null, 'hub_info')).hub, 12);
+  assert.equal((await db.call(null, 'hub_info')).hub, 13);
 });
 // ---------------------------------------------------------------------------- v12: Ubuntu getting ready
 
@@ -1927,6 +1927,25 @@ test('v12: list_offers says how far a PC is with getting Ubuntu ready (only know
     'anything else is not shown (and does not break the list)');
   assert.deepEqual(await listed({ accel: 'tcg', ubuntu_state: 'building', ubuntu_pct: 250 }), { ready: false, state: 'building', pct: 100 });
   assert.deepEqual(await listed({ accel: 'tcg', ubuntu_ready: true }), { ready: true, state: null, pct: null }, 'an older app says only ready');
+});
+test('v13: list_offers says how far a PC is with the newer Ubuntus (26.04, 26.10), only known names, words and 0 to 100', async () => {
+  const host = await user('desk13-host');
+  const hostDev = await device(host, 'pc-desk13');
+  const offer = await share(host, hostDev);
+  const looker = await user('desk13-looker');
+  await device(looker, 'pc-desk13-l');
+  const listed = async (info) => {
+    await db.call(host, 'device_sync', { p_device: hostDev, p_info: info });
+    const list = await db.call(looker, 'list_offers', { p_kind: 'minipc', p_need: null, p_limit: 50 });
+    return list.find((x) => x.offer_id === offer.id).desktops;
+  };
+  assert.deepEqual(await listed({
+    accel: 'tcg', ubuntu_state: 'ready', ubuntu2604_state: 'building', ubuntu2604_pct: 42, ubuntu2610_state: 'idle', ubuntu2610_pct: 0,
+  }), { ubuntu2604: { state: 'building', pct: 42 }, ubuntu2610: { state: 'idle', pct: 0 } });
+  assert.deepEqual(await listed({ accel: 'tcg', ubuntu2604_state: 'ready', ubuntu2604_pct: 900, ubuntu2610_state: 'hacked', ubuntu99_state: 'ready' }),
+    { ubuntu2604: { state: 'ready', pct: 100 } }, 'unknown words and names are left out, numbers stay 0 to 100');
+  assert.deepEqual(await listed({ accel: 'tcg', ubuntu2604_state: 'ready', ubuntu2604_pct: 'abc' }), { ubuntu2604: { state: 'ready', pct: null } });
+  assert.deepEqual(await listed({ accel: 'tcg', ubuntu_ready: true }), {}, 'an older app says nothing about them');
 });
 test('v12: a host before V0.0.1.9 rents out at most 15 cores (its mini-PCs crash with 16+), newer hosts any number', async () => {
   const OLD = { 'x-fastcompute-version': '0.0.1.8' };

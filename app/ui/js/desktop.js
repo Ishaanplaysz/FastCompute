@@ -169,7 +169,7 @@
     const me = { rental, gen: 0, ended: false };
     me.live = watch(me);
     session = me;
-    setText(refs.title, `Ubuntu desktop @ ${rental.host || 'Host'}`);
+    setText(refs.title, `${FC.osName(rental.os) || 'Ubuntu'} desktop @ ${rental.host || 'Host'}`);
     layer.hidden = false;
     if (FC.live) FC.live.add(me.live);
     connect(me);

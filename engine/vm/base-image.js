@@ -17,10 +17,11 @@ const { BuildMeter } = require('./build-meter');
 const fsp = fs.promises;
 // Bump the version whenever the guest changes: existing VMs' root disks are
 // overlays on the old file, so an image is never replaced in place.
-const VERSION = 'fc-base-v3';
+// (v4, 9 Dec 2026: the renter's password for sudo, fc-setpass.)
+const VERSION = 'fc-base-v4';
 const GUEST_DIR = path.join(__dirname, 'guest');
 const GUEST_FILES = [
-  'fc-unlock', 'fc-lock', 'fc-seed-apply', 'fc-init.openrc', 'fc-swap.openrc',
+  'fc-unlock', 'fc-lock', 'fc-setpass', 'fc-seed-apply', 'fc-init.openrc', 'fc-swap.openrc',
   'sshd_config', 'proxy.sh', 'sudoers-fc',
 ];
 const BUILD_TIMEOUT_MS = 30 * 60_000;
@@ -187,17 +188,28 @@ function runBuilder({ accel, root, cidata, serialLog, log, progress, memMb = 153
     let stepPct = 0;
     let stepText = 'starting the setup computer';
     let shown = '';
+    let shownAt = Date.now();
+    // A step can sit on one part for a while (a big package unpacking, e.g. an icon theme: 57 s on 9 Dec 2026). Then
+    // the words count the seconds, so both bars still change every second.
+    const STILL_AFTER_S = 3;
 
     // Every second: how far the current step is (only with steps).
     const tick = () => {
       if (!meter || done || failed) return;
-      const r = meter.read();
+      const r = meter.read() || (meter.started ? { fraction: 0, detail: '' } : null);
       if (!r) return;
       const next = meter.started ? steps.find((s) => s > stepPct) ?? 100 : steps[0];
       const raw = Math.round((stepPct + r.fraction * (next - stepPct)) * 10) / 10;
       const key = `${raw}|${r.detail}`;
-      if (key === shown) return;
+      if (key === shown) {
+        const still = Math.floor((Date.now() - shownAt) / 1000);
+        if (still < STILL_AFTER_S) return;
+        const words = `still working: ${still} s`;
+        progress(10 + Math.round(raw * 0.7), stepText, { raw, detail: r.detail ? `${r.detail} (${words})` : words });
+        return;
+      }
       shown = key;
+      shownAt = Date.now();
       progress(10 + Math.round(raw * 0.7), stepText, { raw, detail: r.detail });
     };
 
@@ -226,6 +238,7 @@ function runBuilder({ accel, root, cidata, serialLog, log, progress, memMb = 153
                 stepText = m[2];
                 meter?.step();
                 shown = `${pct}|`;
+                shownAt = Date.now();
                 progress(10 + Math.round(pct * 0.7), m[2], { raw: pct, detail: '' });
               }
             } else if ((m = /^FCB-ERROR:(.*)$/.exec(line))) {

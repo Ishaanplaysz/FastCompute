@@ -1,8 +1,9 @@
 'use strict';
-// Builds and verifies the Ubuntu desktop image for "Build your PC" (fc-ubuntu-v2.qcow2): Ubuntu 24.04 LTS with a
-// light desktop (XFCE), Firefox and a private screen (VNC inside the mini-PC only). Same mini-PC rules as the
-// Alpine terminal image (engine/vm/base-image.js): the renter's encrypted data disk, encrypted swap, the SSH users
-// fc and fcnet, and no network except the pipe to the renter's own internet.
+// Builds and verifies the Ubuntu desktop images for "Build your PC": Ubuntu 24.04 LTS (os 'ubuntu', fc-ubuntu-v3.qcow2),
+// Ubuntu 26.04 LTS (os 'ubuntu2604') and Ubuntu 26.10 (os 'ubuntu2610'), the two newest with a newer dark look, each with
+// a light desktop (XFCE), Firefox and a private screen (VNC inside the mini-PC only). Same mini-PC rules as the Alpine
+// terminal image (engine/vm/base-image.js): the renter's encrypted data disk, encrypted swap, the SSH users fc and
+// fcnet, and no network except the pipe to the renter's own internet.
 //
 // The official Ubuntu cloud image is downloaded once (checked against Ubuntu's SHA256SUMS over HTTPS), booted once
 // with normal QEMU networking to install the packages (guest-ubuntu/provision.sh via cloud-init NoCloud), and
@@ -17,24 +18,43 @@ const { buildFatImage } = require('./fat');
 const { runBuilder, hashFile } = require('./base-image');
 
 const fsp = fs.promises;
-const VERSION = 'fc-ubuntu-v2';
-const UBUNTU = {
-  release: 'noble',
-  file: 'ubuntu-24.04-server-cloudimg-amd64.img',
-  base: 'https://cloud-images.ubuntu.com/releases/noble/release',
+// Bump a VERSION whenever its guest changes: existing mini-PCs' root disks are overlays on the old file, so an image is
+// never replaced in place. (v3 / 2604-v1 / 2610-v1, 9 Dec 2026: the renter's password for sudo, fc-setpass.)
+const VARIANTS = {
+  ubuntu: {
+    os: 'ubuntu', VERSION: 'fc-ubuntu-v3', name: 'Ubuntu 24.04', match: /^Ubuntu 24\.04/,
+    file: 'ubuntu-24.04-server-cloudimg-amd64.img', base: 'https://cloud-images.ubuntu.com/releases/noble/release',
+  },
+  ubuntu2604: {
+    os: 'ubuntu2604', VERSION: 'fc-ubuntu2604-v1', name: 'Ubuntu 26.04', match: /^Ubuntu 26\.04/, newLook: true,
+    file: 'ubuntu-26.04-server-cloudimg-amd64.img', base: 'https://cloud-images.ubuntu.com/releases/resolute/release',
+  },
+  ubuntu2610: {
+    os: 'ubuntu2610', VERSION: 'fc-ubuntu2610-v1', name: 'Ubuntu 26.10', match: /^Ubuntu 26\.10/, newLook: true,
+    file: 'ubuntu-26.10-server-cloudimg-amd64.img', base: 'https://cloud-images.ubuntu.com/releases/stonking/release',
+  },
+};
+/** The desktop systems a renter can pick ('ubuntu' = Ubuntu 24.04, 'ubuntu2604' = 26.04 LTS, 'ubuntu2610' = 26.10). */
+const DESKTOP_OSES = Object.keys(VARIANTS);
+const VERSION = VARIANTS.ubuntu.VERSION;
+const variantOf = (os = 'ubuntu') => {
+  const v = VARIANTS[os || 'ubuntu'];
+  if (!v) throw new Error(`no Ubuntu image for "${os}"`);
+  return v;
 };
 const ROOT_SIZE = '16G'; // room for the desktop and for what the renter installs (an overlay: only used space counts)
 const BUILD_TIMEOUT_MS = 90 * 60_000;
 const GUEST_DIR = path.join(__dirname, 'guest-ubuntu');
 const SHARED_DIR = path.join(__dirname, 'guest');
 const UBUNTU_FILES = ['fc-swap', 'fc-swap.service', 'fc-init.service', 'fc-desktop'];
-const SHARED_FILES = ['fc-unlock', 'fc-lock', 'fc-seed-apply', 'sshd_config', 'proxy.sh', 'sudoers-fc'];
+const SHARED_FILES = ['fc-unlock', 'fc-lock', 'fc-setpass', 'fc-seed-apply', 'sshd_config', 'proxy.sh', 'sudoers-fc'];
 
-const imagePath = () => path.join(paths.imagesDir(), `${VERSION}.qcow2`);
-const metaPath = () => path.join(paths.imagesDir(), `${VERSION}.json`);
-const verifiedPath = () => path.join(paths.imagesDir(), `${VERSION}.verified.json`);
-const workDir = () => path.join(paths.imagesDir(), `${VERSION}.build`);
-const sourcePath = () => path.join(paths.downloadsDir(), UBUNTU.file);
+const imagePath = (os) => path.join(paths.imagesDir(), `${variantOf(os).VERSION}.qcow2`);
+const metaPath = (os) => path.join(paths.imagesDir(), `${variantOf(os).VERSION}.json`);
+const verifiedPath = (os) => path.join(paths.imagesDir(), `${variantOf(os).VERSION}.verified.json`);
+/** The folder a build works in (its serial.log is the setup's screen while it builds). */
+const workDir = (os) => path.join(paths.imagesDir(), `${variantOf(os).VERSION}.build`);
+const sourcePath = (os) => path.join(paths.downloadsDir(), variantOf(os).file);
 
 // The "FCB:<percent>" steps guest-ubuntu/provision.sh prints, in order (the bar moves inside each one too).
 const BUILD_STEPS = [12, 14, 15, 20, 35, 50, 58, 60, 65, 70, 80, 85];
@@ -117,46 +137,50 @@ function download(url, file, onProgress) {
 }
 
 // The official cloud image, checked against Ubuntu's published SHA256SUMS. Kept in vendor\downloads.
-async function ensureSource(log, progress) {
-  const file = sourcePath();
+async function ensureSource(v, log, progress) {
+  const file = sourcePath(v.os);
   await fsp.mkdir(path.dirname(file), { recursive: true });
   const sumsFile = `${file}.sha256`;
   let expected = (readJson(`${sumsFile}.json`) || {}).sha256 || null;
   if (!expected) {
-    const sums = await get(`${UBUNTU.base}/SHA256SUMS`);
-    const line = sums.split('\n').find((l) => l.trim().endsWith(UBUNTU.file));
+    const sums = await get(`${v.base}/SHA256SUMS`);
+    const line = sums.split('\n').find((l) => l.trim().endsWith(v.file));
     expected = line && (line.match(/^[0-9a-f]{64}/) || [])[0];
-    if (!expected) throw new Error(`${UBUNTU.file} is not listed in Ubuntu's SHA256SUMS`);
-    fs.writeFileSync(`${sumsFile}.json`, JSON.stringify({ sha256: expected, from: `${UBUNTU.base}/SHA256SUMS` }, null, 2));
+    if (!expected) throw new Error(`${v.file} is not listed in Ubuntu's SHA256SUMS`);
+    fs.writeFileSync(`${sumsFile}.json`, JSON.stringify({ sha256: expected, from: `${v.base}/SHA256SUMS` }, null, 2));
   }
-  if (fs.existsSync(file) && (await hashFile(file, 'sha256')) === expected) return file;
-  log(`downloading ${UBUNTU.file}`);
-  await download(`${UBUNTU.base}/${UBUNTU.file}`, file, (f, got, total) => progress(1 + f * 29, 'downloading Ubuntu',
+  // The check of a big download takes several seconds: it moves the bar too (29 -> 30), every second.
+  const checking = (from, text) => (f) => progress(from + f * (30 - from), text, { step: 'download', detail: `checked ${mb(f * fs.statSync(file).size)} of ${mb(fs.statSync(file).size)} MB` });
+  if (fs.existsSync(file) && (await hashFile(file, 'sha256', checking(1, 'checking the download'))) === expected) return file;
+  log(`downloading ${v.file}`);
+  await download(`${v.base}/${v.file}`, file, (f, got, total) => progress(1 + f * 28, 'downloading Ubuntu',
     { step: 'download', detail: `${mb(got)} of ${mb(total)} MB` }));
-  progress(30, 'checking the download', { step: 'download' });
-  const actual = await hashFile(file, 'sha256');
+  progress(29, 'checking the download', { step: 'download' });
+  const actual = await hashFile(file, 'sha256', checking(29, 'checking the download'));
   if (actual !== expected) {
     await fsp.rm(file, { force: true });
+    // A new Ubuntu point release changes the file: ask for the new list next time.
+    await fsp.rm(`${sumsFile}.json`, { force: true });
     throw new Error(`the Ubuntu download failed its check (sha256 ${actual}); try again`);
   }
   return file;
 }
 
-async function verifyExisting(log) {
-  const img = imagePath();
-  const meta = readJson(metaPath());
+async function verifyExisting(v, log) {
+  const img = imagePath(v.os);
+  const meta = readJson(metaPath(v.os));
   if (!fs.existsSync(img) || !meta || !meta.sha256) return false;
   const st = fs.statSync(img);
-  const cached = readJson(verifiedPath());
+  const cached = readJson(verifiedPath(v.os));
   if (cached && cached.size === st.size && cached.mtimeMs === st.mtimeMs && cached.sha256 === meta.sha256) return true;
   log(`verifying ${path.basename(img)}`);
   const sha256 = await hashFile(img, 'sha256');
-  if (sha256 !== meta.sha256) throw new Error(`${img} failed verification (sha256 mismatch); delete it and ${path.basename(metaPath())} to rebuild`);
-  fs.writeFileSync(verifiedPath(), JSON.stringify({ size: st.size, mtimeMs: st.mtimeMs, sha256 }));
+  if (sha256 !== meta.sha256) throw new Error(`${img} failed verification (sha256 mismatch); delete it and ${path.basename(metaPath(v.os))} to rebuild`);
+  fs.writeFileSync(verifiedPath(v.os), JSON.stringify({ size: st.size, mtimeMs: st.mtimeMs, sha256 }));
   return true;
 }
 
-async function build(log, onProgress) {
+async function build(v, log, onProgress) {
   let loggedText = '';
   let loggedAt = 0;
   // pct: the whole bar (0..100, one decimal). text: what it does now. extra.step: download | setup | pack | check;
@@ -171,13 +195,13 @@ async function build(log, onProgress) {
     try { onProgress(p, text, { step: extra.step || 'setup', detail: extra.detail || '' }); } catch { /* caller's problem */ }
   };
   const dir = paths.imagesDir();
-  const work = workDir();
+  const work = workDir(v.os);
   await fsp.mkdir(dir, { recursive: true });
   await fsp.rm(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   await fsp.mkdir(work, { recursive: true });
 
-  progress(1, 'getting Ubuntu 24.04', { step: 'download' });
-  const src = await ensureSource(log, progress);
+  progress(1, `getting ${v.name}`, { step: 'download' });
+  const src = await ensureSource(v, log, progress);
 
   const root = path.join(work, 'root.qcow2');
   const cidata = path.join(work, 'cidata.img');
@@ -186,8 +210,9 @@ async function build(log, onProgress) {
   fs.writeFileSync(cidata, buildFatImage({
     label: 'cidata',
     files: [
-      { name: 'meta-data', data: `instance-id: ${VERSION}-build\nlocal-hostname: minipc\n` },
+      { name: 'meta-data', data: `instance-id: ${v.VERSION}-build\nlocal-hostname: minipc\n` },
       { name: 'user-data', data: lf(GUEST_DIR, 'provision.sh') },
+      { name: 'fc-variant', data: `${v.os}${v.newLook ? ' newlook' : ''}\n` },
       ...UBUNTU_FILES.map((name) => ({ name, data: lf(GUEST_DIR, name) })),
       ...SHARED_FILES.map((name) => ({ name, data: lf(SHARED_DIR, name) })),
     ],
@@ -196,19 +221,19 @@ async function build(log, onProgress) {
   const accel = await qemu.resolveAccel('auto');
   progress(30, `starting the setup computer (${accel})`);
   const result = await runBuilder({
-    accel, root, cidata, serialLog, log, memMb: 3072, timeoutMs: BUILD_TIMEOUT_MS, what: 'Ubuntu image', steps: BUILD_STEPS,
+    accel, root, cidata, serialLog, log, memMb: 3072, timeoutMs: BUILD_TIMEOUT_MS, what: `${v.name} image`, steps: BUILD_STEPS,
     progress: (pct, text, info) => progress(mapSetup(info ? info.raw : (pct - 10) / 0.7), text, { detail: info?.detail }),
   });
 
-  progress(77, 'packing Ubuntu', { step: 'pack' });
-  const out = path.join(work, `${VERSION}.qcow2`);
+  progress(77, `packing ${v.name}`, { step: 'pack' });
+  const out = path.join(work, `${v.VERSION}.qcow2`);
   let packedAt = 0;
   // qemu-img -p prints "(45.67/100%)" while it works.
   const onPack = (s) => {
     const all = [...String(s).matchAll(/\(\s*([\d.]+)\/100%\)/g)];
     if (!all.length || Date.now() - packedAt < 1000) return;
     packedAt = Date.now();
-    progress(77 + (Math.min(100, Number(all[all.length - 1][1])) / 100) * 17, 'packing Ubuntu', { step: 'pack' });
+    progress(77 + (Math.min(100, Number(all[all.length - 1][1])) / 100) * 17, `packing ${v.name}`, { step: 'pack' });
   };
   try {
     await qemu.qemuImg(['convert', '-p', '-c', '-m', '8', '-W', '-O', 'qcow2', root, out], { timeoutMs: 60 * 60_000, onStdout: onPack });
@@ -218,41 +243,47 @@ async function build(log, onProgress) {
     await qemu.qemuImg(['convert', '-p', '-c', '-O', 'qcow2', root, out], { timeoutMs: 60 * 60_000, onStdout: onPack });
   }
 
-  progress(94, 'checking Ubuntu', { step: 'check' });
-  const sha256 = await hashFile(out, 'sha256', (f) => progress(94 + f * 5, 'checking Ubuntu', { step: 'check' }));
+  progress(94, `checking ${v.name}`, { step: 'check' });
+  const sha256 = await hashFile(out, 'sha256', (f) => progress(94 + f * 5, `checking ${v.name}`, { step: 'check' }));
   const size = fs.statSync(out).size;
   const meta = {
-    version: VERSION, sha256, size, built: new Date().toISOString(), builtWith: accel,
-    source: UBUNTU.file, packages: result.packages,
+    version: v.VERSION, os: v.os, name: v.name, sha256, size, built: new Date().toISOString(), builtWith: accel,
+    source: v.file, packages: result.packages,
   };
-  fs.writeFileSync(`${metaPath()}.tmp`, JSON.stringify(meta, null, 2));
-  await fsp.rename(out, imagePath());
-  await fsp.rename(`${metaPath()}.tmp`, metaPath());
-  const st = fs.statSync(imagePath());
-  fs.writeFileSync(verifiedPath(), JSON.stringify({ size: st.size, mtimeMs: st.mtimeMs, sha256 }));
+  fs.writeFileSync(`${metaPath(v.os)}.tmp`, JSON.stringify(meta, null, 2));
+  await fsp.rename(out, imagePath(v.os));
+  await fsp.rename(`${metaPath(v.os)}.tmp`, metaPath(v.os));
+  const st = fs.statSync(imagePath(v.os));
+  fs.writeFileSync(verifiedPath(v.os), JSON.stringify({ size: st.size, mtimeMs: st.mtimeMs, sha256 }));
   try {
-    fs.copyFileSync(serialLog, path.join(dir, `${VERSION}.build.log`));
+    fs.copyFileSync(serialLog, path.join(dir, `${v.VERSION}.build.log`));
   } catch { /* the log is optional */ }
   await fsp.rm(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
-  progress(100, `Ubuntu desktop ready (${(size / 2 ** 20).toFixed(0)} MiB)`, { step: 'check' });
+  progress(100, `${v.name} desktop ready (${(size / 2 ** 20).toFixed(0)} MiB)`, { step: 'check' });
 }
 
-let inflight = null;
+const inflight = new Map(); // os -> promise
 
-/** Path of the verified Ubuntu desktop image, building it first if needed (one build at a time in this process). */
-function ensureUbuntuImage({ log = () => {}, onProgress = () => {} } = {}) {
-  if (!inflight) {
-    inflight = (async () => {
-      if (await verifyExisting(log)) return imagePath();
-      await build(log, onProgress);
-      return imagePath();
-    })().finally(() => { inflight = null; });
+/**
+ * Path of a verified Ubuntu desktop image (os 'ubuntu' = 24.04, 'ubuntu26' = 26.04), building it first if needed (one
+ * build per image at a time in this process; engine/roles/host.js makes sure only one is built at a time).
+ */
+function ensureUbuntuImage({ log = () => {}, onProgress = () => {}, os = 'ubuntu' } = {}) {
+  const v = variantOf(os);
+  if (!inflight.has(v.os)) {
+    inflight.set(v.os, (async () => {
+      if (await verifyExisting(v, log)) return imagePath(v.os);
+      await build(v, log, onProgress);
+      return imagePath(v.os);
+    })().finally(() => { inflight.delete(v.os); }));
   }
-  return inflight;
+  return inflight.get(v.os);
 }
 
-function ubuntuImageReady() {
-  return fs.existsSync(imagePath()) && !!(readJson(metaPath()) || {}).sha256;
+function ubuntuImageReady(os = 'ubuntu') {
+  return fs.existsSync(imagePath(os)) && !!(readJson(metaPath(os)) || {}).sha256;
 }
 
-module.exports = { ensureUbuntuImage, ubuntuImageReady, imagePath, VERSION, BUILD_STEPS, mapSetup };
+module.exports = {
+  ensureUbuntuImage, ubuntuImageReady, imagePath, workDir, VERSION, VARIANTS, DESKTOP_OSES, variantOf, BUILD_STEPS, mapSetup,
+};

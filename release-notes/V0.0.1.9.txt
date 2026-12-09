@@ -9,16 +9,45 @@ What is new:
 - Fixed: a computer with 16 or more cores could not start. It stopped with
   "QEMU exited during boot". Big computers start now. (This is why
   V0.0.1.8 was taken back.)
+- Three Ubuntus to pick from when you rent a PC (Terminal and Alpine are
+  still there too). Every Ubuntu has a desktop and Firefox, and needs 2 GB
+  of memory or more:
+  - Ubuntu 24.04: the older one. It starts the fastest.
+  - Ubuntu 26.04 LTS: the newest Ubuntu with long support. It has a new
+    dark look: a dark theme, new icons and the Ubuntu font. It gets
+    updates until 2031.
+  - Ubuntu 26.10: the very newest Ubuntu. It gets updates until about
+    July 2027.
+- Your rented PC now has a login. The username is fc, and you get a new
+  password for every rental. You see it in My stuff (press Show or Copy),
+  and in the "Starting your computer" window when your computer is ready.
+- You are the boss (the admin) of your rented PC, so you can install apps
+  on it. On Ubuntu, type sudo apt install and then the name of the app.
+  On Alpine, type sudo apk add and then the name of the app. When it asks
+  for your password, type your password.
+- Your password is made on YOUR PC. It goes to your rented PC through the
+  private connection, so the host never sees it.
+- You are the boss of your rented PC only. It still can't reach the
+  host's PC, the host's network or the host's internet. Its internet is
+  your own, through the app.
+- A PC that is shared with an older FastCompute has no password, so sudo
+  does not work there.
 - Every PC with FastCompute now gets Ubuntu ready as soon as the app opens,
-  even before it shares.
-- You can now pick Ubuntu on a PC that is still getting it ready. Your
+  even before it shares. It gets all three Ubuntus ready one time, the
+  newest ones first, one after the other, in the background. That is about
+  3 GB of downloads in total, and some minutes for each one.
+- The Share page shows a live bar for each Ubuntu while your PC gets it
+  ready, with the real numbers, every second.
+- You can now pick an Ubuntu on a PC that is still getting it ready. Your
   window shows that PC's download and setup live, every second: how many MB
   are downloaded and how many parts are installed. Then Ubuntu starts right
   in front of you. It is free until your computer is on.
 - While you wait for Ubuntu, you can press "Use Alpine instead" (it starts
   now) or "Cancel" (free).
-- The Share page shows a bar while your PC gets Ubuntu ready, with the real
-  numbers, every second.
+- Fixed: the "Add to cart" window now starts at the most the host shares.
+  Before, it always started at 4 cores, 8 GB of memory and 40 GB of disk,
+  so a big PC looked smaller than it really was. The PC you get is always
+  exactly what you picked.
 
 Also in this version (from V0.0.1.8):
 

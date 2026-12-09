@@ -76,11 +76,15 @@
 //                prices: { cpuCoreHour: number, ramGbHour: number, diskGbDay: number },
 //                used: { cores: number, ramGb: number, diskGb: number }, guests: number,
 //                desktop: { state: 'idle'|'building'|'ready'|'error'|'unsupported', progress: number /*0..100, one decimal*/,
-//                           text: string, step?: 'download'|'setup'|'pack'|'check', label?: string, detail?: string } },
-//                                            //   ^ the Ubuntu desktop renters can pick (made once, in the background, as soon
-//                                            //   as the app opens). While building it changes about every second: label
-//                                            //   e.g. "Downloading Ubuntu", detail e.g. "Downloaded 412 of 598 MB"
-//                                            //   ^ the Ubuntu desktop renters can pick (made once, in the background)
+//                           text: string, step?: 'download'|'setup'|'pack'|'check', label?: string, detail?: string },
+//                                            //   ^ the Ubuntu 24.04 desktop renters can pick (made once, in the background, as
+//                                            //   soon as the app opens). While building it changes about every second: label
+//                                            //   e.g. "Downloading Ubuntu 24.04", detail e.g. "Downloaded 412 of 598 MB"
+//                desktops?: { ubuntu: Desktop, ubuntu2604: Desktop, ubuntu2610: Desktop } },
+//                                            //   ^ V0.0.1.9+: all three Ubuntus renters can pick, each shaped like desktop
+//                                            //   (desktops.ubuntu = desktop). This PC makes them once, one at a time; one
+//                                            //   waiting for its turn may be 'building' with detail "Waiting for its turn".
+//                                            //   Missing (older engines): only desktop
 //     storage: { enabled: boolean, gb: number, folder: string, prices: { storageGb: number }, usedGb: number },
 //                                            //   ^ storageGb: credits per GB, paid once when someone stores (no daily charge)
 //     gpu:     { enabled: boolean, prices: { gpuMinute: number }, busy: boolean },
@@ -104,14 +108,24 @@
 //     spentCredits: number, ratePerHour: number, startedAt: string /*ISO*/, message: string,
 //     purpose: 'minipc'|'ram'|'cpu'|'gpu'|'storage', hostTrust: number,
 //     payWith: 'platform'|'cash_hours', hoursUsed: number, requestExpiresAt: string|null,
-//     os: 'terminal'|'ubuntu'|'alpine'|null, // mini-PCs: the small Linux (terminal), the Ubuntu desktop (desktop.open) or
-//                                            //   Alpine (the same small Linux, with python3, git, nano, curl, htop ready)
+//     os: 'terminal'|'alpine'|'ubuntu'|'ubuntu2604'|'ubuntu2610'|null,
+//                                            // mini-PCs: the small Linux (terminal), Alpine (the same small Linux, with
+//                                            //   python3, git, nano, curl, htop ready) or an Ubuntu desktop (desktop.open):
+//                                            //   ubuntu = Ubuntu 24.04 (starts the fastest), ubuntu2604 = Ubuntu 26.04 LTS
+//                                            //   (dark look, updates until 2031), ubuntu2610 = Ubuntu 26.10 (the very newest,
+//                                            //   updates until about mid-2027). Every os starting with "ubuntu" is a desktop
+//     login?: { username: 'fc', status: 'ready'|'pending'|'unavailable' } | null,
+//                                            // mini-PCs (V0.0.1.9+): the login inside the rented PC, a new password for every
+//                                            //   rental (for sudo inside it). The password is never in the state: rental.login.
+//                                            //   pending = still starting (works once it is ready); unavailable = the host's
+//                                            //   PC is from an older app (no password, no sudo). null for storage/GPU
 //     computerId: string|null,               // parts built together by cart.assemble share one id: show them as one computer
 //     start: null | { pct: number, step: 'asking'|'disk'|'image'|'booting'|'connecting', text: string,
-//                     prep?: { what: 'ubuntu'|'small', pct: number, label: string, detail: string } },
+//                     prep?: { what: 'ubuntu'|'small', pct: number, label: string, detail: string, name?: string } },
 //                                            //   ^ only while a mini-PC starts: the progress bar (pct 0..100; image = the host
 //                                            //   still makes the Ubuntu desktop, ubuntu only, and prep is the host's own
-//                                            //   progress for it); null when ready or stopped
+//                                            //   progress for it: name e.g. "Ubuntu 26.04", label e.g. "Downloading Ubuntu
+//                                            //   26.04"); null when ready or stopped
 //     quitAt: string|null,                   // the host gave notice: at this time the rental moves or ends
 //     moving: boolean,                       // true = the mini-PC moves to another PC by itself then
 //     notice: string|null                    // ready-made sentence for the renter, e.g. 'The host is leaving at 14:30. ...'
@@ -175,19 +189,23 @@ const METHODS = {
     + 'using it, so it turned off at once. Taking it back ("Keep sharing"): sharing.update({ kind, enabled: true })',
   'sharing.chooseFolder': '() -> { folder|null }  folder picker for shared storage',
 
-  'market.list': '({ kind: "all"|"minipc"|"storage"|"gpu", need?, limit? (<=50) }) -> [{ offerId, kind, host, hostName, online, fast, cap, prices, acceptCashHours, trust, trustAll, reliability, internet, gpuName, cpuModel, desktopReady, desktopState, desktopPct, slots, slotsFree, slotCap, estPerHour }]  most trusted first '
+  'market.list': '({ kind: "all"|"minipc"|"storage"|"gpu", need?, limit? (<=50) }) -> [{ offerId, kind, host, hostName, online, fast, cap, prices, acceptCashHours, trust, trustAll, reliability, internet, gpuName, cpuModel, desktopReady, desktopState, desktopPct, desktops, slots, slotsFree, slotCap, estPerHour }]  most trusted first '
     + '(hostName: the host\'s username or null: show it instead of host when set) '
     + '(storage prices: { storageGb } credits per GB, paid once) '
-    + '(desktopReady: mini-PCs whose host already has the Ubuntu desktop ready (starts in about a minute); desktopState (hub v12, else null): '
+    + '(desktopReady: mini-PCs whose host already has the Ubuntu 24.04 desktop ready (starts in about a minute); desktopState (hub v12, else null): '
     + '"building" = that PC is getting Ubuntu ready right now (desktopPct %): Ubuntu can be picked there too, the renter watches it get ready '
     + 'and it is free until it starts; other PCs can not start Ubuntu: "This PC can not get Ubuntu ready right now...") '
+    + '(desktops (V0.0.1.9+): { ubuntu2604?: { state, pct }, ubuntu2610?: { state, pct } } with state "idle"|"building"|"ready"|"error"|'
+    + '"unsupported" and pct 0..100 or null: the same rules for Ubuntu 26.04 and 26.10 (pick it when ready or building); a missing key = '
+    + 'that host can not run it) '
     + '(slots: a PC split into places, hub v11: people at the same time, or null; slotsFree: free places; slotCap: { cores, ramGb, diskGb } the most one person may rent; cap is never more than slotCap; PCs with no free place are not listed) '
     + '(internet: always true for hosts on this version, where mini-PCs use the renter\'s own internet; false only from old host apps)',
-  'rent.minipc': '({ offerId?, cores, ramGb, diskGb, backup, payWith?: "platform"|"cash_hours", os?: "terminal"|"ubuntu"|"alpine", agreeRules }) -> { rentalId, state }  '
+  'rent.minipc': '({ offerId?, cores, ramGb, diskGb, backup, payWith?: "platform"|"cash_hours", os?: "terminal"|"ubuntu"|"ubuntu2604"|"ubuntu2610"|"alpine", agreeRules }) -> { rentalId, state }  '
     + 'agreeRules = state.legal.rulesVersion, sent only after the person clicked Agree in the rules dialog (every time, before every new PC); '
     + 'without it: "Please agree to the FastCompute rules first." '
     + 'cash_hours -> state "requested" until the host says yes (10 minutes; no backup; needs at least 0.25 Bonus hours). '
-    + 'os "ubuntu" = the Ubuntu desktop (needs ramGb >= 2; whole PCs only; the host may need a few minutes the first time); '
+    + 'os "ubuntu" = the Ubuntu 24.04 desktop, "ubuntu2604" = Ubuntu 26.04, "ubuntu2610" = Ubuntu 26.10 (each needs ramGb >= 2; whole PCs only; '
+    + 'the host may need a few minutes the first time); '
     + 'os "alpine" = the small Linux with its handy tools (python3, git, nano, curl, htop), opened in the Terminal',
   'rent.storage': '({ gb, agreeRules }) -> { rentalIds }  (2 copies on 2 hosts; credits only; agreeRules like rent.minipc)',
   'rent.gpu': '({ offerId?, payWith?: "platform"|"cash_hours" }) -> { rentalId, state }',
@@ -197,7 +215,7 @@ const METHODS = {
   'cart.update': '({ id, cores?, ramGb?, diskGb?, gb? }) -> State.cart  changes the amounts of one item (must still fit the host)',
   'cart.remove': '({ id }) -> State.cart',
   'cart.clear': '() -> State.cart',
-  'cart.assemble': '({ os: "terminal"|"ubuntu"|"alpine", keepFiles: boolean, backup?: boolean, payWith?, agreeRules }) -> { computerId, rentalIds }  '
+  'cart.assemble': '({ os: "terminal"|"alpine"|"ubuntu"|"ubuntu2604"|"ubuntu2610", keepFiles: boolean, backup?: boolean, payWith?, agreeRules }) -> { computerId, rentalIds }  '
     + 'rents the cart as ONE computer: the pc (rent.minipc with os; backup when keepFiles or backup), then the gpu, then the storage; '
     + 'all get state.rentals[].computerId = computerId. Empties the cart. No pc: "Add a PC first. It is the brain of your computer." '
     + 'If a part can not be rented, the parts already started are stopped, the cart stays and the error says what happened. '
@@ -208,17 +226,23 @@ const METHODS = {
     + 'computer also stops its gpu and storage (storage stays with keepFiles); a "waiting" storage is just removed',
   'rental.answer': '({ rentalId, accept }) -> { state }  host says yes/no to a Bonus-hours request (earns Trust Score)',
   'rental.bootConsole': '({ rentalId }) -> { found, state, ready, start, os, host, hostName, message, startedAt, screen: "live"|"waiting"|"none", '
-    + 'lines: string[], spentCredits: number, canUseAlpine: boolean }  the "Starting your computer" window (asks about every second): the '
+    + 'lines: string[], spentCredits: number, canUseAlpine: boolean, login? }  the "Starting your computer" window (asks about every second): the '
     + 'mini-PC\'s start progress (like state.rentals[].start: while the host gets Ubuntu ready, start.step is "image" and start.prep '
-    + '{ what, pct, label, detail } is the host\'s own progress, live every second from hosts V0.0.1.9+) and its screen while it starts '
+    + '{ what, pct, label, detail, name? } is the host\'s own progress, live every second from hosts V0.0.1.9+) and its screen while it starts '
     + '(the last 400 plain-text lines it printed; untrusted, show as text only). canUseAlpine: an Ubuntu PC still waiting for its host to '
     + 'get Ubuntu ready (or that could not): rental.useAlpine. screen none = this host can not show it (older version) or nothing to show; '
-    + 'found false = not one of my mini-PCs (any more)',
+    + 'found false = not one of my mini-PCs (any more). login: like state.rentals[].login (the ready view shows it; without it the window '
+    + 'asks rental.login once)',
   'rental.useAlpine': '({ rentalId }) -> { os }  "Use Alpine instead (starts now)": an Ubuntu PC whose host is still getting Ubuntu ready '
     + 'starts the small Linux (Alpine) right away instead; then state.rentals[].os is "alpine". Older hosts: "This host has an older '
     + 'FastCompute, so it can not switch. Cancel (it is free) and rent Alpine instead."',
+  'rental.login': '({ rentalId }) -> { username: "fc", password: string|null, status: "ready"|"pending"|"unavailable" }  the login inside one '
+    + 'of my mini-PCs (V0.0.1.9+): a new password for every rental, three groups of 4 lowercase letters/digits joined by "-" (e.g. '
+    + '"k7pm-3xqd-9rtw"); it works for sudo inside that PC only. pending = the PC is still starting (it works once it is ready); '
+    + 'unavailable = the host\'s PC is from an older app (no password). My stuff and the "Starting your computer" window ask for it '
+    + 'only when the person presses Show or Copy',
 
-  'desktop.open': '({ rentalId, width?, height? }) -> { url, width, height }  Ubuntu PCs only: starts the desktop and returns a private '
+  'desktop.open': '({ rentalId, width?, height? }) -> { url, width, height }  Ubuntu PCs only (every os starting with "ubuntu"): starts the desktop and returns a private '
     + 'ws://127.0.0.1:<port>/<secret> address carrying its screen (VNC/RFB, e.g. for noVNC). Size 800x600..3840x2160, default 1600x900',
   'desktop.close': '({ rentalId }) -> {}  closes the screen address (the desktop keeps running inside the PC)',
 

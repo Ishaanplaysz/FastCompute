@@ -1,3 +1,8 @@
-# FastCompute renter: only these commands as root, without a password.
+# FastCompute renter (user fc). The renter is the admin of their own mini-PC: sudo works with the password the
+# FastCompute app shows for this rental (a new one every rental, set by fc-setpass). The mini-PC still can't reach
+# the host, its network or the host's internet (QEMU restrict=on), with or without root.
+# The app's own helpers run without a password. (In sudoers the LAST matching line wins, so they come after "ALL".)
 Defaults:fc lecture=never
-fc ALL=(root) NOPASSWD: /usr/local/sbin/fc-unlock, /usr/local/sbin/fc-lock, /sbin/poweroff
+Defaults:fc env_keep += "http_proxy https_proxy HTTP_PROXY HTTPS_PROXY no_proxy NO_PROXY"
+fc ALL=(ALL:ALL) ALL
+fc ALL=(root) NOPASSWD: /usr/local/sbin/fc-unlock, /usr/local/sbin/fc-lock, /usr/local/sbin/fc-setpass, /sbin/poweroff

@@ -517,6 +517,13 @@ async function tour() {
     // Turning it off while someone uses it asks when it should stop (a notice keeps the Trust Score).
     await waitFor(`FC.state.hosting.some((x) => x.kind === 'minipc' && (!x.shareAs || x.shareAs === 'pc'))`, 'someone using the mini-PC', 10000);
     report.checks.desktopLine = await js(`document.getElementById('share-minipc-desktop').textContent`);
+    // The three Ubuntus renters can pick: made one at a time, a live bar under the one getting ready.
+    await waitFor(`!!document.querySelector('#share-minipc-desktop .share-desk-row[data-state="building"] .share-desk-bar:not([hidden])')`, 'an Ubuntu getting ready', 10000);
+    report.checks.shareUbuntus = await js(`[...document.querySelectorAll('#share-minipc-desktop .share-desk-row')].map((r) => r.innerText.replace(/\\s+/g, ' '))`);
+    await scrollTo('#share-minipc-desktop-box');
+    await clearToasts();
+    await shot('10c-share-ubuntus', 'Share: the 3 Ubuntus renters can pick, one getting ready (live bar), the others waiting for their turn');
+    await scrollTop();
     await click('#share-minipc-toggle');
     await waitShown('#stop-notice-60');
     report.checks.stopChoices = await js(`[...document.querySelectorAll('.dialog-stop-notice button')].map((b) => b.textContent.trim())`);
@@ -555,12 +562,21 @@ async function tour() {
     await click('#rent-f-clear');
     await click('#rent-cat-all');
     await sleep(300);
-    // "Desktop" badges, and a host that has not made its desktop yet (Ubuntu still allowed, it just takes longer).
-    report.checks.desktopBadges = await js(`[...document.querySelectorAll('#rent-results .offer')].filter((r) => [...r.querySelectorAll('.badge')].some((b) => b.textContent.trim() === 'Desktop')).map((r) => r.dataset.offer)`);
+    // "Ubuntu" badges, and a host that has not made its 24.04 desktop yet (still allowed, it just takes longer).
+    report.checks.desktopBadges = await js(`[...document.querySelectorAll('#rent-results .offer')].filter((r) => [...r.querySelectorAll('.badge')].some((b) => /^Ubuntu/.test(b.textContent.trim()))).map((r) => r.dataset.offer)`);
     await click('#rent-results .offer[data-offer="minipc-B2C9"] [data-act="rent"]');
     await waitShown('#rent-os');
     report.checks.ubuntuSlowHost = await js(`({ disabled: document.getElementById('rent-os-ubuntu').disabled, sub: document.querySelector('label[for="rent-os-ubuntu"] .os-sub').textContent })`);
-    await shot('15a-rent-desktop-not-ready', 'host without its desktop yet: Ubuntu allowed, first start takes longer');
+    await shot('15a-rent-desktop-not-ready', 'host still making Ubuntus: 24.04 allowed (getting ready), 26.04 waits its turn, 26.10 ready');
+    await click('#rent-cancel');
+    await waitGone('.dialog-backdrop');
+    // What kind of PC? Terminal and the 3 Ubuntus (26.04 picked; 26.10 is getting ready there).
+    await click('#rent-results .offer[data-offer="minipc-C4B8"] [data-act="rent"]');
+    await waitShown('#rent-os');
+    await click('label[for="rent-os-ubuntu2604"]');
+    report.checks.rentFourChoices = await js(`[...document.querySelectorAll('#rent-os .os-choice')].map((c) => c.querySelector('.os-title').textContent
+      + (c.querySelector('input').disabled ? ' (off)' : '') + (c.querySelector('input').checked ? ' (picked)' : '') + ': ' + c.querySelector('.os-sub').textContent)`);
+    await shot('15b-rent-four-choices', 'What kind of PC? Terminal, Ubuntu 24.04, 26.04 (picked) and 26.10 (getting ready)');
     await click('#rent-cancel');
     await waitGone('.dialog-backdrop');
     await click('#rent-results .offer[data-kind="minipc"]:not(.is-offline) [data-act="rent"]');
@@ -590,6 +606,12 @@ async function tour() {
     await waitFor(`document.querySelector('#mystuff-rentals [data-state="active"]')`, 'rental active', 10000);
     await clearToasts();
     await shot('18-mystuff-active', 'rented Ubuntu PC running: Open desktop + Open terminal');
+    // Its login: Show asks the engine for the password (rental.login).
+    await click('#mystuff-rentals [data-state="active"] [data-act="show-pass"]');
+    await waitFor(`/k7pm/.test(document.querySelector('#mystuff-rentals [data-state="active"] .login-pass').textContent)`, 'password shown', 5000);
+    report.checks.mystuffLogin = await js(`document.querySelector('#mystuff-rentals [data-state="active"] .login-row').innerText.replace(/\\s+/g, ' ')`);
+    await clearToasts();
+    await shot('18p-mystuff-password', 'the rented PC login: Username fc, Password shown (Hide), Copy, sudo tip');
     // The desktop window (the demo engine shows a picture instead of the real screen).
     await click('#mystuff-rentals [data-state="active"] [data-act="desktop"]');
     await waitShown('#desktop-demo');
@@ -742,7 +764,7 @@ async function tour() {
     await js(`document.getElementById('sys-ubuntu').dispatchEvent(new MouseEvent('mouseenter'))`);
     await sleep(150);
     report.checks.sysInfoOnHover = await js(`document.getElementById('sys-info').innerText.replace(/\\s+/g, ' ')`);
-    await shot('35-cart-pick-system', 'Pick a system: 3 cards, the info box, Keep my files');
+    await shot('35-cart-pick-system', 'Pick a system: 5 cards (Terminal, Alpine; Ubuntu 24.04, 26.04, 26.10), the info box, Keep my files');
     await click('#assemble-build');
     await agreeRules();
     await waitFor(`document.body.dataset.tab === 'mystuff'`, 'My stuff');
@@ -927,7 +949,8 @@ async function tour() {
     await clearToasts();
     await tab('mystuff');
     report.checks.mystuffHours = await js(`[...document.querySelectorAll('#mystuff-rentals .rental')].filter((r) => /Bonus hours/.test(r.innerText)).map((r) => r.dataset.state + ': ' + r.querySelector('.rental-money').textContent)`);
-    report.checks.busyUbuntu = await js(`[...document.querySelectorAll('#mystuff-rentals .rental')].filter((r) => /Ubuntu desktop/.test(r.innerText)).map((r) => [...r.querySelectorAll('.rental-actions button')].filter((b) => b.getClientRects().length).map((b) => b.textContent.trim()).join(', '))`);
+    report.checks.busyUbuntu = await js(`[...document.querySelectorAll('#mystuff-rentals .rental')].filter((r) => /Ubuntu [\\d.]+ @/.test(r.innerText)).map((r) => [...r.querySelectorAll('.rental-actions button')].filter((b) => b.getClientRects().length).map((b) => b.textContent.trim()).join(', '))`);
+    report.checks.busyLogins = await js(`[...document.querySelectorAll('#mystuff-rentals .login-row')].filter((r) => r.getClientRects().length).map((r) => r.dataset.status + ': ' + r.innerText.replace(/\\s+/g, ' '))`);
     await shot('51-mystuff-busy', 'several rentals: one paid with Bonus hours, one waiting for the host');
     await click('#mystuff-rentals [data-state="requested"] [data-act="stop"]');
     await waitShown('#btn-confirm-no');
@@ -946,6 +969,11 @@ async function tour() {
     report.checks.shareStopping = await js(`(document.getElementById('share-storage-stopping') || {}).textContent || ''`);
     report.checks.busyDesktopLine = await js(`document.getElementById('share-minipc-desktop').textContent`);
     await shot('53-share-busy', 'Share page with everything on (storage stopping later)');
+    await scrollTo('#share-minipc-desktop-box');
+    report.checks.busyUbuntus = await js(`[...document.querySelectorAll('#share-minipc-desktop .share-desk-row')].map((r) => r.innerText.replace(/\\s+/g, ' '))`);
+    await clearToasts();
+    await shot('53a-share-ubuntus', 'Share: Ubuntu 24.04 and 26.04 ready, 26.10 getting ready (live bar)');
+    await scrollTop();
     // Three accounts on this PC. Switching stops this account's rentals here, so it asks first.
     await tab('home');
     await click('#avatar-btn');
@@ -1304,6 +1332,16 @@ async function tour() {
       await waitShown('#boot-open');
       report.checks.bootReady = await js(`document.getElementById('boot-title').textContent`);
       await shot('95-boot-ready', 'ready: Your computer is ready! + Open my computer');
+      // Ubuntu 26.04: its own name while the host gets it ready, then the login in the ready view.
+      await bootPage('demo-ubuntu2604', 4);
+      report.checks.bootUbuntu2604 = await js(`[document.getElementById('boot-title').textContent, document.getElementById('boot-step').textContent]`);
+      await shot('92b-boot-ubuntu-2604-setup', 'Ubuntu 26.04: Getting Ubuntu 26.04 ready (the host downloads it, one time)');
+      await bootPage('demo-ubuntu2604', 30);
+      await waitShown('#boot-login-show');
+      await click('#boot-login-show');
+      await waitFor(`/k7pm/.test(document.getElementById('boot-login-pass').textContent)`, 'boot password shown', 5000);
+      report.checks.bootLogin = await js(`document.getElementById('boot-login').innerText.replace(/\\s+/g, ' ')`);
+      await shot('97-boot-ready-login', 'ready: the login (Username fc, Password shown, Copy) + Open my computer');
     } finally {
       win.setContentSize(WIDTH, HEIGHT);
     }

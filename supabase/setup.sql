@@ -449,6 +449,18 @@ language sql immutable set search_path = public, pg_temp as $$
                    and _ver(info ->> 'app') >= _ver('0.0.1.9') then null else 15 end
 $$;
 
+-- v13: the newer Ubuntu desktops a host has, from its device info (ubuntu2604_state / _pct, ubuntu2610_state / _pct):
+-- { "ubuntu2604": { "state": ..., "pct": ... }, ... }. Only known names and words, pct 0..100 (or null).
+create or replace function public._desktops(info jsonb) returns jsonb
+language sql immutable set search_path = public, pg_temp as $$
+  select coalesce(jsonb_object_agg(k, jsonb_build_object(
+           'state', info ->> (k || '_state'),
+           'pct', case when coalesce(info ->> (k || '_pct'), '') ~ '^[0-9]{1,3}$'
+                       then least(100, (info ->> (k || '_pct'))::int) end)), '{}'::jsonb)
+  from unnest(array['ubuntu2604', 'ubuntu2610']) as k
+  where info ->> (k || '_state') in ('idle', 'building', 'ready', 'error', 'unsupported')
+$$;
+
 -- Apps older than hub_meta.min_app can't use FastCompute any more: they must update first.
 create or replace function public._check_app_version() returns void
 language plpgsql stable set search_path = public, pg_temp as $$
@@ -1749,6 +1761,8 @@ end $$;
 -- v12: desktop_state (idle | building | ready | error | unsupported) and desktop_pct (0..100): how far that PC is with
 -- getting the Ubuntu desktop ready (apps from V0.0.1.9 send them; null for older apps). Renters may pick Ubuntu on a
 -- PC that is 'building': they watch it get ready, free until it starts.
+-- v13: desktops: the newer Ubuntus on that PC, { "ubuntu2604": { state, pct }, "ubuntu2610": { state, pct } } (Ubuntu
+-- 26.04 / 26.10; desktop_ready/state/pct above stay Ubuntu 24.04). Only the ones that PC said something valid about.
 drop function if exists public.list_offers(text, jsonb, int);
 create or replace function public.list_offers(p_kind text, p_need jsonb, p_limit int, p_share_as text default 'pc') returns jsonb
 language plpgsql stable security definer set search_path = public, pg_temp as $$
@@ -1790,6 +1804,7 @@ begin
                               then d.info ->> 'ubuntu_state' end,
         'desktop_pct', case when coalesce(d.info ->> 'ubuntu_pct', '') ~ '^[0-9]{1,3}$'
                             then least(100, (d.info ->> 'ubuntu_pct')::int) end,
+        'desktops', _desktops(d.info),
         'est_per_hour', _est_price(o.kind, o.prices, need),
         'reliability', _reliability(d.id),
         'trust', _host_trust(d.owner, o.kind),
@@ -2818,7 +2833,7 @@ update public.rentals r
 --   new parameters always get a default; only add things; min_app = the release before latest_app.
 -- ===========================================================================
 insert into public.hub_meta (id, hub_version, latest_app, min_app, download_url)
-values (1, 12, '0.0.1.7', '0.0.1.4', 'https://github.com/Ishaanplaysz/FastCompute/releases/latest')
+values (1, 13, '0.0.1.7', '0.0.1.4', 'https://github.com/Ishaanplaysz/FastCompute/releases/latest')
 on conflict (id) do update
   set hub_version = excluded.hub_version, latest_app = excluded.latest_app, min_app = excluded.min_app,
       download_url = excluded.download_url, updated_at = now();

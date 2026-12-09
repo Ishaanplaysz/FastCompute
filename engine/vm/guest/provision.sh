@@ -1,5 +1,5 @@
 #!/bin/sh
-# FastCompute base image (fc-base-v1) provisioning.
+# FastCompute base image (fc-base-v4) provisioning.
 # Runs once as root inside the builder VM, delivered as NoCloud user-data by
 # tiny-cloud. The other files in this folder are on the same "cidata" disk.
 # Progress goes to the serial console as "FCB:<percent>:<text>"; the host
@@ -46,6 +46,7 @@ step 65 "installing FastCompute files"
 install -d -m 0755 /usr/local/sbin
 install -m 0755 "$SRC/fc-unlock" /usr/local/sbin/fc-unlock
 install -m 0755 "$SRC/fc-lock" /usr/local/sbin/fc-lock
+install -m 0755 "$SRC/fc-setpass" /usr/local/sbin/fc-setpass
 install -m 0755 "$SRC/fc-seed-apply" /usr/local/sbin/fc-seed-apply
 install -m 0755 "$SRC/fc-init.openrc" /etc/init.d/fc-init
 install -m 0755 "$SRC/fc-swap.openrc" /etc/init.d/fc-swap
@@ -64,8 +65,9 @@ NO_PROXY=localhost,127.0.0.1
 EOF
 cat > /etc/motd <<'EOF'
 Welcome to your FastCompute mini-PC.
+Your user is fc. Its password (for sudo) is in the FastCompute app: My stuff.
 Your private files belong in ~/data (encrypted). Unlock it with: sudo fc-unlock
-Internet access goes through the host's filtering proxy (http://127.0.0.1:3128).
+The internet comes from YOUR computer (the FastCompute app), not the host's.
 
 EOF
 
@@ -93,6 +95,10 @@ step 80 "checking the configuration"
 [ -f /etc/ssh/ssh_host_ed25519_key ] || ssh-keygen -q -t ed25519 -N '' -f /etc/ssh/ssh_host_ed25519_key </dev/null
 sshd -t
 visudo -c >/dev/null
+# The renter's password (fc-setpass) must work with this sudo: set one, check sudo takes it, then remove it again.
+printf 'fc-check-12345\n' | /usr/local/sbin/fc-setpass >/dev/null
+printf 'fc-check-12345\n' | su -s /bin/sh fc -c 'sudo -S -k -p "" true' >/dev/null 2>&1 || { echo "sudo did not take the renter's password"; exit 1; }
+echo 'fc:*' | chpasswd -e
 
 step 85 "cleaning up"
 # Every mini-PC generates its own SSH host key on first boot.

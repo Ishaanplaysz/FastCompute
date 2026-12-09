@@ -207,13 +207,13 @@ test('host: while it gets Ubuntu ready, the boot screen shows the numbers and th
   await sleep(500);
   e.stopping = true;
   await done;
-  assert.match(seen.text(), /^FastCompute: this PC is getting Ubuntu ready \(one time\)\. Your computer starts right after\.\n/);
+  assert.match(seen.text(), /^FastCompute: this PC is getting Ubuntu 24\.04 ready \(one time\)\. Your computer starts right after\.\n/);
   assert.match(seen.text(), /\rDownloading Ubuntu: Downloaded 70 of 598 MB \(12%\)\rDownloading Ubuntu: Downloaded 80 of 598 MB \(13%\)$/,
     'one line, written again with the new numbers');
   const p = seen.progress();
   assert.deepEqual(p[0], {
     state: 'preparing', os: 'ubuntu', text: e.text,
-    prep: { what: 'ubuntu', pct: 12.3, step: 'download', label: 'Downloading Ubuntu', detail: 'Downloaded 70 of 598 MB' },
+    prep: { what: 'ubuntu', name: 'Ubuntu 24.04', pct: 12.3, step: 'download', label: 'Downloading Ubuntu', detail: 'Downloaded 70 of 598 MB' },
   });
   assert.equal(p[p.length - 1].prep.pct, 13);
 
@@ -226,7 +226,34 @@ test('host: while it gets Ubuntu ready, the boot screen shows the numbers and th
   await sleep(50);
   e.stopping = true;
   await done2;
-  assert.match(raw, /^FastCompute: this PC is getting Ubuntu ready.*\n\rDownloading Ubuntu: Downloaded 80 of 598 MB \(13%\)$/s);
+  assert.match(raw, /^FastCompute: this PC is getting Ubuntu 24\.04 ready.*\n\rDownloading Ubuntu: Downloaded 80 of 598 MB \(13%\)$/s);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('host: each Ubuntu (24.04, 26.04, 26.10) shows its own name and progress; one setup at a time, the next one waits', async () => {
+  const { host, dir } = fakeHost();
+  host.desktops.ubuntu2604 = {
+    state: 'building', progress: 40, text: 'x', step: 'setup', label: 'Setting up Ubuntu 26.04', detail: 'Installing the desktop: installed 9 of 176 parts',
+  };
+  const e = { id: 'vm-26', state: 'preparing', os: 'ubuntu2604', text: 'x' };
+  assert.deepEqual(host.prepOf(e), {
+    what: 'ubuntu', name: 'Ubuntu 26.04', pct: 40, step: 'setup', label: 'Setting up Ubuntu 26.04',
+    detail: 'Installing the desktop: installed 9 of 176 parts',
+  });
+  assert.equal(host.prepOf({ ...e, os: 'ubuntu2610' }), null, 'a PC that waits for 26.10 does not show 26.04');
+  assert.equal(host.prepOf({ ...e, os: 'terminal' }), null);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('host: the newer Ubuntus can be picked, a made-up one can not', () => {
+  const { host, dir } = fakeHost();
+  const renter = newSshKey('boot-test-renter-2');
+  const rental = (id) => ({ rental_id: id, epoch: 1, spec: { cores: 2, ram_gb: 4, disk_gb: 10 } });
+  host.bootVm = async () => {};
+  assert.equal(host.vmEntry(rental('r-2604'), renter.public, 'ubuntu2604').os, 'ubuntu2604');
+  assert.equal(host.vmEntry(rental('r-2610'), renter.public, 'ubuntu2610').os, 'ubuntu2610');
+  assert.throws(() => host.vmEntry(rental('r-bad'), renter.public, 'ubuntu99'), /does not know that kind of PC/);
+  assert.throws(() => host.vmEntry({ ...rental('r-small'), spec: { ram_gb: 1 } }, renter.public, 'ubuntu2610'), /at least 2 GB/);
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
@@ -309,4 +336,57 @@ test('renter: a host too old to switch says so in plain words', async () => {
   setAnswer(Object.assign(new Error('unknown request'), { retry: false }));
   await assert.rejects(role.useAlpine('rent-1'), /older FastCompute, so it can not switch\. Cancel \(it is free\) and rent Alpine instead/);
   assert.equal(role.osOf(role.renting[0]), 'ubuntu');
+});
+
+test('renter: a new password for every rental, easy to read, kept on this PC, set over SSH; old hosts have none', async () => {
+  const { newPassword } = require('../engine/roles/renter');
+  const seen = new Set();
+  for (let i = 0; i < 500; i++) {
+    const p = newPassword();
+    assert.match(p, /^[a-hj-km-np-z2-9]{4}-[a-hj-km-np-z2-9]{4}-[a-hj-km-np-z2-9]{4}$/, 'no 0, o, 1, l or i');
+    seen.add(p);
+  }
+  assert.equal(seen.size, 500);
+
+  const { role, secrets } = fakeRole({ os: 'ubuntu2604' });
+  const row = role.renting[0];
+  assert.deepEqual(role.loginOf(row), { username: 'fc', status: 'pending' }, 'not connected yet');
+  const first = role.login('rent-1');
+  assert.equal(first.username, 'fc');
+  assert.equal(secrets.loginPassword, first.password, 'kept in this PC\'s vault');
+  assert.equal(role.login('rent-1').password, first.password, 'the same one every time for this rental');
+
+  // The rented PC takes it over the private SSH login (the host never sees it).
+  const sent = [];
+  const conn = (answer) => ({
+    exec(command, cb) {
+      const ch = new PassThrough();
+      ch.stderr = new PassThrough();
+      ch.end = (input) => {
+        sent.push({ command, input });
+        setImmediate(() => {
+          if (answer.out) ch.emit('data', answer.out);
+          ch.emit('exit', answer.code);
+          ch.emit('close');
+        });
+      };
+      cb(null, ch);
+    },
+  });
+  const session = { id: 'rent-1', rental: row, state: 'ready' };
+  role.sessions.set('rent-1', session);
+  await role.setLoginPassword(session, conn({ code: 0, out: 'set\n' }));
+  assert.deepEqual(sent[0], { command: 'sudo -n /usr/local/sbin/fc-setpass', input: `${first.password}\n` });
+  assert.deepEqual(role.loginOf(row), { username: 'fc', status: 'ready' });
+  assert.equal(role.rentalsState([row])[0].login.status, 'ready');
+  assert.equal(JSON.stringify(role.rentalsState([row])[0]).includes(first.password), false, 'the password is never in the app state');
+
+  // A PC from an older host has no fc-setpass: sudo says no, so there is no password (and it still connects).
+  await role.setLoginPassword(session, conn({ code: 1, out: 'sudo: a password is required\n' }));
+  assert.deepEqual(role.loginOf(row), { username: 'fc', status: 'unavailable' });
+  assert.deepEqual(role.login('rent-1'), { username: 'fc', password: null, status: 'unavailable' }, 'no password to show there');
+  assert.deepEqual(role.bootConsole('rent-1').login, { username: 'fc', status: 'unavailable' });
+  role.dropConsole('rent-1');
+  assert.equal(role.loginOf({ ...row, kind: 'storage' }), null);
+  await assert.rejects(async () => role.login('nope'), /not in your list/);
 });

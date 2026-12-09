@@ -8,9 +8,10 @@
 
   const OS = {
     terminal: ['Terminal computer', 'terminal'],
-    ubuntu: ['Ubuntu Linux computer', 'desktop'],
     alpine: ['Alpine Linux computer', 'code'],
   };
+  // Every Ubuntu is a desktop: "Ubuntu 26.04 computer".
+  const osOf = (os) => (FC.isDesktopOs(os) ? [`${FC.osName(os)} computer`, 'desktop'] : OS[os] || OS.terminal);
   // state -> [badge text, tone]
   const STATE = {
     requested: ['Waiting for the host', 'blue'],
@@ -102,11 +103,13 @@
     const conn = ui.button('Connect apps', { kind: 'soft', size: 'sm', icon: 'plug', data: { act: 'connect' } });
     const stop = ui.button('Stop computer', { kind: 'danger', size: 'sm', data: { act: 'stop' } });
     const report = FC.reportButton ? FC.reportButton(() => FC.reportUser(el.fcBrain, 'host'), 'Report this host') : null;
+    // The PC part's login: username fc and its own password (for sudo inside it).
+    const login = ui.loginRow({ id: `rent-login-${String(c.computerId || '').replace(/[^\w-]/g, '')}` });
     const el = h('article', { class: 'card rental computer', data: { computer: c.computerId } },
       h('div', { class: 'rental-head' }, icon, h('div', { class: 'rental-titles' }, title, sub), badge.el),
-      quit, start, parts, msg, meterBox, money,
+      quit, start, parts, msg, meterBox, login.el, money,
       h('div', { class: 'rental-actions' }, desk, term, conn, stop, report));
-    el.fcRefs = { icon, title, sub, badge, start, stepText, stepPct, fill, bar, watch, parts, quit, meters, meterBox, msg, money, desk, term, conn, stop, report };
+    el.fcRefs = { icon, title, sub, badge, start, stepText, stepPct, fill, bar, watch, parts, quit, meters, meterBox, msg, money, desk, term, conn, stop, report, login };
     desk.addEventListener('click', () => FC.openDesktop(el.fcBrain));
     term.addEventListener('click', () => FC.openTerminal(el.fcBrain));
     watch.addEventListener('click', () => (FC.openBoot ? FC.openBoot(el.fcBrain) : null));
@@ -121,8 +124,8 @@
     const brain = c.parts.find((r) => r.kind === 'minipc') || null;
     const lead = brain || c.parts[0];
     el.fcBrain = brain;
-    const os = brain && OS[brain.os] ? brain.os : 'terminal';
-    const [name, iconName] = brain ? OS[os] : ['Your computer', 'box'];
+    const os = brain ? brain.os : 'terminal';
+    const [name, iconName] = brain ? osOf(os) : ['Your computer', 'box'];
     if (x.icon.dataset.icon !== iconName) {
       x.icon.dataset.icon = iconName;
       x.icon.replaceChildren(FC.icon(FC.hasIcon(iconName) ? iconName : 'box'));
@@ -173,7 +176,7 @@
     const since = lead.startedAt && !Number.isNaN(Date.parse(lead.startedAt))
       ? (new Date(lead.startedAt).toDateString() === new Date().toDateString() ? fmt.time(lead.startedAt) : fmt.date(lead.startedAt)) : '';
     setText(x.money, [`Spent ${fmt.credits(spent)} credits`, live.length ? `${fmt.credits(rate)} credits per hour` : '', since ? `since ${since}` : ''].filter(Boolean).join(' · '));
-    const ubuntu = os === 'ubuntu';
+    const ubuntu = FC.isDesktopOs(os);
     show(x.desk, ready && ubuntu);
     show(x.term, ready);
     // With a desktop, the terminal is the second choice.
@@ -181,6 +184,8 @@
     x.term.classList.toggle('btn-soft', ubuntu);
     show(x.conn, ready);
     show(x.stop, live.length > 0);
+    // The PC's login while it is on or starting.
+    x.login.set(brain && !DONE.includes(brain.state) && !['requested', 'error'].includes(brain.state) ? brain.login : null, brain ? brain.id : '');
     if (x.report) {
       show(x.report, !!(brain && brain.host));
       const label = `Report ${who(brain || {}) || 'this host'}`;

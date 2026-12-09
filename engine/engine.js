@@ -86,11 +86,31 @@ function peopleOf(c = {}) {
   return clamp(Math.round(Number(c.slots) || 1), 1, peopleMax(c));
 }
 const UBUNTU_NOT_READY = 'This PC can not get Ubuntu ready right now. Pick Alpine or Terminal, or another PC.';
-// What hosts tell the hub about their Ubuntu desktop (hub v12 list_offers desktop_state).
+// What hosts tell the hub about their Ubuntu desktops (hub v12 list_offers desktop_state for Ubuntu 24.04, hub v13
+// desktops.ubuntu2604 / desktops.ubuntu2610 for the newer ones).
 const DESKTOP_STATES = ['idle', 'building', 'ready', 'error', 'unsupported'];
-// Ubuntu can be rented from a hub offer (snake_case) when that PC has it ready, or is getting it ready right now
-// (the renter watches it get ready, free until it starts). Older hosts and hubs only say ready or not.
-const ubuntuCanStart = (o) => o.desktop_ready === true || o.desktop_state === 'building';
+// The desktops a renter can pick (engine/roles/host.js DESKTOPS): 'ubuntu' = Ubuntu 24.04, 'ubuntu2604' = Ubuntu 26.04,
+// 'ubuntu2610' = Ubuntu 26.10.
+const { DESKTOPS, isDesktop } = require('./roles/host');
+// A desktop can be rented from a hub offer (snake_case) when that PC has it ready, or is getting it ready right now
+// (the renter watches it get ready, free until it starts). Older hosts and hubs only say ready or not for Ubuntu
+// 24.04, and nothing for the newer ones (then they can't be picked there).
+const desktopReadyAt = (o, os) => (os === 'ubuntu' ? o.desktop_ready === true : o.desktops?.[os]?.state === 'ready');
+const ubuntuCanStart = (o, os = 'ubuntu') => desktopReadyAt(o, os)
+  || (os === 'ubuntu' ? o.desktop_state === 'building' : o.desktops?.[os]?.state === 'building');
+// hub v13 list_offers desktops: { ubuntu2604: { state, pct }, ubuntu2610: ... } -> only known names, words and numbers.
+function desktopsOf(o) {
+  const out = {};
+  const src = o.desktops && typeof o.desktops === 'object' ? o.desktops : {};
+  for (const os of Object.keys(DESKTOPS)) {
+    if (os === 'ubuntu') continue;
+    const d = src[os];
+    if (!d || typeof d !== 'object' || !DESKTOP_STATES.includes(d.state)) continue;
+    const pct = Number(d.pct);
+    out[os] = { state: d.state, pct: d.pct !== null && Number.isFinite(pct) ? Math.max(0, Math.min(100, pct)) : null };
+  }
+  return out;
+}
 
 function specFromDb(spec = {}) {
   const out = {};
@@ -735,7 +755,7 @@ class Engine extends EventEmitter {
 
   deviceInfo() {
     const desk = this.hostRole?.ubuntuImage;
-    return {
+    const info = {
       cpu: this.machine.cpuModel, cores: this.machine.cores, ram_gb: this.machine.ramGb,
       gpu_name: this.machine.gpuSupported ? this.machine.gpuName : null, accel: this.machine.accel,
       ubuntu_ready: desk?.state === 'ready',
@@ -743,6 +763,14 @@ class Engine extends EventEmitter {
       ubuntu_state: desk?.state || 'idle',
       ubuntu_pct: Math.max(0, Math.min(100, Math.floor(Number(desk?.progress) || 0))),
     };
+    // hub v13: the other Ubuntus the same way (ubuntu2604_state, ubuntu2604_pct, ubuntu2610_state, ubuntu2610_pct)
+    for (const os of Object.keys(DESKTOPS)) {
+      if (os === 'ubuntu') continue;
+      const d = this.hostRole?.desktops?.[os];
+      info[`${os}_state`] = d?.state || 'idle';
+      info[`${os}_pct`] = Math.max(0, Math.min(100, Math.floor(Number(d?.progress) || 0)));
+    }
+    return info;
   }
 
   // ------------------------------------------------------------------ network (Tor / direct)
@@ -1162,6 +1190,9 @@ class Engine extends EventEmitter {
       // watches it get ready. null: an older host or hub (then only desktopReady counts).
       desktopState: o.kind === 'minipc' && DESKTOP_STATES.includes(o.desktop_state) ? o.desktop_state : null,
       desktopPct: o.kind === 'minipc' && Number.isFinite(Number(o.desktop_pct)) && o.desktop_pct !== null ? Number(o.desktop_pct) : null,
+      // hub v13: the other desktops on that PC: { ubuntu2604: { state, pct }, ubuntu2610: { state, pct } }. A missing one:
+      // an older host or hub (then that PC can't start it).
+      desktops: o.kind === 'minipc' ? desktopsOf(o) : {},
       // A PC split into places (hub v11): how many people may rent it at once (null: not split), how many places are
       // free, and the most one person may rent (cap is never more than that).
       slots: o.kind === 'minipc' && Number(o.slots) > 0 ? Number(o.slots) : null,
@@ -1187,30 +1218,32 @@ class Engine extends EventEmitter {
   async rentMiniPC({ offerId, cores, ramGb, diskGb, backup = true, payWith, os, agreeRules } = {}) {
     this.requireUser();
     const pay = payWithOf(payWith);
-    // What kind of PC: 'terminal' (small Linux, a command line), 'ubuntu' (the Ubuntu desktop) or 'alpine' (the same
-    // small Linux as terminal, with its handy tools; hosts and the hub only ever see 'terminal' for it).
+    // What kind of PC: 'terminal' (small Linux, a command line), 'ubuntu' (the Ubuntu 24.04 desktop), 'ubuntu2604' /
+    // 'ubuntu2610' (the Ubuntu 26.04 / 26.10 desktop) or 'alpine' (the same small Linux as terminal, with its handy
+    // tools; hosts and the hub only ever see 'terminal' for it).
     const system = os === undefined || os === null || os === '' ? 'terminal' : os;
-    if (!['terminal', 'ubuntu', 'alpine'].includes(system)) throw new Error('Pick Terminal, Ubuntu Linux or Alpine Linux.');
-    if (system === 'ubuntu' && Number(ramGb) < 2) throw new Error('The Ubuntu desktop needs at least 2 GB of RAM.');
+    if (!['terminal', 'alpine', ...Object.keys(DESKTOPS)].includes(system)) throw new Error('Pick Terminal, Ubuntu Linux or Alpine Linux.');
+    const desktop = isDesktop(system);
+    if (desktop && Number(ramGb) < 2) throw new Error('The Ubuntu desktop needs at least 2 GB of RAM.');
     const rules = legal.checkRules(agreeRules); // the renter promised (just now, in the app) to follow the rules
     const spec = this.needToDb('minipc', { cores, ramGb, diskGb });
     let offer = offerId;
     if (!offer) {
       const list = await this.hub.rpc('list_offers', { p_kind: 'minipc', p_need: spec, p_limit: 20 });
       const fits = (o) => o.prices && (pay !== 'cash_hours' || o.accept_cash_hours);
-      // Ubuntu: a PC that has it ready first, else one that is getting it ready right now.
-      const ok = system !== 'ubuntu' ? list.find(fits)
-        : list.find((o) => fits(o) && o.desktop_ready === true) || list.find((o) => fits(o) && ubuntuCanStart(o));
+      // A desktop: a PC that has it ready first, else one that is getting it ready right now.
+      const ok = !desktop ? list.find(fits)
+        : list.find((o) => fits(o) && desktopReadyAt(o, system)) || list.find((o) => fits(o) && ubuntuCanStart(o, system));
       if (!ok) {
-        throw new Error(system === 'ubuntu' ? 'No host with Ubuntu has that much free right now. Pick Alpine or Terminal, or try smaller numbers.'
+        throw new Error(desktop ? `No host with ${DESKTOPS[system]} has that much free right now. Pick Alpine or Terminal, or try smaller numbers.`
           : pay === 'cash_hours' ? 'No host that takes Bonus hours has that much free right now.' : 'No host has that much free right now. Try smaller numbers.');
       }
       offer = ok.offer_id;
-    } else if (system === 'ubuntu') {
-      // Ubuntu only starts on a PC that has it ready or is getting it ready now (hosts that don't say count as not ready).
+    } else if (desktop) {
+      // A desktop only starts on a PC that has it ready or is getting it ready now (hosts that don't say count as not ready).
       const list = await this.hub.rpc('list_offers', { p_kind: 'minipc', p_need: spec, p_limit: 50 });
       const listed = list.find((o) => o.offer_id === offer);
-      if (listed && !ubuntuCanStart(listed)) throw new Error(UBUNTU_NOT_READY);
+      if (listed && !ubuntuCanStart(listed, system)) throw new Error(UBUNTU_NOT_READY);
     }
     const r = await this.hub.rpc('create_rental', {
       p_offer: offer, p_renter_device: this.identity.deviceId, p_spec: spec, p_backup: !!backup && pay === 'platform',
@@ -1218,7 +1251,7 @@ class Engine extends EventEmitter {
     });
     if (system !== 'terminal') this.renterRole.setOs(r.rental_id, system); // before the first connection to the host
     if (r.state === 'requested') this.toast('info', 'Asked the host. They have 10 minutes to say yes.');
-    else if (system === 'ubuntu') this.toast('success', 'Your Ubuntu PC is starting. It can take a few minutes the first time.');
+    else if (desktop) this.toast('success', `Your ${DESKTOPS[system]} PC is starting. It can take a few minutes the first time.`);
     else this.toast('success', 'Your mini-PC is starting. It will be ready in a minute or two.');
     this.syncNow();
     return { rentalId: r.rental_id, state: r.state };
@@ -1484,6 +1517,8 @@ class Engine extends EventEmitter {
         status: hostSummary.minipc?.status || null,
         // the Ubuntu desktop renters can pick: state idle | building | ready | error (made once, in the background)
         desktop: this.hostRole ? { ...this.hostRole.ubuntuImage } : null,
+        // every Ubuntu desktop: { ubuntu: 24.04, ubuntu2604: 26.04, ubuntu2610: 26.10 }, each { state, progress, label, ... }
+        desktops: this.hostRole ? Object.fromEntries(Object.entries(this.hostRole.desktops).map(([k, v]) => [k, { ...v }])) : null,
       },
       storage: { ...s.sharing.storage, usedGb: hostSummary.storage?.usedGb || 0, status: hostSummary.storage?.status || null },
       gpu: { ...s.sharing.gpu, busy: !!hostSummary.gpu?.busy, status: hostSummary.gpu?.status || null },
@@ -1588,6 +1623,7 @@ class Engine extends EventEmitter {
       case 'rental.answer': return this.answerRequest(p);
       case 'rental.bootConsole': this.requireUser(); return this.renterRole.bootConsole(p.rentalId);
       case 'rental.useAlpine': this.requireUser(); return this.renterRole.useAlpine(p.rentalId);
+      case 'rental.login': this.requireUser(); return this.renterRole.login(p.rentalId);
       case 'desktop.open': this.requireUser(); return this.renterRole.openDesktop(p);
       case 'desktop.close': return this.renterRole.closeDesktop(p);
       case 'wallet.history': return this.walletHistory();

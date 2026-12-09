@@ -13,6 +13,23 @@ const { Client } = require('ssh2');
 const { every, newId, sleep, toCredits, clamp } = require('../util');
 const { ENDED, uiSpec, friendly, openTunnel } = require('./common');
 
+// The Ubuntu desktops (engine/roles/host.js DESKTOPS): 'ubuntu' = 24.04, 'ubuntu2604' = 26.04, 'ubuntu2610' = 26.10.
+const DESKTOP_OSES = ['ubuntu', 'ubuntu2604', 'ubuntu2610'];
+const isDesktop = (os) => DESKTOP_OSES.includes(os);
+const LOGIN_USER = 'fc';
+// The rented PC's password (made on THIS PC for every rental): 3 groups of 4 letters and digits that are easy to read
+// and type (no 0/o, 1/l/i), e.g. "k7pm-3xqd-9rtw". About 62 bits.
+const PASS_CHARS = 'abcdefghjkmnpqrstuvwxyz23456789';
+function newPassword() {
+  const groups = [];
+  for (let g = 0; g < 3; g++) {
+    let s = '';
+    for (let i = 0; i < 4; i++) s += PASS_CHARS[crypto.randomInt(PASS_CHARS.length)];
+    groups.push(s);
+  }
+  return groups.join('-');
+}
+
 const END_TEXT = {
   renter_stopped: 'You stopped it.',
   renter_canceled: 'You canceled the request.',
@@ -66,6 +83,8 @@ function cleanLive(p) {
   if (!p || typeof p !== 'object') return null;
   const prep = p.prep && typeof p.prep === 'object' ? {
     what: p.prep.what === 'small' ? 'small' : 'ubuntu',
+    // the Ubuntu's name ("Ubuntu 26.04", hosts from V0.0.1.9): only that kind of text
+    ...(typeof p.prep.name === 'string' && /^Ubuntu \d{2}\.\d{2}$/.test(p.prep.name) ? { name: p.prep.name } : {}),
     pct: Math.max(0, Math.min(100, Math.round((Number(p.prep.pct) || 0) * 10) / 10)),
     step: PREP_STEPS.includes(p.prep.step) ? p.prep.step : 'setup',
     label: shortText(p.prep.label, 60),
@@ -73,7 +92,7 @@ function cleanLive(p) {
   } : null;
   return {
     state: LIVE_STATES.includes(p.state) ? p.state : null,
-    os: p.os === 'ubuntu' ? 'ubuntu' : 'terminal',
+    os: isDesktop(p.os) ? p.os : 'terminal',
     text: shortText(p.text, 300),
     prep,
   };
@@ -275,6 +294,7 @@ class MiniPcSession extends EventEmitter {
     }
     if (code !== 0) throw new Error(`Could not unlock your private disk (${String(out).trim().slice(0, 160) || code})`);
     role.afterUnlock(this.rental, String(out));
+    await role.setLoginPassword(this, conn);
     this.attempt = 0;
     role.markStarted(this.rental);
     this.set('ready', 'Ready');
@@ -434,7 +454,8 @@ class RenterRole extends EventEmitter {
     this.terms = new Map(); // termId -> { ch, rentalId }
     this.bridges = new Map(); // rentalId -> { server, port }
     this.desktops = new Map(); // rentalId -> { wss, token, port } (Ubuntu desktop screens)
-    this.osCache = new Map(); // rentalId -> 'terminal' | 'ubuntu' | 'alpine'
+    this.osCache = new Map(); // rentalId -> 'terminal' | 'alpine' | 'ubuntu' | 'ubuntu2604' | 'ubuntu2610'
+    this.loginState = new Map(); // rentalId -> 'ready' | 'unavailable' (its password, set when this PC connects)
     this.startedCache = new Map(); // rentalId -> true once its mini-PC was ready here (no start progress after that)
     this.consoles = new Map(); // rentalId -> a starting mini-PC's screen for the "Starting your computer" window
     this.consoleSweep = null;
@@ -546,9 +567,9 @@ class RenterRole extends EventEmitter {
     return this.engine.profile.readSecret(`rental-${rental.rental_id}`, {}) || {};
   }
 
-  // Which kind of PC I picked when renting it: 'terminal' (the small Linux), 'ubuntu' (the Ubuntu desktop) or 'alpine'
-  // (the same small Linux as terminal, with its handy tools). Kept only on this PC; the host learns it when the
-  // mini-PC is first made, and is told 'terminal' for alpine (hosts only know terminal and ubuntu).
+  // Which kind of PC I picked when renting it: 'terminal' (the small Linux), 'ubuntu' / 'ubuntu2604' / 'ubuntu2610' (the
+  // Ubuntu 24.04 / 26.04 / 26.10 desktop) or 'alpine' (the same small Linux as terminal, with its handy tools). Kept only
+  // on this PC; the host learns it when the mini-PC is first made, and is told 'terminal' for alpine.
   osOf(rental) {
     const id = rental.rental_id;
     if (!this.osCache.has(id)) this.osCache.set(id, this.vaultRecord(rental).os || 'terminal');
@@ -565,7 +586,7 @@ class RenterRole extends EventEmitter {
 
   sshPurpose(rental) {
     const os = this.osOf(rental);
-    return { kind: 'ssh', sshKey: this.engine.identity.renterSsh.public, os: os === 'ubuntu' ? 'ubuntu' : 'terminal' };
+    return { kind: 'ssh', sshKey: this.engine.identity.renterSsh.public, os: isDesktop(os) ? os : 'terminal' };
   }
 
   // A mini-PC that was ready once on this PC is not "starting" any more when it reconnects later.
@@ -608,6 +629,57 @@ class RenterRole extends EventEmitter {
       this.engine.profile.writeSecret(name, rec);
     }
     return rec.passphrase;
+  }
+
+  // The rented PC's password (user fc, for sudo): a new one for every rental, made on this PC and kept in its vault.
+  // It is sent to the rented PC only over the private SSH login (the host never sees it) and set there every time this
+  // PC connects (the same one again, also after a move to the backup host). Never sent to the hub.
+  loginPassword(rental) {
+    const name = `rental-${rental.rental_id}`;
+    const rec = this.vaultRecord(rental);
+    if (!rec.loginPassword) {
+      rec.loginPassword = newPassword();
+      this.engine.profile.writeSecret(name, rec);
+    }
+    return rec.loginPassword;
+  }
+
+  /**
+   * Sets the rented PC's password right after its private disk is unlocked. Rented PCs from older hosts have no
+   * fc-setpass (sudo says no): then the app says "no password" there. Never stops the connection.
+   */
+  async setLoginPassword(session, conn) {
+    const id = session.id;
+    try {
+      const { code, out } = await execWithInput(conn, 'sudo -n /usr/local/sbin/fc-setpass', `${this.loginPassword(session.rental)}\n`, 30000);
+      const ok = code === 0 && /\bset\b/.test(String(out));
+      this.loginState.set(id, ok ? 'ready' : 'unavailable');
+      if (!ok) this.log(`rental ${id.slice(0, 8)}: no password on this PC (${String(out).trim().slice(0, 120) || code})`);
+    } catch (e) {
+      this.loginState.set(id, 'unavailable');
+      this.log(`rental ${id.slice(0, 8)}: could not set the password: ${e.message}`);
+    }
+  }
+
+  // The rented PC's login for the app: { username, status: 'ready' | 'pending' | 'unavailable' } (no password).
+  // pending: not connected yet (the password is set when it is ready); unavailable: an older host's PC (no fc-setpass).
+  loginOf(r) {
+    if (r.kind !== 'minipc' || ENDED.has(r.state)) return null;
+    const known = this.loginState.get(r.rental_id);
+    if (known === 'unavailable') return { username: LOGIN_USER, status: 'unavailable' };
+    const ready = known === 'ready' && this.sessions.get(r.rental_id)?.state === 'ready';
+    return { username: LOGIN_USER, status: ready ? 'ready' : 'pending' };
+  }
+
+  // "Show" / "Copy" in My stuff and the "Starting your computer" window: the rented PC's username and password.
+  login(rentalId) {
+    const id = String(rentalId || '');
+    const r = this.renting.find((x) => x.rental_id === id && x.kind === 'minipc' && !ENDED.has(x.state));
+    if (!r) throw new Error('This computer is not in your list any more.');
+    const info = this.loginOf(r);
+    const status = info ? info.status : 'pending';
+    // A PC from an older host has no password (no sudo there): nothing to show.
+    return { username: LOGIN_USER, password: status === 'unavailable' ? null : this.loginPassword(r), status };
   }
 
   // After a move to the backup host, tell the renter whether their files came along.
@@ -723,8 +795,8 @@ class RenterRole extends EventEmitter {
       if (starting && ui.start.step !== 'connecting') this.connectConsole(id, c);
       else if (!ui.start) this.closeConsoleStream(c);
     }
-    const waitingForUbuntu = ui.os === 'ubuntu' && ui.start?.step === 'image' && (ui.start.prep?.what || 'ubuntu') === 'ubuntu';
-    const ubuntuFailed = ui.os === 'ubuntu' && /could not get Ubuntu ready/i.test(String(ui.message || ''));
+    const waitingForUbuntu = isDesktop(ui.os) && ui.start?.step === 'image' && (ui.start.prep?.what || 'ubuntu') === 'ubuntu';
+    const ubuntuFailed = isDesktop(ui.os) && /could not get Ubuntu ready/i.test(String(ui.message || ''));
     return {
       found: true, state: ui.state, ready: ui.state === 'active' && !ui.start, start: ui.start, os: ui.os,
       host: ui.host, hostName: ui.hostName, message: ui.message, startedAt: ui.startedAt,
@@ -733,6 +805,8 @@ class RenterRole extends EventEmitter {
       spentCredits: ui.spentCredits,
       // "Use Alpine instead (starts now)": while its host is still getting Ubuntu ready, or could not
       canUseAlpine: waitingForUbuntu || ubuntuFailed,
+      // the rented PC's login (username and status; the password only comes from rental.login)
+      login: ui.login || null,
     };
   }
 
@@ -1032,7 +1106,7 @@ class RenterRole extends EventEmitter {
   async openDesktop({ rentalId, width, height } = {}) {
     const s = this.sessions.get(rentalId);
     if (!s) throw new Error('That PC is not running.');
-    if (this.osOf(s.rental) !== 'ubuntu') throw new Error('This PC has no desktop. Use its terminal instead.');
+    if (!isDesktop(this.osOf(s.rental))) throw new Error('This PC has no desktop. Use its terminal instead.');
     await s.waitReady(120000);
     const w = clamp(Math.round(Number(width) || 1600), 800, 3840);
     const h = clamp(Math.round(Number(height) || 900), 600, 2160);
@@ -1144,6 +1218,8 @@ class RenterRole extends EventEmitter {
         hoursUsed: Number(r.hours_used) || 0,
         requestExpiresAt: r.state === 'requested' ? r.request_expires_at || null : null,
         os: r.kind === 'minipc' ? this.osOf(r) : null,
+        // the rented PC's login: { username: 'fc', status: 'ready' | 'pending' | 'unavailable' } (password: rental.login)
+        login: this.loginOf(r),
         // the host said it is leaving: at this time the mini-PC moves to another PC (moving) or the rental ends
         quitAt: ENDED.has(r.state) ? null : r.quit_at || null,
         moving: !!r.quit_at && !!r.has_standby,
@@ -1171,7 +1247,7 @@ class RenterRole extends EventEmitter {
     if (live?.prep) {
       const p = live.prep;
       return {
-        pct: 20 + Math.round(p.pct * 0.4), step: 'image', text: p.what === 'ubuntu' ? 'Getting Ubuntu ready' : 'Making your disk',
+        pct: 20 + Math.round(p.pct * 0.4), step: 'image', text: p.what === 'ubuntu' ? `Getting ${p.name || 'Ubuntu'} ready` : 'Making your disk',
         prep: { ...p },
       };
     }
@@ -1192,7 +1268,7 @@ class RenterRole extends EventEmitter {
     const id = String(rentalId || '');
     const row = this.renting.find((x) => x.rental_id === id && x.kind === 'minipc' && !ENDED.has(x.state));
     if (!row) throw new Error('This computer is not in your list any more.');
-    if (this.osOf(row) !== 'ubuntu') return { os: this.osOf(row) };
+    if (!isDesktop(this.osOf(row))) return { os: this.osOf(row) };
     let stream;
     try {
       stream = await this.openTunnel(row, { kind: 'system', os: 'terminal' }, 30000);
@@ -1212,4 +1288,4 @@ class RenterRole extends EventEmitter {
   }
 }
 
-module.exports = { RenterRole, startStep, cleanConsoleLine, ConsoleText, CONSOLE_LINES };
+module.exports = { RenterRole, startStep, cleanConsoleLine, ConsoleText, CONSOLE_LINES, newPassword, PASS_CHARS };

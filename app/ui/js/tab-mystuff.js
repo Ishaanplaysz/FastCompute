@@ -116,10 +116,12 @@
     const quitStop = ui.button('Stop now', { kind: 'soft', size: 'sm', data: { act: 'stop-now' } });
     const quit = h('div', { class: 'flash flash-warn rental-quit', hidden: true }, quitText, quitStop);
     const report = FC.reportButton(() => FC.reportUser(el.fcRental, 'host'), 'Report this host');
+    // Mini-PCs: username fc and this rental's own password (for sudo inside it).
+    const login = ui.loginRow({ id: `rent-login-${String(r.id || '').replace(/[^\w-]/g, '')}` });
     const el = h('article', { class: 'card rental' },
       h('div', { class: 'rental-head' }, icon, h('div', { class: 'rental-titles' }, title, spec), badge.el),
-      quit, working, msg, meterBox, extra, money, h('div', { class: 'rental-actions' }, desk, term, conn, earn, again, stop, report));
-    el.fcRefs = { icon, title, badge, spec, working, meters, meterBox, extra, money, msg, desk, term, conn, earn, again, stop, quit, quitText, report };
+      quit, working, msg, meterBox, extra, login.el, money, h('div', { class: 'rental-actions' }, desk, term, conn, earn, again, stop, report));
+    el.fcRefs = { icon, title, badge, spec, working, meters, meterBox, extra, money, msg, desk, term, conn, earn, again, stop, quit, quitText, report, login };
     quitStop.addEventListener('click', () => stopRental(el.fcRental, quitStop));
     desk.addEventListener('click', () => FC.openDesktop(el.fcRental));
     term.addEventListener('click', () => FC.openTerminal(el.fcRental));
@@ -149,8 +151,9 @@
     el.fcRental = r;
     const x = el.fcRefs;
     const [icon, name0] = kindOf(r.kind);
-    const ubuntu = r.kind === 'minipc' && r.os === 'ubuntu';
-    const name = ubuntu ? 'Ubuntu desktop' : name0;
+    // Every Ubuntu (24.04, 26.04, 26.10) is a desktop: "Ubuntu 26.04 @ Host #E5D2" (the picture says desktop).
+    const ubuntu = r.kind === 'minipc' && FC.isDesktopOs(r.os);
+    const name = ubuntu ? FC.osName(r.os) : name0;
     setIcon(x.icon, ubuntu ? 'desktop' : icon);
     setText(x.title, r.hostName || r.host ? `${name} @ ${r.hostName || r.host}` : name);
     const hoursPay = r.payWith === 'cash_hours';
@@ -191,6 +194,8 @@
     show(x.earn, r.state === 'out_of_credit');
     show(x.again, r.state === 'denied');
     show(x.stop, !DONE.includes(r.state));
+    // The login shows while the mini-PC is on or starting (not while it waits for a yes, has a problem, or stopped).
+    x.login.set(r.kind === 'minipc' && !DONE.includes(r.state) && !['requested', 'error'].includes(r.state) ? r.login : null, r.id);
     ui.setLabel(x.stop, r.state === 'requested' ? 'Cancel' : 'Stop');
     show(x.report, !!r.host);
     if (x.report.title !== `Report ${r.host || 'this host'}`) x.report.title = `Report ${r.host || 'this host'}`;

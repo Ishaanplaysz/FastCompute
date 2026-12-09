@@ -10,7 +10,9 @@ const legal = require('./legal');
 
 const KINDS = { pc: 'minipc', gpu: 'gpu', storage: 'storage' };
 const PART_NAME = { pc: 'The PC', gpu: 'The graphics card', storage: 'The storage' };
-const OS_CHOICES = ['terminal', 'ubuntu', 'alpine'];
+const OS_CHOICES = ['terminal', 'alpine', 'ubuntu', 'ubuntu2604', 'ubuntu2610'];
+// The Ubuntu desktops (engine/roles/host.js DESKTOPS): 'ubuntu' = 24.04, 'ubuntu2604' = 26.04, 'ubuntu2610' = 26.10.
+const isDesktop = (os) => ['ubuntu', 'ubuntu2604', 'ubuntu2610'].includes(os);
 const UBUNTU_NOT_READY = 'This PC can not get Ubuntu ready right now. Pick Alpine, or another PC.';
 const WAIT_RETRY_MS = 3 * 60 * 1000;
 const WAIT_TEXT = 'Waiting for a storage host. Your files stay on this PC.';
@@ -225,11 +227,12 @@ class Cart {
     const d = this.data();
     const pc = d.items.find((i) => i.kind === 'pc');
     if (!pc) throw new Error('Add a PC first. It is the brain of your computer.');
-    if (os === 'ubuntu' && pc.ramGb < 2) throw new Error('The Ubuntu desktop needs at least 2 GB of RAM.');
-    if (os === 'ubuntu') {
+    if (isDesktop(os) && pc.ramGb < 2) throw new Error('The Ubuntu desktop needs at least 2 GB of RAM.');
+    if (isDesktop(os)) {
       // Ubuntu on a PC that has it ready or is getting it ready right now (hosts that don't say count as not ready).
       const offer = (await e.marketList({ kind: 'minipc', limit: 50 })).find((o) => o.offerId === pc.offerId);
-      if (offer && offer.desktopReady !== true && offer.desktopState !== 'building') throw new Error(UBUNTU_NOT_READY);
+      const desk = !offer ? null : os === 'ubuntu' ? { state: offer.desktopReady === true ? 'ready' : offer.desktopState } : offer.desktops?.[os];
+      if (offer && desk?.state !== 'ready' && desk?.state !== 'building') throw new Error(UBUNTU_NOT_READY);
     }
     this.busy = true;
     const started = [];

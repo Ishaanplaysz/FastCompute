@@ -6,7 +6,8 @@
 // "Use Alpine instead" during the setup and gets Alpine at once. Then he rents Ubuntu again and waits until Ubuntu
 // itself starts in front of him. Also measures how often both progress bars moved.
 //   $env:FASTCOMPUTE_IMAGES = "$env:LOCALAPPDATA\FastCompute\test\ubuntu-wait-test"
-//   node scripts/dev.mjs node scripts/ubuntu-wait-smoke.js [--cores 16] [--keep] [--no-download]
+//   node scripts/dev.mjs node scripts/ubuntu-wait-smoke.js [--os ubuntu2604|ubuntu2610|ubuntu] [--cores 16] [--keep] [--no-download]
+// (--os: which Ubuntu bob rents; default ubuntu2604, the one a PC gets ready first)
 // --no-download keeps the Ubuntu download this PC already has (the setup still runs); without it the download is
 // moved aside for the test (and put back if the test fails before downloading it again).
 const fs = require('node:fs');
@@ -25,6 +26,7 @@ const argv = process.argv.slice(2);
 const KEEP = argv.includes('--keep');
 const DOWNLOAD = !argv.includes('--no-download');
 const CORES = Number(argv[argv.indexOf('--cores') + 1]) || 16;
+const OS = argv.includes('--os') ? argv[argv.indexOf('--os') + 1] : 'ubuntu2604';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const t0 = Date.now();
 const stamp = () => `${((Date.now() - t0) / 1000).toFixed(1)}s`;
@@ -88,15 +90,20 @@ async function main() {
   const images = paths.imagesDir();
   if (!process.env.FASTCOMPUTE_IMAGES) throw new Error('set FASTCOMPUTE_IMAGES to a fresh test folder first');
   fs.mkdirSync(images, { recursive: true });
-  const { VERSION: UBUNTU } = require('../engine/vm/ubuntu-image');
+  const img = require('../engine/vm/ubuntu-image');
+  const V = img.variantOf(OS);
   const { VERSION: BASE } = require('../engine/vm/base-image');
-  for (const f of fs.readdirSync(images).filter((n) => n.startsWith(UBUNTU))) fs.rmSync(path.join(images, f), { recursive: true, force: true });
+  for (const f of fs.readdirSync(images).filter((n) => img.DESKTOP_OSES.some((o) => n.startsWith(`${img.variantOf(o).VERSION}.`)))) {
+    fs.rmSync(path.join(images, f), { recursive: true, force: true });
+  }
   const mainImages = path.join(paths.appDataDir(), 'images');
+  const builtImages = path.join(paths.appDataDir(), 'test', 'ubuntu26-build');
   for (const ext of ['.qcow2', '.json', '.verified.json']) {
     const to = path.join(images, `${BASE}${ext}`);
-    if (!fs.existsSync(to)) fs.copyFileSync(path.join(mainImages, `${BASE}${ext}`), to);
+    const from = [mainImages, builtImages].map((d) => path.join(d, `${BASE}${ext}`)).find((f) => fs.existsSync(f));
+    if (!fs.existsSync(to)) fs.copyFileSync(from, to);
   }
-  const source = path.join(paths.downloadsDir(), 'ubuntu-24.04-server-cloudimg-amd64.img');
+  const source = path.join(paths.downloadsDir(), V.file);
   const aside = `${source}.ubuntu-wait-test`;
   if (DOWNLOAD && fs.existsSync(source)) fs.renameSync(source, aside);
   const putBack = () => {
@@ -115,7 +122,7 @@ async function main() {
       config: { root, vendorDir: path.join(defaultRoot(), 'vendor'), hub: { mode: 'local', url: hub.url }, transport: 'tcp' },
       bridge: createStandaloneBridge({}),
       log: (l) => {
-        if (/^sync:|ubuntu image: \[/.test(l)) return;
+        if (/^sync:|image: \[/.test(l)) return;
         console.log(`  [${stamp()} ${name}] ${l}`);
       },
     });
@@ -140,29 +147,32 @@ async function main() {
     // The host's Share page: what it shows about Ubuntu, every second.
     const shareSamples = [];
     const shareTimer = setInterval(() => {
-      const d = alice.state().sharing?.minipc?.desktop;
-      if (d && d.state === 'building') shareSamples.push({ t: Date.now(), v: `${d.progress}|${d.detail}`, step: d.step });
+      const d = alice.state().sharing?.minipc?.desktops?.[OS];
+      if (d && d.state === 'building' && d.detail !== 'Waiting for its turn') shareSamples.push({ t: Date.now(), v: `${d.progress}|${d.detail}`, step: d.step });
     }, 1000);
 
-    step('alice opens the app: Ubuntu gets ready right away (no sharing yet)');
+    step(`alice opens the app: Ubuntu gets ready right away (no sharing yet); bob will rent ${V.name}`);
     const began = Date.now();
-    await waitFor(() => alice.hostRole.ubuntuImage.state === 'building', 60000, 'alice to start getting Ubuntu ready');
+    await waitFor(() => alice.hostRole.desktops[OS].state === 'building', 60000, 'alice to start getting Ubuntu ready');
     check('getting Ubuntu ready starts when the app opens', (Date.now() - began) / 1000 < 30, `${((Date.now() - began) / 1000).toFixed(1)} s after sign-in`);
+    check('all three Ubuntus are on the list (one at a time)', Object.values(alice.hostRole.desktops).every((d) => d.state === 'building'),
+      Object.entries(alice.hostRole.desktops).map(([k, d]) => `${k}: ${d.detail || d.state}`).join(', '));
 
     step(`alice shares her PC (${CORES} cores); bob sees Ubuntu "getting ready" on it`);
     await alice.call('sharing.update', { kind: 'minipc', enabled: true, agreeHost: HOST, cores: CORES, ramGb: 4, diskGb: 6 });
     await waitFor(() => alice.hostRole.ready('minipc'), 120000, 'alice ready to host');
     alice.syncNow();
+    const deskOf = (o) => (OS === 'ubuntu' ? { state: o.desktopState, pct: o.desktopPct } : o.desktops?.[OS] || {});
     const offer = await waitFor(async () => {
       alice.syncNow();
       bob.syncNow();
       const list = await bob.call('market.list', { kind: 'minipc' });
-      return list.find((o) => o.desktopState === 'building');
+      return list.find((o) => deskOf(o).state === 'building');
     }, 60000, 'an offer that is getting Ubuntu ready');
-    check('the market says "building" with a %', offer.desktopState === 'building' && offer.desktopReady === false && Number.isFinite(offer.desktopPct), `${offer.desktopPct}%`);
+    check('the market says "building" with a %', deskOf(offer).state === 'building' && Number.isFinite(deskOf(offer).pct), `${deskOf(offer).pct}%`);
 
-    step('bob rents Ubuntu on it right away');
-    const first = await bob.call('rent.minipc', { agreeRules: RULES, offerId: offer.offerId, cores: CORES, ramGb: 4, diskGb: 2, backup: false, os: 'ubuntu' });
+    step(`bob rents ${V.name} on it right away`);
+    const first = await bob.call('rent.minipc', { agreeRules: RULES, offerId: offer.offerId, cores: CORES, ramGb: 4, diskGb: 2, backup: false, os: OS });
     const windowSamples = [];
     let info = null;
     let shownLog = '';
@@ -207,8 +217,8 @@ async function main() {
     check(`Alpine runs with ${CORES} cores`, new RegExp(`^3\\.\\d+.*\\n${CORES}\\s*$`, 's').test(inside.trim() + '\n'), inside.trim().replace(/\n/g, ' / '));
     await bob.call('rental.end', { rentalId: first.rentalId });
 
-    step('bob rents Ubuntu again and waits until Ubuntu itself starts');
-    const second = await bob.call('rent.minipc', { agreeRules: RULES, offerId: offer.offerId, cores: CORES, ramGb: 4, diskGb: 2, backup: false, os: 'ubuntu' });
+    step(`bob rents ${V.name} again and waits until it starts`);
+    const second = await bob.call('rent.minipc', { agreeRules: RULES, offerId: offer.offerId, cores: CORES, ramGb: 4, diskGb: 2, backup: false, os: OS });
     let sawBoot = false;
     await watch(second.rentalId, (i) => {
       if (i.start?.step === 'booting' && i.screen === 'live' && i.lines.some((l) => /Linux version|systemd|Ubuntu/.test(l))) sawBoot = true;
@@ -226,8 +236,11 @@ async function main() {
       `${shareSamples.length} samples, setup longest still ${shareStill.s.toFixed(1)} s at "${shareStill.at}"`);
     clearInterval(shareTimer);
     const ubuntu = await exec(bob, second.rentalId, '. /etc/os-release; echo "$PRETTY_NAME"; nproc');
-    check(`Ubuntu runs with ${CORES} cores`, /Ubuntu 24\.04/.test(ubuntu) && new RegExp(`\\n${CORES}\\s*$`).test(`\n${ubuntu.trim()}`), ubuntu.trim().replace(/\n/g, ' / '));
-    check('Ubuntu is ready on alice\'s PC now', alice.hostRole.ubuntuImage.state === 'ready');
+    check(`${V.name} runs with ${CORES} cores`, V.match.test(ubuntu.trim()) && new RegExp(`\\n${CORES}\\s*$`).test(`\n${ubuntu.trim()}`), ubuntu.trim().replace(/\n/g, ' / '));
+    check(`${V.name} is ready on alice's PC now`, alice.hostRole.desktops[OS].state === 'ready');
+    const login = await bob.call('rental.login', { rentalId: second.rentalId });
+    const sudo = await exec(bob, second.rentalId, `printf '%s\\n' '${login.password}' | sudo -S -k -p '' id -u`);
+    check('the new password works for sudo', login.status === 'ready' && /^0\s*$/.test(sudo.trim()), `${login.status}, id -u = ${sudo.trim()}`);
     await bob.call('rental.end', { rentalId: second.rentalId });
     const bad = checks.filter((c) => !c.ok);
     step(bad.length ? `${bad.length} FAILED: ${bad.map((c) => c.name).join('; ')}` : `ALL GOOD (${checks.length} checks) in ${stamp()}`);

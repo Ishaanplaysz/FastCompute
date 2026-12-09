@@ -1,7 +1,7 @@
 'use strict';
 // My cart: the parts of a new computer (one PC = the brain, graphics cards, storage), their prices and Assemble.
 // Assemble: no PC -> "Add a PC first"; warnings -> "Your computer is a bit small"; then "Pick a system"
-// (Terminal / Ubuntu Linux / Alpine Linux + Keep my files); then the FastCompute rules; then cart.assemble.
+// (Terminal / Alpine Linux / Ubuntu 24.04, 26.04 or 26.10 + Keep my files); then the FastCompute rules; then cart.assemble.
 (function () {
   const { h, setText, show, num, fmt, ui } = FC;
   FC.tabs = FC.tabs || {};
@@ -217,6 +217,7 @@
   }
 
   // ---------------------------------------------------------------- Assemble
+  // The small ones first (row 1), then the Ubuntu desktops (row 2). Every Ubuntu needs 2 GB of memory.
   const SYSTEMS = [
     {
       os: 'terminal', name: 'Terminal', icon: 'terminal', short: 'The fastest. Text only.',
@@ -224,15 +225,25 @@
       good: 'Good for quick jobs, scripts and learning commands.',
     },
     {
-      os: 'ubuntu', name: 'Ubuntu Linux', icon: 'desktop', short: 'A desktop with windows.',
+      os: 'alpine', name: 'Alpine Linux', icon: 'code', short: 'Light, with tools ready.',
+      what: 'A small, light Linux with tools ready: Python, Git, nano, htop, ffmpeg and zip. Opens in a text window.',
+      good: 'Good for coding and small programs.',
+    },
+    {
+      os: 'ubuntu', name: 'Ubuntu 24.04', icon: 'desktop', short: 'A desktop. Starts the fastest.',
       what: 'A full desktop with windows and Firefox. Needs at least 2 GB of memory.',
       start: 'It starts in about a minute.',
       good: 'Good for browsing the web and apps with windows.',
     },
     {
-      os: 'alpine', name: 'Alpine Linux', icon: 'code', short: 'Light, with tools ready.',
-      what: 'A small, light Linux with tools ready: Python, Git, nano, htop, ffmpeg and zip. Opens in a text window.',
-      good: 'Good for coding and small programs.',
+      os: 'ubuntu2604', name: 'Ubuntu 26.04', icon: 'desktop', short: 'The newest, with a dark look.',
+      what: 'A newer desktop with windows and a dark look. It gets updates until 2031. Needs at least 2 GB of memory.',
+      good: 'Good for a desktop that stays up to date for a long time.',
+    },
+    {
+      os: 'ubuntu2610', name: 'Ubuntu 26.10', icon: 'desktop', short: 'The very newest.',
+      what: 'The very newest desktop with windows. It gets updates until about mid-2027. Needs at least 2 GB of memory.',
+      good: 'Good for trying the newest things.',
     },
   ];
 
@@ -271,13 +282,12 @@
     return d.closed;
   }
 
-  // "Pick a system": 3 big cards (a radio group: arrows move, click or Enter/Space picks). The box under them
+  // "Pick a system": 5 big cards (a radio group: arrows move, click or Enter/Space picks). The box under them
   // tells about the card under the mouse or with the keyboard focus (else the picked one).
-  // Ubuntu needs 2 GB of memory and a PC that has Ubuntu ready or is getting it ready right now (desk from desktopOf:
-  // { ready, soon, pct }; soon = the renter watches it get ready, free until it starts).
-  // Resolves { os, keepFiles } or null.
-  const UBUNTU_NOT_READY = "This PC can't run Ubuntu right now. Pick Alpine, or another PC.";
-  function pickSystem(pc, desk) {
+  // Each Ubuntu needs 2 GB of memory and a PC that has that Ubuntu ready or is getting it ready right now (desks from
+  // desktopOf: { ubuntu: { ready, soon, pct, state }, ubuntu2604: ..., ubuntu2610: ... }; soon = the renter watches it
+  // get ready, free until it starts). Resolves { os, keepFiles } or null.
+  function pickSystem(pc, desks) {
     const bigEnough = num(pc.ramGb) >= 2;
     let picked = 'terminal';
     let showing = null;
@@ -289,12 +299,17 @@
     const infoNo = h('p', { class: 'sys-info-line sys-info-no', hidden: true });
     const info = h('div', { class: 'sys-info', id: 'sys-info', role: 'status', aria: { live: 'polite' } }, infoName, infoWhat, infoStart, infoGood, infoNo);
     const sysOf = (os) => SYSTEMS.find((x) => x.os === os);
-    const blocked = (os) => os === 'ubuntu' && (!bigEnough || (!desk.ready && !desk.soon));
+    const deskFor = (os) => (desks && desks[os]) || { ready: false, soon: false, pct: null, state: '' };
+    const blocked = (os) => FC.isDesktopOs(os) && (!bigEnough || (!deskFor(os).ready && !deskFor(os).soon));
     const startText = (sys) => {
-      if (sys.os !== 'ubuntu' || desk.ready || !desk.soon) return sys.start || '';
-      const pct = desk.pct === null || desk.pct === undefined ? '' : ` (${Math.floor(num(desk.pct))}%)`;
-      return `This PC is getting Ubuntu ready${pct}. You watch it get ready, and it's free until your computer starts.`;
+      const d = deskFor(sys.os);
+      if (!FC.isDesktopOs(sys.os) || d.ready || !d.soon) return sys.start || '';
+      const pct = d.pct === null || d.pct === undefined ? '' : ` (${Math.floor(num(d.pct))}%)`;
+      return `This PC is getting ${sys.name} ready${pct}. You watch it get ready, and it's free until your computer starts.`;
     };
+    const notReady = (sys) => (deskFor(sys.os).state === 'idle'
+      ? `This PC gets ${sys.name} ready later. Pick another one for now.`
+      : `This PC can't run ${sys.name} right now. Pick Alpine, or another PC.`);
     function paintInfo() {
       const sys = sysOf(showing || picked);
       setText(infoName, sys.name);
@@ -304,7 +319,7 @@
       show(infoStart, !!start);
       setText(infoGood, sys.good);
       let no = '';
-      if (blocked(sys.os)) no = bigEnough ? UBUNTU_NOT_READY : `Your PC has ${num(pc.ramGb)} GB of memory. Change it to 2 GB or more in My cart to pick Ubuntu.`;
+      if (blocked(sys.os)) no = bigEnough ? notReady(sys) : `Your PC has ${num(pc.ramGb)} GB of memory. Change it to 2 GB or more in My cart to pick Ubuntu.`;
       setText(infoNo, no);
       show(infoNo, !!no);
       info.dataset.os = sys.os;
@@ -329,6 +344,7 @@
       h('span', { class: 'sys-name', text: sys.name }),
       h('span', { class: 'sys-short', text: off ? (bigEnough ? "Can't run on this PC now" : 'Needs 2 GB of memory') : sys.short }));
       if (off) card.classList.add('is-off');
+      card.classList.add(FC.isDesktopOs(sys.os) ? 'sys-card-desk' : 'sys-card-small');
       card.addEventListener('click', () => pick(sys.os));
       card.addEventListener('mouseenter', () => { showing = sys.os; paintInfo(); });
       card.addEventListener('mouseleave', () => { showing = cards.includes(document.activeElement) ? document.activeElement.dataset.os : null; paintInfo(); });
@@ -370,8 +386,9 @@
   }
 
   let assembling = false;
-  // Can the cart's PC start Ubuntu? A fresh look at the market (the Rent page's list if that fails): { ready, soon, pct }.
-  // ready: Ubuntu is ready there. soon: that PC is getting it ready right now (hub v12). Older hosts only say ready or not.
+  // Can the cart's PC start each Ubuntu? A fresh look at the market (the Rent page's list if that fails):
+  // { ubuntu: { ready, soon, pct, state }, ubuntu2604: ..., ubuntu2610: ... } (FC.deskOf; soon: that PC is getting it
+  // ready right now). Older hosts only say whether 24.04 is ready, and nothing about the newer ones.
   async function desktopOf(pc) {
     let o = null;
     try {
@@ -380,8 +397,9 @@
     } catch (_) {
       o = FC.offerById ? FC.offerById(pc.offerId) : null;
     }
-    const ready = !!o && o.desktopReady === true;
-    return { ready, soon: !!o && !ready && o.desktopState === 'building', pct: o ? o.desktopPct : null };
+    const out = {};
+    for (const u of FC.UBUNTUS) out[u.os] = FC.deskOf(o, u.os);
+    return out;
   }
   async function assemble(btn) {
     if (assembling) return;

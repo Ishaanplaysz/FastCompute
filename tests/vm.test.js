@@ -104,3 +104,40 @@ test('Ubuntu setup progress: the whole bar is shared out by time, in order, from
   }
   assert.deepEqual(BUILD_STEPS, [...BUILD_STEPS].sort((a, b) => a - b));
 });
+
+test("the renter is root inside the mini-PC, so a screen log that grows too big is switched off (the host's disk stays safe)", async () => {
+  const fs = require('node:fs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fc-serial-cap-'));
+  const pc = new MiniPC({ id: 'serialcap', dir, cores: 2, ramGb: 2, serialMaxBytes: 1000 });
+  const calls = [];
+  pc._qmp = { execute: async (cmd, args) => { calls.push({ cmd, args }); return {}; } };
+  const child = {};
+  pc._proc = child;
+  fs.writeFileSync(pc._file('serial'), 'x'.repeat(500));
+  pc._watchSerial(child);
+  const until = Date.now() + 6500;
+  while (Date.now() < until && calls.length === 0) await new Promise((r) => setTimeout(r, 200));
+  assert.equal(calls.length, 0, 'a small log stays on');
+  fs.appendFileSync(pc._file('serial'), 'y'.repeat(1000));
+  const until2 = Date.now() + 6500;
+  while (Date.now() < until2 && calls.length === 0) await new Promise((r) => setTimeout(r, 200));
+  assert.deepEqual(calls, [{ cmd: 'chardev-change', args: { id: 'ser0', backend: { type: 'null', data: {} } } }]);
+  assert.equal(pc._serialWatch, null, 'checked once, then it stops watching');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('three Ubuntu desktops: 24.04, 26.04 and 26.10, each its own image file and official download', () => {
+  const img = require('../engine/vm/ubuntu-image');
+  assert.deepEqual(img.DESKTOP_OSES, ['ubuntu', 'ubuntu2604', 'ubuntu2610']);
+  assert.deepEqual(img.DESKTOP_OSES.map((os2) => img.variantOf(os2).VERSION), ['fc-ubuntu-v3', 'fc-ubuntu2604-v1', 'fc-ubuntu2610-v1']);
+  for (const os2 of img.DESKTOP_OSES) {
+    const v = img.variantOf(os2);
+    assert.match(v.base, /^https:\/\/cloud-images\.ubuntu\.com\/releases\/[a-z]+\/release$/);
+    assert.match(v.file, /^ubuntu-\d\d\.\d\d-server-cloudimg-amd64\.img$/);
+    assert.ok(img.imagePath(os2).endsWith(`${v.VERSION}.qcow2`));
+    assert.ok(img.workDir(os2).endsWith(`${v.VERSION}.build`));
+  }
+  assert.equal(img.variantOf().os, 'ubuntu', 'no name: Ubuntu 24.04, as before');
+  assert.throws(() => img.variantOf('ubuntu99'), /no Ubuntu image/);
+  assert.equal(require('../engine/vm/base-image').VERSION, 'fc-base-v4');
+});

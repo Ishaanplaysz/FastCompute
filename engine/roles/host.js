@@ -17,23 +17,33 @@ const BACKUP_EVERY_MS = 10 * 60 * 1000;
 const MOVE_BACKUP_EVERY_MS = 4 * 60 * 1000;
 const KIND_FOR = { ssh: 'minipc', console: 'minipc', system: 'minipc', storage: 'storage', gpu: 'gpu' };
 const KINDS = ['minipc', 'storage', 'gpu'];
-const OS_CHOICES = ['terminal', 'ubuntu'];
+// 'terminal' = the small Linux (Alpine); 'ubuntu' = the Ubuntu 24.04 desktop; 'ubuntu2604' = Ubuntu 26.04 LTS;
+// 'ubuntu2610' = Ubuntu 26.10 (hosts from V0.0.1.9; older hosts know only terminal and ubuntu).
+const DESKTOPS = { ubuntu: 'Ubuntu 24.04', ubuntu2604: 'Ubuntu 26.04', ubuntu2610: 'Ubuntu 26.10' };
+const OS_CHOICES = ['terminal', ...Object.keys(DESKTOPS)];
+const isDesktop = (os) => Object.prototype.hasOwnProperty.call(DESKTOPS, os);
+// The user chose (9 Dec 2026): every Ubuntu gets ready on every PC, the newest first ("takes more time to load but
+// worth it!"), one after the other.
+const PREP_ORDER = ['ubuntu2604', 'ubuntu2610', 'ubuntu'];
 const UBUNTU_MIN_RAM_GB = 2;
 // The user chose (9 Dec 2026): every PC gets Ubuntu ready as soon as the app opens, even if it does not share yet.
 // A few seconds first, so the window is up before the download starts.
 const PREP_DELAY_MS = 5 * 1000;
-const PREP_MIN_FREE_BYTES = 6e9; // the Ubuntu download (0.6 GB), the setup (up to 3 GB) and the finished system (0.9 GB)
+const PREP_MIN_FREE_BYTES = 6e9; // one Ubuntu download (0.6-0.9 GB), the setup (up to 3 GB) and the finished system (1.2 GB)
 // What the Ubuntu setup is doing (engine/vm/ubuntu-image.js steps), in words for the Share tab and the renter's window.
-const PREP_LABEL = { download: 'Downloading Ubuntu', setup: 'Setting up Ubuntu', pack: 'Packing Ubuntu', check: 'Checking Ubuntu' };
+const PREP_VERB = { download: 'Downloading', setup: 'Setting up', pack: 'Packing', check: 'Checking' };
 const UBUNTU_FAILED = 'This PC could not get Ubuntu ready. Use Alpine instead, or pick another PC.';
 const CONSOLE_MAX_MS = 15 * 60_000;
 
 const capitalize = (s) => (s ? s[0].toUpperCase() + s.slice(1) : s);
 
 /** The Ubuntu setup's progress in words: { label, detail } from its step, its text and its numbers. */
-function prepWords(step, text, detail) {
-  const label = PREP_LABEL[step] || PREP_LABEL.setup;
+function prepWords(step, text, detail, name = DESKTOPS.ubuntu) {
+  const label = `${PREP_VERB[step] || PREP_VERB.setup} ${name}`;
   const what = capitalize(String(text || '').replace(/\s*\((?:whpx|tcg)\)$/, ''));
+  if (step === 'download' && /^checking/i.test(String(text || ''))) {
+    return { label, detail: detail ? `Checking the download: ${detail}` : 'Checking the download' }; // "...: checked 400 of 846 MB"
+  }
   if (step === 'download') return { label, detail: detail ? `Downloaded ${detail}` : what }; // "Downloaded 412 of 598 MB"
   if (step === 'setup') return { label, detail: detail ? `${what}: ${detail}` : what }; // "Installing the desktop: installed 120 of 153 parts"
   if (step === 'pack') return { label, detail: 'Packing it into one file' };
@@ -101,8 +111,10 @@ class HostRole extends EventEmitter {
     this.listenState = { state: 'off', message: '' };
     this.baseImage = { state: 'idle', progress: 0, text: '' };
     this.baseImagePromise = null;
-    this.ubuntuImage = { state: 'idle', progress: 0, text: '' };
-    this.ubuntuPromise = null;
+    // The Ubuntu desktops on this PC (DESKTOPS): os -> { state, progress, text, step, label, detail }.
+    this.desktops = Object.fromEntries(Object.keys(DESKTOPS).map((os) => [os, { state: 'idle', progress: 0, text: '' }]));
+    this.desktopPromises = new Map(); // os -> promise of its image (while it gets ready)
+    this.desktopTurn = Promise.resolve(); // one Ubuntu setup at a time on this PC (each needs 3 GB of RAM)
     this.store = null;
     this.gpu = null;
     this.marks = new Map(); // rentalId -> time of the last storage report
@@ -115,6 +127,15 @@ class HostRole extends EventEmitter {
 
   log(msg) {
     this.engine.log(`host: ${msg}`);
+  }
+
+  // The Ubuntu 24.04 desktop ('ubuntu'), by its older name.
+  get ubuntuImage() {
+    return this.desktops.ubuntu;
+  }
+
+  set ubuntuImage(v) {
+    this.desktops.ubuntu = v;
   }
 
   get sharing() {
@@ -156,36 +177,47 @@ class HostRole extends EventEmitter {
 
   /**
    * The user asked: "make it mandatory to download the full ubuntu linux", so a renter never waits long for a
-   * download or setup. On every PC that opens the app (sharing or not), the small Linux (Alpine) and the Ubuntu desktop
-   * are made ready once, in the background: only on PCs that can run them (64-bit Intel or AMD; that is what the
-   * mini-PC program and the system files are made for) with enough free disk space. A failed try is repeated (up to
-   * 3 times per app start).
+   * download or setup. On every PC that opens the app (sharing or not), the small Linux (Alpine) and both Ubuntu
+   * desktops (the newest first, then 24.04; PREP_ORDER) are made ready once, in the background, one after the other:
+   * only on PCs that can run them (64-bit Intel or AMD; that is what the mini-PC program and the system files are made
+   * for) with enough free disk space. A failed try is repeated (up to 3 times per app start).
    */
   prepareImages(attempt = 1) {
     this.prepTimer = null;
     if (!this.started || this.engine.config.fakeVm || process.env.FASTCOMPUTE_PREPARE_IMAGES === '0') return;
     const why = imagesUnsupported();
     if (why) {
-      this.ubuntuImage = { state: 'unsupported', progress: 0, text: why };
+      for (const os of Object.keys(DESKTOPS)) this.desktops[os] = { state: 'unsupported', progress: 0, text: why };
       this.log(`not preparing mini-PC systems: ${why}`);
       this.emit('changed');
       return;
     }
-    const free = freeDiskBytes(require('../vm/paths').imagesDir());
-    if (free !== null && free < PREP_MIN_FREE_BYTES && !require('../vm/ubuntu-image').ubuntuImageReady()) {
-      this.ubuntuImage = { state: 'error', progress: 0, text: `Not enough free disk space for the Ubuntu desktop (needs ${PREP_MIN_FREE_BYTES / 1e9} GB).` };
-      this.log(`not preparing Ubuntu: only ${(free / 1e9).toFixed(1)} GB free`);
-      this.emit('changed');
-      return;
-    }
     this.ensureBaseImage()
-      .then(() => this.ensureUbuntu())
+      .then(async () => {
+        // All of them join the queue now (so renters can pick any of them and watch it get ready); ensureUbuntu builds
+        // them one at a time, in this order.
+        const all = PREP_ORDER.filter((os) => this.roomFor(os)).map((os) => this.ensureUbuntu(os));
+        const failed = (await Promise.allSettled(all)).find((r) => r.status === 'rejected');
+        if (failed && this.started) throw failed.reason;
+      })
       .then(() => this.engine.syncNow?.(), (e) => {
         if (!this.started || attempt >= 3) return;
         this.log(`mini-PC systems not ready (try ${attempt} of 3): ${e.message.split('\n')[0]}; trying again in ${attempt * 3} min`);
         this.prepTimer = setTimeout(() => this.prepareImages(attempt + 1), attempt * 3 * 60_000);
         this.prepTimer.unref?.();
       });
+  }
+
+  // Enough free disk space to get this Ubuntu ready (or it is ready already)? If not, it says so (Share tab, hub).
+  roomFor(os) {
+    const img = require('../vm/ubuntu-image');
+    if (img.ubuntuImageReady(os)) return true;
+    const free = freeDiskBytes(require('../vm/paths').imagesDir());
+    if (free === null || free >= PREP_MIN_FREE_BYTES) return true;
+    this.desktops[os] = { state: 'error', progress: 0, text: `Not enough free disk space for ${DESKTOPS[os]} (needs ${PREP_MIN_FREE_BYTES / 1e9} GB).` };
+    this.log(`not preparing ${DESKTOPS[os]}: only ${(free / 1e9).toFixed(1)} GB free`);
+    this.emit('changed');
+    return false;
   }
 
   // App quit or sign-out: stop mini-PCs but keep their disks (rentals continue after a restart).
@@ -214,9 +246,10 @@ class HostRole extends EventEmitter {
     this.ensureListener();
     if (kind === 'minipc') {
       this.ensureBaseImage().then(() => {
-        // Get the Ubuntu desktop ready in the background too (whole-PC shares only), so a renter who picks it
-        // doesn't wait for the one-time download and setup.
-        if (this.shareOn('minipc', 'pc')) this.ensureUbuntu().catch(() => {});
+        // Get the Ubuntu desktops ready in the background too (whole-PC shares only), so a renter who picks one
+        // doesn't wait for the one-time download and setup (one at a time, newest first).
+        if (!this.shareOn('minipc', 'pc')) return;
+        for (const os of PREP_ORDER) if (this.roomFor(os)) this.ensureUbuntu(os).catch(() => {});
       }, () => {});
     }
     if (kind === 'storage') this.ensureStore();
@@ -444,10 +477,7 @@ class HostRole extends EventEmitter {
       else stream.write(data);
     };
     const vmLog = path.join(this.engine.profile.path('vms', e.id), 'serial.log');
-    const setupLog = () => {
-      const { VERSION } = require('../vm/ubuntu-image');
-      return path.join(require('../vm/paths').imagesDir(), `${VERSION}.build`, 'serial.log');
-    };
+    const setupLog = () => path.join(require('../vm/ubuntu-image').workDir(e.os), 'serial.log');
     const started = Date.now();
     let file = null;
     let offset = 0;
@@ -465,7 +495,7 @@ class HostRole extends EventEmitter {
         offset = -1;
         statusShown = '';
         if (now === 'status') {
-          write(`FastCompute: this PC is getting ${prep.what === 'ubuntu' ? 'Ubuntu' : 'the mini-PC system'} ready (one time). Your computer starts right after.\n`);
+          write(`FastCompute: this PC is getting ${prep.what === 'ubuntu' ? prep.name || 'Ubuntu' : 'the mini-PC system'} ready (one time). Your computer starts right after.\n`);
         }
       }
       if (file === 'status') {
@@ -514,17 +544,22 @@ class HostRole extends EventEmitter {
   }
 
   /**
-   * What a starting mini-PC waits for on this PC: the small Linux or the Ubuntu desktop being made (one time), with
-   * its progress: { what: 'small'|'ubuntu', pct (0..100), step, label, detail }. null: it waits for nothing (now).
+   * What a starting mini-PC waits for on this PC: the small Linux or its Ubuntu desktop being made (one time), with
+   * its progress: { what: 'small'|'ubuntu', name (the Ubuntu's name), pct (0..100), step, label, detail }. null: it
+   * waits for nothing (now).
    */
   prepOf(e) {
     if (e.state !== 'preparing') return null;
     if (this.baseImage?.state === 'building') {
       return { what: 'small', pct: Number(this.baseImage.progress) || 0, step: 'setup', label: 'Getting the mini-PC ready', detail: '' };
     }
-    const u = this.ubuntuImage;
-    if (e.os === 'ubuntu' && u?.state === 'building') {
-      return { what: 'ubuntu', pct: Number(u.progress) || 0, step: u.step || 'setup', label: u.label || PREP_LABEL.setup, detail: u.detail || '' };
+    const u = isDesktop(e.os) ? this.desktops[e.os] : null;
+    if (u?.state === 'building') {
+      const name = DESKTOPS[e.os];
+      return {
+        what: 'ubuntu', name, pct: Number(u.progress) || 0, step: u.step || 'setup', label: u.label || `${PREP_VERB.setup} ${name}`,
+        detail: u.detail || '',
+      };
     }
     return null;
   }
@@ -596,42 +631,58 @@ class HostRole extends EventEmitter {
     return this.baseImagePromise;
   }
 
-  // The Ubuntu desktop image ("Build your PC": Ubuntu). Built once on this PC (download + setup, several minutes).
-  ensureUbuntu() {
+  // An Ubuntu desktop image ("Build your PC"; os 'ubuntu' = 24.04, 'ubuntu2604' = 26.04, 'ubuntu2610' = 26.10). Built
+  // once on this PC (download + setup, several minutes), one at a time: the next one waits for its turn (it says so).
+  ensureUbuntu(os = 'ubuntu') {
+    if (!isDesktop(os)) return Promise.reject(new Error(`no desktop called ${os}`));
     if (this.engine.config.fakeVm) {
-      this.ubuntuImage = { state: 'ready', progress: 100, text: '' };
+      this.desktops[os] = { state: 'ready', progress: 100, text: '' };
       return Promise.resolve(null);
     }
-    if (this.ubuntuPromise) return this.ubuntuPromise;
-    this.ubuntuImage = { state: 'building', progress: 0, text: 'Getting the Ubuntu desktop ready (one time)…', step: 'download', label: PREP_LABEL.download, detail: '' };
-    this.emit('changed');
-    this.ubuntuPromise = (async () => {
-      const { ensureUbuntuImage } = require('../vm/ubuntu-image');
-      return ensureUbuntuImage({
-        log: (l) => this.log(`ubuntu image: ${l}`),
+    if (this.desktopPromises.has(os)) return this.desktopPromises.get(os);
+    const name = DESKTOPS[os];
+    const img = require('../vm/ubuntu-image');
+    const ready = img.ubuntuImageReady(os);
+    if (!ready) {
+      this.desktops[os] = {
+        state: 'building', progress: 0, text: `Getting the ${name} desktop ready (one time)…`, step: 'download',
+        label: `${PREP_VERB.download} ${name}`, detail: 'Waiting for its turn',
+      };
+      this.emit('changed');
+    }
+    const turn = ready ? Promise.resolve() : this.desktopTurn.catch(() => {});
+    const p = turn.then(() => {
+      // The app stopped (or signed out) while this one waited for its turn: it starts again next time.
+      if (!ready && !this.started) throw new Error('The app stopped before this Ubuntu could get ready. It tries again next time.');
+      return img.ensureUbuntuImage({
+        os,
+        log: (l) => this.log(`${os} image: ${l}`),
         // About every second while it works: the Share tab and starting renters show it live.
         onProgress: (pct, text, extra = {}) => {
-          const p = Math.max(0, Math.min(100, Math.round((Number(pct) || 0) * 10) / 10));
+          const v = Math.max(0, Math.min(100, Math.round((Number(pct) || 0) * 10) / 10));
           const step = extra.step || 'setup';
-          this.ubuntuImage = {
-            state: 'building', progress: p, text: `Getting the Ubuntu desktop ready (one time, ${Math.floor(p)}%)…`,
-            step, ...prepWords(step, text, extra.detail),
+          this.desktops[os] = {
+            state: 'building', progress: v, text: `Getting the ${name} desktop ready (one time, ${Math.floor(v)}%)…`,
+            step, ...prepWords(step, text, extra.detail, name),
           };
           this.emit('changed');
         },
       });
-    })().then((p) => {
-      this.ubuntuImage = { state: 'ready', progress: 100, text: '' };
+    }).then((file) => {
+      this.desktops[os] = { state: 'ready', progress: 100, text: '' };
       this.emit('changed');
-      return p;
+      return file;
     }, (e) => {
-      this.log(`ubuntu image: ${e.message}`);
-      this.ubuntuImage = { state: 'error', progress: 0, text: e.message };
-      this.ubuntuPromise = null;
+      this.desktopPromises.delete(os);
+      this.log(`${os} image: ${e.message}`);
+      this.desktops[os] = { state: 'error', progress: 0, text: e.message };
       this.emit('changed');
       throw e;
     });
-    return this.ubuntuPromise;
+    // A ready image only gets checked: that does not need to wait for (or hold up) another setup.
+    if (!ready) this.desktopTurn = p.catch(() => {});
+    this.desktopPromises.set(os, p);
+    return p;
   }
 
   metaFile(id) {
@@ -639,7 +690,8 @@ class HostRole extends EventEmitter {
   }
 
   // Returns the entry for a rental's mini-PC, creating (and booting) it when we know the renter's key.
-  // os: what the renter picked when renting ('terminal' = the small Linux, 'ubuntu' = the Ubuntu desktop); it is
+  // os: what the renter picked when renting ('terminal' = the small Linux, 'ubuntu' = the Ubuntu 24.04 desktop,
+  // 'ubuntu2604' / 'ubuntu2610' = the Ubuntu 26.04 / 26.10 desktop); it is
   // fixed when the mini-PC is first made.
   vmEntry(rental, sshKey, os) {
     const id = rental.rental_id;
@@ -652,7 +704,7 @@ class HostRole extends EventEmitter {
       if (!SSH_KEY_RE.test(String(sshKey))) throw new Error('That is not a valid key.');
       system = os === undefined || os === null ? 'terminal' : String(os);
       if (!OS_CHOICES.includes(system)) throw new Error('This host does not know that kind of PC.');
-      if (system === 'ubuntu' && (Number(rental.spec?.ram_gb) || 0) < UBUNTU_MIN_RAM_GB) {
+      if (isDesktop(system) && (Number(rental.spec?.ram_gb) || 0) < UBUNTU_MIN_RAM_GB) {
         throw new Error(`The Ubuntu desktop needs at least ${UBUNTU_MIN_RAM_GB} GB of RAM.`);
       }
       renterKey = String(sshKey);
@@ -678,20 +730,22 @@ class HostRole extends EventEmitter {
     try {
       this.setVm(e, 'preparing', 'Getting the mini-PC ready…');
       await this.ensureBaseImage();
-      if (e.os === 'ubuntu') {
-        if (this.ubuntuImage?.state !== 'ready') this.setVm(e, 'preparing', this.ubuntuImage?.text || 'Getting the Ubuntu desktop ready (one time)…');
+      if (isDesktop(e.os)) {
+        const os = e.os;
+        const desk = () => this.desktops[os];
+        if (desk()?.state !== 'ready') this.setVm(e, 'preparing', desk()?.text || `Getting the ${DESKTOPS[os]} desktop ready (one time)…`);
         const watch = () => {
-          const text = this.ubuntuImage?.text;
-          if (e.state === 'preparing' && this.ubuntuImage?.state === 'building' && text && e.text !== text) this.setVm(e, 'preparing', text);
+          const text = desk()?.text;
+          if (e.state === 'preparing' && desk()?.state === 'building' && text && e.text !== text) this.setVm(e, 'preparing', text);
         };
         this.on('changed', watch);
         // "Use Alpine instead" (switchToSmallLinux) stops the wait.
         const switched = new Promise((resolve) => { e.onSwitch = resolve; });
         try {
-          await Promise.race([this.ensureUbuntu(), switched]);
+          await Promise.race([this.ensureUbuntu(os), switched]);
         } catch (err) {
-          if (e.os === 'ubuntu') {
-            this.log(`vm ${e.id.slice(0, 8)}: Ubuntu could not get ready: ${err.message.split('\n')[0]}`);
+          if (isDesktop(e.os)) {
+            this.log(`vm ${e.id.slice(0, 8)}: ${DESKTOPS[os]} could not get ready: ${err.message.split('\n')[0]}`);
             throw new Error(UBUNTU_FAILED);
           }
         } finally {
@@ -716,8 +770,8 @@ class HostRole extends EventEmitter {
         fcnetKey: e.renterKey,
         restoreDataDisk: e.restored ? restore : undefined,
         accel: 'auto',
-        ...(e.os === 'ubuntu' && !this.engine.config.fakeVm ? {
-          baseImage: () => require('../vm/ubuntu-image').ensureUbuntuImage({ log: (l) => this.log(`ubuntu image: ${l}`) }),
+        ...(isDesktop(e.os) && !this.engine.config.fakeVm ? {
+          baseImage: () => require('../vm/ubuntu-image').ensureUbuntuImage({ os: e.os, log: (l) => this.log(`${e.os} image: ${l}`) }),
           bootTimeoutMs: 420_000, // a desktop boots slower than the small terminal PC
         } : {}),
         log: (l) => this.log(`vm ${e.id.slice(0, 8)}: ${l}`),
@@ -1287,4 +1341,4 @@ class HostRole extends EventEmitter {
   }
 }
 
-module.exports = { HostRole };
+module.exports = { HostRole, DESKTOPS, isDesktop };

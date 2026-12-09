@@ -160,5 +160,43 @@
     });
   }
 
-  Object.assign(FC, { h, setText, show, num, clamp, debounce, fmt, syncList, loadScript, GB });
+  // The Ubuntu desktops a rented mini-PC can run (os ids from the engine). Every os starting with "ubuntu" is a
+  // desktop (Open desktop); 'ubuntu' is 24.04. All of them need 2 GB of RAM or more.
+  const UBUNTUS = [
+    { os: 'ubuntu', name: 'Ubuntu 24.04' },
+    { os: 'ubuntu2604', name: 'Ubuntu 26.04' },
+    { os: 'ubuntu2610', name: 'Ubuntu 26.10' },
+  ];
+  const OS_NAMES = { terminal: 'Terminal', alpine: 'Alpine Linux' };
+  for (const u of UBUNTUS) OS_NAMES[u.os] = u.name;
+  const isDesktopOs = (os) => typeof os === 'string' && os.startsWith('ubuntu');
+  // 'ubuntu2604' -> 'Ubuntu 26.04'; another (newer) Ubuntu id is still "Ubuntu".
+  const osName = (os) => OS_NAMES[os] || (isDesktopOs(os) ? 'Ubuntu' : '');
+
+  // Can a market offer start this Ubuntu? { ready, soon, pct, state }. ready: it is ready there. soon: that PC is
+  // getting it ready right now (the renter watches it get ready, free until it starts). 'ubuntu' (24.04) comes from
+  // desktopReady/desktopState/desktopPct; the newer ones from desktops[os] ({ state, pct }). A missing one: that host
+  // can't run it (older app or hub).
+  function deskOf(o, os) {
+    const none = { ready: false, soon: false, pct: null, state: '' };
+    if (!o || typeof o !== 'object' || (o.kind && o.kind !== 'minipc') || !isDesktopOs(os)) return none;
+    let state = '';
+    let pct = null;
+    let ready = false;
+    if (os === 'ubuntu') {
+      ready = o.desktopReady === true;
+      state = ready ? 'ready' : String(o.desktopState || '');
+      pct = o.desktopPct;
+    } else {
+      const d = o.desktops && typeof o.desktops === 'object' ? o.desktops[os] : null;
+      if (!d || typeof d !== 'object') return none;
+      state = String(d.state || '');
+      ready = state === 'ready';
+      pct = d.pct;
+    }
+    const known = pct !== null && pct !== undefined && pct !== '' && Number.isFinite(Number(pct));
+    return { ready, soon: !ready && state === 'building', pct: known ? clamp(Number(pct), 0, 100) : null, state };
+  }
+
+  Object.assign(FC, { h, setText, show, num, clamp, debounce, fmt, syncList, loadScript, GB, UBUNTUS, isDesktopOs, osName, deskOf });
 })();

@@ -89,7 +89,7 @@
     if (o.kind === 'gpu') words.push('gpu graphics card');
     if (o.fast) words.push('fast whpx');
     if (takesHours(o)) words.push('bonus hours');
-    if (hasDesktop(o)) words.push('desktop ubuntu linux');
+    if (hasDesktop(o)) words.push('desktop ubuntu linux', ...FC.UBUNTUS.filter((u) => canPick(o, u.os)).map((u) => u.name.replace(/^Ubuntu /, '')));
     words.push(o.online === false ? 'offline' : 'online');
     return words.filter(Boolean).join(' ').toLowerCase();
   }
@@ -271,13 +271,18 @@
   // Hosts can let renters pay with Bonus hours (never for storage: credits only).
   const takesHours = (o) => !!o.acceptCashHours && o.kind !== 'storage';
   const HOURS_BADGE = ['Takes Bonus hours', 'blue'];
-  // Mini-PCs that can start Ubuntu: the desktop is ready there (starts in about a minute), or that PC is getting it ready
-  // right now (hub v12: the renter watches it get ready, free until it starts). Older hosts only say ready or not.
-  const desktopReady = (o) => o.kind === 'minipc' && o.desktopReady === true;
-  const desktopSoon = (o) => o.kind === 'minipc' && !desktopReady(o) && o.desktopState === 'building';
+  // Mini-PCs that can start an Ubuntu (24.04, 26.04 or 26.10): it is ready there (starts in about a minute), or that PC
+  // is getting it ready right now (the renter watches it get ready, free until it starts). FC.deskOf reads each one.
+  const deskOf = (o, os) => (o.kind === 'minipc' ? FC.deskOf(o, os) : FC.deskOf(null, os));
+  const canPick = (o, os) => {
+    const d = deskOf(o, os);
+    return d.ready || d.soon;
+  };
+  const desktopReady = (o) => FC.UBUNTUS.some((u) => deskOf(o, u.os).ready);
+  const desktopSoon = (o) => !desktopReady(o) && FC.UBUNTUS.some((u) => deskOf(o, u.os).soon);
   const hasDesktop = (o) => desktopReady(o) || desktopSoon(o);
-  const DESKTOP_BADGE = ['Desktop', 'grey'];
-  const DESKTOP_SOON_BADGE = ['Desktop: getting ready', 'grey'];
+  const DESKTOP_BADGE = ['Ubuntu', 'grey'];
+  const DESKTOP_SOON_BADGE = ['Ubuntu soon', 'grey'];
   const desktopBadge = (o) => (desktopReady(o) ? badge(...DESKTOP_BADGE) : desktopSoon(o) ? badge(...DESKTOP_SOON_BADGE) : null);
 
   function trustBadge(o) {
@@ -489,9 +494,12 @@
       for (let i = 1; i <= Math.max(1, Math.floor(num(c.cores, 1))); i++) coreList.push(i);
       const ramList = (FC.cartChoices || ((l) => l))(steps.RAM_STEPS, Math.max(1, Math.floor(num(c.ramGb, 1))));
       const diskList = (FC.cartChoices || ((l) => l))(steps.DISK_STEPS, Math.max(1, Math.floor(num(c.diskGb, 10))));
-      const cores = selectRow('cart-add-cores', 'Cores (the brain)', coreList, '', pickDefault(coreList, 4));
-      const ram = selectRow('cart-add-ram', 'Memory', ramList, 'GB', pickDefault(ramList, 8));
-      const disk = selectRow('cart-add-disk', 'Disk', diskList, 'GB', pickDefault(diskList, 40));
+      // Start from the whole package the host offers, like the Rent window; the renter can pick less. (It started at
+      // 4 cores, 8 GB and 40 GB before: a host sharing 18 cores, 16 GB and 120 GB looked like it shared less, 9 Dec 2026.)
+      const last = (l) => l[l.length - 1];
+      const cores = selectRow('cart-add-cores', 'Cores (the brain)', coreList, '', last(coreList));
+      const ram = selectRow('cart-add-ram', 'Memory', ramList, 'GB', last(ramList));
+      const disk = selectRow('cart-add-disk', 'Disk', diskList, 'GB', last(diskList));
       const calc = () => {
         const need = { cores: num(cores.sel.value), ramGb: num(ram.sel.value), diskGb: num(disk.sel.value) };
         const v = num(p.cpuCoreHour) * need.cores + num(p.ramGbHour) * need.ramGb + (num(p.diskGbDay) * need.diskGb) / 24;
@@ -565,31 +573,49 @@
   }
   const HOURS_NOTE = 'The host has 10 minutes to say yes. You can see the answer in My stuff.';
 
-  // "What kind of PC?" A terminal, or an Ubuntu desktop (needs 2 GB of RAM or more, on a PC that has the desktop ready
-  // or is getting it ready right now: then the renter watches it get ready, free until it starts).
+  // "What kind of PC?" A terminal, or one of the Ubuntu desktops (each needs 2 GB of RAM or more, on a PC that has that
+  // Ubuntu ready or is getting it ready right now: then the renter watches it get ready, free until it starts).
   const UBUNTU_MIN_RAM = 2;
+  const OS_SUB = {
+    terminal: 'A command line. Small and fast.',
+    ubuntu: 'A desktop with Firefox. Starts the fastest.',
+    ubuntu2604: 'The newest, with a dark look. Updates until 2031.',
+    ubuntu2610: 'The very newest. Updates until mid-2027.',
+  };
+  // Why an Ubuntu can't be picked on this offer, or what happens when it is picked while it gets ready ('' = it is ready).
+  function ubuntuNote(o, os, fits) {
+    const name = FC.osName(os);
+    const d = deskOf(o, os);
+    if (!fits) return `This host does not have the ${UBUNTU_MIN_RAM} GB of RAM Ubuntu needs.`;
+    if (d.ready) return '';
+    if (d.soon) {
+      const pct = d.pct === null ? '' : ` (${Math.floor(d.pct)}%)`;
+      return `This PC is getting ${name} ready${pct}. You can pick it: you watch it get ready, and it's free until your computer starts.`;
+    }
+    if (d.state === 'idle') return `This PC gets ${name} ready later. Pick another one for now.`;
+    return `This PC can't run ${name} right now. Pick another one, or another PC.`;
+  }
   function osRow(maxRam, o) {
     const make = (value, title, sub, disabled) => {
       const input = h('input', { class: 'os-input', type: 'radio', name: 'rent-os', id: `rent-os-${value}`, value });
       input.disabled = !!disabled;
-      const el = h('label', { class: 'os-choice', htmlFor: `rent-os-${value}` }, input,
+      const el = h('label', { class: 'os-choice', htmlFor: `rent-os-${value}`, data: { os: value } }, input,
         h('span', { class: 'os-texts' }, h('span', { class: 'os-title', text: title }), h('span', { class: 'os-sub', text: sub })));
+      if (disabled) el.classList.add('is-disabled');
       return { input, el };
     };
     const fits = maxRam >= UBUNTU_MIN_RAM;
-    const term = make('terminal', 'Terminal', 'A command line. Small and fast.');
-    let sub = 'A full Linux desktop with Firefox. Needs 2 GB of RAM or more.';
-    if (!fits) sub = 'This host does not have the 2 GB of RAM Ubuntu needs.';
-    else if (desktopSoon(o)) {
-      const pct = o.desktopPct === null || o.desktopPct === undefined ? '' : ` (${Math.floor(num(o.desktopPct))}%)`;
-      sub = `This PC is getting Ubuntu ready${pct}. You can pick it: you watch it get ready, and it's free until your computer starts.`;
-    } else if (!desktopReady(o)) sub = "This PC can't run Ubuntu right now. Pick Terminal, or another PC.";
-    const ubuntu = make('ubuntu', 'Ubuntu desktop', sub, !fits || !hasDesktop(o));
-    term.input.checked = true;
+    const choices = [make('terminal', 'Terminal', OS_SUB.terminal)];
+    for (const u of FC.UBUNTUS) {
+      const note = ubuntuNote(o, u.os, fits);
+      choices.push(make(u.os, u.name, note || OS_SUB[u.os], !fits || !canPick(o, u.os)));
+    }
+    choices[0].input.checked = true;
     const el = h('fieldset', { class: 'os-row', id: 'rent-os' },
       h('legend', { class: 'field-label', text: 'What kind of PC?' }),
-      h('div', { class: 'os-choices' }, term.el, ubuntu.el));
-    return { el, inputs: [term.input, ubuntu.input], get: () => (ubuntu.input.checked ? 'ubuntu' : 'terminal') };
+      h('div', { class: 'os-choices' }, ...choices.map((c) => c.el)));
+    const inputs = choices.map((c) => c.input);
+    return { el, inputs, get: () => (inputs.find((i) => i.checked && !i.disabled) || inputs[0]).value };
   }
 
   function openRentDialog(o) {
@@ -625,8 +651,8 @@
       const osPick = osRow(last(ramList), o);
       const ramNote = h('p', { class: 'dialog-note', id: 'rent-ram-note', hidden: true });
       const calc = () => {
-        // Ubuntu needs 2 GB of RAM or more: smaller amounts can't be picked, and a smaller pick goes up to 2 GB.
-        const ubuntu = osPick.get() === 'ubuntu';
+        // Every Ubuntu needs 2 GB of RAM or more: smaller amounts can't be picked, and a smaller pick goes up to 2 GB.
+        const ubuntu = FC.isDesktopOs(osPick.get());
         for (const opt of ram.sel.options) opt.disabled = ubuntu && Number(opt.value) < UBUNTU_MIN_RAM;
         if (ubuntu && num(ram.sel.value) < UBUNTU_MIN_RAM) {
           ram.sel.value = String(ramList.find((v) => v >= UBUNTU_MIN_RAM));

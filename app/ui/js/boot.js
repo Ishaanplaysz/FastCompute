@@ -9,7 +9,8 @@
 (function () {
   const { h, setText, show, num, ui } = FC;
   const rentalId = new URLSearchParams(location.search).get('id') || '';
-  const OS_NAME = { alpine: 'Alpine Linux', ubuntu: 'Ubuntu Linux', terminal: 'Terminal' };
+  // 'ubuntu' = Ubuntu 24.04, 'ubuntu2604' = Ubuntu 26.04, 'ubuntu2610' = Ubuntu 26.10 (FC.osName); every Ubuntu is a desktop.
+  const osNameOf = (os) => FC.osName(os) || '';
   // Rough seconds left when each step starts (not used while Ubuntu gets ready: that shows the real numbers).
   const TYPICAL = {
     small: { asking: 45, disk: 40, booting: 25, connecting: 5 },
@@ -18,6 +19,8 @@
   const FAILED = { error: 'Your computer could not start', ended: 'Your computer stopped', denied: 'Your computer stopped', out_of_credit: 'Your computer stopped' };
   const POLL_MS = 1000;
   const AUTO_OPEN_MS = 2000;
+  // With the login (username and password) on screen, a little longer, so it can be read (Show or Copy stops it).
+  const AUTO_OPEN_LOGIN_MS = 6000;
   const openedAt = Date.now();
 
   let refs = null;
@@ -28,6 +31,8 @@
   let shownKey = '';
   let finished = false; // ready or failed: stop asking
   let autoTimer = 0;
+  let autoPending = false;
+  let readyAt = 0;
   let opening = false;
   let callFailures = 0;
   let cancelled = false;
@@ -48,6 +53,9 @@
     r.eta = h('p', { class: 'boot-eta', id: 'boot-eta', aria: { live: 'polite' } });
     r.detail = h('p', { class: 'boot-detail', id: 'boot-detail', hidden: true });
     r.free = h('p', { class: 'boot-free', id: 'boot-free', text: "Free until it's ready: your credits only start when your computer is on." });
+    // When it is ready: username fc and this computer's own password (for sudo inside it).
+    r.login = ui.loginRow({ id: 'boot-login', onUse: () => stopAuto() });
+    r.login.el.classList.add('boot-login');
     r.problem = h('div', { class: 'boot-problem', id: 'boot-problem', role: 'alert', hidden: true });
     r.wait = h('p', { class: 'boot-screen-wait', id: 'boot-screen-wait', text: "Waiting for the computer's screen…" });
     r.text = h('pre', { class: 'boot-screen-text', id: 'boot-screen-text', hidden: true });
@@ -65,7 +73,7 @@
       h('header', { class: 'boot-head' }, r.icon, h('div', { class: 'boot-titles' }, r.title, r.sub)),
       h('section', { class: 'boot-status', aria: { label: 'How far it is' } },
         h('div', { class: 'boot-step-row' }, r.step, r.pct), r.bar, r.eta, r.detail, r.choices),
-      r.free, r.problem, r.screen,
+      r.free, r.login.el, r.problem, r.screen,
       h('footer', { class: 'boot-foot' }, r.note, h('div', { class: 'boot-actions' }, r.close, r.open)),
     );
     r.screen.addEventListener('scroll', () => {
@@ -104,7 +112,7 @@
       if (now - stepSince > 90000) return 'Taking a bit longer than usual…';
       return 'Getting Ubuntu ready the first time. This can take a few minutes.';
     }
-    const typical = TYPICAL[info.os === 'ubuntu' ? 'ubuntu' : 'small'][s.step];
+    const typical = TYPICAL[FC.isDesktopOs(info.os) ? 'ubuntu' : 'small'][s.step];
     return typical ? timeLeft(typical - (now - stepSince) / 1000) : '';
   }
 
@@ -158,10 +166,10 @@
   }
 
   function render(info) {
-    const osName = OS_NAME[info.os] || '';
+    const osName = osNameOf(info.os);
     const host = info.hostName || info.host || '';
     setText(refs.sub, [osName, host ? `Runs on ${host}` : ''].filter(Boolean).join(' · '));
-    const wantIcon = info.os === 'ubuntu' ? 'desktop' : 'cpu';
+    const wantIcon = FC.isDesktopOs(info.os) ? 'desktop' : 'cpu';
     if (refs.icon.dataset.icon !== wantIcon) {
       refs.icon.dataset.icon = wantIcon;
       refs.icon.replaceChildren(FC.icon(wantIcon));
@@ -192,11 +200,13 @@
     const s = info.start || { pct: 95, step: 'connecting', text: 'Connecting' };
     const prep = s.step === 'image' && s.prep && typeof s.prep === 'object' ? s.prep : null;
     if (prep) {
-      // The host is getting a system ready (one time): its own real progress, not a guess.
+      // The host is getting a system ready (one time): its own real progress, not a guess. prep.name: which Ubuntu
+      // ("Ubuntu 26.04"; older hosts send none).
       const ubuntu = prep.what !== 'small';
-      setTitle(ubuntu ? 'Getting Ubuntu ready' : 'Getting your computer ready');
-      setProgress(prep.pct, prep.label || 'Getting Ubuntu ready');
-      setText(refs.eta, ubuntu ? 'This PC gets Ubuntu ready one time. Then your computer starts right here.'
+      const name = (prep.name && String(prep.name)) || (FC.isDesktopOs(info.os) && info.os !== 'ubuntu' ? osName : 'Ubuntu');
+      setTitle(ubuntu ? `Getting ${name} ready` : 'Getting your computer ready');
+      setProgress(prep.pct, prep.label || `Getting ${name} ready`);
+      setText(refs.eta, ubuntu ? `This PC gets ${name} ready one time. Then your computer starts right here.`
         : 'This PC gets its mini-PC system ready one time. Then your computer starts right here.');
       setDetail(String(prep.detail || ''));
     } else {
@@ -207,7 +217,7 @@
       setDetail(msg && !/^(Starting|Ready)…?$/.test(msg) && msg !== s.text ? msg : '');
     }
     // The Ubuntu setup could not finish: say so (it can still switch to Alpine).
-    const problem = info.canUseAlpine && !prep && /could not get Ubuntu ready/i.test(String(info.message || '')) ? String(info.message) : '';
+    const problem = info.canUseAlpine && !prep && /could not get Ubuntu[\w .]* ready/i.test(String(info.message || '')) ? String(info.message) : '';
     setText(refs.problem, problem);
     show(refs.problem, !!problem);
     setActions(info);
@@ -273,9 +283,40 @@
     show(refs.cancel, false);
     show(refs.choices, false);
     setText(refs.free, "It's on now, so it uses your credits. Stop it in My stuff when you're done.");
-    setText(refs.note, info.os === 'ubuntu' ? 'It opens as a desktop in the FastCompute window.' : 'It opens as a terminal in the FastCompute window.');
+    setText(refs.note, FC.isDesktopOs(info.os) ? 'It opens as a desktop in the FastCompute window.' : 'It opens as a terminal in the FastCompute window.');
     show(refs.open, true);
-    autoTimer = setTimeout(openComputer, AUTO_OPEN_MS);
+    const login = info.login && typeof info.login === 'object' ? info.login : null;
+    refs.login.set(login, rentalId);
+    readyAt = Date.now();
+    armAuto(login ? AUTO_OPEN_LOGIN_MS : AUTO_OPEN_MS);
+    if (!login && !('login' in info)) probeLogin();
+  }
+
+  // Opens the computer by itself after ms (Show or Copy on the login stops it: then "Open my computer" does it).
+  function armAuto(ms) {
+    clearTimeout(autoTimer);
+    autoPending = true;
+    autoTimer = setTimeout(() => {
+      autoPending = false;
+      openComputer();
+    }, ms);
+  }
+  function stopAuto() {
+    clearTimeout(autoTimer);
+    autoPending = false;
+  }
+
+  // An engine that does not send the login in rental.bootConsole: ask for it once (an older engine has none: no row).
+  async function probeLogin() {
+    let res = null;
+    try {
+      res = await FC.call('rental.login', { rentalId }, { quiet: true });
+    } catch (_) {
+      return;
+    }
+    if (!res || typeof res !== 'object') return;
+    refs.login.set({ username: res.username, status: res.status || (res.password ? 'ready' : 'pending') }, rentalId);
+    if (autoPending) armAuto(Math.max(0, readyAt + AUTO_OPEN_LOGIN_MS - Date.now()));
   }
 
   function fail(title, message) {
@@ -296,7 +337,7 @@
   }
 
   async function openComputer() {
-    clearTimeout(autoTimer);
+    stopAuto();
     if (opening) return;
     opening = true;
     let opened = false;

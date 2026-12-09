@@ -79,7 +79,8 @@ Want a short tour first? See [the website](https://ishaanplaysz.github.io/FastCo
 ## What you can do
 
 * **Rent parts.** See what people share and press **Add to cart**:
-  * a **PC**: the brain of your computer (cores, memory and disk, all from one PC),
+  * a **PC**: the brain of your computer (cores, memory and disk, all from one PC; the **Add to cart** window starts
+    at the most that PC shares, and you get exactly what you pick),
   * a **graphics card** (GPU),
   * **storage**: space for your files, kept on 2 PCs.
 * **My cart and Assemble.** Change amounts, remove things and see the price (per hour, and what you pay once).
@@ -89,8 +90,11 @@ Want a short tour first? See [the website](https://ishaanplaysz.github.io/FastCo
 * **Pick a system.**
   * **Terminal**: the fastest, just a text window.
   * **Alpine Linux**: the same small Linux, with Python, Git, nano, htop, ffmpeg and zip ready.
-  * **Ubuntu Linux**: a full desktop with windows and Firefox. It needs 2 GB of memory or more. You can pick it on
-    PCs that have it ready (it starts in about a minute) and on PCs that are getting it ready right now.
+  * **Ubuntu Linux**: a full desktop (XFCE) with windows and Firefox, in three versions: **Ubuntu 24.04** (the
+    older one, it starts the fastest), **Ubuntu 26.04 LTS** (the newest long-support Ubuntu, with a new dark look:
+    dark theme, new icons and the Ubuntu font; updates until 2031) and **Ubuntu 26.10** (the very newest; updates
+    until about July 2027). Each needs 2 GB of memory or more. You can pick one on PCs that have it ready (it starts
+    in about a minute) and on PCs that are getting it ready right now.
 
   A window opens and shows your computer's real screen while it starts, with a progress bar and about how long it
   will take. If that PC is still getting Ubuntu ready, the window first shows that, live, every second (how many MB
@@ -98,8 +102,17 @@ Want a short tour first? See [the website](https://ishaanplaysz.github.io/FastCo
   **Use Alpine instead** (it starts now) or **Cancel** (free). It is free until it is ready: credits only start when
   your computer is on. Then press **Open terminal** or **Open desktop**. **Keep my files** keeps your
   files in your storage, on other people's PCs, even when your computer is off.
+
+  **Your login:** every rented PC has the user `fc` with a new password for every rental (shown in the start window
+  when it is ready, and in **My stuff**: **Show** / **Copy**). You are the admin of your rented PC:
+  `sudo apt install <app>` (Ubuntu) or `sudo apk add <app>` (Alpine and Terminal) installs apps. The password is made
+  on your PC and sent through the private connection, so the host never sees it. You are the admin of that PC only:
+  it still can't reach the host's PC, its network or the host's internet (its internet is yours, through the app).
+  PCs shared by older FastCompute versions have no password (no `sudo` there).
 * **Share your PC.** Let others use your spare cores, memory, disk, graphics card and storage. You pick the
-  prices (at most 100 credits each) and earn credits.
+  prices (at most 100 credits each) and earn credits. When the app opens, your PC gets all three Ubuntus ready once,
+  in the background, one after the other, the newest ones first (about 3 GB of downloads in total, some minutes
+  each). The Share page shows a live bar for each.
 * **Credits.** Everyone gets **200 free credits**. Earn more by sharing, or watch an ad in the phone app for 50
   credits. Storage is paid once per GB, not every day.
 * **IDs instead of names.** Other people see an ID like **Host #30BB**, not your name. You can show a username
@@ -156,22 +169,34 @@ flowchart LR
   it goes out through a filtering proxy on YOUR PC (and through Tor in private mode, so websites never learn your
   IP). The host's internet is never used, and the host can't see where the traffic goes. The mini-PC has
   internet while your app is connected to it.
-* **Systems**: **Terminal** and **Alpine Linux** run the same small Alpine Linux image, which comes with Python,
-  Git, nano, htop, ffmpeg and zip ready. To keep hosts safe, renters can't install extra system programs.
-  **Ubuntu Linux** is Ubuntu 24.04 with XFCE and Firefox (2 GB RAM
-  or more). Its screen is a private VNC screen inside the mini-PC (127.0.0.1 only); your app reaches it through
-  SSH inside the encrypted tunnel (`desktop.open`). Every PC with the app (64-bit Intel or AMD, at least 6 GB free)
-  makes the systems ready once, in the background, as soon as it starts, even before it shares
-  (Ubuntu: download about 620 MB + setup, about 10 to 15 minutes; a stuck setup is stopped after 12 minutes without
-  progress and tried again, up to 3 times). Its progress moves every second with real numbers (MB downloaded, then
-  the parts apt installs, see `engine/vm/build-meter.js`), on the Share page and for renters. Renters get Ubuntu on
-  PCs where it is ready, and (hub v12 `desktop_state` "building") on PCs that are getting it ready: they watch it,
-  free until it starts, and can switch to Alpine (`system` request) or cancel.
-  `node scripts\dev.mjs node scripts\build-ubuntu-image.js` builds it by hand. Windows is not offered (its license
-  does not allow renting it out).
+* **Systems**: **Terminal** and **Alpine Linux** run the same small Alpine Linux image (`fc-base-v4`), which comes
+  with Python, Git, nano, htop, ffmpeg and zip ready. **Ubuntu Linux** comes in three versions, each with XFCE and
+  Firefox (2 GB RAM or more): Ubuntu 24.04 (`fc-ubuntu-v3`), Ubuntu 26.04 LTS (`fc-ubuntu2604-v1`, with the new dark
+  look) and Ubuntu 26.10 (`fc-ubuntu2610-v1`). `engine/vm/ubuntu-image.js` builds them on the host from the official
+  Ubuntu cloud images (checked against Ubuntu's `SHA256SUMS`). The screen is a private VNC screen inside the mini-PC
+  (127.0.0.1 only); your app reaches it through SSH inside the encrypted tunnel (`desktop.open`). Every PC with the
+  app (64-bit Intel or AMD, at least 6 GB free) makes the systems ready once, in the background, as soon as it
+  starts, even before it shares: the three Ubuntus one after the other, the newest ones first (`PREP_ORDER` in
+  `engine/roles/host.js`; about 3 GB of downloads in total, download + setup take some minutes each; a stuck setup is
+  stopped after 12 minutes without progress and tried again, up to 3 times). The progress moves every second with
+  real numbers (MB downloaded, then the parts apt installs, see `engine/vm/build-meter.js`), on the Share page (a bar
+  for each Ubuntu) and for renters. Renters get an Ubuntu on PCs where it is ready, and on PCs that are getting it
+  ready (24.04: hub v12 `desktop_state` "building"; 26.04 and 26.10: hub v13 `desktops`): they watch it, free until
+  it starts, and can switch to Alpine (`system` request) or cancel.
+  `node scripts\dev.mjs node scripts\build-ubuntu-image.js [--os ubuntu|ubuntu2604|ubuntu2610]` builds one by hand.
+  Windows is not offered (its license does not allow renting it out).
+* **Renter login (sudo)**: the renter is the admin of their own mini-PC. Every rental gets a new password for the
+  user `fc`: the renter's app makes it and sets it over SSH (inside the encrypted tunnel) with the guest helper
+  `fc-setpass`, so the host never sees it. The app shows it in My stuff (Show / Copy) and in the start window.
+  sudoers (`engine/vm/guest/sudoers-fc`): `fc` may run anything with its password; the app's own helpers
+  (`fc-unlock`, `fc-lock`, `fc-setpass`, `poweroff`) run without one. Root inside the mini-PC still can't reach the
+  host, its network or the host's internet (QEMU `restrict=on`; the only way out is the filtered pipe to the
+  renter's PC). PCs shared by older FastCompute versions have no password (no `sudo` there).
 * **Start window**: while a mini-PC starts, the renter's app shows its real screen (the host sends the mini-PC's
   serial console through the tunnel, `console` request; from V0.0.1.9 with its live progress every second), with
-  the steps, a progress bar and the time left.
+  the steps, a progress bar and the time left. QEMU's screen log (`serial.log`, on the host's disk) is switched off
+  past 32 MB (the renter is root inside the mini-PC, so it could otherwise fill the host's disk; a normal start
+  writes well under 1 MB).
 * **Many cores**: each virtio disk of a mini-PC has one queue (`num-queues=1`). QEMU's default (one queue per core)
   went over Windows' limit of 64 wait handles with 16 or more cores, and the mini-PC stopped while booting.
 * **Private disk**: your files live on a LUKS-encrypted disk inside the mini-PC. The key is made on your PC and
@@ -256,8 +281,9 @@ node scripts\dev.mjs install          # first time: installs dependencies into %
 node scripts\dev.mjs start --profile=second   # a second copy with its own account (testing)
 ```
 
-QEMU, Tor and the mini-PC base image live in `%LOCALAPPDATA%\FastCompute` (`vendor\`, `images\`). The base image
-is built on first use (`node scripts\dev.mjs node scripts\build-base-image.js`).
+QEMU, Tor and the mini-PC images live in `%LOCALAPPDATA%\FastCompute` (`vendor\`, `images\`). The base image
+(`fc-base-v4`) is built on first use (`node scripts\dev.mjs node scripts\build-base-image.js`); the Ubuntu images
+(`fc-ubuntu-v3`, `fc-ubuntu2604-v1`, `fc-ubuntu2610-v1`) are made in the background when the app starts.
 
 Optional per-PC settings: `%LOCALAPPDATA%\FastCompute\config.json`
 
@@ -306,6 +332,11 @@ FastCompute app must be open).
    once, each with at most an equal part of the cores, memory and disk. `list_offers` adds `slots`, `slots_free` and
    `slot_cap`, and hides PCs whose places are all taken; backup copies don't take a place. Older apps send no
    `p_slots`: new shares are not split (like before) and saved shares keep their places. Run `setup.sql` FIRST.
+   **Hub v12 + v13 (V0.0.1.9):** v12 limits hosts before V0.0.1.9 to mini-PCs of at most 15 cores
+   (`_host_max_cores`: their QEMU stops while booting with 16 or more) and `list_offers` adds `desktop_state` and
+   `desktop_pct` (Ubuntu 24.04 getting ready). v13: `list_offers` adds `desktops` (`{ ubuntu2604, ubuntu2610 }`,
+   each with its state and pct, from the device info `ubuntu2604_state` / `ubuntu2604_pct` and `ubuntu2610_state` /
+   `ubuntu2610_pct`). Run `setup.sql` FIRST; nothing is lost and older apps keep working.
    AdMob server-side verification (optional, needs your own AdMob ad unit):
    [supabase/functions/admob-ssv/README.md](supabase/functions/admob-ssv/README.md).
    Releases and the GitHub workflow that updates the hub by itself: see [RELEASING.md](RELEASING.md).

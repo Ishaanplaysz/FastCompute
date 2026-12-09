@@ -549,26 +549,28 @@
   };
 
   // ---------------------------------------------------------------- copy to clipboard
-  FC.copyText = async function (text) {
+  // done: the toast when it worked (default "Copied!").
+  FC.copyText = async function (text, done) {
     const value = String(text || '');
+    const ok = done || 'Copied!';
     try {
       await navigator.clipboard.writeText(value);
-      FC.toast('success', 'Copied!');
+      FC.toast('success', ok);
       return true;
     } catch (_) {
       const ta = h('textarea', { class: 'clip-helper', readOnly: true });
       ta.value = value;
       document.body.appendChild(ta);
       ta.select();
-      let ok = false;
+      let copied = false;
       try {
-        ok = document.execCommand('copy');
+        copied = document.execCommand('copy');
       } catch (_e) {
-        ok = false;
+        copied = false;
       }
       ta.remove();
-      FC.toast(ok ? 'success' : 'warn', ok ? 'Copied!' : 'Could not copy. Select the text and press Ctrl+C.');
-      return ok;
+      FC.toast(copied ? 'success' : 'warn', copied ? ok : 'Could not copy. Select the text and press Ctrl+C.');
+      return copied;
     }
   };
 
@@ -580,6 +582,104 @@
       el: h('div', { class: 'code-box' }, code, btn),
       set(t) {
         setText(code, t);
+      },
+    };
+  };
+
+  // ---------------------------------------------------------------- the login of a rented PC
+  // "Username: fc   Password: ●●●●●●●●  [Show] [Copy]" and a short line under it. The password is never in the state:
+  // Show and Copy ask the engine for it (rental.login). set(login, rentalId) with login { username, status }:
+  // 'ready' (it works now), 'pending' (the PC is still starting), 'unavailable' (an older host: no password);
+  // no login = the row hides.
+  const PASS_MASK = '●●●●●●●●';
+  const LOGIN_NOTE = {
+    ready: 'Use it for sudo, like: sudo apt install <app>',
+    pending: 'Your password works once your PC is ready.',
+    unavailable: 'This PC is from an older FastCompute, so it has no password.',
+  };
+  ui.loginRow = function (opts) {
+    const base = (opts && opts.id) || nextId('login');
+    const user = h('code', { class: 'login-value', id: `${base}-user`, text: 'fc' });
+    const pass = h('code', { class: 'login-value login-pass', id: `${base}-pass`, text: PASS_MASK });
+    const showBtn = ui.button('Show', { kind: 'soft', size: 'sm', id: `${base}-show`, data: { act: 'show-pass' } });
+    const copyBtn = ui.button('Copy', { kind: 'soft', size: 'sm', icon: 'copy', id: `${base}-copy`, data: { act: 'copy-pass' } });
+    const line = h('div', { class: 'login-line' },
+      h('span', { class: 'login-icon', aria: { hidden: 'true' } }, FC.icon('lock')),
+      h('span', { class: 'login-item' }, h('span', { class: 'login-label', text: 'Username:' }), user),
+      h('span', { class: 'login-item' }, h('span', { class: 'login-label', text: 'Password:' }), pass),
+      h('span', { class: 'login-btns' }, showBtn, copyBtn));
+    const note = h('p', { class: 'login-note', id: `${base}-note` });
+    const el = h('div', { class: 'login-row', id: base, hidden: true, role: 'group', aria: { label: 'Login for this PC' } }, line, note);
+    let rentalId = '';
+    let status = '';
+    let shown = false;
+
+    function mask() {
+      shown = false;
+      setText(pass, PASS_MASK);
+      pass.setAttribute('aria-label', 'Password hidden');
+      ui.setLabel(showBtn, 'Show');
+    }
+    function paint(st, username) {
+      status = st;
+      el.dataset.status = st;
+      setText(user, username ? String(username) : 'fc');
+      show(line, st !== 'unavailable');
+      setText(note, LOGIN_NOTE[st] || '');
+      show(note, !!LOGIN_NOTE[st]);
+      if (st === 'unavailable') mask();
+    }
+    // The password from the engine, or null (no password yet; the toast says why when the call fails).
+    async function fetchPassword(btn, busyLabel) {
+      const forId = rentalId;
+      let res = null;
+      try {
+        res = await ui.busy(btn, () => FC.call('rental.login', { rentalId: forId }), busyLabel);
+      } catch (_) {
+        return null;
+      }
+      if (forId !== rentalId || !res || typeof res !== 'object') return null;
+      if (typeof res.status === 'string' && res.status && res.status !== status) paint(res.status, res.username);
+      if (res.password) return String(res.password);
+      FC.toast('info', LOGIN_NOTE[status === 'unavailable' ? 'unavailable' : 'pending']);
+      return null;
+    }
+    showBtn.addEventListener('click', async () => {
+      if (opts && opts.onUse) opts.onUse();
+      if (shown) {
+        mask();
+        return;
+      }
+      const pw = await fetchPassword(showBtn, 'Showing…');
+      if (!pw) return;
+      shown = true;
+      setText(pass, pw);
+      pass.removeAttribute('aria-label');
+      ui.setLabel(showBtn, 'Hide');
+    });
+    copyBtn.addEventListener('click', async () => {
+      if (opts && opts.onUse) opts.onUse();
+      const pw = await fetchPassword(copyBtn, 'Copying…');
+      if (pw) FC.copyText(pw, 'Password copied.');
+    });
+    mask();
+
+    return {
+      el,
+      set(login, id) {
+        const l = login && typeof login === 'object' ? login : null;
+        const wantId = String(id || '');
+        if (wantId !== rentalId) {
+          rentalId = wantId;
+          mask();
+        }
+        show(el, !!l);
+        if (!l) return;
+        const st = typeof l.status === 'string' ? l.status : '';
+        if (st !== status || el.dataset.user !== String(l.username || '')) {
+          el.dataset.user = String(l.username || '');
+          paint(st, l.username);
+        }
       },
     };
   };

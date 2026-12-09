@@ -293,6 +293,78 @@
     setText(t.mpEach, people === 1 ? `One person at a time gets up to ${what}` : `Each person gets up to ${what}`);
   }
 
+  // ---------------------------------------------------------------- the Ubuntu desktops for renters
+  // One line per Ubuntu this PC makes for renters (state.sharing.minipc.desktops: ubuntu = 24.04, ubuntu2604, ubuntu2610;
+  // each { state, progress, text, step, label, detail }). Older engines send only desktop (24.04): one line, as before.
+  const isWaiting = (d) => d.state === 'idle' || (d.state === 'building' && /wait/i.test(String(d.detail || '')));
+  function desktopRows(mp) {
+    const all = mp.desktops && typeof mp.desktops === 'object' ? mp.desktops : null;
+    let rows = all ? FC.UBUNTUS.filter((u) => all[u.os] && typeof all[u.os] === 'object').map((u) => ({ key: u.os, name: u.name, d: all[u.os] })) : [];
+    if (!rows.length && mp.desktop && typeof mp.desktop === 'object') rows = [{ key: 'desktop', name: 'Ubuntu desktop', d: mp.desktop, only: true }];
+    // The one getting ready now gets the live bar (the others wait for their turn).
+    const building = rows.filter((x) => x.d.state === 'building');
+    const now = building.find((x) => !isWaiting(x.d)) || building.sort((a, b) => num(b.d.progress) - num(a.d.progress))[0];
+    for (const x of rows) x.now = x === now;
+    // The same problem for several Ubuntus is one line ("Ubuntu: Not enough free disk space...").
+    const errs = rows.filter((x) => x.d.state === 'error');
+    if (errs.length > 1 && errs.every((x) => String(x.d.text || '') === String(errs[0].d.text || ''))) {
+      errs[0].name = 'Ubuntu';
+      rows = rows.filter((x) => !errs.includes(x) || x === errs[0]);
+    }
+    // "This PC can't make Ubuntu" is said once, not once per Ubuntu.
+    const out = [];
+    for (const x of rows) {
+      x.text = deskLine(x);
+      if (x.text && !out.some((y) => y.text === x.text)) out.push(x);
+    }
+    return out;
+  }
+  function deskLine(x) {
+    const d = x.d;
+    const pct = Math.floor(clamp(num(d.progress), 0, 100));
+    if (d.state === 'building') return x.now || x.only ? `${x.name}: getting ready (${pct}%)` : `${x.name}: waiting for its turn`;
+    if (d.state === 'ready') return `${x.name}: ready`;
+    if (d.state === 'error') return `${x.name}: ${d.text || 'it could not get ready.'}`;
+    if (d.state === 'unsupported') return d.text || 'Mini-PCs need a 64-bit Intel or AMD processor.';
+    if (d.state === 'idle' && !x.only) return `${x.name}: waiting for its turn`;
+    return '';
+  }
+  function createDeskRow(x) {
+    const text = h('p', { class: 'card-note share-desk-line' });
+    const fill = h('span', { class: 'progress-fill' });
+    const bar = h('div', {
+      class: 'progress share-desk-bar', role: 'progressbar', hidden: true,
+      aria: { valuemin: '0', valuemax: '100', valuenow: '0', label: `Getting ${x.name} ready` },
+    }, fill);
+    const detail = h('p', { class: 'card-note share-desk-detail', hidden: true });
+    const el = h('div', { class: 'share-desk-row', data: { os: x.key } }, text, bar, detail);
+    // The old single-desktop ids, for the one line of an older engine.
+    if (x.only) {
+      text.id = 'share-minipc-desktop-text';
+      bar.id = 'share-minipc-desktop-bar';
+      detail.id = 'share-minipc-desktop-detail';
+    }
+    el.fcRefs = { text, fill, bar, detail };
+    return el;
+  }
+  function updateDeskRow(el, x) {
+    const r = el.fcRefs;
+    const d = x.d;
+    const live = d.state === 'building' && (x.now || x.only);
+    const pct = clamp(num(d.progress), 0, 100);
+    setText(r.text, x.text);
+    if (el.dataset.state !== (d.state || '')) el.dataset.state = d.state || '';
+    show(r.bar, live);
+    if (live) {
+      r.fill.style.width = `${pct}%`;
+      r.bar.setAttribute('aria-valuenow', String(Math.floor(pct)));
+      r.bar.setAttribute('aria-valuetext', `${d.label || 'Getting ready'}, ${Math.floor(pct)}%`);
+    }
+    const detail = live ? String(d.detail || d.label || '') : '';
+    setText(r.detail, detail);
+    show(r.detail, !!detail);
+  }
+
   function mount(panel) {
     PC = { minipc: target({ kind: 'minipc' }), storage: target({ kind: 'storage' }), gpu: target({ kind: 'gpu' }) };
     t.lead = h('p', { class: 'page-sub', id: 'share-pc-lead', text: 'People rent your whole mini-PC from the Rent tab.' });
@@ -312,15 +384,10 @@
     t.mpPriceRam = priceField(PC.minipc, 'ramGbHour', 'share-price-ram');
     t.mpPriceDisk = priceField(PC.minipc, 'diskGbDay', 'share-price-disk');
     t.mpNet = h('p', { class: 'card-note', id: 'share-minipc-net', text: 'Renters use their own internet. Your internet is never used.' });
-    // The Ubuntu desktop renters can pick: made once on this PC, with a live bar while it gets ready.
-    t.mpDesktop = h('p', { class: 'card-note', id: 'share-minipc-desktop' });
-    t.mpDesktopFill = h('span', { class: 'progress-fill' });
-    t.mpDesktopBar = h('div', {
-      class: 'progress share-desk-bar', id: 'share-minipc-desktop-bar', role: 'progressbar', hidden: true,
-      aria: { valuemin: '0', valuemax: '100', valuenow: '0', label: 'Getting the Ubuntu desktop ready' },
-    }, t.mpDesktopFill);
-    t.mpDesktopDetail = h('p', { class: 'card-note share-desk-detail', id: 'share-minipc-desktop-detail', hidden: true });
-    t.mpDesktopBox = h('div', { class: 'share-desk', id: 'share-minipc-desktop-box', hidden: true }, t.mpDesktop, t.mpDesktopBar, t.mpDesktopDetail);
+    // The Ubuntu desktops renters can pick (24.04, 26.04 and 26.10): made once on this PC, one at a time, with a live
+    // bar under the one getting ready. One line each ("Ubuntu 26.04: ready").
+    t.mpDesktop = h('div', { class: 'share-desk-list', id: 'share-minipc-desktop' });
+    t.mpDesktopBox = h('div', { class: 'share-desk', id: 'share-minipc-desktop-box', hidden: true }, t.mpDesktop);
     t.mpUsing = h('div', { class: 'stat-line', id: 'share-minipc-using' });
     t.mpPrices = h('div', { class: 'field-group', id: 'share-minipc-prices' }, h('div', { class: 'field-group-title', text: 'Your prices' }),
       h('div', { class: 'price-grid' }, t.mpPriceCore.el, t.mpPriceRam.el, t.mpPriceDisk.el));
@@ -387,28 +454,11 @@
     t.mpPriceDisk.set(num(mp.prices.diskGbDay), { disabled: !canShare });
     t.mpHours.set(mp.acceptCashHours);
     for (const el of [t.mpCores.el, t.mpRam.el, t.mpDisk.el, t.mpPeople.el, t.mpEach, t.mpPrices, t.mpHours.el, t.mpNet]) show(el, canShare);
-    // The Ubuntu desktop that renters can pick (made once on this PC). While it gets ready, the bar and the numbers
-    // move about every second (the engine sends a new state each time).
-    const desk = mp.desktop && typeof mp.desktop === 'object' ? mp.desktop : {};
-    const deskPct = Math.floor(clamp(num(desk.progress), 0, 100));
-    const building = desk.state === 'building';
-    let deskText = '';
-    if (building) deskText = `Ubuntu desktop: getting ready (${deskPct}%)`;
-    else if (desk.state === 'ready') deskText = 'Ubuntu desktop: ready';
-    else if (desk.state === 'error') deskText = `Ubuntu desktop: ${desk.text || 'it could not get ready.'}`;
-    else if (desk.state === 'unsupported') deskText = desk.text || 'Mini-PCs need a 64-bit Intel or AMD processor.';
-    setText(t.mpDesktop, deskText);
-    t.mpDesktopBox.dataset.state = desk.state || '';
-    show(t.mpDesktopBox, canShare && !!deskText);
-    show(t.mpDesktopBar, building);
-    if (building) {
-      t.mpDesktopFill.style.width = `${clamp(num(desk.progress), 0, 100)}%`;
-      t.mpDesktopBar.setAttribute('aria-valuenow', String(deskPct));
-      t.mpDesktopBar.setAttribute('aria-valuetext', `${desk.label || 'Getting ready'}, ${deskPct}%`);
-    }
-    const deskDetail = building ? String(desk.detail || desk.label || '') : '';
-    setText(t.mpDesktopDetail, deskDetail);
-    show(t.mpDesktopDetail, !!deskDetail);
+    // The Ubuntu desktops that renters can pick (made once on this PC). While one gets ready, its bar and numbers move
+    // about every second (the engine sends a new state each time).
+    const desks = desktopRows(mp);
+    FC.syncList(t.mpDesktop, desks, (x) => x.key, createDeskRow, updateDeskRow);
+    show(t.mpDesktopBox, canShare && desks.length > 0);
     const used = mp.used;
     const busyStatus = mp.status && mp.status.text && (mp.status.kind === 'busy' || mp.status.kind === 'error');
     let using = 'Sharing is off.';

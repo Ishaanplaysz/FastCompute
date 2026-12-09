@@ -37,6 +37,12 @@ const FILES = {
 
 const KEY_RE = /^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(?:256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com) ([A-Za-z0-9+/]+={0,3})(?: [^\r\n]*)?$/;
 
+// The renter is root inside the mini-PC (sudo, with their own password), so it could write without end to its screen
+// (serial.log, a file on the HOST's disk). Past this size the screen goes nowhere until the mini-PC restarts. A normal
+// start writes well under 1 MB.
+const SERIAL_MAX_BYTES = 32 * 1024 * 1024;
+const SERIAL_WATCH_MS = 5000;
+
 /** Validates an OpenSSH public key line and returns "type base64" (comment dropped). */
 function normalizePublicKey(key, what) {
   const line = String(key || '').trim();
@@ -107,11 +113,12 @@ class MiniPC extends EventEmitter {
    * @param {{ id: string, dir: string, cores?: number, ramGb?: number, diskGb?: number,
    *   renterKey?: string, fcnetKey?: string, accel?: 'auto'|'whpx'|'tcg',
    *   log?: (line: string) => void, bootTimeoutMs?: number,
-   *   baseImage?: () => Promise<string> }} opts   (baseImage: another OS image, e.g. the Ubuntu desktop; default Alpine)
+   *   baseImage?: () => Promise<string>, serialMaxBytes?: number }} opts   (baseImage: another OS image, e.g. the Ubuntu
+   *   desktop; default Alpine. serialMaxBytes: the screen log's limit, SERIAL_MAX_BYTES)
    */
   constructor(opts = {}) {
     super();
-    const { id, dir, cores = 2, ramGb = 2, diskGb = 10, renterKey, fcnetKey, accel = 'auto', log, bootTimeoutMs, restoreDataDisk, baseImage } = opts;
+    const { id, dir, cores = 2, ramGb = 2, diskGb = 10, renterKey, fcnetKey, accel = 'auto', log, bootTimeoutMs, restoreDataDisk, baseImage, serialMaxBytes } = opts;
     if (typeof id !== 'string' || !/^[A-Za-z0-9._-]{1,128}$/.test(id)) throw new Error('MiniPC: id must match [A-Za-z0-9._-]{1,128}');
     if (!dir) throw new Error('MiniPC: dir is required');
     if (!['auto', 'whpx', 'tcg'].includes(accel)) throw new Error(`MiniPC: unknown accel ${accel}`);
@@ -125,6 +132,8 @@ class MiniPC extends EventEmitter {
     this.accel = accel;
     this.bootTimeoutMs = bootTimeoutMs || 240_000;
     this.baseImage = typeof baseImage === 'function' ? baseImage : null;
+    this.serialMaxBytes = Number(serialMaxBytes) > 0 ? Number(serialMaxBytes) : SERIAL_MAX_BYTES;
+    this._serialWatch = null;
     // Encrypted data-disk backup to start from (failover); used only when the
     // VM folder has no data disk yet.
     this.restoreDataDisk = restoreDataDisk ? path.resolve(restoreDataDisk) : null;
@@ -372,6 +381,7 @@ class MiniPC extends EventEmitter {
 
       try {
         this._qmp = await this._connectQmp(child, qmpPort);
+        this._watchSerial(child);
         return;
       } catch (err) {
         await this._killProcess();
@@ -421,9 +431,36 @@ class MiniPC extends EventEmitter {
     }
   }
 
+  // Every few seconds while QEMU runs: a screen log past serialMaxBytes is switched off (QMP chardev-change to "null")
+  // until the mini-PC restarts. The mini-PC keeps running.
+  _watchSerial(child) {
+    this._stopSerialWatch();
+    const timer = setInterval(() => {
+      if (this._proc !== child || !this._qmp) {
+        this._stopSerialWatch();
+        return;
+      }
+      const size = fileSize(this._file('serial'));
+      if (!(size > this.serialMaxBytes)) return;
+      this._stopSerialWatch();
+      this._qmp.execute('chardev-change', { id: 'ser0', backend: { type: 'null', data: {} } }).then(
+        () => this.log(`the screen log reached ${Math.round(size / 2 ** 20)} MiB: switched it off until the mini-PC restarts`),
+        (err) => this.log(`could not switch the screen log off: ${err.message}`),
+      );
+    }, SERIAL_WATCH_MS);
+    timer.unref?.();
+    this._serialWatch = timer;
+  }
+
+  _stopSerialWatch() {
+    if (this._serialWatch) clearInterval(this._serialWatch);
+    this._serialWatch = null;
+  }
+
   _onExit(child, code) {
     if (child !== this._proc) return;
     this._proc = null;
+    this._stopSerialWatch();
     if (this._qmp) this._qmp.close();
     this._qmp = null;
     this._stopInternetNow();

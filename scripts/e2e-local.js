@@ -140,6 +140,25 @@ async function main() {
       console.log(`  the mini-PC's internet went through bob's PC (${viaBob} bytes); alice runs no internet proxy`);
       if (/web=000/.test(out2) || !(viaBob > 0)) throw new Error("the mini-PC's internet did not go through the renter's PC");
       if ([...alice.hostRole.vms.values()].some((v) => v.proxy || v.internetOn)) throw new Error('the host still runs an internet proxy');
+
+      step('real mini-PC checks: the login (fc + a new password) works for sudo, a wrong one does not');
+      const login = await bob.call('rental.login', { rentalId });
+      if (login.username !== 'fc' || login.status !== 'ready') throw new Error(`bad login status ${login.status}`);
+      const conn = bob.renterRole.sessions.get(rentalId)?.conn;
+      const run = (command) => new Promise((resolve, reject) => {
+        conn.exec(command, (err, ch) => {
+          if (err) { reject(err); return; }
+          let o = '';
+          ch.on('data', (d) => { o += d; });
+          ch.stderr.on('data', (d) => { o += d; });
+          ch.on('close', () => resolve(o));
+        });
+      });
+      const good = await run(`printf '%s\\n' '${login.password}' | sudo -S -k -p '' id -u; echo rc=$?`);
+      const bad = await run("printf '%s\\n' 'wrong-pass-2345' | sudo -S -k -p '' id -u; echo rc=$?");
+      console.log(`    | sudo with the password: ${good.trim().replace(/\s+/g, ' ')}; with a wrong one: ${bad.trim().split('\n').pop()}`);
+      if (!/^0\s*$/m.test(good) || !/rc=0/.test(good)) throw new Error('sudo did not take the password');
+      if (/rc=0/.test(bad)) throw new Error('sudo took a wrong password');
     }
 
     step('billing: alice reports usage, credits move');

@@ -78,7 +78,8 @@
       machine: { cpuModel: 'AMD Ryzen 7 7840HS', cores: 8, ramGb: 16, gpuName: 'NVIDIA GeForce RTX 4060 Laptop GPU', gpuSupported: true, accel: 'tcg', diskFreeGb: 412 },
       sharing: {
         minipc: { enabled: false, cores: 3, ramGb: 6, diskGb: 40, slots: 1, acceptCashHours: false, prices: { cpuCoreHour: 1.2, ramGbHour: 0.3, diskGbDay: 0.05 }, used: { cores: 0, ramGb: 0, diskGb: 0 }, guests: 0, status: null,
-          stoppingAt: null, desktop: { state: 'idle', progress: 0, text: '' } },
+          stoppingAt: null, desktop: { state: 'idle', progress: 0, text: '' },
+          desktops: { ubuntu2604: { state: 'idle', progress: 0, text: '' }, ubuntu2610: { state: 'idle', progress: 0, text: '' } } },
         storage: { enabled: false, gb: 50, folder: `${HOME}\\FastCompute\\Shared`, prices: { storageGb: 2 }, usedGb: 0, status: null, stoppingAt: null },
         gpu: { enabled: false, prices: { gpuMinute: 0.5 }, acceptCashHours: false, busy: false, status: null, stoppingAt: null },
         earnedToday: 0,
@@ -187,7 +188,11 @@
   }
   function sharingView() {
     const max = shareMax();
-    return max ? Object.assign({}, state.sharing, { max }) : state.sharing;
+    const sh = max ? Object.assign({}, state.sharing, { max }) : state.sharing;
+    // desktops: all three Ubuntus for renters (desktops.ubuntu is desktop, 24.04), like the V0.0.1.9 engine.
+    const mp = sh && sh.minipc;
+    if (!mp || !mp.desktops || typeof mp.desktops !== 'object') return sh;
+    return Object.assign({}, sh, { minipc: Object.assign({}, mp, { desktops: Object.assign({ ubuntu: mp.desktop }, mp.desktops) }) });
   }
   // Same rule and words as the engine (fitShare): the mini-PC disk and the storage folder share the free disk space.
   // An amount just picked must fit; an amount saved earlier is lowered to fit. Returns the lowered amounts.
@@ -244,10 +249,27 @@
   // the renter watches it get ready). The others can't run Ubuntu.
   const DESKTOP_READY = { A7F3: true, C4B8: true, E5D2: true };
   const DESKTOP_BUILDING = { B2C9: 45 };
+  // V0.0.1.9 hosts also make Ubuntu 26.04 and 26.10 for renters, one at a time ({ state, pct }); hosts missing here have
+  // an older app (no desktops: they can't run them).
+  const DESKTOPS_NEW = {
+    A7F3: { ubuntu2604: { state: 'ready', pct: 100 }, ubuntu2610: { state: 'ready', pct: 100 } },
+    C4B8: { ubuntu2604: { state: 'ready', pct: 100 }, ubuntu2610: { state: 'building', pct: 42 } },
+    E5D2: { ubuntu2604: { state: 'ready', pct: 100 }, ubuntu2610: { state: 'ready', pct: 100 } },
+    B2C9: { ubuntu2604: { state: 'idle', pct: 0 }, ubuntu2610: { state: 'ready', pct: 100 } },
+  };
+  const isDesk = (os) => typeof os === 'string' && os.startsWith('ubuntu');
+  const OS_IDS = ['terminal', 'alpine', 'ubuntu', 'ubuntu2604', 'ubuntu2610'];
+  const UBUNTU_NAME = { ubuntu: 'Ubuntu 24.04', ubuntu2604: 'Ubuntu 26.04', ubuntu2610: 'Ubuntu 26.10' };
+  // Is this Ubuntu ready on that demo host (no "Getting Ubuntu ready" step when it starts)?
+  const deskReadyOn = (alias, os) => (os === 'ubuntu' ? !!DESKTOP_READY[alias] : !!(DESKTOPS_NEW[alias] && DESKTOPS_NEW[alias][os] && DESKTOPS_NEW[alias][os].state === 'ready'));
   // Demo PCs split into places (hub v11 slots): how many people at once, and how many places are taken.
   const PLACES = { B2C9: { slots: 3, taken: 1 }, E5D2: { slots: 2, taken: 0 } };
   const UBUNTU_NOT_READY = 'This PC can not get Ubuntu ready right now. Pick Alpine or Terminal, or another PC.';
-  const ubuntuCanStart = (o) => !!o.desktopReady || o.desktopState === 'building';
+  const ubuntuCanStart = (o, os) => {
+    if (!os || os === 'ubuntu') return !!o.desktopReady || o.desktopState === 'building';
+    const d = o.desktops && o.desktops[os];
+    return !!d && (d.state === 'ready' || d.state === 'building');
+  };
   // What one person may rent from a demo PC: an equal part of a PC split into places (whole cores and GB, at least 1).
   function slotCapOf(h) {
     const p = PLACES[h.alias];
@@ -271,6 +293,7 @@
       const building = DESKTOP_BUILDING[h.alias];
       return Object.assign(base, { desktopReady: !!DESKTOP_READY[h.alias], desktopState: DESKTOP_READY[h.alias] ? 'ready' : building !== undefined ? 'building' : 'error',
         desktopPct: DESKTOP_READY[h.alias] ? 100 : building !== undefined ? building : 0,
+        ...(DESKTOPS_NEW[h.alias] ? { desktops: clone(DESKTOPS_NEW[h.alias]) } : {}),
         cap: capFor(h), prices: { cpuCoreHour: h.cpu, ramGbHour: h.ram, diskGbDay: h.disk }, estPerHour: r2(hourly(h, { cores: 2, ramGb: 4, diskGb: 20 }, false)),
         slots: places ? places.slots : null, slotsFree: places ? places.slots - places.taken : null, slotCap: slotCapOf(h) });
     }
@@ -542,7 +565,7 @@
     setTimeout(() => {
       if (rental.state !== 'starting') return;
       rental.state = 'booting';
-      rental.message = rental.os === 'ubuntu' ? 'Starting Ubuntu… The first start can take a few minutes.' : 'Turning the computer on…';
+      rental.message = isDesk(rental.os) ? 'Starting Ubuntu… The first start can take a few minutes.' : 'Turning the computer on…';
       push();
     }, 1500);
     setTimeout(() => {
@@ -601,7 +624,11 @@
       const priya = keepAccount('Priya Shah', 'priya.shah@outlook.com', { credits: 64.1 });
       priya.data.rentals.push({ id: id('r'), kind: 'minipc', state: 'active', host: 'Host #E5D2', spec: { cores: 2, ramGb: 4, diskGb: 20 }, backup: false, usage: { cpuPct: 21, ramGb: 1.4, diskGb: 3.3 }, spentCredits: 1.12, ratePerHour: 4.92, startedAt: ago(15), message: '' });
       keepAccount('Alexandria Montgomery-Fitzgerald', 'alexandria.montgomery-fitzgerald@design-studio.example.com', { avatar: null, credits: 12.5 });
-      Object.assign(state.sharing.minipc, { enabled: true, acceptCashHours: true, desktop: { state: 'ready', progress: 100, text: '' } });
+      Object.assign(state.sharing.minipc, { enabled: true, acceptCashHours: true, desktop: { state: 'ready', progress: 100, text: '' },
+        desktops: {
+          ubuntu2604: { state: 'ready', progress: 100, text: '' },
+          ubuntu2610: { state: 'building', progress: 42, text: 'Getting Ubuntu 26.10 ready…', step: 'download', label: 'Downloading Ubuntu 26.10', detail: 'Downloaded 251 of 598 MB' },
+        } });
       // The storage share stops later today (a stop notice): its renter sees it in My stuff.
       const leaveAt = new Date(Date.now() + 40 * 60000).toISOString();
       Object.assign(state.sharing.storage, { enabled: true, stoppingAt: leaveAt });
@@ -621,7 +648,7 @@
       // This host gave notice: the mini-PC moves to another host by itself at quitAt (the engine writes the sentence).
       const quitAt = new Date(Date.now() + 25 * 60000);
       addRental({ kind: 'minipc', state: 'active', host: 'Host #A7F3', spec: { cores: 4, ramGb: 8, diskGb: 40 }, backup: true, usage: { cpuPct: 37, ramGb: 3.1, diskGb: 6.4 }, spentCredits: 2.15, ratePerHour: 7.55, startedAt: ago(42),
-        quitAt: quitAt.toISOString(), moving: true,
+        quitAt: quitAt.toISOString(), moving: true, login: { username: 'fc', status: 'unavailable' },
         notice: `The host is leaving at ${quitAt.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' })}. Your mini-PC will move to another PC by itself. Save your work before then.` });
       addRental({ kind: 'minipc', state: 'booting', host: 'Host #B2C9', spec: { cores: 2, ramGb: 4, diskGb: 20 }, usage: {}, spentCredits: 0, ratePerHour: 4.31, startedAt: ago(1), message: 'Turning the computer on… almost there!' });
       addRental({ kind: 'storage', state: 'active', host: 'Host #A7F3', spec: { gb: 10 }, usage: { storedGb: 2.4 }, spentCredits: 0.31, ratePerHour: 0.01, startedAt: ago(3000) });
@@ -629,8 +656,8 @@
       // Paid with Bonus hours: one running, one still waiting for the host to say yes.
       addRental({ kind: 'gpu', state: 'active', host: 'Host #E5D2', spec: {}, usage: { gpuSeconds: 900 }, ratePerHour: 0, payWith: 'cash_hours', hoursUsed: 0.25, startedAt: ago(15) });
       addRental({ kind: 'minipc', state: 'requested', host: 'Host #C4B8', spec: { cores: 2, ramGb: 4, diskGb: 20 }, usage: {}, ratePerHour: 0, payWith: 'cash_hours', startedAt: null, requestExpiresAt: new Date(Date.now() + 7 * 60000).toISOString() });
-      // An Ubuntu desktop PC (Open desktop).
-      addRental({ kind: 'minipc', os: 'ubuntu', state: 'active', host: 'Host #E5D2', spec: { cores: 2, ramGb: 4, diskGb: 40 }, usage: { cpuPct: 18, ramGb: 1.6, diskGb: 9.1 }, spentCredits: 0.84, ratePerHour: 4.62, startedAt: ago(12) });
+      // An Ubuntu 26.04 desktop PC (Open desktop), with its login ready.
+      addRental({ kind: 'minipc', os: 'ubuntu2604', state: 'active', host: 'Host #E5D2', spec: { cores: 2, ramGb: 4, diskGb: 40 }, usage: { cpuPct: 18, ramGb: 1.6, diskGb: 9.1 }, spentCredits: 0.84, ratePerHour: 4.62, startedAt: ago(12) });
       state.storage.quotaGb = 10;
       state.storage.files = [
         { id: id('f'), name: 'holiday-photos.zip', size: 1.24 * GB, uploadedAt: ago(30), copies: 2 },
@@ -646,8 +673,10 @@
       state.user.credits = 0.42;
       state.privacy.tor = { state: 'error', progress: 35, message: 'Tor could not connect. Check your internet.' };
       state.hub.connected = false;
+      const noSpace = 'Not enough free disk space for the Ubuntu desktop (it needs 6 GB).';
       Object.assign(state.sharing.minipc, { enabled: true, status: { kind: 'error', text: "Couldn't prepare the mini-PC: not enough free disk space." },
-        desktop: { state: 'error', progress: 0, text: 'Not enough free disk space for the Ubuntu desktop (it needs 6 GB).' } });
+        desktop: { state: 'error', progress: 0, text: noSpace },
+        desktops: { ubuntu2604: { state: 'error', progress: 0, text: noSpace }, ubuntu2610: { state: 'error', progress: 0, text: noSpace } } });
       Object.assign(state.sharing.storage, { enabled: true, usedGb: 48, status: { kind: 'warn', text: 'Your shared folder is almost full.' } });
       Object.assign(state.sharing.gpu, { enabled: true, status: { kind: 'busy', text: 'Checking your graphics card…', progress: 70 } });
       addRental({ kind: 'minipc', state: 'error', host: 'Host #7A6C', spec: { cores: 2, ramGb: 4, diskGb: 20 }, spentCredits: 1.02, ratePerHour: 2.4, message: 'Host #7A6C stopped answering and there was no backup.' });
@@ -1000,9 +1029,9 @@
       const list = offers('minipc', need).filter((o) => o.online);
       const offer = (p.offerId && list.find((o) => o.offerId === p.offerId)) || list[0];
       if (!offer) fail('No computer this big is free right now');
-      const os = ['ubuntu', 'alpine'].includes(p.os) ? p.os : 'terminal';
-      if (os === 'ubuntu' && need.ramGb < 2) fail('Ubuntu needs at least 2 GB of RAM. Pick 2 GB or more.');
-      if (os === 'ubuntu' && !ubuntuCanStart(offer)) fail(UBUNTU_NOT_READY);
+      const os = OS_IDS.includes(p.os) ? p.os : 'terminal';
+      if (isDesk(os) && need.ramGb < 2) fail('Ubuntu needs at least 2 GB of RAM. Pick 2 GB or more.');
+      if (isDesk(os) && !ubuntuCanStart(offer, os)) fail(UBUNTU_NOT_READY);
       if (p.payWith === 'cash_hours') return askWithHours(offer, { kind: 'minipc', spec: need, os, purpose: p.purpose || 'minipc' });
       const rate = r2(hourly(hostOf(offer.offerId), need, !!p.backup));
       if (state.user.credits < rate * 0.1) fail('Not enough credits. Share your PC to earn more.');
@@ -1049,7 +1078,7 @@
       needUser();
       const r = state.rentals.find((x) => x.id === rentalId);
       if (!r) fail('That rental is already gone');
-      if (r.os !== 'ubuntu') fail('This PC has no desktop. Rent an Ubuntu desktop to get one.');
+      if (!isDesk(r.os)) fail('This PC has no desktop. Rent an Ubuntu desktop to get one.');
       if (r.state !== 'active') fail('The PC is not ready yet. Try again in a moment.');
       return { url: `ws://127.0.0.1:5901/${id('demo')}`, width: clampInt(width || 1280, 800, 3840), height: clampInt(height || 800, 600, 2160) };
     },
@@ -1293,15 +1322,23 @@
       }
     }
     const mp = sh.minipc;
-    // The Ubuntu desktop for renters gets ready once the mini-PC is prepared: the download, then the setup, with the
-    // numbers (like the real engine, which starts it as soon as the app opens).
-    const desk = mp.desktop;
-    if (desk && u && mp.enabled && prepared.minipc && desk.state === 'idle') Object.assign(desk, { state: 'building', progress: 0, text: 'Getting the Ubuntu desktop ready…' });
-    if (desk && desk.state === 'building') {
+    // The Ubuntu desktops for renters get ready once the mini-PC is prepared, one at a time (26.04, 26.10, then 24.04):
+    // the download, then the setup, with the numbers (like the real engine, which starts as soon as the app opens).
+    // The ones waiting for their turn say so.
+    const desks = [['ubuntu2604', 'Ubuntu 26.04'], ['ubuntu2610', 'Ubuntu 26.10'], ['ubuntu', 'Ubuntu 24.04']]
+      .map(([os, name]) => ({ name, d: os === 'ubuntu' ? mp.desktop : mp.desktops && mp.desktops[os] })).filter((x) => x.d);
+    if (u && mp.enabled && prepared.minipc) {
+      for (const x of desks) {
+        if (x.d.state === 'idle') Object.assign(x.d, { state: 'building', progress: 0, text: `Getting ${x.name} ready…`, step: 'download', label: `Downloading ${x.name}`, detail: 'Waiting for its turn' });
+      }
+    }
+    const now = desks.find((x) => x.d.state === 'building');
+    if (now) {
+      const desk = now.d;
       desk.progress = Math.min(100, n(desk.progress) + 6);
       if (desk.progress >= 100) Object.assign(desk, { state: 'ready', progress: 100, text: '', step: '', label: '', detail: '' });
-      else if (desk.progress < 30) Object.assign(desk, { step: 'download', label: 'Downloading Ubuntu', detail: `Downloaded ${Math.round((desk.progress / 30) * 598)} of 598 MB` });
-      else Object.assign(desk, { step: 'setup', label: 'Setting up Ubuntu', detail: `Installing the desktop: installed ${Math.round(((desk.progress - 30) / 70) * 153)} of 153 parts` });
+      else if (desk.progress < 30) Object.assign(desk, { step: 'download', label: `Downloading ${now.name}`, detail: `Downloaded ${Math.round((desk.progress / 30) * 598)} of 598 MB` });
+      else Object.assign(desk, { step: 'setup', label: `Setting up ${now.name}`, detail: `Installing the desktop: installed ${Math.round(((desk.progress - 30) / 70) * 153)} of 153 parts` });
     }
     // Stop notices that ran out: the people using it moved on, the share turns off.
     for (const w of [{ kind: 'minipc' }, { kind: 'storage' }, { kind: 'gpu' }]) {
@@ -1440,13 +1477,33 @@
   }
   stateExtras.push(() => ({ cart: cartView() }));
 
+  // The login inside a rented mini-PC (V0.0.1.9+): username fc and a new password for every rental (for sudo inside it).
+  // The password is not in the state: rental.login. pending while it starts; a scenario's own r.login wins
+  // ('unavailable' = the host's app is too old to set one).
+  function loginOf(r) {
+    if (!r || r.kind !== 'minipc') return null;
+    if (r.login !== undefined) return r.login;
+    if (['active', 'failover'].includes(r.state)) return { username: 'fc', status: 'ready' };
+    if (['requested', 'starting', 'booting'].includes(r.state)) return { username: 'fc', status: 'pending' };
+    return null;
+  }
+  stateExtras.push(() => ({ rentals: (state.rentals || []).map((r) => (r && r.kind === 'minipc' ? Object.assign({}, r, { login: loginOf(r) }) : r)) }));
+  methods['rental.login'] = ({ rentalId } = {}) => {
+    needUser();
+    const r = (state.rentals || []).find((x) => x && x.id === rentalId && x.kind === 'minipc');
+    if (!r) fail('That computer is not in your list any more.');
+    const login = loginOf(r) || { username: 'fc', status: 'unavailable' };
+    if (login.status === 'unavailable') return { username: 'fc', password: null, status: 'unavailable' };
+    return { username: 'fc', password: 'k7pm-3xqd-9rtw', status: login.status };
+  };
+
   // The PC of an assembled computer: Asking the host -> Making your disk -> (Getting Ubuntu ready) -> Starting ->
   // Connecting -> ready. The other parts are ready together with it.
   function startComputer(brain, parts) {
     const list = state.rentals;
     const alias = String(brain.host || '').replace(/^Host #/, '');
     const steps = [['asking', 'Asking the host'], ['disk', 'Making your disk']];
-    if (brain.os === 'ubuntu' && !DESKTOP_READY[alias]) steps.push(['image', 'Getting Ubuntu ready']);
+    if (isDesk(brain.os) && !deskReadyOn(alias, brain.os)) steps.push(['image', `Getting ${UBUNTU_NAME[brain.os] || 'Ubuntu'} ready`]);
     steps.push(['booting', 'Starting']);
     steps.push(['connecting', 'Connecting']);
     const began = Date.now();
@@ -1473,9 +1530,10 @@
         // the host's own progress while it gets Ubuntu ready (live every second from hosts V0.0.1.9+)
         const i = steps.findIndex((s) => s[0] === 'image');
         const g = Math.max(0, Math.min(1, f * steps.length - i));
+        const name = UBUNTU_NAME[brain.os] || 'Ubuntu';
         brain.start.prep = g < 0.5
-          ? { what: 'ubuntu', pct: 1 + g * 58, label: 'Downloading Ubuntu', detail: `Downloaded ${Math.round(g * 2 * 598)} of 598 MB` }
-          : { what: 'ubuntu', pct: 30 + (g - 0.5) * 138, label: 'Setting up Ubuntu', detail: `Installing the desktop: installed ${Math.round((g - 0.5) * 2 * 153)} of 153 parts` };
+          ? { what: 'ubuntu', name, pct: 1 + g * 58, label: `Downloading ${name}`, detail: `Downloaded ${Math.round(g * 2 * 598)} of 598 MB` }
+          : { what: 'ubuntu', name, pct: 30 + (g - 0.5) * 138, label: `Setting up ${name}`, detail: `Installing the desktop: installed ${Math.round((g - 0.5) * 2 * 153)} of 153 parts` };
       }
       brain.state = ['asking', 'disk', 'image'].includes(step) ? 'starting' : 'booting';
       push();
@@ -1533,12 +1591,12 @@
     'cart.assemble': ({ os, keepFiles, backup, agreeRules } = {}) => {
       needUser();
       checkRules(agreeRules);
-      if (!['terminal', 'ubuntu', 'alpine'].includes(os)) fail('Pick a system first: Terminal, Ubuntu Linux or Alpine Linux.');
+      if (!OS_IDS.includes(os)) fail('Pick a system first: Terminal, Alpine Linux or an Ubuntu.');
       const items = cartItems();
       const pc = items.find((x) => x.kind === 'pc');
       if (!pc) fail('Add a PC first. It is the brain of your computer.');
-      if (os === 'ubuntu' && pc.ramGb < 2) fail('Ubuntu needs at least 2 GB of memory. Give your PC 2 GB or more.');
-      if (os === 'ubuntu' && !ubuntuCanStart(offerById(pc.offerId) || {})) fail("This PC can't run Ubuntu right now. Pick Alpine, or another PC.");
+      if (isDesk(os) && pc.ramGb < 2) fail('Ubuntu needs at least 2 GB of memory. Give your PC 2 GB or more.');
+      if (isDesk(os) && !ubuntuCanStart(offerById(pc.offerId) || {}, os)) fail(`This PC can't run ${UBUNTU_NAME[os]} right now. Pick Alpine, or another PC.`);
       for (const it of items) {
         const o = offerById(it.offerId);
         if (it.offerId && (!o || !o.online)) fail(`${it.host || 'A host'} is offline right now. Remove it from your cart or pick another host.`);
@@ -1592,14 +1650,14 @@
     methods['cart.add']({ kind: 'gpu', offerId: 'gpu-A7F3' });
     methods['cart.add']({ kind: 'storage', offerId: 'storage-C4B8', gb: 20 });
   };
-  // An assembled Ubuntu computer that is running: PC + graphics card + storage (2 copies).
+  // An assembled Ubuntu 26.04 computer that is running: PC + graphics card + storage (2 copies).
   SCENARIOS.computer = () => {
     SCENARIOS.fresh();
     state.user.credits = 171.35;
     const cid = id('pc');
     const since = ago(14);
     const from = (host) => ({ host, hostName: hostNameOf(host) });
-    addRental(Object.assign({ kind: 'minipc', os: 'ubuntu', computerId: cid, state: 'active', spec: { cores: 4, ramGb: 8, diskGb: 40 }, usage: { cpuPct: 23, ramGb: 2.6, diskGb: 6.1 }, ratePerHour: 10.92, spentCredits: 2.55, startedAt: since, purpose: 'minipc' }, from('Host #E5D2')));
+    addRental(Object.assign({ kind: 'minipc', os: 'ubuntu2604', computerId: cid, state: 'active', spec: { cores: 4, ramGb: 8, diskGb: 40 }, usage: { cpuPct: 23, ramGb: 2.6, diskGb: 6.1 }, ratePerHour: 10.92, spentCredits: 2.55, startedAt: since, purpose: 'minipc' }, from('Host #E5D2')));
     addRental(Object.assign({ kind: 'gpu', os: null, computerId: cid, state: 'active', spec: {}, usage: { gpuSeconds: 42 }, ratePerHour: 48, spentCredits: 0.7, startedAt: since, purpose: 'gpu' }, from('Host #A7F3')));
     for (const host of ['Host #C4B8', 'Host #B2C9']) {
       addRental(Object.assign({ kind: 'storage', os: null, computerId: cid, state: 'active', spec: { gb: 20 }, usage: { storedGb: 1.2 }, ratePerHour: 0, startedAt: since, purpose: 'storage' }, from(host)));

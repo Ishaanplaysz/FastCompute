@@ -1,10 +1,14 @@
 'use strict';
 // Demo engine add-on (mock-api.js, window.fcMockAddOns): rental.bootConsole and rental.useAlpine for the "Starting your
-// computer" window. boot.html?mock=1&id=demo-alpine | demo-ubuntu | demo-fail | demo-old [&at=<seconds>] plays a made-up
+// computer" window. boot.html?mock=1&id=demo-alpine | demo-ubuntu | demo-ubuntu2604 | demo-ubuntu2610 | demo-fail | demo-old [&at=<seconds>] plays a made-up
 // start (alpine ~12 s; ubuntu ~20 s: first "Getting Ubuntu ready" with the host's download and setup numbers, 2-10 s);
 // at= freezes it at that second (for screenshots).
 // demo-fail stops with an error at 6 s; demo-old is a host too old to show its screen. Other ids use the demo's rentals.
 (function () {
+  const NAME = { ubuntu: 'Ubuntu 24.04', ubuntu2604: 'Ubuntu 26.04', ubuntu2610: 'Ubuntu 26.10' };
+  const isDesk = (os) => typeof os === 'string' && os.startsWith('ubuntu');
+  // The login of a demo computer (rental.login): username fc and its own password; demo-old is a host too old to set one.
+  const PASSWORD = 'k7pm-3xqd-9rtw';
   const ALPINE = [
     'SeaBIOS (version rel-1.16.3)',
     'Booting from Hard Disk...',
@@ -63,8 +67,8 @@
   // [from second, start] for each demo; null start = ready. Ubuntu first waits while the host gets Ubuntu ready (image:
   // the download, then the setup), with the host's own progress (prep), like a host that has never made it before.
   function plan(os) {
-    if (os === 'ubuntu') {
-      return { total: 20, bootFrom: 10, bootTo: 18, imageFrom: 2, imageTo: 10, steps: [[0, 'asking', 5, 'Asking the host'], [1, 'disk', 20, 'Making your disk'], [2, 'image', 20, 'Getting Ubuntu ready'], [10, 'booting', 70, 'Starting'], [18, 'connecting', 95, 'Connecting']] };
+    if (isDesk(os)) {
+      return { total: 20, bootFrom: 10, bootTo: 18, imageFrom: 2, imageTo: 10, steps: [[0, 'asking', 5, 'Asking the host'], [1, 'disk', 20, 'Making your disk'], [2, 'image', 20, `Getting ${NAME[os]} ready`], [10, 'booting', 70, 'Starting'], [18, 'connecting', 95, 'Connecting']] };
     }
     return { total: 12, bootFrom: 3, bootTo: 10, steps: [[0, 'asking', 5, 'Asking the host'], [1, 'disk', 20, 'Making your disk'], [3, 'booting', 70, 'Starting'], [10, 'connecting', 95, 'Connecting']] };
   }
@@ -82,21 +86,22 @@
     'Setting up thunar (4.18.8-1build4) ...',
   ];
   // The host getting Ubuntu ready at second t (download 2-6 s, setup 6-10 s): { prep, lines }.
-  function imageAt(p, t) {
+  function imageAt(p, t, os) {
+    const name = NAME[os] || 'Ubuntu';
     const f = Math.max(0, Math.min(1, (t - p.imageFrom) / (p.imageTo - p.imageFrom)));
-    const header = 'FastCompute: this PC is getting Ubuntu ready (one time). Your computer starts right after.';
+    const header = `FastCompute: this PC is getting ${name} ready (one time). Your computer starts right after.`;
     if (f < 0.5) {
       const mb = Math.round((f / 0.5) * 598);
       const pct = 1 + (f / 0.5) * 29;
       return {
-        prep: { what: 'ubuntu', pct, label: 'Downloading Ubuntu', detail: `Downloaded ${mb} of 598 MB` },
-        lines: [header, `Downloading Ubuntu: Downloaded ${mb} of 598 MB (${Math.floor(pct)}%)`],
+        prep: { what: 'ubuntu', name, pct, label: `Downloading ${name}`, detail: `Downloaded ${mb} of 598 MB` },
+        lines: [header, `Downloading ${name}: Downloaded ${mb} of 598 MB (${Math.floor(pct)}%)`],
       };
     }
     const g = (f - 0.5) / 0.5;
     const parts = Math.round(g * 153);
     return {
-      prep: { what: 'ubuntu', pct: 30 + g * 69, label: 'Setting up Ubuntu', detail: `Installing the desktop: installed ${parts} of 153 parts` },
+      prep: { what: 'ubuntu', name, pct: 30 + g * 69, label: `Setting up ${name}`, detail: `Installing the desktop: installed ${parts} of 153 parts` },
       lines: SETUP.slice(0, Math.max(1, Math.round(g * SETUP.length))),
     };
   }
@@ -116,19 +121,19 @@
       return { os: 'alpine' };
     };
 
-    methods['rental.bootConsole'] = ({ rentalId } = {}) => {
+    const consoleOf = ({ rentalId } = {}) => {
       const id = String(rentalId || '');
-      const demo = /^demo-(alpine|ubuntu|fail|old)$/.exec(id);
+      const demo = /^demo-(alpine|ubuntu|ubuntu2604|ubuntu2610|fail|old)$/.exec(id);
       const real = (getState().rentals || []).find((r) => r.id === id && r.kind === 'minipc');
       if (!demo && !real) {
         return { found: false, state: 'ended', ready: false, start: null, os: null, host: '', hostName: null, message: 'This computer is not in your list any more.', startedAt: null, screen: 'none', lines: [], spentCredits: 0, canUseAlpine: false };
       }
       if (!began.has(id)) began.set(id, Date.now());
       const t = frozen !== null ? frozen : (Date.now() - began.get(id)) / 1000;
-      let os = demo ? (demo[1] === 'ubuntu' ? 'ubuntu' : 'alpine') : real.os || 'terminal';
+      let os = demo ? (isDesk(demo[1]) ? demo[1] : 'alpine') : real.os || 'terminal';
       if (switched.has(id)) os = 'alpine';
       const p = plan(os);
-      const text = os === 'ubuntu' ? UBUNTU : ALPINE;
+      const text = isDesk(os) ? UBUNTU : ALPINE;
       const shown = Math.max(0, Math.min(text.length, Math.round(((t - p.bootFrom) / (p.bootTo - p.bootFrom)) * text.length)));
       const base = {
         found: true, os, host: real ? real.host : 'Host #E5D2', hostName: real ? real.hostName : 'maya_pc', startedAt: new Date(began.get(id)).toISOString(),
@@ -149,7 +154,7 @@
       let lines = text.slice(0, shown);
       let start = { pct, step: step[1], text: step[3] };
       if (step[1] === 'image') {
-        const img = imageAt(p, t);
+        const img = imageAt(p, t, os);
         pct = 20 + Math.round(img.prep.pct * 0.4);
         start = { pct, step: 'image', text: step[3], prep: img.prep };
         lines = img.lines;
@@ -161,6 +166,24 @@
         state: ['asking', 'disk', 'image'].includes(start.step) ? 'starting' : 'booting', ready: false, start, message: '',
         screen: old ? 'none' : lines.length > 0 ? 'live' : 'waiting', lines: old ? [] : lines,
       });
+    };
+
+    // V0.0.1.9: the computer's login too (the ready view shows it; rental.login gives the password on Show or Copy).
+    methods['rental.bootConsole'] = (p = {}) => {
+      const res = consoleOf(p);
+      if (!res.found) return res;
+      const id = String(p.rentalId || '');
+      const real = (getState().rentals || []).find((r) => r.id === id && r.kind === 'minipc');
+      if (real && real.login !== undefined) res.login = real.login;
+      else res.login = { username: 'fc', status: id === 'demo-old' ? 'unavailable' : res.ready ? 'ready' : 'pending' };
+      return res;
+    };
+    const plainLogin = methods['rental.login'];
+    methods['rental.login'] = (p = {}) => {
+      const id = String((p && p.rentalId) || '');
+      if (!/^demo-/.test(id) && plainLogin) return plainLogin(p);
+      if (id === 'demo-old') return { username: 'fc', password: null, status: 'unavailable' };
+      return { username: 'fc', password: PASSWORD, status: 'ready' };
     };
   });
 })();

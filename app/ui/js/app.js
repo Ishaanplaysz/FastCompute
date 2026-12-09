@@ -128,7 +128,7 @@
       return;
     }
     openWanted = null;
-    if (r.os === 'ubuntu' && FC.openDesktop) FC.openDesktop(r);
+    if (FC.isDesktopOs(r.os) && FC.openDesktop) FC.openDesktop(r);
     else if (FC.openTerminal) FC.openTerminal(r);
   }
 

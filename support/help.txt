@@ -5,16 +5,16 @@ Q: What is FastCompute?
 A: FastCompute lets people share their computer's power. You can rent parts from other people (a PC, a graphics card or space for files), put them in your cart and build your own computer. You pay with credits. You can also share your own PC and earn credits.
 
 Q: What is the cart?
-A: Your cart holds the parts you want to rent. On the Rent page, press Add to cart on a PC, a graphics card (GPU) or storage. Open My cart to change amounts, remove things and see the price. Nothing is rented until you press Assemble.
+A: Your cart holds the parts you want to rent. On the Rent page, press Add to cart on a PC, a graphics card (GPU) or storage. For a PC, the window starts at the most that PC shares. Pick less if you like: you always get exactly what you picked. Open My cart to change amounts, remove things and see the price. Nothing is rented until you press Assemble.
 
 Q: Why can my cart only have one PC?
 A: The PC is the brain of your computer: its cores (CPU), memory (RAM) and disk. The brain (CPU) and the memory (RAM) of a computer have to be in the same PC. If you add another PC, FastCompute asks if you want to replace the one in your cart. A graphics card and storage can come from other people.
 
 Q: How do I build my computer?
-A: Open My cart and press Assemble. Your cart needs a PC first. If your computer is a bit small, FastCompute tells you, and you can add more or build it anyway. Then pick a system, agree to the rules and watch it start: a window shows your computer's screen, a progress bar and about how long it will take. It is free until it is ready. When it is ready, press Open terminal or Open desktop.
+A: Open My cart and press Assemble. Your cart needs a PC first. If your computer is a bit small, FastCompute tells you, and you can add more or build it anyway. Then pick a system, agree to the rules and watch it start: a window shows your computer's screen, a progress bar and about how long it will take. It is free until it is ready. When it is ready, the window shows your login: the username fc and a new password, just for this rental (you can also find it in My stuff: press Show or Copy). Then press Open terminal or Open desktop. You are the boss of your rented PC, so you can install apps: type sudo apt install and the app's name (on Ubuntu) or sudo apk add and the app's name (on Alpine), then your password. A PC with an older FastCompute has no password, so sudo does not work there.
 
 Q: Which system should I pick?
-A: Terminal is the fastest: just a text window where you type commands. Alpine Linux is the same small Linux, and it comes with Python, Git, nano, htop, ffmpeg and zip ready. Ubuntu Linux is a full desktop with windows and Firefox. It needs at least 2 GB of memory. You can pick it on PCs that have it ready, and on PCs that are getting it ready right now: then you watch it get ready (free), or press "Use Alpine instead" or "Cancel". To keep hosts safe, you can't install extra system programs.
+A: Terminal is the fastest: just a text window where you type commands. Alpine Linux is the same small Linux, and it comes with Python, Git, nano, htop, ffmpeg and zip ready. Ubuntu Linux is a full desktop with windows and Firefox, and there are three. Ubuntu 24.04 is the older one and starts the fastest. Ubuntu 26.04 LTS is the newest Ubuntu with long support: it has a new dark look and gets updates until 2031. Ubuntu 26.10 is the very newest and gets updates until about July 2027. Every Ubuntu needs at least 2 GB of memory. Every PC gets the Ubuntus ready by itself, one time, when FastCompute opens (about 3 GB of downloads). You can pick an Ubuntu on PCs that have it ready, and on PCs that are getting it ready right now: then you watch it get ready (free), or press "Use Alpine instead" or "Cancel".
 
 Q: What does "Keep my files" do?
 A: It is on at first. Your storage keeps your files on other people's PCs, so they are still there when your computer is off. If no storage host is online, your files wait safely on your own PC until one is.
@@ -38,10 +38,10 @@ Q: What are Bonus hours?
 A: Free rental hours you earn by sharing: 1 hour for every 500 credits you earn, and 0.25 hours for every full hour your PC waits as a backup. The host says yes first.
 
 Q: Is it safe to share my PC?
-A: We made it as safe as we could. People get a locked box (a mini-PC) on your PC. They can't see your files and you can't see theirs. Only share a PC that is yours and stays cool.
+A: We made it as safe as we could. People get a locked box (a mini-PC) on your PC. They can't see your files and you can't see theirs. They are the boss of their mini-PC only: it can't reach your PC, your home network or your internet. Only share a PC that is yours and stays cool.
 
 Q: Can the host see what I do on my mini-PC?
-A: No. Your mini-PC is locked and its connection is encrypted. The host can't look inside it, and you never learn who the host is.
+A: No. Your mini-PC is locked and its connection is encrypted. The host can't look inside it, and you never learn who the host is. The host never sees your password either: it is made on your PC and goes to your mini-PC through the private connection.
 
 Q: Can FastCompute promise that I am 100% safe?
 A: No, and no app can. We built in as much safety as we could: locked mini-PCs, encrypted connections and rules against cheating. But FastCompute can't guarantee that nothing bad will ever happen. Only share what you are okay with sharing, and never keep important or secret files on a rented PC.

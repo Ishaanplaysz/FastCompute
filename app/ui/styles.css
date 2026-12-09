@@ -388,7 +388,21 @@ body:not(.is-loading) .loading { opacity: 0; visibility: hidden; pointer-events:
 .rental[data-state="error"] .rental-msg, .rental[data-state="out_of_credit"] .rental-msg { color: var(--danger); }
 .rental[data-state="failover"] .rental-msg { color: var(--warning); }
 .rental-meters { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+.share-desk-list { display: flex; flex-direction: column; gap: 6px; }
+.share-desk-row { display: flex; flex-direction: column; gap: 4px; }
 .rental-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: auto; }
+/* The login of a rented PC: Username, Password (hidden until Show), Show and Copy (widgets.js ui.loginRow) */
+.login-row { display: flex; flex-direction: column; gap: 4px; padding: 8px 10px; border: 1px solid var(--border-muted); border-radius: var(--radius); background: var(--canvas); }
+.login-line { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 14px; min-width: 0; }
+.login-icon { display: inline-flex; color: var(--muted); }
+.login-icon svg { width: 16px; height: 16px; }
+.login-item { display: inline-flex; align-items: baseline; gap: 6px; min-width: 0; }
+.login-label { color: var(--muted); font-size: 12px; }
+.login-value { font: 13px var(--mono); color: var(--fg); user-select: text; overflow-wrap: anywhere; }
+.login-pass { letter-spacing: .02em; }
+.login-btns { display: inline-flex; gap: 6px; margin-left: auto; }
+.login-note { margin: 0; color: var(--muted); font-size: 12px; }
+.login-row[data-status="unavailable"] .login-note { color: var(--fg); }
 
 /* Dialogs, popover, toasts */
 .dialog-layer { position: fixed; inset: 0; z-index: 60; pointer-events: none; }

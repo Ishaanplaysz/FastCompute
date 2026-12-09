@@ -59,8 +59,11 @@
 /* Pick a system */
 .dialog-cart-system { width: min(640px, 100%); }
 .sys-pick { display: flex; flex-direction: column; gap: var(--space-3); }
-.sys-cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: var(--space-3); }
-.sys-card { display: flex; flex-direction: column; align-items: center; gap: 6px; min-height: 132px; padding: var(--space-4) var(--space-3); border: 2px solid var(--border); border-radius: var(--radius-md); background: var(--canvas); color: var(--fg); cursor: pointer; text-align: center; font: inherit; transition: border-color .12s, background-color .12s; }
+.sys-cards { display: grid; grid-template-columns: repeat(6, 1fr); gap: var(--space-3); }
+/* Row 1: the two small ones (Terminal, Alpine). Row 2: the three Ubuntu desktops. */
+.sys-card-small { grid-column: span 3; }
+.sys-card-desk { grid-column: span 2; }
+.sys-card { display: flex; flex-direction: column; align-items: center; gap: 6px; min-height: 112px; padding: var(--space-3); border: 2px solid var(--border); border-radius: var(--radius-md); background: var(--canvas); color: var(--fg); cursor: pointer; text-align: center; font: inherit; transition: border-color .12s, background-color .12s; }
 .sys-card:hover { border-color: var(--border-strong); background: var(--surface-2); }
 .sys-card:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 .sys-card[aria-checked="true"] { border-color: var(--accent-emphasis); background: rgba(56, 139, 253, 0.12); }

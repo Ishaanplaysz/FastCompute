@@ -2,7 +2,8 @@
 // "Build your PC" check with a REAL mini-PC: a local hub plus two engines. alice shares her PC, bob rents the Ubuntu
 // desktop, his app opens its screen through SSH inside the encrypted tunnel, and a screenshot is taken over the
 // same private address the app's desktop window uses (VNC/RFB). Also checks the PC's internet goes through bob.
-//   node scripts/dev.mjs node scripts/desktop-smoke.js [--out <folder for the screenshot>] [--keep]
+//   node scripts/dev.mjs node scripts/desktop-smoke.js [--os ubuntu|ubuntu2604|ubuntu2610] [--out <folder for the screenshot>] [--keep]
+// Also checks the rented PC's login: username fc, a new password, and sudo takes it (only it).
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -19,6 +20,11 @@ const HOST = require('../engine/legal').load().hostVersion; // the host promise 
 const KEEP = process.argv.includes('--keep');
 const outArg = process.argv.indexOf('--out');
 const OUT = outArg > 0 ? path.resolve(process.argv[outArg + 1]) : process.cwd();
+// --os ubuntu (24.04, default) | ubuntu2604 (26.04) | ubuntu2610 (26.10)
+const osArg = process.argv.indexOf('--os');
+const OS = osArg > 0 ? process.argv[osArg + 1] : 'ubuntu';
+const OS_NAME = { ubuntu: '24.04', ubuntu2604: '26.04', ubuntu2610: '26.10' }[OS];
+if (!OS_NAME) throw new Error(`unknown --os ${OS}`);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const t0 = Date.now();
 const stamp = () => `${((Date.now() - t0) / 1000).toFixed(1)}s`;
@@ -195,10 +201,10 @@ async function main() {
       bob.syncNow();
       return (await bob.call('market.list', { kind: 'minipc' }))[0];
     }, 30000, 'an offer');
-    await assertRejects(bob.call('rent.minipc', { agreeRules: RULES, offerId: offer.offerId, cores: 1, ramGb: 1, diskGb: 2, os: 'ubuntu' }), /at least 2 GB/, 'Ubuntu with 1 GB');
+    await assertRejects(bob.call('rent.minipc', { agreeRules: RULES, offerId: offer.offerId, cores: 1, ramGb: 1, diskGb: 2, os: OS }), /at least 2 GB/, 'Ubuntu with 1 GB');
 
-    step('bob rents the Ubuntu desktop');
-    const { rentalId } = await bob.call('rent.minipc', { agreeRules: RULES, offerId: offer.offerId, cores: 2, ramGb: 3, diskGb: 2, backup: false, os: 'ubuntu' });
+    step(`bob rents the Ubuntu ${OS_NAME} desktop (${OS})`);
+    const { rentalId } = await bob.call('rent.minipc', { agreeRules: RULES, offerId: offer.offerId, cores: 2, ramGb: 3, diskGb: 2, backup: false, os: OS });
     let last = '';
     await waitFor(() => {
       const r = bob.state().rentals.find((x) => x.id === rentalId);
@@ -210,7 +216,22 @@ async function main() {
       if (r?.state === 'error') throw new Error(r.message);
       return r?.state === 'active';
     }, 45 * 60000, 'the Ubuntu PC to be ready');
-    if (bob.state().rentals.find((x) => x.id === rentalId).os !== 'ubuntu') throw new Error('the rental should say os ubuntu');
+    if (bob.state().rentals.find((x) => x.id === rentalId).os !== OS) throw new Error(`the rental should say os ${OS}`);
+
+    step('the login: username fc and a new password; sudo takes it (and only it)');
+    const login = await bob.call('rental.login', { rentalId });
+    console.log(`  login: ${login.username} / ${login.password.replace(/[a-z0-9]/g, '*')} (${login.status})`);
+    if (login.username !== 'fc' || login.status !== 'ready' || !/^[a-z2-9]{4}-[a-z2-9]{4}-[a-z2-9]{4}$/.test(login.password)) {
+      throw new Error(`bad login ${JSON.stringify({ ...login, password: '(hidden)' })}`);
+    }
+    if (JSON.stringify(bob.state()).includes(login.password)) throw new Error('the password must not be in the app state');
+    const sudoOk = await execIn(bob, rentalId, `printf '%s\\n' '${login.password}' | sudo -S -k -p '' id -u; echo rc=$?`);
+    const sudoBad = await execIn(bob, rentalId, "printf '%s\\n' 'wrong-pass-2345' | sudo -S -k -p '' id -u; echo rc=$?");
+    const sudoNone = await execIn(bob, rentalId, 'sudo -n -k id -u; echo rc=$?');
+    console.log(`  sudo with the password: ${sudoOk.trim().replace(/\s+/g, ' ')} | wrong: ${sudoBad.trim().split('\n').pop()} | none: ${sudoNone.trim().split('\n').pop()}`);
+    if (!/^0\s*$/m.test(sudoOk) || !/rc=0/.test(sudoOk)) throw new Error('sudo did not take the password');
+    if (/rc=0/.test(sudoBad)) throw new Error('sudo took a wrong password');
+    if (/rc=0/.test(sudoNone)) throw new Error('sudo worked without a password');
 
     step('inside the Ubuntu PC: what it is, and its internet comes from bob');
     let out = '';
@@ -221,7 +242,7 @@ async function main() {
     await waitFor(() => /web=\d+/.test(out), 120000, 'the checks inside the PC');
     console.log(out.split(/\r?\n/).filter((l) => /os=|Mozilla|fcdata|web=/.test(l)).map((l) => `    | ${l}`).join('\n'));
     await bob.call('terminal.close', { termId });
-    if (!/os=Ubuntu 24\.04/.test(out)) throw new Error('not Ubuntu 24.04');
+    if (!new RegExp(`os=Ubuntu ${OS_NAME.replace('.', '\\.')}`).test(out)) throw new Error(`not Ubuntu ${OS_NAME}`);
     if (/web=000/.test(out) || !(bob.renterRole.proxy?.bytes > 0)) throw new Error("the PC's internet did not come through bob");
 
     step('bob opens the desktop screen');
@@ -245,7 +266,7 @@ async function main() {
       panel = colorsOf(shot, 26);
     } while ((colors.size < 20 || panel.size < 4) && Date.now() < until);
     fs.mkdirSync(OUT, { recursive: true });
-    const file = path.join(OUT, 'ubuntu-desktop.png');
+    const file = path.join(OUT, `ubuntu-desktop-${OS}.png`);
     fs.writeFileSync(file, png(shot.width, shot.height, shot.pixels));
     console.log(`  screenshot ${shot.width}x${shot.height} "${shot.name}", ${colors.size} colours (top bar ${panel.size}) -> ${file}`);
     if (colors.size < 20 || panel.size < 4) {
