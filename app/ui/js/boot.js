@@ -1,14 +1,16 @@
 'use strict';
 // The "Starting your computer" window (boot.html?id=<rentalId>, opened by the main process for one mini-PC): the start
-// progress with a rough time-left guess, the mini-PC's screen while it starts (the text it prints; it comes from the
-// host, so it is only ever shown as text), and when it is ready: the main window opens it (terminal or Ubuntu desktop)
-// and this window closes. Closing this window never stops the computer.
+// progress, the mini-PC's screen while it starts (the text it prints; it comes from the host, so it is only ever shown
+// as text), and when it is ready: the main window opens it (terminal or Ubuntu desktop) and this window closes.
+// Closing this window never stops the computer.
+// While the host is still getting Ubuntu ready (one time), the window shows THAT first: "Getting Ubuntu ready" with the
+// host's real progress (it moves every second: MB downloaded, parts installed), its screen, and two ways out:
+// "Use Alpine instead (starts now)" and "Cancel (free)".
 (function () {
   const { h, setText, show, num, ui } = FC;
   const rentalId = new URLSearchParams(location.search).get('id') || '';
   const OS_NAME = { alpine: 'Alpine Linux', ubuntu: 'Ubuntu Linux', terminal: 'Terminal' };
-  // Rough seconds left when each step starts. "Getting Ubuntu ready" (image) only happens once per host: it is guessed
-  // from how fast its % moves, plus the usual Ubuntu start after it.
+  // Rough seconds left when each step starts (not used while Ubuntu gets ready: that shows the real numbers).
   const TYPICAL = {
     small: { asking: 45, disk: 40, booting: 25, connecting: 5 },
     ubuntu: { asking: 150, disk: 145, image: 150, booting: 120, connecting: 10 },
@@ -28,6 +30,7 @@
   let autoTimer = 0;
   let opening = false;
   let callFailures = 0;
+  let cancelled = false;
 
   function build() {
     const root = document.getElementById('boot');
@@ -50,13 +53,18 @@
     r.text = h('pre', { class: 'boot-screen-text', id: 'boot-screen-text', hidden: true });
     r.screen = h('div', { class: 'boot-screen', id: 'boot-screen', tabindex: '0', role: 'region', aria: { label: "Your computer's screen" } }, r.wait, r.text);
     r.note = h('p', { class: 'boot-note', id: 'boot-note', text: 'Closing this window does not stop your computer. It keeps starting. You can open it from My stuff.' });
+    r.alpine = ui.button('Use Alpine instead (starts now)', { kind: 'soft', id: 'boot-alpine', icon: 'terminal', onClick: useAlpine });
+    r.alpine.hidden = true;
+    r.cancel = ui.button('Cancel (free)', { kind: 'ghost', id: 'boot-cancel', onClick: cancelComputer });
+    r.cancel.hidden = true;
+    r.choices = h('div', { class: 'boot-choices', id: 'boot-choices', hidden: true }, r.alpine, r.cancel);
     r.close = ui.button('Close', { kind: 'soft', id: 'boot-close', onClick: closeWindow });
     r.open = ui.button('Open my computer', { kind: 'primary', id: 'boot-open', icon: 'play', onClick: openComputer });
     r.open.hidden = true;
     root.append(
       h('header', { class: 'boot-head' }, r.icon, h('div', { class: 'boot-titles' }, r.title, r.sub)),
       h('section', { class: 'boot-status', aria: { label: 'How far it is' } },
-        h('div', { class: 'boot-step-row' }, r.step, r.pct), r.bar, r.eta, r.detail),
+        h('div', { class: 'boot-step-row' }, r.step, r.pct), r.bar, r.eta, r.detail, r.choices),
       r.free, r.problem, r.screen,
       h('footer', { class: 'boot-foot' }, r.note, h('div', { class: 'boot-actions' }, r.close, r.open)),
     );
@@ -101,10 +109,11 @@
   }
 
   function setProgress(pct, label) {
-    const p = Math.max(0, Math.min(100, Math.round(num(pct))));
+    const exact = Math.max(0, Math.min(100, num(pct)));
+    const p = Math.floor(exact);
     setText(refs.step, label);
     setText(refs.pct, `${p}%`);
-    refs.fill.style.width = `${p}%`;
+    refs.fill.style.width = `${exact}%`; // moves a little every second, even between whole numbers
     refs.bar.setAttribute('aria-valuenow', String(p));
     refs.bar.setAttribute('aria-valuetext', `${label}, ${p}%`);
   }
@@ -133,13 +142,29 @@
     show(refs.screen, lines.length > 0 || !!wait);
   }
 
+  function setTitle(text) {
+    if (refs.title.textContent !== text) {
+      setText(refs.title, text);
+      document.title = text;
+    }
+  }
+
+  // The two ways out while it is not on yet: "Use Alpine instead" (only while the host gets Ubuntu ready, or could
+  // not) and "Cancel (free)" (nothing used yet).
+  function setActions(info) {
+    show(refs.alpine, !finished && !!info.canUseAlpine);
+    show(refs.cancel, !finished && !cancelled && info.found !== false && num(info.spentCredits) === 0);
+    show(refs.choices, !refs.alpine.hidden || !refs.cancel.hidden);
+  }
+
   function render(info) {
     const osName = OS_NAME[info.os] || '';
     const host = info.hostName || info.host || '';
     setText(refs.sub, [osName, host ? `Runs on ${host}` : ''].filter(Boolean).join(' · '));
-    if (info.os === 'ubuntu' && refs.icon.dataset.icon !== 'desktop') {
-      refs.icon.dataset.icon = 'desktop';
-      refs.icon.replaceChildren(FC.icon('desktop'));
+    const wantIcon = info.os === 'ubuntu' ? 'desktop' : 'cpu';
+    if (refs.icon.dataset.icon !== wantIcon) {
+      refs.icon.dataset.icon = wantIcon;
+      refs.icon.replaceChildren(FC.icon(wantIcon));
     }
     if (!info.found) {
       // Right after renting, this PC may not know the new computer for a moment.
@@ -154,7 +179,8 @@
       return;
     }
     if (FAILED[info.state]) {
-      fail(FAILED[info.state], info.message || 'It stopped before it was ready.');
+      if (cancelled) done('Cancelled', 'No credits were used.');
+      else fail(FAILED[info.state], info.message || 'It stopped before it was ready.');
       renderScreen(info);
       return;
     }
@@ -164,21 +190,88 @@
       return;
     }
     const s = info.start || { pct: 95, step: 'connecting', text: 'Connecting' };
-    setProgress(s.pct, s.text || 'Starting…');
-    setText(refs.eta, etaText(info));
-    const msg = String(info.message || '');
-    setDetail(msg && !/^(Starting|Ready)…?$/.test(msg) && msg !== s.text ? msg : '');
+    const prep = s.step === 'image' && s.prep && typeof s.prep === 'object' ? s.prep : null;
+    if (prep) {
+      // The host is getting a system ready (one time): its own real progress, not a guess.
+      const ubuntu = prep.what !== 'small';
+      setTitle(ubuntu ? 'Getting Ubuntu ready' : 'Getting your computer ready');
+      setProgress(prep.pct, prep.label || 'Getting Ubuntu ready');
+      setText(refs.eta, ubuntu ? 'This PC gets Ubuntu ready one time. Then your computer starts right here.'
+        : 'This PC gets its mini-PC system ready one time. Then your computer starts right here.');
+      setDetail(String(prep.detail || ''));
+    } else {
+      setTitle('Starting your computer');
+      setProgress(s.pct, s.text || 'Starting…');
+      setText(refs.eta, etaText(info));
+      const msg = String(info.message || '');
+      setDetail(msg && !/^(Starting|Ready)…?$/.test(msg) && msg !== s.text ? msg : '');
+    }
+    // The Ubuntu setup could not finish: say so (it can still switch to Alpine).
+    const problem = info.canUseAlpine && !prep && /could not get Ubuntu ready/i.test(String(info.message || '')) ? String(info.message) : '';
+    setText(refs.problem, problem);
+    show(refs.problem, !!problem);
+    setActions(info);
     renderScreen(info);
+  }
+
+  async function useAlpine() {
+    try {
+      await ui.busy(refs.alpine, () => FC.call('rental.useAlpine', { rentalId }), 'Switching…');
+      FC.toast('success', 'Switched to Alpine Linux. It starts now.');
+      stepKey = '';
+      show(refs.alpine, false);
+    } catch (_) {
+      // the toast says why (an older host can't switch: Cancel is free)
+    }
+  }
+
+  async function cancelComputer() {
+    const ok = await FC.confirm({
+      title: 'Cancel this computer?',
+      text: "It's free: it is not on yet, so no credits are used.",
+      yes: 'Cancel it',
+      no: 'Keep waiting',
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      await ui.busy(refs.cancel, () => FC.call('rental.end', { rentalId }), 'Cancelling…');
+      cancelled = true;
+      done('Cancelled', 'No credits were used.');
+    } catch (_) {
+      // toast already shown
+    }
+  }
+
+  // Cancelled by me: a calm ending (not a failure), and the window closes by itself.
+  function done(title, message) {
+    if (finished) return;
+    finished = true;
+    clearTimeout(autoTimer);
+    setTitle(title);
+    setText(refs.step, title);
+    setText(refs.eta, message);
+    setDetail('');
+    show(refs.problem, false);
+    show(refs.alpine, false);
+    show(refs.cancel, false);
+    show(refs.choices, false);
+    show(refs.open, false);
+    setText(refs.note, 'This window closes by itself.');
+    setTimeout(closeWindow, 2500);
   }
 
   function ready(info) {
     finished = true;
-    document.title = 'Your computer is ready!';
-    setText(refs.title, 'Your computer is ready!');
+    setTitle('Your computer is ready!');
     refs.bar.classList.add('is-done');
     setProgress(100, 'Ready');
     setText(refs.eta, 'Opening it for you…');
     setDetail('');
+    show(refs.problem, false);
+    show(refs.alpine, false);
+    show(refs.cancel, false);
+    show(refs.choices, false);
     setText(refs.free, "It's on now, so it uses your credits. Stop it in My stuff when you're done.");
     setText(refs.note, info.os === 'ubuntu' ? 'It opens as a desktop in the FastCompute window.' : 'It opens as a terminal in the FastCompute window.');
     show(refs.open, true);
@@ -188,8 +281,7 @@
   function fail(title, message) {
     finished = true;
     clearTimeout(autoTimer);
-    document.title = title;
-    setText(refs.title, title);
+    setTitle(title);
     refs.bar.classList.add('is-failed');
     setText(refs.step, 'Stopped');
     setText(refs.eta, '');
@@ -198,6 +290,9 @@
     show(refs.problem, true);
     setText(refs.note, 'You can close this window.');
     show(refs.open, false);
+    show(refs.alpine, false);
+    show(refs.cancel, false);
+    show(refs.choices, false);
   }
 
   async function openComputer() {

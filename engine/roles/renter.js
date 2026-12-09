@@ -45,11 +45,38 @@ function startStep(hostText) {
   const t = String(hostText || '');
   if (/Ubuntu desktop ready/i.test(t)) {
     const m = /(\d{1,3})\s*%/.exec(t); // the host's real progress while it makes the Ubuntu desktop (one time)
-    return { pct: 20 + Math.round(Math.min(100, m ? Number(m[1]) : 0) * 0.4), step: 'image', text: 'Getting Ubuntu ready' };
+    const p = Math.min(100, m ? Number(m[1]) : 0);
+    return {
+      pct: 20 + Math.round(p * 0.4), step: 'image', text: 'Getting Ubuntu ready',
+      prep: { what: 'ubuntu', pct: p, label: 'Getting Ubuntu ready', detail: '' },
+    };
   }
   if (/Getting the mini-PC ready|Preparing mini-PCs/i.test(t)) return { ...START.disk };
   if (/Starting the mini-PC|Restarting the mini-PC|still starting/i.test(t)) return { ...START.booting };
   return { ...START.asking };
+}
+
+// The live start progress a host sends every second on the boot screen tunnel (host.js streamConsole, framed). The
+// host is not trusted: only known words and plain short text are kept.
+const LIVE_STATES = ['preparing', 'booting', 'running', 'error'];
+const PREP_STEPS = ['download', 'setup', 'pack', 'check'];
+const LIVE_FRESH_MS = 8000;
+const shortText = (v, max) => cleanConsoleLine(typeof v === 'string' ? v : '').slice(0, max);
+function cleanLive(p) {
+  if (!p || typeof p !== 'object') return null;
+  const prep = p.prep && typeof p.prep === 'object' ? {
+    what: p.prep.what === 'small' ? 'small' : 'ubuntu',
+    pct: Math.max(0, Math.min(100, Math.round((Number(p.prep.pct) || 0) * 10) / 10)),
+    step: PREP_STEPS.includes(p.prep.step) ? p.prep.step : 'setup',
+    label: shortText(p.prep.label, 60),
+    detail: shortText(p.prep.detail, 120),
+  } : null;
+  return {
+    state: LIVE_STATES.includes(p.state) ? p.state : null,
+    os: p.os === 'ubuntu' ? 'ubuntu' : 'terminal',
+    text: shortText(p.text, 300),
+    prep,
+  };
 }
 
 // The "Starting your computer" window shows a starting mini-PC's screen: the text it prints while it boots (its serial
@@ -686,7 +713,7 @@ class RenterRole extends EventEmitter {
     const starting = !!ui.start && ui.state !== 'requested';
     let c = this.consoles.get(id);
     if (!c && starting) {
-      c = { text: new ConsoleText(), stream: null, connecting: false, unsupported: false, closed: false, retryAt: 0, failures: 0, askedAt: 0 };
+      c = { text: new ConsoleText(), stream: null, connecting: false, unsupported: false, closed: false, retryAt: 0, failures: 0, askedAt: 0, live: null };
       this.consoles.set(id, c);
       this.startConsoleSweep();
     }
@@ -696,11 +723,16 @@ class RenterRole extends EventEmitter {
       if (starting && ui.start.step !== 'connecting') this.connectConsole(id, c);
       else if (!ui.start) this.closeConsoleStream(c);
     }
+    const waitingForUbuntu = ui.os === 'ubuntu' && ui.start?.step === 'image' && (ui.start.prep?.what || 'ubuntu') === 'ubuntu';
+    const ubuntuFailed = ui.os === 'ubuntu' && /could not get Ubuntu ready/i.test(String(ui.message || ''));
     return {
       found: true, state: ui.state, ready: ui.state === 'active' && !ui.start, start: ui.start, os: ui.os,
       host: ui.host, hostName: ui.hostName, message: ui.message, startedAt: ui.startedAt,
       screen: c && !c.unsupported ? (c.stream ? 'live' : 'waiting') : 'none',
       lines: c ? c.text.snapshot() : [],
+      spentCredits: ui.spentCredits,
+      // "Use Alpine instead (starts now)": while its host is still getting Ubuntu ready, or could not
+      canUseAlpine: waitingForUbuntu || ubuntuFailed,
     };
   }
 
@@ -709,7 +741,8 @@ class RenterRole extends EventEmitter {
     const row = this.renting.find((x) => x.rental_id === id);
     if (!row || ENDED.has(row.state) || row.state === 'requested' || row.host?.online === false) return;
     c.connecting = true;
-    this.openTunnel(row, { kind: 'console' }, 20000).then((stream) => {
+    // framed: hosts from V0.0.1.9 also send the start progress every second (older hosts ignore it: plain text)
+    this.openTunnel(row, { kind: 'console', framed: 1 }, 20000).then((stream) => {
       c.connecting = false;
       if (c.closed || this.consoles.get(id) !== c) {
         stream.destroy();
@@ -718,14 +751,39 @@ class RenterRole extends EventEmitter {
       c.stream = stream;
       c.failures = 0;
       let fresh = true;
-      stream.on('data', (d) => {
+      const screen = (d) => {
         // Every connection starts with the last part of the screen again: start the text over.
         if (fresh) {
           fresh = false;
           c.text = new ConsoleText();
         }
         c.text.write(d);
-      });
+      };
+      if (stream.status?.framed === 1) {
+        const decoder = new StringDecoder('utf8');
+        let buf = '';
+        stream.on('data', (d) => {
+          buf += decoder.write(d);
+          for (let nl = buf.indexOf('\n'); nl >= 0; nl = buf.indexOf('\n')) {
+            const line = buf.slice(0, nl);
+            buf = buf.slice(nl + 1);
+            let f = null;
+            try { f = JSON.parse(line); } catch { /* not a frame */ }
+            if (f && typeof f.t === 'string') {
+              screen(Buffer.from(f.t, 'base64'));
+            } else if (f && f.p) {
+              const live = cleanLive(f.p);
+              if (live) {
+                c.live = { ...live, at: Date.now() };
+                this.emit('changed'); // the start bars move every second
+              }
+            }
+          }
+          if (buf.length > 2 * 1024 * 1024) stream.destroy(); // a "line" that never ends: not a FastCompute host
+        });
+      } else {
+        stream.on('data', screen);
+      }
       const gone = () => {
         if (c.stream !== stream) return;
         c.stream = null;
@@ -1098,7 +1156,8 @@ class RenterRole extends EventEmitter {
   }
 
   // Where a starting mini-PC is: asking the host -> making the disk -> getting Ubuntu ready (Ubuntu only, while
-  // the host still makes it) -> starting -> connecting. Read from what the host last answered.
+  // the host still makes it) -> starting -> connecting. From the host's live progress while a "Starting your computer"
+  // window shows it (every second), else from what the host last answered.
   startOf(r) {
     if (r.kind !== 'minipc') return null;
     if (r.state === 'requested') return { ...START.asking };
@@ -1108,7 +1167,48 @@ class RenterRole extends EventEmitter {
     if (s.state === 'ready' || s.state === 'error' || this.startedOnce(r)) return null;
     if (s.state === 'unlocking') return { ...START.connecting };
     if (r.host?.online === false) return { ...START.asking };
+    const live = this.liveOf(r.rental_id);
+    if (live?.prep) {
+      const p = live.prep;
+      return {
+        pct: 20 + Math.round(p.pct * 0.4), step: 'image', text: p.what === 'ubuntu' ? 'Getting Ubuntu ready' : 'Making your disk',
+        prep: { ...p },
+      };
+    }
+    if (live?.state === 'booting') return { ...START.booting };
+    if (live?.state === 'running') return { ...START.connecting };
     return startStep(s.message);
+  }
+
+  // The host's live start progress for one of my mini-PCs, if it came in the last few seconds (else null).
+  liveOf(rentalId) {
+    const live = this.consoles.get(rentalId)?.live;
+    return live && Date.now() - live.at <= LIVE_FRESH_MS ? live : null;
+  }
+
+  // "Use Alpine instead" in the "Starting your computer" window: my Ubuntu PC whose host is still getting Ubuntu ready
+  // (or could not) starts the small Linux right away instead. Hosts from V0.0.1.9 can; older ones say no.
+  async useAlpine(rentalId) {
+    const id = String(rentalId || '');
+    const row = this.renting.find((x) => x.rental_id === id && x.kind === 'minipc' && !ENDED.has(x.state));
+    if (!row) throw new Error('This computer is not in your list any more.');
+    if (this.osOf(row) !== 'ubuntu') return { os: this.osOf(row) };
+    let stream;
+    try {
+      stream = await this.openTunnel(row, { kind: 'system', os: 'terminal' }, 30000);
+    } catch (e) {
+      if (/unknown request/i.test(e.message)) {
+        throw new Error('This host has an older FastCompute, so it can not switch. Cancel (it is free) and rent Alpine instead.');
+      }
+      throw new Error(friendly(e));
+    }
+    stream.destroy();
+    this.setOs(id, 'alpine');
+    this.log(`rental ${id.slice(0, 8)}: switched to Alpine`);
+    const c = this.consoles.get(id);
+    if (c) c.live = null;
+    this.emit('changed');
+    return { os: 'alpine' };
   }
 }
 

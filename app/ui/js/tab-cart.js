@@ -226,7 +226,7 @@
     {
       os: 'ubuntu', name: 'Ubuntu Linux', icon: 'desktop', short: 'A desktop with windows.',
       what: 'A full desktop with windows and Firefox. Needs at least 2 GB of memory.',
-      start: 'Only on a PC that already has Ubuntu ready. It starts in about a minute.',
+      start: 'It starts in about a minute.',
       good: 'Good for browsing the web and apps with windows.',
     },
     {
@@ -273,10 +273,11 @@
 
   // "Pick a system": 3 big cards (a radio group: arrows move, click or Enter/Space picks). The box under them
   // tells about the card under the mouse or with the keyboard focus (else the picked one).
-  // Ubuntu needs 2 GB of memory and a PC whose host already has Ubuntu ready (desktopReady).
+  // Ubuntu needs 2 GB of memory and a PC that has Ubuntu ready or is getting it ready right now (desk from desktopOf:
+  // { ready, soon, pct }; soon = the renter watches it get ready, free until it starts).
   // Resolves { os, keepFiles } or null.
-  const UBUNTU_NOT_READY = 'This PC is still getting Ubuntu ready. Pick Alpine, or another PC.';
-  function pickSystem(pc, desktopReady) {
+  const UBUNTU_NOT_READY = "This PC can't run Ubuntu right now. Pick Alpine, or another PC.";
+  function pickSystem(pc, desk) {
     const bigEnough = num(pc.ramGb) >= 2;
     let picked = 'terminal';
     let showing = null;
@@ -288,13 +289,19 @@
     const infoNo = h('p', { class: 'sys-info-line sys-info-no', hidden: true });
     const info = h('div', { class: 'sys-info', id: 'sys-info', role: 'status', aria: { live: 'polite' } }, infoName, infoWhat, infoStart, infoGood, infoNo);
     const sysOf = (os) => SYSTEMS.find((x) => x.os === os);
-    const blocked = (os) => os === 'ubuntu' && (!bigEnough || !desktopReady);
+    const blocked = (os) => os === 'ubuntu' && (!bigEnough || (!desk.ready && !desk.soon));
+    const startText = (sys) => {
+      if (sys.os !== 'ubuntu' || desk.ready || !desk.soon) return sys.start || '';
+      const pct = desk.pct === null || desk.pct === undefined ? '' : ` (${Math.floor(num(desk.pct))}%)`;
+      return `This PC is getting Ubuntu ready${pct}. You watch it get ready, and it's free until your computer starts.`;
+    };
     function paintInfo() {
       const sys = sysOf(showing || picked);
       setText(infoName, sys.name);
       setText(infoWhat, sys.what);
-      setText(infoStart, sys.start || '');
-      show(infoStart, !!sys.start);
+      const start = startText(sys);
+      setText(infoStart, start);
+      show(infoStart, !!start);
       setText(infoGood, sys.good);
       let no = '';
       if (blocked(sys.os)) no = bigEnough ? UBUNTU_NOT_READY : `Your PC has ${num(pc.ramGb)} GB of memory. Change it to 2 GB or more in My cart to pick Ubuntu.`;
@@ -320,7 +327,7 @@
       },
       h('span', { class: 'sys-icon', aria: { hidden: 'true' } }, FC.icon(sys.icon)),
       h('span', { class: 'sys-name', text: sys.name }),
-      h('span', { class: 'sys-short', text: off ? (bigEnough ? 'Not ready on this PC yet' : 'Needs 2 GB of memory') : sys.short }));
+      h('span', { class: 'sys-short', text: off ? (bigEnough ? "Can't run on this PC now" : 'Needs 2 GB of memory') : sys.short }));
       if (off) card.classList.add('is-off');
       card.addEventListener('click', () => pick(sys.os));
       card.addEventListener('mouseenter', () => { showing = sys.os; paintInfo(); });
@@ -363,9 +370,9 @@
   }
 
   let assembling = false;
-  // Does the cart's PC have Ubuntu ready? A fresh look at the market (the Rent page's list if that fails).
-  // Hosts that don't say (older apps) count as not ready.
-  async function desktopReadyOf(pc) {
+  // Can the cart's PC start Ubuntu? A fresh look at the market (the Rent page's list if that fails): { ready, soon, pct }.
+  // ready: Ubuntu is ready there. soon: that PC is getting it ready right now (hub v12). Older hosts only say ready or not.
+  async function desktopOf(pc) {
     let o = null;
     try {
       const list = await FC.call('market.list', { kind: 'minipc', limit: 50 }, { quiet: true });
@@ -373,7 +380,8 @@
     } catch (_) {
       o = FC.offerById ? FC.offerById(pc.offerId) : null;
     }
-    return !!o && o.desktopReady === true;
+    const ready = !!o && o.desktopReady === true;
+    return { ready, soon: !!o && !ready && o.desktopState === 'building', pct: o ? o.desktopPct : null };
   }
   async function assemble(btn) {
     if (assembling) return;
@@ -399,7 +407,7 @@
         if (answer === 'more') goRentPcs();
         if (answer !== 'build') return;
       }
-      const choice = await pickSystem(pc, await desktopReadyOf(pc));
+      const choice = await pickSystem(pc, await desktopOf(pc));
       if (!choice) return;
       // The FastCompute rules, every time before a computer starts.
       const rules = await FC.askRules();

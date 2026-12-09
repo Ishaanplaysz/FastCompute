@@ -85,7 +85,12 @@ function peopleMax(c = {}) {
 function peopleOf(c = {}) {
   return clamp(Math.round(Number(c.slots) || 1), 1, peopleMax(c));
 }
-const UBUNTU_NOT_READY = 'This PC is still getting Ubuntu ready. Pick Alpine or Terminal, or another PC.';
+const UBUNTU_NOT_READY = 'This PC can not get Ubuntu ready right now. Pick Alpine or Terminal, or another PC.';
+// What hosts tell the hub about their Ubuntu desktop (hub v12 list_offers desktop_state).
+const DESKTOP_STATES = ['idle', 'building', 'ready', 'error', 'unsupported'];
+// Ubuntu can be rented from a hub offer (snake_case) when that PC has it ready, or is getting it ready right now
+// (the renter watches it get ready, free until it starts). Older hosts and hubs only say ready or not.
+const ubuntuCanStart = (o) => o.desktop_ready === true || o.desktop_state === 'building';
 
 function specFromDb(spec = {}) {
   const out = {};
@@ -729,10 +734,14 @@ class Engine extends EventEmitter {
   }
 
   deviceInfo() {
+    const desk = this.hostRole?.ubuntuImage;
     return {
       cpu: this.machine.cpuModel, cores: this.machine.cores, ram_gb: this.machine.ramGb,
       gpu_name: this.machine.gpuSupported ? this.machine.gpuName : null, accel: this.machine.accel,
-      ubuntu_ready: this.hostRole?.ubuntuImage?.state === 'ready',
+      ubuntu_ready: desk?.state === 'ready',
+      // hub v12: renters may also pick Ubuntu while it gets ready here (they watch it; free until it starts)
+      ubuntu_state: desk?.state || 'idle',
+      ubuntu_pct: Math.max(0, Math.min(100, Math.floor(Number(desk?.progress) || 0))),
     };
   }
 
@@ -1149,6 +1158,10 @@ class Engine extends EventEmitter {
       gpuName: o.gpu_name || null,
       cpuModel: o.cpu_model || null,
       desktopReady: o.kind === 'minipc' && !!o.desktop_ready, // the Ubuntu desktop is ready on that PC (starts in a minute)
+      // hub v12: 'building' = that PC is getting Ubuntu ready right now (desktopPct %): it can be picked too, the renter
+      // watches it get ready. null: an older host or hub (then only desktopReady counts).
+      desktopState: o.kind === 'minipc' && DESKTOP_STATES.includes(o.desktop_state) ? o.desktop_state : null,
+      desktopPct: o.kind === 'minipc' && Number.isFinite(Number(o.desktop_pct)) && o.desktop_pct !== null ? Number(o.desktop_pct) : null,
       // A PC split into places (hub v11): how many people may rent it at once (null: not split), how many places are
       // free, and the most one person may rent (cap is never more than that).
       slots: o.kind === 'minipc' && Number(o.slots) > 0 ? Number(o.slots) : null,
@@ -1184,17 +1197,20 @@ class Engine extends EventEmitter {
     let offer = offerId;
     if (!offer) {
       const list = await this.hub.rpc('list_offers', { p_kind: 'minipc', p_need: spec, p_limit: 20 });
-      const ok = list.find((o) => o.prices && (pay !== 'cash_hours' || o.accept_cash_hours) && (system !== 'ubuntu' || o.desktop_ready === true));
+      const fits = (o) => o.prices && (pay !== 'cash_hours' || o.accept_cash_hours);
+      // Ubuntu: a PC that has it ready first, else one that is getting it ready right now.
+      const ok = system !== 'ubuntu' ? list.find(fits)
+        : list.find((o) => fits(o) && o.desktop_ready === true) || list.find((o) => fits(o) && ubuntuCanStart(o));
       if (!ok) {
-        throw new Error(system === 'ubuntu' ? 'No host with Ubuntu ready has that much free right now. Pick Alpine or Terminal, or try smaller numbers.'
+        throw new Error(system === 'ubuntu' ? 'No host with Ubuntu has that much free right now. Pick Alpine or Terminal, or try smaller numbers.'
           : pay === 'cash_hours' ? 'No host that takes Bonus hours has that much free right now.' : 'No host has that much free right now. Try smaller numbers.');
       }
       offer = ok.offer_id;
     } else if (system === 'ubuntu') {
-      // Ubuntu only starts on a PC whose host already has it ready (hosts that don't say count as not ready).
+      // Ubuntu only starts on a PC that has it ready or is getting it ready now (hosts that don't say count as not ready).
       const list = await this.hub.rpc('list_offers', { p_kind: 'minipc', p_need: spec, p_limit: 50 });
       const listed = list.find((o) => o.offer_id === offer);
-      if (listed && listed.desktop_ready !== true) throw new Error(UBUNTU_NOT_READY);
+      if (listed && !ubuntuCanStart(listed)) throw new Error(UBUNTU_NOT_READY);
     }
     const r = await this.hub.rpc('create_rental', {
       p_offer: offer, p_renter_device: this.identity.deviceId, p_spec: spec, p_backup: !!backup && pay === 'platform',
@@ -1571,6 +1587,7 @@ class Engine extends EventEmitter {
       case 'rental.end': return this.endRental(p);
       case 'rental.answer': return this.answerRequest(p);
       case 'rental.bootConsole': this.requireUser(); return this.renterRole.bootConsole(p.rentalId);
+      case 'rental.useAlpine': this.requireUser(); return this.renterRole.useAlpine(p.rentalId);
       case 'desktop.open': this.requireUser(); return this.renterRole.openDesktop(p);
       case 'desktop.close': return this.renterRole.closeDesktop(p);
       case 'wallet.history': return this.walletHistory();

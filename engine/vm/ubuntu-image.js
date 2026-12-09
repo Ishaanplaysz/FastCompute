@@ -36,6 +36,23 @@ const verifiedPath = () => path.join(paths.imagesDir(), `${VERSION}.verified.jso
 const workDir = () => path.join(paths.imagesDir(), `${VERSION}.build`);
 const sourcePath = () => path.join(paths.downloadsDir(), UBUNTU.file);
 
+// The "FCB:<percent>" steps guest-ubuntu/provision.sh prints, in order (the bar moves inside each one too).
+const BUILD_STEPS = [12, 14, 15, 20, 35, 50, 58, 60, 65, 70, 80, 85];
+// The whole bar (0..100) is shared out by how long each part usually takes (8 Dec 2026 on a Core Ultra 7, about
+// 10 minutes): download 1-30, setup 30-77 (FCB percent -> bar, in between straight lines), packing 77-94, checking
+// 94-99. So it moves at about the same speed all the way, every second.
+const SETUP_MAP = [[0, 30], [12, 34], [15, 35], [20, 39], [35, 45], [50, 62], [58, 71], [60, 73], [85, 75], [100, 77]];
+const mapSetup = (raw) => {
+  const r = Math.max(0, Math.min(100, Number(raw) || 0));
+  for (let i = 1; i < SETUP_MAP.length; i++) {
+    const [a, pa] = SETUP_MAP[i - 1];
+    const [b, pb] = SETUP_MAP[i];
+    if (r <= b) return pa + ((r - a) / (b - a)) * (pb - pa);
+  }
+  return 77;
+};
+const mb = (bytes) => Math.round(bytes / 1e6);
+
 function readJson(file) {
   try {
     return JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -88,7 +105,7 @@ function download(url, file, onProgress) {
         got += d.length;
         if (total && Date.now() - last > 1000) {
           last = Date.now();
-          onProgress(got / total);
+          onProgress(got / total, got, total);
         }
       });
       res.pipe(out);
@@ -114,7 +131,9 @@ async function ensureSource(log, progress) {
   }
   if (fs.existsSync(file) && (await hashFile(file, 'sha256')) === expected) return file;
   log(`downloading ${UBUNTU.file}`);
-  await download(`${UBUNTU.base}/${UBUNTU.file}`, file, (f) => progress(Math.round(2 + f * 18), `downloading Ubuntu (${Math.round(f * 100)}%)`));
+  await download(`${UBUNTU.base}/${UBUNTU.file}`, file, (f, got, total) => progress(1 + f * 29, 'downloading Ubuntu',
+    { step: 'download', detail: `${mb(got)} of ${mb(total)} MB` }));
+  progress(30, 'checking the download', { step: 'download' });
   const actual = await hashFile(file, 'sha256');
   if (actual !== expected) {
     await fsp.rm(file, { force: true });
@@ -138,9 +157,18 @@ async function verifyExisting(log) {
 }
 
 async function build(log, onProgress) {
-  const progress = (pct, text) => {
-    log(`[${pct}%] ${text}`);
-    try { onProgress(pct, text); } catch { /* caller's problem */ }
+  let loggedText = '';
+  let loggedAt = 0;
+  // pct: the whole bar (0..100, one decimal). text: what it does now. extra.step: download | setup | pack | check;
+  // extra.detail: the numbers (e.g. "412 of 598 MB", "installed 120 of 153 parts"). Logged when the text changes.
+  const progress = (pct, text, extra = {}) => {
+    const p = Math.max(0, Math.min(100, Math.round(Number(pct) * 10) / 10));
+    if (text !== loggedText || Date.now() - loggedAt >= 15000) {
+      loggedText = text;
+      loggedAt = Date.now();
+      log(`[${Math.floor(p)}%] ${text}${extra.detail ? ` (${extra.detail})` : ''}`);
+    }
+    try { onProgress(p, text, { step: extra.step || 'setup', detail: extra.detail || '' }); } catch { /* caller's problem */ }
   };
   const dir = paths.imagesDir();
   const work = workDir();
@@ -148,7 +176,7 @@ async function build(log, onProgress) {
   await fsp.rm(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   await fsp.mkdir(work, { recursive: true });
 
-  progress(1, 'getting Ubuntu 24.04');
+  progress(1, 'getting Ubuntu 24.04', { step: 'download' });
   const src = await ensureSource(log, progress);
 
   const root = path.join(work, 'root.qcow2');
@@ -166,24 +194,32 @@ async function build(log, onProgress) {
   }));
 
   const accel = await qemu.resolveAccel('auto');
-  progress(20, `installing the desktop (${accel})`);
+  progress(30, `starting the setup computer (${accel})`);
   const result = await runBuilder({
-    accel, root, cidata, serialLog, log, memMb: 3072, timeoutMs: BUILD_TIMEOUT_MS, what: 'Ubuntu image',
-    progress: (pct, text) => progress(Math.min(84, 20 + Math.round(((pct - 10) / 70) * 64)), text),
+    accel, root, cidata, serialLog, log, memMb: 3072, timeoutMs: BUILD_TIMEOUT_MS, what: 'Ubuntu image', steps: BUILD_STEPS,
+    progress: (pct, text, info) => progress(mapSetup(info ? info.raw : (pct - 10) / 0.7), text, { detail: info?.detail }),
   });
 
-  progress(85, 'compressing the image');
+  progress(77, 'packing Ubuntu', { step: 'pack' });
   const out = path.join(work, `${VERSION}.qcow2`);
+  let packedAt = 0;
+  // qemu-img -p prints "(45.67/100%)" while it works.
+  const onPack = (s) => {
+    const all = [...String(s).matchAll(/\(\s*([\d.]+)\/100%\)/g)];
+    if (!all.length || Date.now() - packedAt < 1000) return;
+    packedAt = Date.now();
+    progress(77 + (Math.min(100, Number(all[all.length - 1][1])) / 100) * 17, 'packing Ubuntu', { step: 'pack' });
+  };
   try {
-    await qemu.qemuImg(['convert', '-c', '-m', '8', '-W', '-O', 'qcow2', root, out], { timeoutMs: 60 * 60_000 });
+    await qemu.qemuImg(['convert', '-p', '-c', '-m', '8', '-W', '-O', 'qcow2', root, out], { timeoutMs: 60 * 60_000, onStdout: onPack });
   } catch (err) {
     log(`parallel compression failed (${err.message.split('\n')[0]}); retrying sequentially`);
     await fsp.rm(out, { force: true });
-    await qemu.qemuImg(['convert', '-c', '-O', 'qcow2', root, out], { timeoutMs: 60 * 60_000 });
+    await qemu.qemuImg(['convert', '-p', '-c', '-O', 'qcow2', root, out], { timeoutMs: 60 * 60_000, onStdout: onPack });
   }
 
-  progress(95, 'checking the image');
-  const sha256 = await hashFile(out, 'sha256');
+  progress(94, 'checking Ubuntu', { step: 'check' });
+  const sha256 = await hashFile(out, 'sha256', (f) => progress(94 + f * 5, 'checking Ubuntu', { step: 'check' }));
   const size = fs.statSync(out).size;
   const meta = {
     version: VERSION, sha256, size, built: new Date().toISOString(), builtWith: accel,
@@ -198,7 +234,7 @@ async function build(log, onProgress) {
     fs.copyFileSync(serialLog, path.join(dir, `${VERSION}.build.log`));
   } catch { /* the log is optional */ }
   await fsp.rm(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
-  progress(100, `Ubuntu desktop ready (${(size / 2 ** 20).toFixed(0)} MiB)`);
+  progress(100, `Ubuntu desktop ready (${(size / 2 ** 20).toFixed(0)} MiB)`, { step: 'check' });
 }
 
 let inflight = null;
@@ -219,4 +255,4 @@ function ubuntuImageReady() {
   return fs.existsSync(imagePath()) && !!(readJson(metaPath()) || {}).sha256;
 }
 
-module.exports = { ensureUbuntuImage, ubuntuImageReady, imagePath, VERSION };
+module.exports = { ensureUbuntuImage, ubuntuImageReady, imagePath, VERSION, BUILD_STEPS, mapSetup };

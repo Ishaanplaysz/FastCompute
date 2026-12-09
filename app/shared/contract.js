@@ -75,7 +75,11 @@
 //                                            //   are split equally between them (whole cores/GB, at least 1 each)
 //                prices: { cpuCoreHour: number, ramGbHour: number, diskGbDay: number },
 //                used: { cores: number, ramGb: number, diskGb: number }, guests: number,
-//                desktop: { state: 'idle'|'building'|'ready'|'error', progress: number, text: string } },
+//                desktop: { state: 'idle'|'building'|'ready'|'error'|'unsupported', progress: number /*0..100, one decimal*/,
+//                           text: string, step?: 'download'|'setup'|'pack'|'check', label?: string, detail?: string } },
+//                                            //   ^ the Ubuntu desktop renters can pick (made once, in the background, as soon
+//                                            //   as the app opens). While building it changes about every second: label
+//                                            //   e.g. "Downloading Ubuntu", detail e.g. "Downloaded 412 of 598 MB"
 //                                            //   ^ the Ubuntu desktop renters can pick (made once, in the background)
 //     storage: { enabled: boolean, gb: number, folder: string, prices: { storageGb: number }, usedGb: number },
 //                                            //   ^ storageGb: credits per GB, paid once when someone stores (no daily charge)
@@ -103,9 +107,11 @@
 //     os: 'terminal'|'ubuntu'|'alpine'|null, // mini-PCs: the small Linux (terminal), the Ubuntu desktop (desktop.open) or
 //                                            //   Alpine (the same small Linux, with python3, git, nano, curl, htop ready)
 //     computerId: string|null,               // parts built together by cart.assemble share one id: show them as one computer
-//     start: null | { pct: number, step: 'asking'|'disk'|'image'|'booting'|'connecting', text: string },
+//     start: null | { pct: number, step: 'asking'|'disk'|'image'|'booting'|'connecting', text: string,
+//                     prep?: { what: 'ubuntu'|'small', pct: number, label: string, detail: string } },
 //                                            //   ^ only while a mini-PC starts: the progress bar (pct 0..100; image = the host
-//                                            //   still makes the Ubuntu desktop, ubuntu only); null when ready or stopped
+//                                            //   still makes the Ubuntu desktop, ubuntu only, and prep is the host's own
+//                                            //   progress for it); null when ready or stopped
 //     quitAt: string|null,                   // the host gave notice: at this time the rental moves or ends
 //     moving: boolean,                       // true = the mini-PC moves to another PC by itself then
 //     notice: string|null                    // ready-made sentence for the renter, e.g. 'The host is leaving at 14:30. ...'
@@ -169,10 +175,12 @@ const METHODS = {
     + 'using it, so it turned off at once. Taking it back ("Keep sharing"): sharing.update({ kind, enabled: true })',
   'sharing.chooseFolder': '() -> { folder|null }  folder picker for shared storage',
 
-  'market.list': '({ kind: "all"|"minipc"|"storage"|"gpu", need?, limit? (<=50) }) -> [{ offerId, kind, host, hostName, online, fast, cap, prices, acceptCashHours, trust, trustAll, reliability, internet, gpuName, cpuModel, desktopReady, slots, slotsFree, slotCap, estPerHour }]  most trusted first '
+  'market.list': '({ kind: "all"|"minipc"|"storage"|"gpu", need?, limit? (<=50) }) -> [{ offerId, kind, host, hostName, online, fast, cap, prices, acceptCashHours, trust, trustAll, reliability, internet, gpuName, cpuModel, desktopReady, desktopState, desktopPct, slots, slotsFree, slotCap, estPerHour }]  most trusted first '
     + '(hostName: the host\'s username or null: show it instead of host when set) '
     + '(storage prices: { storageGb } credits per GB, paid once) '
-    + '(desktopReady: mini-PCs whose host already has the Ubuntu desktop ready; only those can start Ubuntu, others: "This PC is still getting Ubuntu ready...") '
+    + '(desktopReady: mini-PCs whose host already has the Ubuntu desktop ready (starts in about a minute); desktopState (hub v12, else null): '
+    + '"building" = that PC is getting Ubuntu ready right now (desktopPct %): Ubuntu can be picked there too, the renter watches it get ready '
+    + 'and it is free until it starts; other PCs can not start Ubuntu: "This PC can not get Ubuntu ready right now...") '
     + '(slots: a PC split into places, hub v11: people at the same time, or null; slotsFree: free places; slotCap: { cores, ramGb, diskGb } the most one person may rent; cap is never more than slotCap; PCs with no free place are not listed) '
     + '(internet: always true for hosts on this version, where mini-PCs use the renter\'s own internet; false only from old host apps)',
   'rent.minipc': '({ offerId?, cores, ramGb, diskGb, backup, payWith?: "platform"|"cash_hours", os?: "terminal"|"ubuntu"|"alpine", agreeRules }) -> { rentalId, state }  '
@@ -200,9 +208,15 @@ const METHODS = {
     + 'computer also stops its gpu and storage (storage stays with keepFiles); a "waiting" storage is just removed',
   'rental.answer': '({ rentalId, accept }) -> { state }  host says yes/no to a Bonus-hours request (earns Trust Score)',
   'rental.bootConsole': '({ rentalId }) -> { found, state, ready, start, os, host, hostName, message, startedAt, screen: "live"|"waiting"|"none", '
-    + 'lines: string[] }  the "Starting your computer" window (asks about every second): the mini-PC\'s start progress (like '
-    + 'state.rentals[].start) and its screen while it starts (the last 400 plain-text lines it printed; untrusted, show as text only). '
-    + 'screen none = this host can not show it (older version) or nothing to show; found false = not one of my mini-PCs (any more)',
+    + 'lines: string[], spentCredits: number, canUseAlpine: boolean }  the "Starting your computer" window (asks about every second): the '
+    + 'mini-PC\'s start progress (like state.rentals[].start: while the host gets Ubuntu ready, start.step is "image" and start.prep '
+    + '{ what, pct, label, detail } is the host\'s own progress, live every second from hosts V0.0.1.9+) and its screen while it starts '
+    + '(the last 400 plain-text lines it printed; untrusted, show as text only). canUseAlpine: an Ubuntu PC still waiting for its host to '
+    + 'get Ubuntu ready (or that could not): rental.useAlpine. screen none = this host can not show it (older version) or nothing to show; '
+    + 'found false = not one of my mini-PCs (any more)',
+  'rental.useAlpine': '({ rentalId }) -> { os }  "Use Alpine instead (starts now)": an Ubuntu PC whose host is still getting Ubuntu ready '
+    + 'starts the small Linux (Alpine) right away instead; then state.rentals[].os is "alpine". Older hosts: "This host has an older '
+    + 'FastCompute, so it can not switch. Cancel (it is free) and rent Alpine instead."',
 
   'desktop.open': '({ rentalId, width?, height? }) -> { url, width, height }  Ubuntu PCs only: starts the desktop and returns a private '
     + 'ws://127.0.0.1:<port>/<secret> address carrying its screen (VNC/RFB, e.g. for noVNC). Size 800x600..3840x2160, default 1600x900',

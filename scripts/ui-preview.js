@@ -1288,7 +1288,12 @@ async function tour() {
       await shot('91-boot-screen', 'Alpine starting: progress, time left, free note, its screen');
       await bootPage('demo-ubuntu', 4);
       report.checks.bootUbuntuEta = await js(`document.getElementById('boot-eta').textContent`);
-      await shot('92-boot-ubuntu-setup', 'Ubuntu: Getting Ubuntu ready (one time) with a real %');
+      report.checks.bootUbuntuDetail = await js(`document.getElementById('boot-detail').textContent`);
+      report.checks.bootUbuntuChoices = await js(`[document.getElementById('boot-alpine'), document.getElementById('boot-cancel')].map((b) => !b.hidden)`);
+      await shot('92-boot-ubuntu-setup', 'Ubuntu: the host downloads Ubuntu (one time): real MB, Use Alpine instead, Cancel (free)');
+      await bootPage('demo-ubuntu', 8);
+      report.checks.bootUbuntuInstalling = await js(`document.getElementById('boot-detail').textContent`);
+      await shot('92a-boot-ubuntu-installing', 'Ubuntu: the host sets Ubuntu up: parts installed, its setup screen');
       await bootPage('demo-old', 7);
       report.checks.bootOldHost = await js(`document.getElementById('boot-screen-wait').textContent`);
       await shot('93-boot-old-host', 'a host too old to show its screen: progress only');

@@ -1140,7 +1140,7 @@ test('ad farming: claims keep the IP, a ban blocks the account, the 2nd banned a
 
 test('app versions: the newest and the one before work, older apps are out of support', async () => {
   const info = await db.call(null, 'hub_info');
-  assert.equal(info.hub, 11);
+  assert.equal(info.hub, 12);
   assert.equal(info.latest, '0.0.1.7');
   assert.equal(info.min, '0.0.1.4');
   assert.match(info.download, /^https:\/\/github\.com\/Ishaanplaysz\/FastCompute\/releases\/latest$/);
@@ -1903,5 +1903,66 @@ test('v10 upgrade: prices above the limits are lowered, storage gets a price per
     assert.deepEqual(await prices('offers', store.id), { gb: 2.5 * CREDIT, gb_day: 250000 }, 'storage: 10 days of the old price');
     assert.deepEqual(await prices('rentals', s.rental_id), { gb: 2.5 * CREDIT, gb_day: 250000 });
   }
-  assert.equal((await db.call(null, 'hub_info')).hub, 11);
+  assert.equal((await db.call(null, 'hub_info')).hub, 12);
+});
+// ---------------------------------------------------------------------------- v12: Ubuntu getting ready
+
+test('v12: list_offers says how far a PC is with getting Ubuntu ready (only known words and 0 to 100)', async () => {
+  const host = await user('desk-host');
+  const hostDev = await device(host, 'pc-desk');
+  const offer = await share(host, hostDev);
+  const looker = await user('desk-looker');
+  await device(looker, 'pc-desk-l');
+  const listed = async (info) => {
+    await db.call(host, 'device_sync', { p_device: hostDev, p_info: info });
+    const list = await db.call(looker, 'list_offers', { p_kind: 'minipc', p_need: null, p_limit: 50 });
+    const o = list.find((x) => x.offer_id === offer.id);
+    return { ready: o.desktop_ready, state: o.desktop_state, pct: o.desktop_pct };
+  };
+  assert.deepEqual(await listed({ accel: 'tcg', ubuntu_ready: false, ubuntu_state: 'building', ubuntu_pct: 45 }),
+    { ready: false, state: 'building', pct: 45 });
+  assert.deepEqual(await listed({ accel: 'tcg', ubuntu_ready: true, ubuntu_state: 'ready', ubuntu_pct: 100 }),
+    { ready: true, state: 'ready', pct: 100 });
+  assert.deepEqual(await listed({ accel: 'tcg', ubuntu_state: 'hacked', ubuntu_pct: 'abc' }), { ready: false, state: null, pct: null },
+    'anything else is not shown (and does not break the list)');
+  assert.deepEqual(await listed({ accel: 'tcg', ubuntu_state: 'building', ubuntu_pct: 250 }), { ready: false, state: 'building', pct: 100 });
+  assert.deepEqual(await listed({ accel: 'tcg', ubuntu_ready: true }), { ready: true, state: null, pct: null }, 'an older app says only ready');
+});
+test('v12: a host before V0.0.1.9 rents out at most 15 cores (its mini-PCs crash with 16+), newer hosts any number', async () => {
+  const OLD = { 'x-fastcompute-version': '0.0.1.8' };
+  const oldHost = await user('cores-old-host');
+  const oldDev = await device(oldHost, 'pc-cores-old');
+  await db.call(oldHost, 'device_sync', { p_device: oldDev, p_info: { accel: 'whpx' } }, OLD);
+  const oldOffer = await share(oldHost, oldDev, { cores: 20, ram_gb: 16, disk_gb: 100 });
+  const newHost = await user('cores-new-host');
+  const newDev = await device(newHost, 'pc-cores-new'); // says this app's version (V0.0.1.9 or newer)
+  const newOffer = await share(newHost, newDev, { cores: 20, ram_gb: 16, disk_gb: 100 });
+  const renter = await user('cores-renter');
+  const renterDev = await device(renter, 'pc-cores-renter');
+  const listed = async (need) => db.call(renter, 'list_offers', { p_kind: 'minipc', p_need: need, p_limit: 50 });
+
+  const all = await listed(null);
+  assert.equal(all.find((o) => o.offer_id === oldOffer.id).available.cores, 15, 'the old host shows 15 cores');
+  assert.equal(all.find((o) => o.offer_id === newOffer.id).available.cores, 20);
+  const big = await listed({ cores: 18, ram_gb: 4, disk_gb: 10 });
+  assert.ok(!big.some((o) => o.offer_id === oldOffer.id), 'the old host is not listed for 18 cores');
+  assert.ok(big.some((o) => o.offer_id === newOffer.id));
+  await assert.rejects(db.call(renter, 'create_rental', {
+    p_offer: oldOffer.id, p_renter_device: renterDev, p_spec: { cores: 16, ram_gb: 4, disk_gb: 10 }, p_backup: false,
+  }), /This PC has an older FastCompute, so it can start at most 15 cores\. Pick 15 cores or fewer, or another PC\./);
+  const ok = await db.call(renter, 'create_rental', {
+    p_offer: oldOffer.id, p_renter_device: renterDev, p_spec: { cores: 15, ram_gb: 4, disk_gb: 10 }, p_backup: false,
+  });
+  await db.call(renter, 'end_rental', { p_rental: ok.rental_id });
+  const r = await db.call(renter, 'create_rental', {
+    p_offer: newOffer.id, p_renter_device: renterDev, p_spec: { cores: 18, ram_gb: 4, disk_gb: 10 }, p_backup: false,
+  });
+  await db.call(renter, 'end_rental', { p_rental: r.rental_id });
+
+  // The version is the hub's own record of what the app said, not something the app can put in its info.
+  await db.call(oldHost, 'device_sync', { p_device: oldDev, p_info: { accel: 'whpx', app: '9.9.9.9' } }, OLD);
+  assert.equal((await db.query('select info ->> $2 as app from devices where id = $1', [oldDev, 'app'])).rows[0].app, '0.0.1.8');
+  // Updating the app lifts the limit at its next sync.
+  await db.call(oldHost, 'device_sync', { p_device: oldDev, p_info: { accel: 'whpx' } });
+  assert.equal((await listed(null)).find((o) => o.offer_id === oldOffer.id).available.cores, 20);
 });

@@ -68,6 +68,7 @@ async function openTunnel(engine, contact, purpose, statusTimeoutMs = 120000) {
     err.retry = !!status.retry;
     throw err;
   }
+  stream.status = status; // what the host said with its "ok" (e.g. framed: 1 for the boot screen)
   return stream;
 }
 

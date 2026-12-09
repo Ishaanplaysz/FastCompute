@@ -218,7 +218,9 @@ test('assembling rents every part as one computer, and "Keep my files" storage w
 
 test('the start progress bar follows what the host says', () => {
   assert.deepEqual(startStep('Getting the mini-PC ready…'), { pct: 20, step: 'disk', text: 'Making your disk' });
-  assert.deepEqual(startStep('Getting the Ubuntu desktop ready (one time, 50%)…'), { pct: 40, step: 'image', text: 'Getting Ubuntu ready' });
+  assert.deepEqual(startStep('Getting the Ubuntu desktop ready (one time, 50%)…'), {
+    pct: 40, step: 'image', text: 'Getting Ubuntu ready', prep: { what: 'ubuntu', pct: 50, label: 'Getting Ubuntu ready', detail: '' },
+  });
   assert.deepEqual(startStep('Starting the mini-PC…'), { pct: 70, step: 'booting', text: 'Starting' });
   assert.deepEqual(startStep('The host is not online yet.'), { pct: 5, step: 'asking', text: 'Asking the host' });
 });

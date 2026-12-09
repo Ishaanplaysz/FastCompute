@@ -16,16 +16,33 @@ export DEBIAN_FRONTEND=noninteractive
 APT="apt-get -y -q -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold -o Acquire::Retries=3"
 
 ok=0
+NETMON=
 finish() {
 	rc=$?
 	# Never stop half way here: the host waits for this power-off.
 	set +e
+	[ -n "$NETMON" ] && kill "$NETMON" 2>/dev/null
 	if [ "$ok" = 1 ]; then echo "FCB:100:done"; else echo "FCB-ERROR:provisioning failed (exit $rc), see the log above"; fi
 	sync
 	(sleep 5; poweroff) </dev/null >/dev/null 2>&1 &
 }
 trap finish EXIT
 step() { echo "FCB:$1:$2"; }
+
+# The host's progress bar moves every second while this computer downloads (apt prints nothing while one big file
+# comes in): the bytes received so far ("FCNET:<bytes>"), once a second, on the SECOND serial port (ttyS1, only the
+# host reads it; the screen the renter sees, ttyS0, stays clean). If there is no ttyS1, nothing happens.
+netmon() {
+	while :; do
+		awk 'NR > 2 { sub(/^ */, ""); split($0, a, ":"); if (a[1] != "lo") { split(a[2], b, " "); s += b[1] } }
+			END { printf "FCNET:%.0f\n", s }' /proc/net/dev
+		sleep 1
+	done
+}
+if [ -c /dev/ttyS1 ]; then
+	netmon >/dev/ttyS1 2>/dev/null &
+	NETMON=$!
+fi
 
 SRC=/mnt/fc-build
 step 12 "mounting build files"

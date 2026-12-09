@@ -1,11 +1,18 @@
 'use strict';
-// The "Starting your computer" window's engine side (engine/roles/renter.js): the boot text from the host is cleaned
-// (no colour codes or control characters, at most 400 lines), and ONE 'console' tunnel is kept per starting mini-PC
-// while a window keeps asking: reconnected while it starts, closed when it is ready or nobody asked for 30 s.
+// The "Starting your computer" window's engine side: on the renter (engine/roles/renter.js) the boot text from the
+// host is cleaned (no colour codes or control characters, at most 400 lines), and ONE 'console' tunnel is kept per
+// starting mini-PC while a window keeps asking: reconnected while it starts, closed when it is ready or nobody asked for
+// 30 s. From V0.0.1.9 the host (engine/roles/host.js) also sends its live progress every second (framed), e.g. while
+// it gets Ubuntu ready, and a renter waiting for that can switch to Alpine.
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const { PassThrough } = require('node:stream');
 const { RenterRole, cleanConsoleLine, ConsoleText, CONSOLE_LINES } = require('../engine/roles/renter');
+const { HostRole } = require('../engine/roles/host');
+const { newSshKey } = require('../engine/identity');
 
 test('boot text: colour codes, control characters and carriage returns are removed', () => {
   assert.equal(cleanConsoleLine('[  \x1b[0;32mOK\x1b[0m  ] Started \x1b[0;1;39mJournal Service\x1b[0m.\r'), '[  OK  ] Started Journal Service.');
@@ -36,11 +43,12 @@ test('boot text: lines, CRLF, a cut escape or UTF-8 character, and the 400-line 
   assert.equal(lines[399], 'line 999');
 });
 
-function fakeRole() {
+function fakeRole({ os: system = 'alpine', framed = false } = {}) {
+  const secrets = { os: system };
   const engine = {
     log() {},
     emit() {},
-    profile: { readSecret: () => ({ os: 'alpine' }), writeSecret() {} },
+    profile: { readSecret: () => ({ ...secrets }), writeSecret: (_name, rec) => Object.assign(secrets, rec) },
     identity: {},
     cart: null,
   };
@@ -53,13 +61,14 @@ function fakeRole() {
   const opened = [];
   let answer = null; // null: ok with a new stream; else an Error to throw
   role.openTunnel = async (rental, purpose) => {
-    opened.push({ rental: rental.rental_id, kind: purpose.kind });
+    opened.push({ rental: rental.rental_id, kind: purpose.kind, purpose });
     if (answer) throw answer;
     const stream = new PassThrough();
+    if (framed && purpose.framed === 1) stream.status = { ok: true, framed: 1 };
     opened[opened.length - 1].stream = stream;
     return stream;
   };
-  return { role, row, opened, setAnswer: (e) => { answer = e; } };
+  return { role, row, opened, secrets, setAnswer: (e) => { answer = e; } };
 }
 
 const tick = () => new Promise((r) => setImmediate(r));
@@ -146,4 +155,158 @@ test('boot window: a stopped rental closes its tunnel', async () => {
   role.renting = [];
   role.sweepConsoles();
   assert.equal(role.consoles.size, 0);
+});
+
+// ---------------------------------------------------------------------------- V0.0.1.9: live progress, Use Alpine
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function fakeHost() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fc-boot-host-'));
+  const engine = {
+    log() {},
+    emit() {},
+    config: { fakeVm: true },
+    profile: { path: (...p) => path.join(dir, ...p) },
+    sync: { offers: [] },
+  };
+  const host = new HostRole(engine);
+  host.baseImage = { state: 'ready', progress: 100, text: '' };
+  return { host, dir };
+}
+
+function frameReader(stream) {
+  const frames = [];
+  let buf = '';
+  stream.on('data', (d) => {
+    buf += d;
+    for (let nl = buf.indexOf('\n'); nl >= 0; nl = buf.indexOf('\n')) {
+      frames.push(JSON.parse(buf.slice(0, nl)));
+      buf = buf.slice(nl + 1);
+    }
+  });
+  return {
+    frames,
+    text: () => frames.filter((f) => f.t).map((f) => Buffer.from(f.t, 'base64').toString('utf8')).join(''),
+    progress: () => frames.filter((f) => f.p).map((f) => f.p),
+  };
+}
+
+test('host: while it gets Ubuntu ready, the boot screen shows the numbers and the live progress, every second', async () => {
+  const { host, dir } = fakeHost();
+  host.ubuntuImage = {
+    state: 'building', progress: 12.3, text: 'Getting the Ubuntu desktop ready (one time, 12%)…', step: 'download',
+    label: 'Downloading Ubuntu', detail: 'Downloaded 70 of 598 MB',
+  };
+  const e = { id: 'vm-1', state: 'preparing', os: 'ubuntu', text: 'Getting the Ubuntu desktop ready (one time, 12%)…' };
+  const stream = new PassThrough();
+  const seen = frameReader(stream);
+  const done = host.streamConsole(stream, e, { framed: true });
+  await sleep(50);
+  host.ubuntuImage = { ...host.ubuntuImage, progress: 13, detail: 'Downloaded 80 of 598 MB' };
+  await sleep(500);
+  e.stopping = true;
+  await done;
+  assert.match(seen.text(), /^FastCompute: this PC is getting Ubuntu ready \(one time\)\. Your computer starts right after\.\n/);
+  assert.match(seen.text(), /\rDownloading Ubuntu: Downloaded 70 of 598 MB \(12%\)\rDownloading Ubuntu: Downloaded 80 of 598 MB \(13%\)$/,
+    'one line, written again with the new numbers');
+  const p = seen.progress();
+  assert.deepEqual(p[0], {
+    state: 'preparing', os: 'ubuntu', text: e.text,
+    prep: { what: 'ubuntu', pct: 12.3, step: 'download', label: 'Downloading Ubuntu', detail: 'Downloaded 70 of 598 MB' },
+  });
+  assert.equal(p[p.length - 1].prep.pct, 13);
+
+  // An older renter (not framed) gets the same screen as plain text, and no progress lines.
+  const plain = new PassThrough();
+  let raw = '';
+  plain.on('data', (d) => { raw += d; });
+  e.stopping = false;
+  const done2 = host.streamConsole(plain, e);
+  await sleep(50);
+  e.stopping = true;
+  await done2;
+  assert.match(raw, /^FastCompute: this PC is getting Ubuntu ready.*\n\rDownloading Ubuntu: Downloaded 80 of 598 MB \(13%\)$/s);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('host: "Use Alpine instead" starts the small Linux at once while Ubuntu is not ready; too late once Ubuntu starts', async () => {
+  const { host, dir } = fakeHost();
+  host.ensureUbuntu = () => new Promise(() => {}); // this PC never gets Ubuntu ready in this test
+  const renter = newSshKey('boot-test-renter');
+  const e = {
+    id: 'vm-2', epoch: 1, spec: { cores: 2, ram_gb: 4, disk_gb: 10 }, renterKey: renter.public, os: 'ubuntu',
+    state: 'preparing', text: '', vm: null, restarts: 0,
+  };
+  host.vms.set(e.id, e);
+  const booting = host.bootVm(e);
+  e.booting = booting;
+  await sleep(20);
+  assert.equal(e.state, 'preparing', 'waiting for Ubuntu');
+  const out = new PassThrough();
+  let said = '';
+  out.on('data', (d) => { said += d; });
+  const refused = [];
+  host.switchToSmallLinux(out, { rental_id: 'vm-2' }, { os: 'terminal' }, (m) => refused.push(m));
+  assert.deepEqual(refused, []);
+  assert.equal(e.os, 'terminal');
+  assert.deepEqual(JSON.parse(said.split('\n')[0]), { ok: true, os: 'terminal' });
+  await booting;
+  assert.equal(e.state, 'running', 'the small Linux runs, without waiting for Ubuntu');
+
+  const e3 = { ...e, id: 'vm-3', os: 'ubuntu', vm: e.vm };
+  host.vms.set(e3.id, e3);
+  host.switchToSmallLinux(new PassThrough(), { rental_id: 'vm-3' }, { os: 'terminal' }, (m) => refused.push(m));
+  assert.deepEqual(refused, ['Ubuntu is already starting, so it can not switch now.']);
+  assert.equal(e3.os, 'ubuntu');
+  await e.vm.destroy();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('renter: the live progress from the host moves the bar every second; "Use Alpine instead" switches', async () => {
+  const { role, opened, secrets } = fakeRole({ os: 'ubuntu', framed: true });
+  role.sessions.set('rent-1', { state: 'connecting', message: 'Getting the Ubuntu desktop ready (one time, 10%)…', epoch: 1 });
+  let info = role.bootConsole('rent-1');
+  assert.equal(info.start.step, 'image');
+  assert.equal(info.canUseAlpine, true);
+  await tick();
+  assert.equal(opened[0].kind, 'console');
+  assert.equal(opened[0].purpose.framed, 1, 'asks for the live progress');
+  const st = opened[0].stream;
+  const screen = 'FastCompute: this PC is getting Ubuntu ready (one time).\n\rDownloading Ubuntu: Downloaded 70 of 598 MB (12%)';
+  st.write(`${JSON.stringify({ t: Buffer.from(screen).toString('base64') })}\n`);
+  st.write(`${JSON.stringify({ p: { state: 'preparing', os: 'ubuntu', text: 'x', prep: { what: 'ubuntu', pct: 12.34, step: 'download', label: 'Downloading Ubuntu', detail: 'Downloaded 70 of 598 MB' } } })}\n`);
+  await tick();
+  info = role.bootConsole('rent-1');
+  assert.deepEqual(info.start, {
+    pct: 25, step: 'image', text: 'Getting Ubuntu ready',
+    prep: { what: 'ubuntu', pct: 12.3, step: 'download', label: 'Downloading Ubuntu', detail: 'Downloaded 70 of 598 MB' },
+  });
+  assert.deepEqual(info.lines, ['FastCompute: this PC is getting Ubuntu ready (one time).', 'Downloading Ubuntu: Downloaded 70 of 598 MB (12%)']);
+  assert.equal(info.spentCredits, 0);
+
+  // A frame in two pieces; the host is not trusted (no colour codes, only known words).
+  st.write('{"p":{"state":"preparing","os":"ubuntu","text":"x","prep":{"what":"ubuntu","pct":45,"step":"evil","label":"Setting\\u001b[31m up","detail":"Installing');
+  await tick();
+  st.write(' the desktop: installed 9 of 153 parts"}}}\n');
+  await tick();
+  info = role.bootConsole('rent-1');
+  assert.deepEqual(info.start.prep, { what: 'ubuntu', pct: 45, step: 'setup', label: 'Setting up', detail: 'Installing the desktop: installed 9 of 153 parts' });
+  assert.equal(info.start.pct, 38);
+
+  const r = await role.useAlpine('rent-1');
+  assert.deepEqual(r, { os: 'alpine' });
+  assert.deepEqual(opened[1].purpose, { kind: 'system', os: 'terminal' });
+  assert.equal(secrets.os, 'alpine', 'remembered on this PC');
+  info = role.bootConsole('rent-1');
+  assert.equal(info.os, 'alpine');
+  assert.equal(info.canUseAlpine, false);
+  role.dropConsole('rent-1');
+});
+
+test('renter: a host too old to switch says so in plain words', async () => {
+  const { role, setAnswer } = fakeRole({ os: 'ubuntu' });
+  setAnswer(Object.assign(new Error('unknown request'), { retry: false }));
+  await assert.rejects(role.useAlpine('rent-1'), /older FastCompute, so it can not switch\. Cancel \(it is free\) and rent Alpine instead/);
+  assert.equal(role.osOf(role.renting[0]), 'ubuntu');
 });

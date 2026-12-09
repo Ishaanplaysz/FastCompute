@@ -45,7 +45,7 @@ val storeName: String? = providers.gradleProperty("fastcompute.store").orNull
     ?.also { require(Regex("^[a-z]{2,20}$").matches(it)) { "fastcompute.store must be a short lowercase name, for example getapps" } }
 
 // The app version: a.b.c.d -> versionCode a*1000000 + b*10000 + c*100 + d (0.0.1.7 -> 107).
-val appVersion = "0.0.1.8"
+val appVersion = "0.0.1.9"
 fun versionCodeOf(v: String): Int = v.split('.').map { it.toInt() }.let { (a, b, c, d) -> a * 1_000_000 + b * 10_000 + c * 100 + d }
 
 // Release signing: only when %LOCALAPPDATA%\FastCompute\release-keys\android-signing.properties exists (keys

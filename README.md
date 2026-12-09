@@ -89,12 +89,14 @@ Want a short tour first? See [the website](https://ishaanplaysz.github.io/FastCo
 * **Pick a system.**
   * **Terminal**: the fastest, just a text window.
   * **Alpine Linux**: the same small Linux, with Python, Git, nano, htop, ffmpeg and zip ready.
-  * **Ubuntu Linux**: a full desktop with windows and Firefox. It needs 2 GB of memory or more. It is only offered
-    on PCs that already have it ready, so you never wait for a download.
+  * **Ubuntu Linux**: a full desktop with windows and Firefox. It needs 2 GB of memory or more. You can pick it on
+    PCs that have it ready (it starts in about a minute) and on PCs that are getting it ready right now.
 
   A window opens and shows your computer's real screen while it starts, with a progress bar and about how long it
-  will take. It is free until it is ready: credits only start when your computer is on. Then press
-  **Open terminal** or **Open desktop**. **Keep my files** keeps your
+  will take. If that PC is still getting Ubuntu ready, the window first shows that, live, every second (how many MB
+  are downloaded, how many parts are installed), then Ubuntu starts right there. While you wait you can press
+  **Use Alpine instead** (it starts now) or **Cancel** (free). It is free until it is ready: credits only start when
+  your computer is on. Then press **Open terminal** or **Open desktop**. **Keep my files** keeps your
   files in your storage, on other people's PCs, even when your computer is off.
 * **Share your PC.** Let others use your spare cores, memory, disk, graphics card and storage. You pick the
   prices (at most 100 credits each) and earn credits.
@@ -159,13 +161,19 @@ flowchart LR
   **Ubuntu Linux** is Ubuntu 24.04 with XFCE and Firefox (2 GB RAM
   or more). Its screen is a private VNC screen inside the mini-PC (127.0.0.1 only); your app reaches it through
   SSH inside the encrypted tunnel (`desktop.open`). Every PC with the app (64-bit Intel or AMD, at least 6 GB free)
-  makes the systems ready once, in the background, about 90 seconds after it starts, even before it shares
-  (Ubuntu: download about 620 MB + setup, about 12 to 15 minutes; a stuck setup is stopped after 12 minutes without
-  progress and tried again, up to 3 times). Renters only get Ubuntu on PCs where it is ready.
+  makes the systems ready once, in the background, as soon as it starts, even before it shares
+  (Ubuntu: download about 620 MB + setup, about 10 to 15 minutes; a stuck setup is stopped after 12 minutes without
+  progress and tried again, up to 3 times). Its progress moves every second with real numbers (MB downloaded, then
+  the parts apt installs, see `engine/vm/build-meter.js`), on the Share page and for renters. Renters get Ubuntu on
+  PCs where it is ready, and (hub v12 `desktop_state` "building") on PCs that are getting it ready: they watch it,
+  free until it starts, and can switch to Alpine (`system` request) or cancel.
   `node scripts\dev.mjs node scripts\build-ubuntu-image.js` builds it by hand. Windows is not offered (its license
   does not allow renting it out).
 * **Start window**: while a mini-PC starts, the renter's app shows its real screen (the host sends the mini-PC's
-  serial console through the tunnel, `console` request), with the steps, a progress bar and the time left.
+  serial console through the tunnel, `console` request; from V0.0.1.9 with its live progress every second), with
+  the steps, a progress bar and the time left.
+* **Many cores**: each virtio disk of a mini-PC has one queue (`num-queues=1`). QEMU's default (one queue per core)
+  went over Windows' limit of 64 wait handles with 16 or more cores, and the mini-PC stopped while booting.
 * **Private disk**: your files live on a LUKS-encrypted disk inside the mini-PC. The key is made on your PC and
   never leaves it, so the host only ever stores scrambled data.
 * **Storage**: files are cut into chunks, encrypted on your PC (AES-256-GCM) and kept on 2 hosts. Hosts only see
@@ -369,6 +377,9 @@ node scripts\dev.mjs node scripts\e2e-local.js [--real-vm]  # 2 users: share, re
 node scripts\dev.mjs node scripts\e2e-failover.js [--real-vm]  # backup host takes over with the renter's files
 node scripts\dev.mjs node scripts\e2e-notice.js [--real-vm]    # stop sharing with notice: the mini-PC moves by itself
 node scripts\dev.mjs node scripts\desktop-smoke.js [--out <folder>]  # REAL Ubuntu desktop PC: renter's internet + a screenshot of its screen
+# REAL: a host that never had Ubuntu (fresh FASTCOMPUTE_IMAGES folder) gets it ready while a renter waits and watches
+# (live progress every second), switches to Alpine, then gets Ubuntu; 16 cores by default
+node scripts\dev.mjs node scripts\ubuntu-wait-smoke.js [--cores 16] [--no-download]
 node scripts\dev.mjs node scripts\app-e2e.js [--tor]        # two real app windows clicked by a robot
 node scripts\dev.mjs node scripts\vm-smoke.js               # mini-PC checks (unlock, network filter, stats)
 node scripts\dev.mjs node scripts\tor-smoke.js              # two Tor instances: onion reachability + speed

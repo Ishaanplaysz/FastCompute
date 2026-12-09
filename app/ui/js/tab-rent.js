@@ -271,10 +271,14 @@
   // Hosts can let renters pay with Bonus hours (never for storage: credits only).
   const takesHours = (o) => !!o.acceptCashHours && o.kind !== 'storage';
   const HOURS_BADGE = ['Takes Bonus hours', 'blue'];
-  // Mini-PCs whose Ubuntu desktop is ready: only those can start Ubuntu (it starts in about a minute). Hosts that don't
-  // say (older apps) count as not ready.
-  const hasDesktop = (o) => o.kind === 'minipc' && o.desktopReady === true;
+  // Mini-PCs that can start Ubuntu: the desktop is ready there (starts in about a minute), or that PC is getting it ready
+  // right now (hub v12: the renter watches it get ready, free until it starts). Older hosts only say ready or not.
+  const desktopReady = (o) => o.kind === 'minipc' && o.desktopReady === true;
+  const desktopSoon = (o) => o.kind === 'minipc' && !desktopReady(o) && o.desktopState === 'building';
+  const hasDesktop = (o) => desktopReady(o) || desktopSoon(o);
   const DESKTOP_BADGE = ['Desktop', 'grey'];
+  const DESKTOP_SOON_BADGE = ['Desktop: getting ready', 'grey'];
+  const desktopBadge = (o) => (desktopReady(o) ? badge(...DESKTOP_BADGE) : desktopSoon(o) ? badge(...DESKTOP_SOON_BADGE) : null);
 
   function trustBadge(o) {
     return h('span', { class: 'badge trust-badge', data: { tone: num(o.trust) > 0 ? 'blue' : 'grey' }, title: 'Trust Score for this kind of sharing' },
@@ -292,11 +296,11 @@
   function updateRec(el, o) {
     el.fcOffer = o;
     setCartButton(el.fcBtn, o);
-    const sig = JSON.stringify([o.host, o.hostName, o.kind, o.trust, specText(o), perHour(o), takesHours(o), hasDesktop(o)]);
+    const sig = JSON.stringify([o.host, o.hostName, o.kind, o.trust, specText(o), perHour(o), takesHours(o), desktopReady(o), desktopSoon(o)]);
     if (el.dataset.sig === sig) return;
     el.dataset.sig = sig;
     const name = `${hostLabel(o)} · ${KIND_NAME[o.kind] || 'Offer'}`;
-    const tags = [hasDesktop(o) ? badge(...DESKTOP_BADGE) : null, takesHours(o) ? badge(...HOURS_BADGE) : null].filter(Boolean);
+    const tags = [desktopBadge(o), takesHours(o) ? badge(...HOURS_BADGE) : null].filter(Boolean);
     // (No null children here: replaceChildren would show the word "null".)
     el.replaceChildren(
       h('div', { class: 'rec-card-top' }, h('span', { class: 'rec-card-host', text: name, title: name }), trustBadge(o)),
@@ -338,12 +342,12 @@
     const online = o.online !== false;
     setText(r.host, hostLabel(o));
     setText(r.kind, KIND_NAME[o.kind] || 'Offer');
-    const key = `${online}|${!!o.fast}|${o.kind}|${takesHours(o)}|${hasDesktop(o)}`;
+    const key = `${online}|${!!o.fast}|${o.kind}|${takesHours(o)}|${desktopReady(o)}|${desktopSoon(o)}`;
     if (r.badges.dataset.key !== key) {
       r.badges.dataset.key = key;
       const list = [online ? badge('Online', 'green') : badge('Offline', 'grey')];
       if (o.fast) list.push(badge('Fast', 'blue'));
-      if (hasDesktop(o)) list.push(badge(...DESKTOP_BADGE));
+      if (hasDesktop(o)) list.push(desktopBadge(o));
       if (takesHours(o)) list.push(badge(...HOURS_BADGE));
       r.badges.replaceChildren(...list);
     }
@@ -561,10 +565,10 @@
   }
   const HOURS_NOTE = 'The host has 10 minutes to say yes. You can see the answer in My stuff.';
 
-  // "What kind of PC?" A terminal, or an Ubuntu desktop (needs 2 GB of RAM or more, and only on a PC whose host
-  // already has the desktop ready).
+  // "What kind of PC?" A terminal, or an Ubuntu desktop (needs 2 GB of RAM or more, on a PC that has the desktop ready
+  // or is getting it ready right now: then the renter watches it get ready, free until it starts).
   const UBUNTU_MIN_RAM = 2;
-  function osRow(maxRam, desktopReady) {
+  function osRow(maxRam, o) {
     const make = (value, title, sub, disabled) => {
       const input = h('input', { class: 'os-input', type: 'radio', name: 'rent-os', id: `rent-os-${value}`, value });
       input.disabled = !!disabled;
@@ -576,8 +580,11 @@
     const term = make('terminal', 'Terminal', 'A command line. Small and fast.');
     let sub = 'A full Linux desktop with Firefox. Needs 2 GB of RAM or more.';
     if (!fits) sub = 'This host does not have the 2 GB of RAM Ubuntu needs.';
-    else if (!desktopReady) sub = 'This PC is still getting Ubuntu ready. Pick Terminal, or another PC.';
-    const ubuntu = make('ubuntu', 'Ubuntu desktop', sub, !fits || !desktopReady);
+    else if (desktopSoon(o)) {
+      const pct = o.desktopPct === null || o.desktopPct === undefined ? '' : ` (${Math.floor(num(o.desktopPct))}%)`;
+      sub = `This PC is getting Ubuntu ready${pct}. You can pick it: you watch it get ready, and it's free until your computer starts.`;
+    } else if (!desktopReady(o)) sub = "This PC can't run Ubuntu right now. Pick Terminal, or another PC.";
+    const ubuntu = make('ubuntu', 'Ubuntu desktop', sub, !fits || !hasDesktop(o));
     term.input.checked = true;
     const el = h('fieldset', { class: 'os-row', id: 'rent-os' },
       h('legend', { class: 'field-label', text: 'What kind of PC?' }),
@@ -615,7 +622,7 @@
       const disk = selectRow('rent-disk', 'Disk', diskList, 'GB', last(diskList));
       const backup = ui.checkbox({ label: 'Keep a backup host (+25%)', sub: 'If this host goes offline, the backup takes over.', id: 'rent-backup', checked: true });
       pay = payRow(o, u);
-      const osPick = osRow(last(ramList), hasDesktop(o));
+      const osPick = osRow(last(ramList), o);
       const ramNote = h('p', { class: 'dialog-note', id: 'rent-ram-note', hidden: true });
       const calc = () => {
         // Ubuntu needs 2 GB of RAM or more: smaller amounts can't be picked, and a smaller pick goes up to 2 GB.

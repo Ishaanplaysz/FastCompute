@@ -1,7 +1,8 @@
 'use strict';
-// Demo engine add-on (mock-api.js, window.fcMockAddOns): rental.bootConsole for the "Starting your computer" window.
-// boot.html?mock=1&id=demo-alpine | demo-ubuntu | demo-fail | demo-old [&at=<seconds>] plays a made-up start
-// (alpine ~12 s, ubuntu ~16 s with "Getting Ubuntu ready"); at= freezes it at that second (for screenshots).
+// Demo engine add-on (mock-api.js, window.fcMockAddOns): rental.bootConsole and rental.useAlpine for the "Starting your
+// computer" window. boot.html?mock=1&id=demo-alpine | demo-ubuntu | demo-fail | demo-old [&at=<seconds>] plays a made-up
+// start (alpine ~12 s; ubuntu ~20 s: first "Getting Ubuntu ready" with the host's download and setup numbers, 2-10 s);
+// at= freezes it at that second (for screenshots).
 // demo-fail stops with an error at 6 s; demo-old is a host too old to show its screen. Other ids use the demo's rentals.
 (function () {
   const ALPINE = [
@@ -59,34 +60,79 @@
     'minipc login:',
   ];
 
-  // [from second, start] for each demo; null start = ready.
+  // [from second, start] for each demo; null start = ready. Ubuntu first waits while the host gets Ubuntu ready (image:
+  // the download, then the setup), with the host's own progress (prep), like a host that has never made it before.
   function plan(os) {
     if (os === 'ubuntu') {
-      return { total: 16, bootFrom: 6, bootTo: 14, steps: [[0, 'asking', 5, 'Asking the host'], [1, 'disk', 20, 'Making your disk'], [2, 'image', 20, 'Getting Ubuntu ready'], [6, 'booting', 70, 'Starting'], [14, 'connecting', 95, 'Connecting']] };
+      return { total: 20, bootFrom: 10, bootTo: 18, imageFrom: 2, imageTo: 10, steps: [[0, 'asking', 5, 'Asking the host'], [1, 'disk', 20, 'Making your disk'], [2, 'image', 20, 'Getting Ubuntu ready'], [10, 'booting', 70, 'Starting'], [18, 'connecting', 95, 'Connecting']] };
     }
     return { total: 12, bootFrom: 3, bootTo: 10, steps: [[0, 'asking', 5, 'Asking the host'], [1, 'disk', 20, 'Making your disk'], [3, 'booting', 70, 'Starting'], [10, 'connecting', 95, 'Connecting']] };
+  }
+  const SETUP = [
+    'FCB:35:installing the desktop',
+    '0 upgraded, 153 newly installed, 0 to remove and 96 not upgraded.',
+    'Need to get 91.1 MB of archives.',
+    'Get:1 http://archive.ubuntu.com/ubuntu noble/main amd64 xfwm4 amd64 4.18.0-1 [622 kB]',
+    'Get:2 http://archive.ubuntu.com/ubuntu noble/main amd64 thunar amd64 4.18.8-1build4 [1,371 kB]',
+    'Fetched 91.1 MB in 46s (1,961 kB/s)',
+    'Selecting previously unselected package xfwm4.',
+    'Unpacking xfwm4 (4.18.0-1) ...',
+    'Unpacking thunar (4.18.8-1build4) ...',
+    'Setting up xfwm4 (4.18.0-1) ...',
+    'Setting up thunar (4.18.8-1build4) ...',
+  ];
+  // The host getting Ubuntu ready at second t (download 2-6 s, setup 6-10 s): { prep, lines }.
+  function imageAt(p, t) {
+    const f = Math.max(0, Math.min(1, (t - p.imageFrom) / (p.imageTo - p.imageFrom)));
+    const header = 'FastCompute: this PC is getting Ubuntu ready (one time). Your computer starts right after.';
+    if (f < 0.5) {
+      const mb = Math.round((f / 0.5) * 598);
+      const pct = 1 + (f / 0.5) * 29;
+      return {
+        prep: { what: 'ubuntu', pct, label: 'Downloading Ubuntu', detail: `Downloaded ${mb} of 598 MB` },
+        lines: [header, `Downloading Ubuntu: Downloaded ${mb} of 598 MB (${Math.floor(pct)}%)`],
+      };
+    }
+    const g = (f - 0.5) / 0.5;
+    const parts = Math.round(g * 153);
+    return {
+      prep: { what: 'ubuntu', pct: 30 + g * 69, label: 'Setting up Ubuntu', detail: `Installing the desktop: installed ${parts} of 153 parts` },
+      lines: SETUP.slice(0, Math.max(1, Math.round(g * SETUP.length))),
+    };
   }
 
   (window.fcMockAddOns = window.fcMockAddOns || []).push(({ methods, getState }) => {
     const params = new URLSearchParams(location.search);
     const frozen = params.get('at') !== null && Number.isFinite(Number(params.get('at'))) ? Number(params.get('at')) : null;
     const began = new Map();
+    const switched = new Set(); // "Use Alpine instead" was clicked
+
+    methods['rental.useAlpine'] = ({ rentalId } = {}) => {
+      const id = String(rentalId || '');
+      switched.add(id);
+      began.set(id, Date.now() - 1000);
+      const real = (getState().rentals || []).find((r) => r.id === id && r.kind === 'minipc');
+      if (real) real.os = 'alpine';
+      return { os: 'alpine' };
+    };
 
     methods['rental.bootConsole'] = ({ rentalId } = {}) => {
       const id = String(rentalId || '');
       const demo = /^demo-(alpine|ubuntu|fail|old)$/.exec(id);
       const real = (getState().rentals || []).find((r) => r.id === id && r.kind === 'minipc');
       if (!demo && !real) {
-        return { found: false, state: 'ended', ready: false, start: null, os: null, host: '', hostName: null, message: 'This computer is not in your list any more.', startedAt: null, screen: 'none', lines: [] };
+        return { found: false, state: 'ended', ready: false, start: null, os: null, host: '', hostName: null, message: 'This computer is not in your list any more.', startedAt: null, screen: 'none', lines: [], spentCredits: 0, canUseAlpine: false };
       }
       if (!began.has(id)) began.set(id, Date.now());
       const t = frozen !== null ? frozen : (Date.now() - began.get(id)) / 1000;
-      const os = demo ? (demo[1] === 'ubuntu' ? 'ubuntu' : 'alpine') : real.os || 'terminal';
+      let os = demo ? (demo[1] === 'ubuntu' ? 'ubuntu' : 'alpine') : real.os || 'terminal';
+      if (switched.has(id)) os = 'alpine';
       const p = plan(os);
       const text = os === 'ubuntu' ? UBUNTU : ALPINE;
       const shown = Math.max(0, Math.min(text.length, Math.round(((t - p.bootFrom) / (p.bootTo - p.bootFrom)) * text.length)));
       const base = {
         found: true, os, host: real ? real.host : 'Host #E5D2', hostName: real ? real.hostName : 'maya_pc', startedAt: new Date(began.get(id)).toISOString(),
+        spentCredits: real ? Number(real.spentCredits) || 0 : 0, canUseAlpine: false,
       };
       if (demo && demo[1] === 'fail' && t >= 6) {
         return Object.assign(base, { state: 'error', ready: false, start: null, message: 'The mini-PC stopped while it was starting. Please try again.', screen: 'waiting', lines: text.slice(0, shown) });
@@ -100,12 +146,20 @@
       let step = p.steps[0];
       for (const s of p.steps) if (t >= s[0]) step = s;
       let pct = step[2];
-      if (step[1] === 'image') pct = 20 + Math.round(Math.min(1, (t - 2) / 4) * 40);
-      const start = real && real.start ? real.start : { pct, step: step[1], text: step[3] };
+      let lines = text.slice(0, shown);
+      let start = { pct, step: step[1], text: step[3] };
+      if (step[1] === 'image') {
+        const img = imageAt(p, t);
+        pct = 20 + Math.round(img.prep.pct * 0.4);
+        start = { pct, step: 'image', text: step[3], prep: img.prep };
+        lines = img.lines;
+        base.canUseAlpine = true;
+      }
+      if (real && real.start) start = real.start;
       const old = demo && demo[1] === 'old';
       return Object.assign(base, {
         state: ['asking', 'disk', 'image'].includes(start.step) ? 'starting' : 'booting', ready: false, start, message: '',
-        screen: old ? 'none' : shown > 0 ? 'live' : 'waiting', lines: old ? [] : text.slice(0, shown),
+        screen: old ? 'none' : lines.length > 0 ? 'live' : 'waiting', lines: old ? [] : lines,
       });
     };
   });

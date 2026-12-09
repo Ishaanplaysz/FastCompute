@@ -240,11 +240,14 @@
   // Each demo host's Trust Score for this kind of sharing, and the hosts that take Bonus hours (not for storage).
   const TRUST = { A7F3: 14, '7A6C': 2, C4B8: 6, B2C9: 9, '9F0A': 0, E5D2: 21 };
   const CASH_HOURS = { A7F3: true, C4B8: true, E5D2: true };
-  // Hosts whose Ubuntu desktop is ready to rent (only those can start Ubuntu).
+  // Hosts whose Ubuntu desktop is ready to rent, and hosts getting it ready right now (hub v12: those can be picked too;
+  // the renter watches it get ready). The others can't run Ubuntu.
   const DESKTOP_READY = { A7F3: true, C4B8: true, E5D2: true };
+  const DESKTOP_BUILDING = { B2C9: 45 };
   // Demo PCs split into places (hub v11 slots): how many people at once, and how many places are taken.
   const PLACES = { B2C9: { slots: 3, taken: 1 }, E5D2: { slots: 2, taken: 0 } };
-  const UBUNTU_NOT_READY = 'This PC is still getting Ubuntu ready. Pick Alpine or Terminal, or another PC.';
+  const UBUNTU_NOT_READY = 'This PC can not get Ubuntu ready right now. Pick Alpine or Terminal, or another PC.';
+  const ubuntuCanStart = (o) => !!o.desktopReady || o.desktopState === 'building';
   // What one person may rent from a demo PC: an equal part of a PC split into places (whole cores and GB, at least 1).
   function slotCapOf(h) {
     const p = PLACES[h.alias];
@@ -265,7 +268,10 @@
     const base = { offerId: `${kind}-${h.alias}`, kind, host: `Host #${h.alias}`, online: h.online, fast: h.fast, reliability: h.rel, internet: true, gpuName: h.gpu ? `NVIDIA GeForce ${h.gpu}`.replace('NVIDIA GeForce RX', 'AMD Radeon RX') : null, cpuModel: CPU_MODEL[h.alias] || null, trust: TRUST[h.alias] || 0, trustAll: (TRUST[h.alias] || 0) + 3, acceptCashHours: kind !== 'storage' && !!CASH_HOURS[h.alias] };
     if (kind === 'minipc') {
       const places = PLACES[h.alias];
-      return Object.assign(base, { desktopReady: !!DESKTOP_READY[h.alias], cap: capFor(h), prices: { cpuCoreHour: h.cpu, ramGbHour: h.ram, diskGbDay: h.disk }, estPerHour: r2(hourly(h, { cores: 2, ramGb: 4, diskGb: 20 }, false)),
+      const building = DESKTOP_BUILDING[h.alias];
+      return Object.assign(base, { desktopReady: !!DESKTOP_READY[h.alias], desktopState: DESKTOP_READY[h.alias] ? 'ready' : building !== undefined ? 'building' : 'error',
+        desktopPct: DESKTOP_READY[h.alias] ? 100 : building !== undefined ? building : 0,
+        cap: capFor(h), prices: { cpuCoreHour: h.cpu, ramGbHour: h.ram, diskGbDay: h.disk }, estPerHour: r2(hourly(h, { cores: 2, ramGb: 4, diskGb: 20 }, false)),
         slots: places ? places.slots : null, slotsFree: places ? places.slots - places.taken : null, slotCap: slotCapOf(h) });
     }
     if (kind === 'storage') return Object.assign(base, { cap: { gb: h.sGb }, prices: { storageGb: r2(h.sDay * 100) }, estPerHour: r2((h.sDay * 10 * 2) / 24) });
@@ -996,7 +1002,7 @@
       if (!offer) fail('No computer this big is free right now');
       const os = ['ubuntu', 'alpine'].includes(p.os) ? p.os : 'terminal';
       if (os === 'ubuntu' && need.ramGb < 2) fail('Ubuntu needs at least 2 GB of RAM. Pick 2 GB or more.');
-      if (os === 'ubuntu' && !offer.desktopReady) fail(UBUNTU_NOT_READY);
+      if (os === 'ubuntu' && !ubuntuCanStart(offer)) fail(UBUNTU_NOT_READY);
       if (p.payWith === 'cash_hours') return askWithHours(offer, { kind: 'minipc', spec: need, os, purpose: p.purpose || 'minipc' });
       const rate = r2(hourly(hostOf(offer.offerId), need, !!p.backup));
       if (state.user.credits < rate * 0.1) fail('Not enough credits. Share your PC to earn more.');
@@ -1287,12 +1293,15 @@
       }
     }
     const mp = sh.minipc;
-    // The Ubuntu desktop for renters gets ready once the mini-PC is prepared.
+    // The Ubuntu desktop for renters gets ready once the mini-PC is prepared: the download, then the setup, with the
+    // numbers (like the real engine, which starts it as soon as the app opens).
     const desk = mp.desktop;
     if (desk && u && mp.enabled && prepared.minipc && desk.state === 'idle') Object.assign(desk, { state: 'building', progress: 0, text: 'Getting the Ubuntu desktop ready…' });
     if (desk && desk.state === 'building') {
       desk.progress = Math.min(100, n(desk.progress) + 6);
-      if (desk.progress >= 100) Object.assign(desk, { state: 'ready', progress: 100, text: '' });
+      if (desk.progress >= 100) Object.assign(desk, { state: 'ready', progress: 100, text: '', step: '', label: '', detail: '' });
+      else if (desk.progress < 30) Object.assign(desk, { step: 'download', label: 'Downloading Ubuntu', detail: `Downloaded ${Math.round((desk.progress / 30) * 598)} of 598 MB` });
+      else Object.assign(desk, { step: 'setup', label: 'Setting up Ubuntu', detail: `Installing the desktop: installed ${Math.round(((desk.progress - 30) / 70) * 153)} of 153 parts` });
     }
     // Stop notices that ran out: the people using it moved on, the share turns off.
     for (const w of [{ kind: 'minipc' }, { kind: 'storage' }, { kind: 'gpu' }]) {
@@ -1460,6 +1469,14 @@
       }
       const [step, text] = steps[Math.min(steps.length - 1, Math.floor(f * steps.length))];
       brain.start = { pct: Math.round(f * 100), step, text };
+      if (step === 'image') {
+        // the host's own progress while it gets Ubuntu ready (live every second from hosts V0.0.1.9+)
+        const i = steps.findIndex((s) => s[0] === 'image');
+        const g = Math.max(0, Math.min(1, f * steps.length - i));
+        brain.start.prep = g < 0.5
+          ? { what: 'ubuntu', pct: 1 + g * 58, label: 'Downloading Ubuntu', detail: `Downloaded ${Math.round(g * 2 * 598)} of 598 MB` }
+          : { what: 'ubuntu', pct: 30 + (g - 0.5) * 138, label: 'Setting up Ubuntu', detail: `Installing the desktop: installed ${Math.round((g - 0.5) * 2 * 153)} of 153 parts` };
+      }
       brain.state = ['asking', 'disk', 'image'].includes(step) ? 'starting' : 'booting';
       push();
     }, 250);
@@ -1521,7 +1538,7 @@
       const pc = items.find((x) => x.kind === 'pc');
       if (!pc) fail('Add a PC first. It is the brain of your computer.');
       if (os === 'ubuntu' && pc.ramGb < 2) fail('Ubuntu needs at least 2 GB of memory. Give your PC 2 GB or more.');
-      if (os === 'ubuntu' && !(offerById(pc.offerId) || {}).desktopReady) fail('This PC is still getting Ubuntu ready. Pick Alpine, or another PC.');
+      if (os === 'ubuntu' && !ubuntuCanStart(offerById(pc.offerId) || {})) fail("This PC can't run Ubuntu right now. Pick Alpine, or another PC.");
       for (const it of items) {
         const o = offerById(it.offerId);
         if (it.offerId && (!o || !o.online)) fail(`${it.host || 'A host'} is offline right now. Remove it from your cart or pick another host.`);

@@ -315,6 +315,10 @@ class MiniPC extends EventEmitter {
   _qemuArgs(accel, sshPort, qmpPort) {
     const v = qemu.optValue;
     const ramMb = Math.round(this.ramGb * 1024);
+    // num-queues=1: by default QEMU gives every virtio disk one queue per core, and on Windows each queue is a handle
+    // its main loop waits on, at most 64 in all. 4 disks x 18 cores went over that and QEMU stopped ~2 s into
+    // booting ("aio_poll: assertion failed: (count < 64)", 8 Dec 2026). One queue per disk works for any number of cores.
+    const disk = (drive, extra = '') => `virtio-blk-pci,drive=${drive},serial=fc${drive},num-queues=1${extra}`;
     return [
       '-name', `fc-${this.id}`,
       '-nodefaults', '-no-user-config', '-display', 'none', '-vga', 'none', '-monitor', 'none',
@@ -323,13 +327,13 @@ class MiniPC extends EventEmitter {
       '-smp', String(this.cores), '-m', String(ramMb),
       '-chardev', `file,id=ser0,path=${v(this._file('serial'))}`, '-serial', 'chardev:ser0',
       '-drive', `file=${v(this._file('root'))},if=none,id=root,format=qcow2,discard=unmap`,
-      '-device', 'virtio-blk-pci,drive=root,serial=fcroot,bootindex=0',
+      '-device', disk('root', ',bootindex=0'),
       '-drive', `file=${v(this._file('data'))},if=none,id=data,format=qcow2`,
-      '-device', 'virtio-blk-pci,drive=data,serial=fcdata',
+      '-device', disk('data'),
       '-drive', `file=${v(this._file('swap'))},if=none,id=swap,format=qcow2`,
-      '-device', 'virtio-blk-pci,drive=swap,serial=fcswap',
+      '-device', disk('swap'),
       '-drive', `file=${v(this._file('seed'))},if=none,id=seed,format=raw,readonly=on`,
-      '-device', 'virtio-blk-pci,drive=seed,serial=fcseed',
+      '-device', disk('seed'),
       // restrict=on: the guest cannot open connections to the host, LAN or internet.
       '-netdev', `user,id=n0,restrict=on,hostfwd=tcp:127.0.0.1:${sshPort}-:22`,
       '-device', 'virtio-net-pci,netdev=n0',

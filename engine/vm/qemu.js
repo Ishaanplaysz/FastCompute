@@ -14,7 +14,7 @@ const paths = require('./paths');
  * (by PID) if it does not finish within timeoutMs: a QEMU error dialog would
  * otherwise block forever.
  */
-function run(exe, args, { timeoutMs = 60_000, input = null, maxOutput = 4 << 20 } = {}) {
+function run(exe, args, { timeoutMs = 60_000, input = null, maxOutput = 4 << 20, onStdout = null } = {}) {
   return new Promise((resolve, reject) => {
     let child;
     try {
@@ -32,6 +32,11 @@ function run(exe, args, { timeoutMs = 60_000, input = null, maxOutput = 4 << 20 
       outLen += chunk.length;
     };
     child.stdout.on('data', collect(out));
+    if (onStdout) {
+      child.stdout.on('data', (d) => {
+        try { onStdout(d.toString('utf8')); } catch { /* the caller's problem */ }
+      });
+    }
     child.stderr.on('data', collect(err));
     const timer = setTimeout(() => {
       timedOut = true;

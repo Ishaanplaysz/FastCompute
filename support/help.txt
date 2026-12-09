@@ -14,7 +14,7 @@ Q: How do I build my computer?
 A: Open My cart and press Assemble. Your cart needs a PC first. If your computer is a bit small, FastCompute tells you, and you can add more or build it anyway. Then pick a system, agree to the rules and watch it start: a window shows your computer's screen, a progress bar and about how long it will take. It is free until it is ready. When it is ready, press Open terminal or Open desktop.
 
 Q: Which system should I pick?
-A: Terminal is the fastest: just a text window where you type commands. Alpine Linux is the same small Linux, and it comes with Python, Git, nano, htop, ffmpeg and zip ready. Ubuntu Linux is a full desktop with windows and Firefox. It needs at least 2 GB of memory. It is only offered on PCs that already have it ready. To keep hosts safe, you can't install extra system programs.
+A: Terminal is the fastest: just a text window where you type commands. Alpine Linux is the same small Linux, and it comes with Python, Git, nano, htop, ffmpeg and zip ready. Ubuntu Linux is a full desktop with windows and Firefox. It needs at least 2 GB of memory. You can pick it on PCs that have it ready, and on PCs that are getting it ready right now: then you watch it get ready (free), or press "Use Alpine instead" or "Cancel". To keep hosts safe, you can't install extra system programs.
 
 Q: What does "Keep my files" do?
 A: It is on at first. Your storage keeps your files on other people's PCs, so they are still there when your computer is off. If no storage host is online, your files wait safely on your own PC until one is.

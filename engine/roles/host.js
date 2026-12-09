@@ -15,12 +15,30 @@ const { SSH_ED25519_PUBLIC: SSH_KEY_RE } = require('../identity');
 const REPORT_MS = 60 * 1000;
 const BACKUP_EVERY_MS = 10 * 60 * 1000;
 const MOVE_BACKUP_EVERY_MS = 4 * 60 * 1000;
-const KIND_FOR = { ssh: 'minipc', console: 'minipc', storage: 'storage', gpu: 'gpu' };
+const KIND_FOR = { ssh: 'minipc', console: 'minipc', system: 'minipc', storage: 'storage', gpu: 'gpu' };
 const KINDS = ['minipc', 'storage', 'gpu'];
 const OS_CHOICES = ['terminal', 'ubuntu'];
 const UBUNTU_MIN_RAM_GB = 2;
-const PREP_DELAY_MS = 90 * 1000;
+// The user chose (9 Dec 2026): every PC gets Ubuntu ready as soon as the app opens, even if it does not share yet.
+// A few seconds first, so the window is up before the download starts.
+const PREP_DELAY_MS = 5 * 1000;
 const PREP_MIN_FREE_BYTES = 6e9; // the Ubuntu download (0.6 GB), the setup (up to 3 GB) and the finished system (0.9 GB)
+// What the Ubuntu setup is doing (engine/vm/ubuntu-image.js steps), in words for the Share tab and the renter's window.
+const PREP_LABEL = { download: 'Downloading Ubuntu', setup: 'Setting up Ubuntu', pack: 'Packing Ubuntu', check: 'Checking Ubuntu' };
+const UBUNTU_FAILED = 'This PC could not get Ubuntu ready. Use Alpine instead, or pick another PC.';
+const CONSOLE_MAX_MS = 15 * 60_000;
+
+const capitalize = (s) => (s ? s[0].toUpperCase() + s.slice(1) : s);
+
+/** The Ubuntu setup's progress in words: { label, detail } from its step, its text and its numbers. */
+function prepWords(step, text, detail) {
+  const label = PREP_LABEL[step] || PREP_LABEL.setup;
+  const what = capitalize(String(text || '').replace(/\s*\((?:whpx|tcg)\)$/, ''));
+  if (step === 'download') return { label, detail: detail ? `Downloaded ${detail}` : what }; // "Downloaded 412 of 598 MB"
+  if (step === 'setup') return { label, detail: detail ? `${what}: ${detail}` : what }; // "Installing the desktop: installed 120 of 153 parts"
+  if (step === 'pack') return { label, detail: 'Packing it into one file' };
+  return { label, detail: 'Checking that it is all there' };
+}
 
 /** Why this PC can't run mini-PCs (null if it can). The mini-PC program and system files are for 64-bit Intel/AMD. */
 function imagesUnsupported() {
@@ -131,16 +149,17 @@ class HostRole extends EventEmitter {
     for (const kind of KINDS) if (this.kindOn(kind)) this.ensureRunning(kind);
     this.stopReports = every(REPORT_MS, () => this.reportAll());
     this.stopBackups = every(60 * 1000, () => this.backupTick());
-    // A little after the app starts (so it starts fast), get the mini-PC systems ready in the background.
+    // Right after the app starts, get the mini-PC systems ready in the background (Alpine, then the Ubuntu desktop).
     this.prepTimer = setTimeout(() => this.prepareImages(), PREP_DELAY_MS);
     this.prepTimer.unref?.();
   }
 
   /**
-   * The user asked: "download the systems in the background", so a renter never waits for a download or setup.
-   * Even when this PC does not share yet, the small Linux (Alpine) and the Ubuntu desktop are made ready once, in the
-   * background: only on PCs that can run them (64-bit Intel or AMD; that is what the mini-PC program and the system
-   * files are made for) with enough free disk space. A failed try is repeated (up to 3 times per app start).
+   * The user asked: "make it mandatory to download the full ubuntu linux", so a renter never waits long for a
+   * download or setup. On every PC that opens the app (sharing or not), the small Linux (Alpine) and the Ubuntu desktop
+   * are made ready once, in the background: only on PCs that can run them (64-bit Intel or AMD; that is what the
+   * mini-PC program and the system files are made for) with enough free disk space. A failed try is repeated (up to
+   * 3 times per app start).
    */
   prepareImages(attempt = 1) {
     this.prepTimer = null;
@@ -367,14 +386,21 @@ class HostRole extends EventEmitter {
       return;
     }
     if (purpose.kind === 'console') {
-      // The renter's "Starting your computer" window: the mini-PC's screen while it starts.
+      // The renter's "Starting your computer" window: the mini-PC's screen while it starts. framed (renters from
+      // V0.0.1.9): the screen comes in JSON lines with the start progress every second (see streamConsole).
       const e = this.vms.get(rental.rental_id);
       if (!e || e.retired) {
         refuse('Your mini-PC is not started yet.', true);
         return;
       }
-      sendStatus(stream, { ok: true });
-      await this.streamConsole(stream, e);
+      const framed = purpose.framed === 1;
+      sendStatus(stream, framed ? { ok: true, framed: 1 } : { ok: true });
+      await this.streamConsole(stream, e, { framed });
+      return;
+    }
+    if (purpose.kind === 'system') {
+      // "Use Alpine instead": a renter waiting for this PC to get Ubuntu ready starts the small Linux right away.
+      this.switchToSmallLinux(stream, rental, purpose, refuse);
       return;
     }
     if (purpose.kind === 'storage') {
@@ -403,12 +429,20 @@ class HostRole extends EventEmitter {
   /**
    * Sends a starting mini-PC's screen (its serial console: what it prints while it boots) to the renter: the last
    * 64 KB first, then new text as it comes, until it runs (plus 3 s), fails, stops, or 15 minutes pass. While this
-   * PC is still setting up the Ubuntu desktop (one time), it sends that setup's screen first.
+   * PC is still getting a system ready (one time), it sends that instead: a line with the numbers (updated every
+   * second) while it downloads, then the Ubuntu setup's own screen.
+   * framed (renters from V0.0.1.9): JSON lines instead of plain text: {"t": "<base64 screen bytes>"}, and every second
+   * when it changed (at least every 5 s) {"p": { state, os, text, prep }} with prep = prepOf(e).
    */
-  async streamConsole(stream, e) {
+  async streamConsole(stream, e, { framed = false } = {}) {
     let closed = false;
     stream.on('close', () => { closed = true; });
     stream.on('error', () => { closed = true; });
+    const write = (data) => {
+      if (closed) return;
+      if (framed) stream.write(`${JSON.stringify({ t: Buffer.from(data).toString('base64') })}\n`);
+      else stream.write(data);
+    };
     const vmLog = path.join(this.engine.profile.path('vms', e.id), 'serial.log');
     const setupLog = () => {
       const { VERSION } = require('../vm/ubuntu-image');
@@ -418,29 +452,55 @@ class HostRole extends EventEmitter {
     let file = null;
     let offset = 0;
     let runningSince = 0;
-    while (!closed && !e.retired && Date.now() - started < 15 * 60_000) {
-      const now = e.state === 'preparing' && e.os === 'ubuntu' && this.ubuntuImage?.state === 'building' ? setupLog() : vmLog;
+    let statusShown = '';
+    let progressSent = '';
+    let progressAt = 0;
+    while (!closed && !e.retired && Date.now() - started < CONSOLE_MAX_MS) {
+      const prep = this.prepOf(e);
+      const setup = prep && prep.what === 'ubuntu' && prep.step !== 'download' ? setupLog() : null;
+      const now = prep ? (setup && fs.existsSync(setup) ? setup : 'status') : vmLog;
       if (now !== file) {
-        if (file) stream.write('\n');
+        if (file) write('\n');
         file = now;
         offset = -1;
+        statusShown = '';
+        if (now === 'status') {
+          write(`FastCompute: this PC is getting ${prep.what === 'ubuntu' ? 'Ubuntu' : 'the mini-PC system'} ready (one time). Your computer starts right after.\n`);
+        }
       }
-      let size = -1;
-      try { size = fs.statSync(file).size; } catch { /* not there yet */ }
-      if (size >= 0) {
-        // First look (or the file started again after a restart): begin with its last 64 KB.
-        if (offset < 0 || size < offset) offset = Math.max(0, size - 64 * 1024);
-        if (size > offset) {
-          const len = Math.min(size - offset, 256 * 1024);
-          const buf = Buffer.alloc(len);
-          const fd = fs.openSync(file, 'r');
-          try {
-            fs.readSync(fd, buf, 0, len, offset);
-          } finally {
-            fs.closeSync(fd);
+      if (file === 'status') {
+        const line = `${prep.label}${prep.detail ? `: ${prep.detail}` : ''} (${Math.floor(prep.pct)}%)`;
+        if (line !== statusShown) {
+          statusShown = line;
+          write(`\r${line}`); // the same line again, with the new numbers
+        }
+      } else {
+        let size = -1;
+        try { size = fs.statSync(file).size; } catch { /* not there yet */ }
+        if (size >= 0) {
+          // First look (or the file started again after a restart): begin with its last 64 KB.
+          if (offset < 0 || size < offset) offset = Math.max(0, size - 64 * 1024);
+          if (size > offset) {
+            const len = Math.min(size - offset, 256 * 1024);
+            const buf = Buffer.alloc(len);
+            const fd = fs.openSync(file, 'r');
+            try {
+              fs.readSync(fd, buf, 0, len, offset);
+            } finally {
+              fs.closeSync(fd);
+            }
+            offset += len;
+            write(buf);
           }
-          offset += len;
-          if (!closed) stream.write(buf);
+        }
+      }
+      if (framed && !closed) {
+        const p = { state: e.state, os: e.os, text: e.text || '', prep };
+        const key = JSON.stringify(p);
+        if (key !== progressSent || Date.now() - progressAt >= 5000) {
+          progressSent = key;
+          progressAt = Date.now();
+          stream.write(`${JSON.stringify({ p })}\n`);
         }
       }
       if (e.state === 'running') {
@@ -451,6 +511,57 @@ class HostRole extends EventEmitter {
       await sleep(400);
     }
     if (!closed) stream.end();
+  }
+
+  /**
+   * What a starting mini-PC waits for on this PC: the small Linux or the Ubuntu desktop being made (one time), with
+   * its progress: { what: 'small'|'ubuntu', pct (0..100), step, label, detail }. null: it waits for nothing (now).
+   */
+  prepOf(e) {
+    if (e.state !== 'preparing') return null;
+    if (this.baseImage?.state === 'building') {
+      return { what: 'small', pct: Number(this.baseImage.progress) || 0, step: 'setup', label: 'Getting the mini-PC ready', detail: '' };
+    }
+    const u = this.ubuntuImage;
+    if (e.os === 'ubuntu' && u?.state === 'building') {
+      return { what: 'ubuntu', pct: Number(u.progress) || 0, step: u.step || 'setup', label: u.label || PREP_LABEL.setup, detail: u.detail || '' };
+    }
+    return null;
+  }
+
+  /**
+   * "Use Alpine instead" (renters from V0.0.1.9): a mini-PC that still waits for this PC to get Ubuntu ready (or whose
+   * Ubuntu could not get ready) starts the small Linux right away. Too late once Ubuntu itself is starting.
+   */
+  switchToSmallLinux(stream, rental, purpose, refuse) {
+    if (purpose.os !== 'terminal') {
+      refuse('This host can only switch to the small Linux.');
+      return;
+    }
+    const e = this.vms.get(rental.rental_id);
+    if (!e || e.retired) {
+      refuse('Your mini-PC is not made yet. Try again in a moment.', true);
+      return;
+    }
+    if (e.os !== 'terminal') {
+      if (e.vm) {
+        refuse('Ubuntu is already starting, so it can not switch now.');
+        return;
+      }
+      e.os = 'terminal';
+      const meta = readJson(this.metaFile(e.id), null);
+      if (meta) writeJson(this.metaFile(e.id), { ...meta, os: 'terminal' });
+      this.log(`vm ${e.id.slice(0, 8)}: the renter switched to the small Linux`);
+      if (e.onSwitch) {
+        e.onSwitch(); // stops waiting for Ubuntu (bootVm)
+      } else if (e.state === 'error' && !e.booting) {
+        e.restarts = 0;
+        e.booting = this.bootVm(e);
+      }
+      this.emit('changed');
+    }
+    sendStatus(stream, { ok: true, os: 'terminal' });
+    stream.end();
   }
 
   ensureBaseImage() {
@@ -492,15 +603,20 @@ class HostRole extends EventEmitter {
       return Promise.resolve(null);
     }
     if (this.ubuntuPromise) return this.ubuntuPromise;
-    this.ubuntuImage = { state: 'building', progress: 0, text: 'Getting the Ubuntu desktop ready (one time)…' };
+    this.ubuntuImage = { state: 'building', progress: 0, text: 'Getting the Ubuntu desktop ready (one time)…', step: 'download', label: PREP_LABEL.download, detail: '' };
     this.emit('changed');
     this.ubuntuPromise = (async () => {
       const { ensureUbuntuImage } = require('../vm/ubuntu-image');
       return ensureUbuntuImage({
         log: (l) => this.log(`ubuntu image: ${l}`),
-        onProgress: (pct) => {
-          const p = Math.round(Number(pct) || 0);
-          this.ubuntuImage = { state: 'building', progress: p, text: `Getting the Ubuntu desktop ready (one time, ${p}%)…` };
+        // About every second while it works: the Share tab and starting renters show it live.
+        onProgress: (pct, text, extra = {}) => {
+          const p = Math.max(0, Math.min(100, Math.round((Number(pct) || 0) * 10) / 10));
+          const step = extra.step || 'setup';
+          this.ubuntuImage = {
+            state: 'building', progress: p, text: `Getting the Ubuntu desktop ready (one time, ${Math.floor(p)}%)…`,
+            step, ...prepWords(step, text, extra.detail),
+          };
           this.emit('changed');
         },
       });
@@ -569,9 +685,17 @@ class HostRole extends EventEmitter {
           if (e.state === 'preparing' && this.ubuntuImage?.state === 'building' && text && e.text !== text) this.setVm(e, 'preparing', text);
         };
         this.on('changed', watch);
+        // "Use Alpine instead" (switchToSmallLinux) stops the wait.
+        const switched = new Promise((resolve) => { e.onSwitch = resolve; });
         try {
-          await this.ensureUbuntu();
+          await Promise.race([this.ensureUbuntu(), switched]);
+        } catch (err) {
+          if (e.os === 'ubuntu') {
+            this.log(`vm ${e.id.slice(0, 8)}: Ubuntu could not get ready: ${err.message.split('\n')[0]}`);
+            throw new Error(UBUNTU_FAILED);
+          }
         } finally {
+          e.onSwitch = null;
           this.off('changed', watch);
         }
       }
@@ -616,7 +740,11 @@ class HostRole extends EventEmitter {
       this.log(`vm ${e.id.slice(0, 8)} running (ssh port ${e.vm.sshPort})`);
     } catch (err) {
       this.log(`vm ${e.id.slice(0, 8)} failed: ${err.message}`);
-      this.setVm(e, 'error', err.message);
+      // The renter sees this: no QEMU words or console dump (they are in this PC's log).
+      const text = /^QEMU (exited|failed to start)/.test(err.message)
+        ? 'The mini-PC program on this PC stopped while starting. It tries again by itself, or pick another PC.'
+        : err.message.split('\n')[0];
+      this.setVm(e, 'error', text);
     } finally {
       e.booting = null;
     }

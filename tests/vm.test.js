@@ -1,0 +1,106 @@
+'use strict';
+// Mini-PC pieces under engine/vm:
+// - the QEMU command line (minipc.js). On Windows, QEMU's main loop can wait on at most 64 handles and every virtio
+//   queue is one: by default each disk gets one queue per core, so a mini-PC with 16 or more cores (4 disks x 16
+//   queues) crashed while booting ("aio_poll: assertion failed: (count < 64)", 8 Dec 2026).
+// - the Ubuntu setup's live progress (build-meter.js, ubuntu-image.js): the bar moves inside each step, from what apt
+//   prints, instead of sitting still for minutes.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const os = require('node:os');
+const path = require('node:path');
+const { MiniPC } = require('../engine/vm/minipc');
+const { BuildMeter } = require('../engine/vm/build-meter');
+const { mapSetup, BUILD_STEPS } = require('../engine/vm/ubuntu-image');
+
+function devices(args) {
+  return args.flatMap((a, i) => (a === '-device' ? [args[i + 1]] : []));
+}
+
+test('mini-PC disks use one queue each, so many cores stay under the 64-handle limit', () => {
+  for (const cores of [1, 2, 18, 22, 64]) {
+    const pc = new MiniPC({ id: 'qtest', dir: path.join(os.tmpdir(), 'fc-minipc-args'), cores, ramGb: 4 });
+    const args = pc._qemuArgs('whpx', 2222, 4444);
+    assert.equal(args[args.indexOf('-smp') + 1], String(cores));
+    const disks = devices(args).filter((d) => d.startsWith('virtio-blk-pci,'));
+    assert.deepEqual(disks.map((d) => /serial=(\w+)/.exec(d)[1]), ['fcroot', 'fcdata', 'fcswap', 'fcseed'], 'the guest finds its disks by these names');
+    for (const d of disks) assert.match(d, /(^|,)num-queues=1(,|$)/, `${d} (${cores} cores)`);
+    // net (rx, tx, control) and rng are single-queue: far below 64 whatever the core count.
+    const queues = disks.length + 3 + 1;
+    assert.ok(queues <= 16, `${queues} queues`);
+  }
+});
+
+test('Ubuntu setup progress: apt downloads, then parts installed, never backwards; the boot counts console lines', () => {
+  const m = new BuildMeter({ bootLines: 100 });
+  for (let i = 0; i < 50; i += 1) m.line(`[    1.${i}] booting`);
+  assert.deepEqual(m.read(), { fraction: 0.5, detail: '' }, 'before the first step: half of the usual boot lines');
+  m.step();
+  assert.equal(m.read(), null, 'nothing to count yet');
+  // "apt-get update" index downloads come first and are not part of the install
+  m.line('Get:1 http://archive.ubuntu.com/ubuntu noble InRelease [256 kB]');
+  m.line('21 upgraded, 9 newly installed, 0 to remove and 96 not upgraded.');
+  m.line('Need to get 19.6 MB of archives.');
+  assert.deepEqual(m.read(), { fraction: 0, detail: 'downloading 0 of 20 MB' }, 'whole MB from 10 MB up');
+  m.line('Get:2 http://archive.ubuntu.com/ubuntu noble/main amd64 sudo amd64 1.9.15p5-3ubuntu5 [9,800 kB]');
+  assert.deepEqual(m.read(), { fraction: 0.25, detail: 'downloading 9.8 of 20 MB' });
+  m.line('Get:3 http://archive.ubuntu.com/ubuntu noble/main amd64 git amd64 1:2.43.0-1ubuntu7 [9.8 MB]');
+  for (let i = 0; i < 30; i += 1) m.line(`Unpacking part${i} (1.0) ...`);
+  for (let i = 0; i < 15; i += 1) m.line(`Setting up part${i} (1.0) ...`);
+  assert.deepEqual(m.read(), { fraction: 0.875, detail: 'installed 23 of 30 parts' });
+  // a second apt run in the same step adds parts: the bar does not go back
+  m.line('0 upgraded, 30 newly installed, 0 to remove and 96 not upgraded.');
+  assert.equal(m.read().fraction, 0.875);
+  assert.equal(m.read().detail, 'installed 23 of 60 parts');
+  m.step();
+  m.line('0 upgraded, 0 newly installed, 4 to remove and 95 not upgraded.');
+  m.line('Removing snapd (2.66) ...');
+  assert.deepEqual(m.read(), { fraction: 0.25, detail: 'removed 1 of 4 parts' });
+  // "apt-get update": package lists, counted against Ubuntu 24.04's 52 lists / 39 MB (never quite the end)
+  m.step();
+  m.line('Hit:1 http://archive.ubuntu.com/ubuntu noble InRelease');
+  m.line('Get:6 http://archive.ubuntu.com/ubuntu noble/universe amd64 Packages [15.0 MB]');
+  assert.deepEqual(m.read(), { fraction: 0.9 * (15 / 39), detail: 'downloaded 15 MB of package lists' });
+  for (let i = 0; i < 80; i += 1) m.line(`Get:${i + 7} http://archive.ubuntu.com/ubuntu x [1.0 MB]`);
+  assert.equal(m.read().fraction, 0.9);
+});
+
+test('Ubuntu setup progress: while one big file downloads, the bytes the guest received move the bar every second', () => {
+  const m = new BuildMeter();
+  m.net(500e6); // everything before (the guest's whole time so far)
+  m.step();
+  assert.equal(m.net(500e6), false, 'nothing new');
+  m.line('Hit:1 http://archive.ubuntu.com/ubuntu noble InRelease');
+  m.line('Get:6 http://archive.ubuntu.com/ubuntu noble/universe amd64 Packages [15.0 MB]'); // printed when it STARTS
+  assert.equal(m.net(500e6 + 19.5e6), true);
+  assert.equal(m.read().detail, 'downloaded 20 MB of package lists');
+  assert.equal(m.read().fraction, 0.45);
+  // the install: 3 parts, all 3 downloads start at once (apt prints them together), then 96 MB come in slowly
+  m.step();
+  m.line('0 upgraded, 3 newly installed, 0 to remove and 96 not upgraded.');
+  m.line('Need to get 95.8 MB of archives.');
+  for (const [i, size] of [[1, '70.1 MB'], [2, '25.6 MB'], [3, '96 kB']]) m.line(`Get:${i} https://packages.mozilla.org/apt mozilla/main amd64 p${i} amd64 1 [${size}]`);
+  assert.deepEqual(m.read(), { fraction: 0, detail: 'downloading 0 of 96 MB' }, 'started is not downloaded');
+  m.net(m.rx + 47.9e6);
+  assert.deepEqual(m.read(), { fraction: 0.25, detail: 'downloading 48 of 96 MB' });
+  m.net(m.rx + 60e6); // a bit more than apt said (network overhead): still not done until apt says so
+  assert.equal(m.read().fraction, 0.495);
+  m.line('Fetched 95.8 MB in 31s (3,090 kB/s)');
+  assert.deepEqual(m.read(), { fraction: 0.5, detail: 'installed 0 of 3 parts' });
+  m.line('Unpacking firefox (133.0~build1) ...');
+  m.line('Setting up firefox (133.0~build1) ...');
+  assert.deepEqual(m.read(), { fraction: 0.5 + 0.5 * (2 / 6), detail: 'installed 1 of 3 parts' });
+});
+
+test('Ubuntu setup progress: the whole bar is shared out by time, in order, from 30 to 77', () => {
+  assert.equal(mapSetup(0), 30);
+  assert.equal(mapSetup(100), 77);
+  assert.equal(mapSetup(35), 45);
+  assert.equal(mapSetup(42.5), 53.5, 'halfway through "installing the desktop"');
+  let last = 0;
+  for (let raw = 0; raw <= 100; raw += 0.5) {
+    assert.ok(mapSetup(raw) >= last, `${raw}`);
+    last = mapSetup(raw);
+  }
+  assert.deepEqual(BUILD_STEPS, [...BUILD_STEPS].sort((a, b) => a - b));
+});

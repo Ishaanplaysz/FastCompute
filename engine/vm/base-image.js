@@ -12,6 +12,7 @@ const { spawn } = require('node:child_process');
 const paths = require('./paths');
 const qemu = require('./qemu');
 const { buildFatImage } = require('./fat');
+const { BuildMeter } = require('./build-meter');
 
 const fsp = fs.promises;
 // Bump the version whenever the guest changes: existing VMs' root disks are
@@ -32,11 +33,24 @@ const workDir = () => path.join(paths.imagesDir(), `${VERSION}.build`);
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-function hashFile(file, algo) {
+function hashFile(file, algo, onFraction = null) {
   return new Promise((resolve, reject) => {
     const h = crypto.createHash(algo);
+    let total = 0;
+    let got = 0;
+    let last = 0;
+    if (onFraction) {
+      try { total = fs.statSync(file).size; } catch { /* reported by the stream */ }
+    }
     fs.createReadStream(file)
-      .on('data', (d) => h.update(d))
+      .on('data', (d) => {
+        h.update(d);
+        got += d.length;
+        if (onFraction && total && Date.now() - last >= 1000) {
+          last = Date.now();
+          onFraction(got / total);
+        }
+      })
       .on('error', reject)
       .on('end', () => resolve(h.digest('hex')));
   });
@@ -128,15 +142,24 @@ async function verifySource(log) {
   return src;
 }
 
-/** Boots the builder VM and waits until it has provisioned itself and powered off. */
+/**
+ * Boots the builder VM and waits until it has provisioned itself and powered off.
+ * steps: the "FCB:<percent>" values provision.sh prints, in order. With them, progress also moves INSIDE a step every
+ * second (from what apt prints, see build-meter.js): progress(pct, text, { raw, detail }), raw = the FCB percent with
+ * the part of the step that is done (0..100). Without them: only at each step, as before.
+ */
 function runBuilder({ accel, root, cidata, serialLog, log, progress, memMb = 1536, timeoutMs = BUILD_TIMEOUT_MS, what = 'base-image',
-  stallMs = 12 * 60_000 }) {
+  stallMs = 12 * 60_000, steps = null }) {
   return new Promise((resolve, reject) => {
+    // With steps (the Ubuntu build): a second serial port where the guest says how many bytes it has downloaded, once a
+    // second ("FCNET:<bytes>", guest-ubuntu/provision.sh), so the bar moves during long downloads too.
+    const netLog = steps ? serialLog.replace(/\.log$/i, '.net.log') : null;
     const args = [
       '-nodefaults', '-no-user-config', '-display', 'none', '-vga', 'none', '-monitor', 'none',
       '-L', paths.qemuDataDir(),
       '-machine', 'q35', ...qemu.accelArgs(accel), '-smp', '2', '-m', String(memMb), '-no-reboot',
       '-chardev', `file,id=ser0,path=${qemu.optValue(serialLog)}`, '-serial', 'chardev:ser0',
+      ...(netLog ? ['-chardev', `file,id=ser1,path=${qemu.optValue(netLog)}`, '-serial', 'chardev:ser1'] : []),
       '-drive', `file=${qemu.optValue(root)},if=none,id=root,format=qcow2,discard=unmap`,
       '-device', 'virtio-blk-pci,drive=root,serial=fcroot,bootindex=0',
       '-drive', `file=${qemu.optValue(cidata)},if=none,id=cidata,format=raw,readonly=on`,
@@ -160,6 +183,23 @@ function runBuilder({ accel, root, cidata, serialLog, log, progress, memMb = 153
     let settled = false;
     let grewAt = Date.now();
     let lastStep = 'starting';
+    const meter = steps ? new BuildMeter() : null;
+    let stepPct = 0;
+    let stepText = 'starting the setup computer';
+    let shown = '';
+
+    // Every second: how far the current step is (only with steps).
+    const tick = () => {
+      if (!meter || done || failed) return;
+      const r = meter.read();
+      if (!r) return;
+      const next = meter.started ? steps.find((s) => s > stepPct) ?? 100 : steps[0];
+      const raw = Math.round((stepPct + r.fraction * (next - stepPct)) * 10) / 10;
+      const key = `${raw}|${r.detail}`;
+      if (key === shown) return;
+      shown = key;
+      progress(10 + Math.round(raw * 0.7), stepText, { raw, detail: r.detail });
+    };
 
     const readSerial = () => {
       let fd;
@@ -180,11 +220,20 @@ function runBuilder({ accel, root, cidata, serialLog, log, progress, memMb = 153
             if ((m = /^FCB:(\d+):(.*)$/.exec(line))) {
               const pct = Number(m[1]);
               if (pct >= 100) { done = true; doneAt = Date.now(); }
-              else { lastStep = m[2]; progress(10 + Math.round(pct * 0.7), m[2]); }
+              else {
+                lastStep = m[2];
+                stepPct = pct;
+                stepText = m[2];
+                meter?.step();
+                shown = `${pct}|`;
+                progress(10 + Math.round(pct * 0.7), m[2], { raw: pct, detail: '' });
+              }
             } else if ((m = /^FCB-ERROR:(.*)$/.exec(line))) {
               failed = m[1];
             } else if ((m = /^FCPKG:(\S+)$/.exec(line))) {
               packages.push(m[1]);
+            } else {
+              meter?.line(line);
             }
           }
         }
@@ -201,9 +250,40 @@ function runBuilder({ accel, root, cidata, serialLog, log, progress, memMb = 153
       }
     };
 
+    // The guest's "FCNET:<bytes>" lines (only the last whole one counts).
+    let netOffset = 0;
+    let netPending = '';
+    const readNet = () => {
+      if (!netLog || !meter) return;
+      let fd;
+      try {
+        fd = fs.openSync(netLog, 'r');
+        const st = fs.fstatSync(fd);
+        if (st.size > netOffset) {
+          const buf = Buffer.alloc(Math.min(st.size - netOffset, 64 * 1024));
+          fs.readSync(fd, buf, 0, buf.length, netOffset);
+          netOffset += buf.length;
+          const lines = (netPending + buf.toString('latin1')).split(/\r?\n/);
+          netPending = lines.pop().slice(-200);
+          for (let i = lines.length - 1; i >= 0; i -= 1) {
+            const m = /^FCNET:(\d{1,15})$/.exec(lines[i].trim());
+            if (m) {
+              // Bytes still coming in: not stuck, even when the console is quiet (one slow, big download).
+              if (meter.net(Number(m[1]))) grewAt = Date.now();
+              break;
+            }
+          }
+        }
+      } catch { /* not there yet */ } finally {
+        if (fd !== undefined) fs.closeSync(fd);
+      }
+    };
+
     const started = Date.now();
     const timer = setInterval(() => {
       readSerial();
+      readNet();
+      tick();
       // The guest powers itself off after "done"; kill it if that never happens.
       if ((done || failed) && Date.now() - (doneAt || started) > 120_000) child.kill();
       if (Date.now() - started > timeoutMs) {

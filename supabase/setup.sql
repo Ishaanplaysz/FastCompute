@@ -439,6 +439,16 @@ language sql immutable set search_path = public, pg_temp as $$
   from (select string_to_array(regexp_replace(coalesce(nullif(trim(v), ''), '0'), '^[vV]', ''), '.')::int[] as p) x
 $$;
 
+-- v12: the most cores a mini-PC may have on a host, from its device info (null = no limit). Hosts before V0.0.1.9 can't
+-- start mini-PCs with 16 or more cores (their QEMU stops while booting: one disk queue per core went over Windows' limit
+-- of 64 wait handles), so they are limited to 15. info ->> 'app' is the version the host's app said in its last
+-- device_sync (set here, from the x-fastcompute-version header); hosts that did not sync since v12 count as old.
+create or replace function public._host_max_cores(info jsonb) returns int
+language sql immutable set search_path = public, pg_temp as $$
+  select case when coalesce(info ->> 'app', '') ~ '^[0-9]{1,5}(\.[0-9]{1,5}){0,3}$'
+                   and _ver(info ->> 'app') >= _ver('0.0.1.9') then null else 15 end
+$$;
+
 -- Apps older than hub_meta.min_app can't use FastCompute any more: they must update first.
 create or replace function public._check_app_version() returns void
 language plpgsql stable set search_path = public, pg_temp as $$
@@ -1226,6 +1236,8 @@ begin
     -- v11: a PC split into places needs a free place, and the mini-PC must fit in one place (backups don't take one,
     -- but the mini-PC takes one when it moves there)
     and (o2.slots is null or (_slots_used(o2.id) < o2.slots and _fits(_slot_cap(o2.cap, o2.slots), '{}'::jsonb, r.spec)))
+    -- v12: a host before V0.0.1.9 can't start a mini-PC with 16 or more cores (see _host_max_cores)
+    and (r.kind <> 'minipc' or _host_max_cores(d.info) is null or coalesce((r.spec ->> 'cores')::int, 0) <= _host_max_cores(d.info))
     -- a rental paid with Bonus hours only moves to hosts that take Bonus hours
     and (r.pay_with <> 'cash_hours' or o2.accept_cash_hours)
   -- PCs that already have the Ubuntu desktop ready come first, so a moved desktop starts quickly
@@ -1601,17 +1613,20 @@ begin
     if d.owner <> uid then
       raise exception 'this device key belongs to another account';
     end if;
-    update devices set name = left(coalesce(p_name, name), 80), info = coalesce(p_info, info), last_seen = now()
+    update devices set name = left(coalesce(p_name, name), 80),
+                       info = coalesce(p_info, info) || jsonb_build_object('app', coalesce(_client_version(), '')), last_seen = now()
      where id = d.id returning * into d;
   else
     insert into devices (owner, pubkey, alias, name, info, last_seen)
-    values (uid, p_pubkey, _new_alias('devices'), left(coalesce(p_name, ''), 80), coalesce(p_info, '{}'::jsonb), now())
+    values (uid, p_pubkey, _new_alias('devices'), left(coalesce(p_name, ''), 80),
+            coalesce(p_info, '{}'::jsonb) || jsonb_build_object('app', coalesce(_client_version(), '')), now())
     returning * into d;
   end if;
   return jsonb_build_object('id', d.id, 'alias', d.alias);
 end $$;
 
 -- Heartbeat + everything the app needs: profile, this device's offers, rentals it hosts, rentals I rent, new inbox items.
+-- v12: the device info also keeps the app version the device's app said (info ->> 'app', see _host_max_cores).
 create or replace function public.device_sync(p_device uuid, p_address jsonb, p_info jsonb, p_inbox_after bigint) returns jsonb
 language plpgsql volatile security definer set search_path = public, pg_temp as $$
 declare
@@ -1626,7 +1641,8 @@ begin
   end if;
   if p_device is not null then
     update devices
-       set last_seen = now(), address = coalesce(p_address, address), info = coalesce(p_info, info)
+       set last_seen = now(), address = coalesce(p_address, address),
+           info = coalesce(p_info, info) || jsonb_build_object('app', coalesce(_client_version(), ''))
      where id = p_device and owner = uid
     returning * into d;
     if not found then
@@ -1730,6 +1746,9 @@ end $$;
 -- v11: a PC split into places (slots) shows its places (slots), the free ones (slots_free) and the most one person may
 -- rent (slot_cap); its "available" is never more than one place. A PC whose places are all taken is not listed.
 -- (slots, slots_free and slot_cap are null for offers that are not split.)
+-- v12: desktop_state (idle | building | ready | error | unsupported) and desktop_pct (0..100): how far that PC is with
+-- getting the Ubuntu desktop ready (apps from V0.0.1.9 send them; null for older apps). Renters may pick Ubuntu on a
+-- PC that is 'building': they watch it get ready, free until it starts.
 drop function if exists public.list_offers(text, jsonb, int);
 create or replace function public.list_offers(p_kind text, p_need jsonb, p_limit int, p_share_as text default 'pc') returns jsonb
 language plpgsql stable security definer set search_path = public, pg_temp as $$
@@ -1755,7 +1774,9 @@ begin
         'offer_id', o.id, 'kind', o.kind, 'share_as', o.share_as, 'host', d.alias, 'online', true,
         'host_name', _public_name(d.owner),
         'fast', coalesce(d.info ->> 'accel', '') = 'whpx',
-        'available', _spec_min(_spec_add(o.cap, o.used, -1), _slot_cap(o.cap, o.slots)),
+        'available', _spec_min(_spec_min(_spec_add(o.cap, o.used, -1), _slot_cap(o.cap, o.slots)),
+                               case when o.kind = 'minipc' and _host_max_cores(d.info) is not null
+                                    then jsonb_build_object('cores', _host_max_cores(d.info)) end),
         'slots', o.slots,
         'slots_free', case when o.slots is not null then greatest(0, o.slots - _slots_used(o.id)) end,
         'slot_cap', _slot_cap(o.cap, o.slots),
@@ -1765,6 +1786,10 @@ begin
         'gpu_name', d.info ->> 'gpu_name',
         'cpu_model', left(d.info ->> 'cpu', 80),
         'desktop_ready', coalesce(d.info ->> 'ubuntu_ready', '') = 'true',
+        'desktop_state', case when d.info ->> 'ubuntu_state' in ('idle', 'building', 'ready', 'error', 'unsupported')
+                              then d.info ->> 'ubuntu_state' end,
+        'desktop_pct', case when coalesce(d.info ->> 'ubuntu_pct', '') ~ '^[0-9]{1,3}$'
+                            then least(100, (d.info ->> 'ubuntu_pct')::int) end,
         'est_per_hour', _est_price(o.kind, o.prices, need),
         'reliability', _reliability(d.id),
         'trust', _host_trust(d.owner, o.kind),
@@ -1774,6 +1799,7 @@ begin
         and d.last_seen > now() - interval '90 seconds'
         and _fits(o.cap, o.used, need)
         and (o.slots is null or (_slots_used(o.id) < o.slots and _fits(_slot_cap(o.cap, o.slots), '{}'::jsonb, need)))
+        and (o.kind <> 'minipc' or _host_max_cores(d.info) is null or coalesce((need ->> 'cores')::int, 1) <= _host_max_cores(d.info))
       order by _host_trust(d.owner, o.kind) desc, _est_price(o.kind, o.prices, need), d.alias
       limit least(greatest(coalesce(p_limit, 10), 1), 50)
     ) s), '[]'::jsonb);
@@ -1869,6 +1895,11 @@ begin
   end if;
   if not _fits(o.cap, o.used, spec) then
     raise exception 'that host does not have enough free space';
+  end if;
+  -- v12: hosts before V0.0.1.9 can't start a mini-PC with 16 or more cores (see _host_max_cores)
+  if o.kind = 'minipc' and _host_max_cores(d.info) is not null and coalesce((spec ->> 'cores')::int, 0) > _host_max_cores(d.info) then
+    raise exception 'This PC has an older FastCompute, so it can start at most % cores. Pick % cores or fewer, or another PC.',
+      _host_max_cores(d.info), _host_max_cores(d.info);
   end if;
   if o.kind = 'storage' then
     once := _storage_once(o.prices, spec);
@@ -2787,7 +2818,7 @@ update public.rentals r
 --   new parameters always get a default; only add things; min_app = the release before latest_app.
 -- ===========================================================================
 insert into public.hub_meta (id, hub_version, latest_app, min_app, download_url)
-values (1, 11, '0.0.1.7', '0.0.1.4', 'https://github.com/Ishaanplaysz/FastCompute/releases/latest')
+values (1, 12, '0.0.1.7', '0.0.1.4', 'https://github.com/Ishaanplaysz/FastCompute/releases/latest')
 on conflict (id) do update
   set hub_version = excluded.hub_version, latest_app = excluded.latest_app, min_app = excluded.min_app,
       download_url = excluded.download_url, updated_at = now();
