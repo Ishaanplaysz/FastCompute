@@ -579,7 +579,7 @@
   const OS_SUB = {
     terminal: 'A command line. Small and fast.',
     ubuntu: 'A desktop with Firefox. Starts the fastest.',
-    ubuntu2604: 'The newest, with a dark look. Updates until 2031.',
+    ubuntu2604: 'The newest, with long support. Updates until 2031.',
     ubuntu2610: 'The very newest. Updates until mid-2027.',
   };
   // Why an Ubuntu can't be picked on this offer, or what happens when it is picked while it gets ready ('' = it is ready).

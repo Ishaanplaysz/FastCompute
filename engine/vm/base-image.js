@@ -232,7 +232,15 @@ function runBuilder({ accel, root, cidata, serialLog, log, progress, memMb = 153
             if ((m = /^FCB:(\d+):(.*)$/.exec(line))) {
               const pct = Number(m[1]);
               if (pct >= 100) { done = true; doneAt = Date.now(); }
-              else {
+              else if (meter?.started && pct === stepPct) {
+                // The same step again (the guest tries a download again, or still waits): new words and the count
+                // starts again, but the bar stays where it is.
+                lastStep = m[2];
+                stepText = m[2];
+                meter.again();
+                shown = '';
+                tick();
+              } else {
                 lastStep = m[2];
                 stepPct = pct;
                 stepText = m[2];

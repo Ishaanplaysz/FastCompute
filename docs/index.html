@@ -69,7 +69,7 @@
       <div class="hero-logo-wrap">
         <img class="hero-logo" src="img/wordmark.webp" width="800" height="547" alt="FastCompute" fetchpriority="high">
       </div>
-      <p class="badge badge-alpha hero-badge">Alpha <span class="badge-sep" aria-hidden="true"></span> <span data-version>V0.0.1.7</span></p>
+      <p class="badge badge-alpha hero-badge">Alpha <span class="badge-sep" aria-hidden="true"></span> <span data-version>V0.0.1.9</span></p>
       <h1 id="hero-title" class="hero-title">Share your computer's spare power. Rent more when you need it.</h1>
       <p class="hero-lead">FastCompute is like a torrent, but for computer power. Rent parts from other people and build your own computer. Share your PC when you are not using it. Pay with credits.</p>
       <div class="hero-actions">
@@ -235,6 +235,7 @@
               <li><strong>Storage</strong>: space for your files. It is kept on 2 PCs, and you pay once per GB.</li>
             </ul>
             <p>Your cart can have one PC. The brain (CPU) and the memory (RAM) of a computer have to be in the same PC.</p>
+            <p>When you add a PC, the window starts at the most that PC shares. Pick less if you like. You get exactly what you pick.</p>
           </li>
 
           <li class="step reveal" id="build" data-step="4" data-device="pc">
@@ -244,9 +245,13 @@
             <ul class="ticks">
               <li><strong>Terminal</strong>: the fastest. Just a text window where you type commands.</li>
               <li><strong>Alpine Linux</strong>: the same small Linux, with Python, Git, nano, htop, ffmpeg and zip ready.</li>
-              <li><strong>Ubuntu Linux</strong>: a full desktop with windows and Firefox. It needs 2 GB of memory or more.</li>
+              <li><strong>Ubuntu 24.04</strong>: the older Ubuntu. It starts the fastest.</li>
+              <li><strong>Ubuntu 26.04 LTS</strong>: the newest Ubuntu with long support. It gets updates until 2031.</li>
+              <li><strong>Ubuntu 26.10</strong>: the very newest Ubuntu. It gets updates until about July 2027.</li>
             </ul>
-            <p>A progress bar shows each step. When it is ready, press <strong>Open terminal</strong> or <strong>Open desktop</strong>.</p>
+            <p>Every Ubuntu is a full desktop with windows and Firefox. It needs 2 GB of memory or more.</p>
+            <p>A progress bar shows each step. When it is ready, you see your login: the username <strong>fc</strong> and a new password, just for this computer. Then press <strong>Open terminal</strong> or <strong>Open desktop</strong>.</p>
+            <p>You are the boss of your computer, so you can install apps on it. Type <strong>sudo</strong> in front of the install command, then your password. The host never sees your password.</p>
             <p>Your computer is locked, and its disk has a secret key. Only you have the key. With <strong>Keep my files</strong>, your files stay in your storage even when your computer is off.</p>
           </li>
 
@@ -390,14 +395,18 @@
       <p class="dl-released" id="dl-released" hidden></p>
 
       <div class="whatsnew reveal">
-        <h3>New in V0.0.1.7</h3>
+        <h3>New in V0.0.1.9</h3>
         <ul class="ticks">
-          <li><strong>Build your own computer.</strong> Add a PC, a graphics card and storage to your cart, then press Assemble.</li>
-          <li><strong>Pick a system:</strong> Terminal, Alpine Linux or Ubuntu Linux. A progress bar shows each step.</li>
-          <li><strong>Keep my files.</strong> Your files stay safe while your computer is off.</li>
-          <li><strong>Fair prices.</strong> Storage is paid once per GB, and no price is more than 100 credits.</li>
-          <li><strong>Usernames.</strong> Show a username instead of your ID, if you like.</li>
-          <li><strong>Fixed:</strong> mini-PCs could not start on some PCs.</li>
+          <li><strong>Fixed:</strong> big computers (16 cores or more) could not start ("QEMU exited during boot"). They start now.</li>
+          <li><strong>Three Ubuntus.</strong> Pick Ubuntu 24.04 (it starts the fastest), Ubuntu 26.04 LTS (updates until 2031) or Ubuntu 26.10 (the very newest). Every one looks like real Ubuntu: its own theme, font and wallpaper, a top bar and a dock.</li>
+          <li><strong>Install apps.</strong> Your rented PC has a login (fc) and a new password every time. Use <strong>sudo</strong> to install apps. The host never sees your password.</li>
+          <li><strong>Pick Ubuntu right away.</strong> Even on a PC that is still getting it ready: you watch the download and setup live, every second, and Ubuntu starts right in front of you. Free until it is on.</li>
+          <li><strong>Use Alpine instead</strong> or <strong>Cancel</strong> (free) while you wait.</li>
+          <li><strong>Ready sooner.</strong> Every PC gets the Ubuntus ready as soon as FastCompute opens (one time, about 3 GB), with a live bar for each on the Share page.</li>
+          <li><strong>Fixed:</strong> <strong>Add to cart</strong> now starts at the most the host shares. You get exactly what you pick.</li>
+          <li><strong>Fixed:</strong> getting Ubuntu 26.04 or 26.10 ready could stop with "provisioning failed". Now it tries again by itself.</li>
+          <li><strong>Hotfixes.</strong> An important fix can come without a new version. FastCompute puts it in by itself when nobody is using your PC, and an <strong>Important notice</strong> tells you what was fixed.</li>
+          <li><strong>Watch your computer start</strong>, <strong>places</strong> (1 to 4 people on one PC) and <strong>Delete my account</strong> in the phone app.</li>
         </ul>
         <p class="whatsnew-more"><a id="dl-notes" href="https://github.com/Ishaanplaysz/FastCompute/releases">All changes in this version</a></p>
       </div>
@@ -437,7 +446,7 @@
         </details>
         <details class="faq-item reveal">
           <summary><h3>What can I do on my rented computer?</h3></summary>
-          <p>Pick Terminal, Alpine Linux or Ubuntu Linux. You can write and run code with Python and Git, edit files, or browse with Firefox on the Ubuntu desktop. To keep hosts safe, you can't install extra system programs.</p>
+          <p>Pick Terminal, Alpine Linux or one of three Ubuntus: 24.04, 26.04 LTS or 26.10. You can write and run code with Python and Git, edit files, or browse with Firefox on the Ubuntu desktop. You can install apps too: you are the boss of your rented computer. Use <strong>sudo</strong> with the password the app shows you (a new one every time). The host never sees it, and your computer still can't reach the host's PC or home network.</p>
         </details>
         <details class="faq-item reveal">
           <summary><h3>Can the host see what I do?</h3></summary>

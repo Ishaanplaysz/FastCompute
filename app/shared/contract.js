@@ -14,7 +14,8 @@
 // ---------------------------------------------------------------------------
 // {
 //   ready: boolean,                          // engine finished starting
-//   app: { version: string },                // this app's version, e.g. '0.0.1.4' (show it as "V0.0.1.4")
+//   app: { version: string, hotfix: number|null },  // this app's version, e.g. '0.0.1.4' (show it as "V0.0.1.4"); hotfix: the
+//                                            // important fix in use for this version (show "V0.0.1.9 (hotfix 1)"), null = none
 //   hub: { mode: 'local'|'supabase', connected: boolean,
 //          status: 'ok'|'connecting'|'down'|'old', // status light: ok = green "Working"; connecting = yellow "Connecting...";
 //                                            // down = red "Can't reach FastCompute right now"; old = yellow "FastCompute is
@@ -30,6 +31,9 @@
 //             message: string|null, later: boolean,  // later: the person said Later (show a small "Update" button, no popup)
 //             busyHosting: number },         // people using this PC now: updating now stops their PCs (Trust Score -5 each)
 //   whatsNew: null | { version: string, notes: string },   // after an update: show once, then whatsNew.seen()
+//   hotfixNotice: null | { kind: 'applied'|'rolled-back', number: number, notes: string },
+//                                            // "Important notice" once after a hotfix went in by itself (applied: what was fixed)
+//                                            // or was taken back out because FastCompute did not run well with it; then hotfix.noticeSeen()
 //   notices: [{ id: string, level: 'info'|'warn', text: string }],  // known problems (from GitHub): banner with X (notices.dismiss)
 //   user: null | {
 //     id: string, name: string, email: string|null,
@@ -112,7 +116,7 @@
 //                                            // mini-PCs: the small Linux (terminal), Alpine (the same small Linux, with
 //                                            //   python3, git, nano, curl, htop ready) or an Ubuntu desktop (desktop.open):
 //                                            //   ubuntu = Ubuntu 24.04 (starts the fastest), ubuntu2604 = Ubuntu 26.04 LTS
-//                                            //   (dark look, updates until 2031), ubuntu2610 = Ubuntu 26.10 (the very newest,
+//                                            //   (updates until 2031), ubuntu2610 = Ubuntu 26.10 (the very newest,
 //                                            //   updates until about mid-2027). Every os starting with "ubuntu" is a desktop
 //     login?: { username: 'fc', status: 'ready'|'pending'|'unavailable' } | null,
 //                                            // mini-PCs (V0.0.1.9+): the login inside the rented PC, a new password for every
@@ -273,6 +277,7 @@ const METHODS = {
     + 'is using this PC (no Trust Score lost); now stops people\'s PCs first (Trust Score -5 each, like going offline)',
   'update.later': '() -> {}  hides the update popup until the next version (state.update.later = true)',
   'whatsNew.seen': '() -> {}  hides state.whatsNew',
+  'hotfix.noticeSeen': '() -> {}  hides state.hotfixNotice (the "Important notice" after a hotfix)',
   'notices.dismiss': '({ id }) -> {}  hides one known-problem banner',
 
   'support.help': '() -> { faq: [{ q, a }], email: "Support.FastCompute@gmail.com" }  questions and answers in simple words',

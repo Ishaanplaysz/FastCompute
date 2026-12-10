@@ -1,5 +1,5 @@
 FastCompute Help
-Version 4
+Version 5
 
 Q: What is FastCompute?
 A: FastCompute lets people share their computer's power. You can rent parts from other people (a PC, a graphics card or space for files), put them in your cart and build your own computer. You pay with credits. You can also share your own PC and earn credits.
@@ -57,6 +57,10 @@ A: Go to Share your PC and press Stop. If someone is using it, pick how much not
 
 Q: How do I update FastCompute?
 A: When a new version is ready, FastCompute asks you. Press Install now. Your sign-in, settings and files stay. If someone is using your PC, you can wait until they are done.
+
+Q: What is a hotfix? Why did FastCompute restart by itself?
+A: A hotfix is an important fix that can not wait for the next version. FastCompute gets it by itself, waits until nobody is using your PC (at most 1 hour) and starts again to put it in. Then an "Important notice" tells you what was fixed. Your sign-in, settings and files stay.
+If a fix does not work well on your PC, FastCompute goes back to how it was before, by itself. Settings, About shows your version and the hotfix you have.
 
 Q: Why does it say "out of support"?
 A: Your FastCompute is too old to work any more. Press Update now to get the newest one. Your sign-in, settings and files stay.

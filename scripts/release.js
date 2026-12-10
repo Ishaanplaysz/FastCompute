@@ -133,6 +133,10 @@ function main() {
   const sums = files.map((n) => `${sha256(fs.readFileSync(path.join(out, n)))}  ${n}\n`).join('');
   fs.writeFileSync(path.join(out, names.sums), sums);
   files.push(names.sums);
+  // Kept here (not uploaded): the files this installer shipped, for hotfixes of this version (scripts/make-hotfix.js).
+  const shipped = path.join(path.dirname(installer), `shipped-files-${tag}.json`);
+  if (fs.existsSync(shipped)) fs.copyFileSync(shipped, path.join(out, path.basename(shipped)));
+  else console.log(`WARNING: ${shipped} is missing, so hotfixes of ${tag} need --files instead of --changed`);
 
   console.log(`\nFastCompute ${tag} is ready in ${out}`);
   for (const n of files) console.log(`  ${n} (${fs.statSync(path.join(out, n)).size} bytes)`);

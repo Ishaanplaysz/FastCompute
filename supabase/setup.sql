@@ -2833,7 +2833,7 @@ update public.rentals r
 --   new parameters always get a default; only add things; min_app = the release before latest_app.
 -- ===========================================================================
 insert into public.hub_meta (id, hub_version, latest_app, min_app, download_url)
-values (1, 13, '0.0.1.7', '0.0.1.4', 'https://github.com/Ishaanplaysz/FastCompute/releases/latest')
+values (1, 13, '0.0.1.9', '0.0.1.7', 'https://github.com/Ishaanplaysz/FastCompute/releases/latest')
 on conflict (id) do update
   set hub_version = excluded.hub_version, latest_app = excluded.latest_app, min_app = excluded.min_app,
       download_url = excluded.download_url, updated_at = now();

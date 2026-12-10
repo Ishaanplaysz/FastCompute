@@ -34,6 +34,10 @@ function createStandaloneBridge({ log = () => {} } = {}) {
       spawn(installer, ['/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', '/UPDATE=1'], { detached: true, stdio: 'ignore' }).unref();
       setTimeout(() => process.exit(0), 500);
     },
+    // Headless copies never change their own code (hotfixes are for the installed app).
+    async restartForHotfix({ number }) {
+      log(`hotfix ${number} is ready, but only the installed app puts hotfixes in`);
+    },
   };
 }
 
@@ -78,6 +82,7 @@ function createParentPortBridge(port) {
     setLoginItem: (enabled) => call('setLoginItem', { enabled }),
     openMail: (url) => call('openMail', { url }),
     installUpdate: ({ installer, version }) => call('installUpdate', { installer, version }, 30000),
+    restartForHotfix: ({ number }) => call('restartForHotfix', { number }, 30000),
   };
 }
 

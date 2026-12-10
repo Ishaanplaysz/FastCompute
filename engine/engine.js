@@ -188,6 +188,7 @@ class Engine extends EventEmitter {
     this.hostNeeded = false;   // the hub wants the host promise before sharing again
     this.pendingHost = null;   // { id: share id | '*', version }: host promise to send with the next publish
     this.updater = null;
+    this.hotfix = null; // engine/hotfix.js
     this.cart = new Cart(this); // the Rent page cart, assembled into one computer (engine/cart.js)
     this.emitState = debounce(() => this.emit('state', this.state()), 120);
   }
@@ -243,6 +244,7 @@ class Engine extends EventEmitter {
     this.hub.start(this.profile.readSecret('session'));
     this.stopHubCheck = every(HUB_CHECK_MS, () => this.checkHub().catch(() => {}));
     this.startUpdater();
+    this.startHotfixes();
     this.bridge.gpuInfo().then((g) => {
       if (g && g.supported) Object.assign(this.machine, { gpuSupported: true, gpuName: g.name || this.machine.gpuName });
       else this.machine.gpuSupported = false;
@@ -289,6 +291,51 @@ class Engine extends EventEmitter {
     } catch (e) {
       this.log(`updater: ${e.message}`);
     }
+  }
+
+  // Hotfixes (engine/hotfix.js): important fixes for this same version, only the changed files. Only the installed app
+  // takes them (it starts again to put them in), unless config.hotfix gives its own address (tests).
+  startHotfixes() {
+    if (this.config.hotfix === false) return;
+    try {
+      const { HotfixUpdater } = require('./hotfix');
+      const opts = this.config.hotfix && typeof this.config.hotfix === 'object' ? this.config.hotfix : {};
+      this.hotfix = new HotfixUpdater({
+        ...opts,
+        appVersion: APP_VERSION,
+        dataDir: this.profile.root,
+        busy: () => this.busyForHotfix(),
+        restart: (o) => this.bridge.restartForHotfix(o),
+        log: (m) => this.log(m),
+      });
+      this.hotfix.on('changed', () => this.emitState());
+      this.hotfix.on('restarting', ({ inMs }) => {
+        this.toast('info', `FastCompute restarts in ${Math.max(1, Math.round(inMs / 1000))} seconds to put in an important fix.`);
+      });
+      const auto = (this.config.packaged && this.hub.mode !== 'local') || Object.keys(opts).length > 0;
+      if (auto) this.hotfix.start();
+    } catch (e) {
+      this.log(`hotfix: ${e.message}`);
+    }
+  }
+
+  // Putting a hotfix in restarts FastCompute: that waits while people use this PC (their mini-PCs restart) or while
+  // this PC uses rented computers (their windows close and open again).
+  busyForHotfix() {
+    return this.busyHosting() + this.rentalsToStopHere().length;
+  }
+
+  // The hotfix banner while one waits to go in (it uses the known-problems banner).
+  hotfixNotices() {
+    const h = this.hotfix?.status();
+    if (!h || h.phase !== 'waiting' || !h.number) return [];
+    const id = `hotfix-${APP_VERSION}-${h.number}`;
+    if (this.updater?.isDismissed(id)) return [];
+    return [{
+      id,
+      level: 'info',
+      text: 'An important fix for FastCompute is ready. It goes in by itself when nobody is using this PC (at most 1 hour), and FastCompute restarts for it.',
+    }];
   }
 
   // Asks the hub which app versions it serves. An app older than its minimum is out of support (update popup).
@@ -345,6 +392,7 @@ class Engine extends EventEmitter {
     if (this.stopSync) this.stopSync();
     if (this.stopHubCheck) this.stopHubCheck();
     this.updater?.stop();
+    this.hotfix?.stop();
     this.cart?.stop();
     await this.hostRole?.stop().catch(() => {});
     await this.renterRole?.stop().catch(() => {});
@@ -1528,7 +1576,7 @@ class Engine extends EventEmitter {
     } : null;
     return {
       ready: this.ready,
-      app: { version: APP_VERSION },
+      app: { version: APP_VERSION, hotfix: this.hotfix ? this.hotfix.current() : null },
       hub: {
         mode: this.hub?.mode || 'local', connected: !!this.hub?.ready, status: this.hubStatus(),
         version: this.hubInfo ? Number(this.hubInfo.hub) || null : null,
@@ -1542,7 +1590,8 @@ class Engine extends EventEmitter {
         state: 'none', version: null, notes: null, sizeMb: null, progress: 0, message: null, later: false, busyHosting: 0,
       },
       whatsNew: this.updater ? this.updater.whatsNew() : null,
-      notices: this.updater ? this.updater.notices() : [],
+      hotfixNotice: this.hotfix ? this.hotfix.notice() : null,
+      notices: [...(this.updater ? this.updater.notices() : []), ...this.hotfixNotices()],
       user,
       legal: this.legalState(),
       accounts: this.accountsState(),
@@ -1596,6 +1645,7 @@ class Engine extends EventEmitter {
       case 'update.install': return updater().install({ when: p.when === 'when_free' ? 'when_free' : 'now' });
       case 'update.later': updater().later(); return {};
       case 'whatsNew.seen': updater().whatsNewSeen(); this.emitState(); return {};
+      case 'hotfix.noticeSeen': this.hotfix?.noticeSeen(); this.emitState(); return {};
       case 'notices.dismiss': updater().dismissNotice(String(p.id || '')); this.emitState(); return {};
       case 'support.help': {
         const support = require('./support');

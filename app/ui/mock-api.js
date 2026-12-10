@@ -2,7 +2,7 @@
 // Demo API for the UI: implements every method in app/shared/contract.js with pretend data and live
 // behaviour. js/api.js loads it for index.html?mock=1 (or when there is no window.fc) as window.fcMock.
 // Optional URL parameter scenario=default|loading|fresh|busy|errors|cloud|terms|blocked|blockedout|update|updatebusy|
-// downloading|oldversion|notices|whatsnew|returning|nogpu|sparse (used by scripts/ui-preview.js).
+// downloading|oldversion|notices|whatsnew|hotfix|hotfixback|returning|nogpu|sparse (used by scripts/ui-preview.js).
 (function () {
   const SCENARIO = new URLSearchParams(location.search).get('scenario') || 'default';
   const SPEED = 30; // 1 real second = 30 billed seconds, so credits visibly move in the demo
@@ -67,11 +67,12 @@
   function baseState() {
     return {
       ready: false,
-      app: { version: '0.0.1.7' },
+      app: { version: '0.0.1.7', hotfix: null },
       hub: { mode: 'local', connected: true, status: 'ok', version: 10 },
       support: { state: 'ok', latest: '0.0.1.7', min: '0.0.1.4', message: null },
       update: noUpdate(),
       whatsNew: null,
+      hotfixNotice: null,
       notices: [],
       user: null,
       privacy: { privateMode: true, tor: { state: 'starting', progress: 0, message: 'Connecting to Tor…' } },
@@ -760,6 +761,19 @@
       torReady();
       state.whatsNew = { version: '0.0.1.7', notes: 'New: a cart. Add a PC, a graphics card and storage, then press Assemble to build your own computer.\nPick a system for it: Terminal, Ubuntu Linux or Alpine Linux.\nStorage is now paid once per GB, not every day.\nPrices have a top limit: the most is 100 credits.\nYou can show a username instead of your ID (Settings).' };
     },
+    // An important fix (hotfix 1) went in by itself: the "Important notice" once, and Settings shows the hotfix.
+    hotfix() {
+      signIn('Sam Rivera', 'sam.rivera@gmail.com');
+      torReady();
+      state.app.hotfix = 1;
+      state.hotfixNotice = { kind: 'applied', number: 1, notes: 'Fixed: getting Ubuntu 26.04 or 26.10 ready could stop with "provisioning failed (exit 100)".\nNow it tries another Ubuntu download server and goes on by itself.' };
+    },
+    // A hotfix did not work well on this PC and was taken back out by itself.
+    hotfixback() {
+      signIn('Sam Rivera', 'sam.rivera@gmail.com');
+      torReady();
+      state.hotfixNotice = { kind: 'rolled-back', number: 2, notes: 'Fixed: the Share page could show the wrong number of cores.' };
+    },
     // Signed out on a PC that kept three accounts: the sign-in dialog and Home show "Continue as" rows.
     returning() {
       torReady();
@@ -859,6 +873,11 @@
     },
     'whatsNew.seen': () => {
       state.whatsNew = null;
+      push();
+      return {};
+    },
+    'hotfix.noticeSeen': () => {
+      state.hotfixNotice = null;
       push();
       return {};
     },

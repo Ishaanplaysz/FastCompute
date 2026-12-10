@@ -301,7 +301,8 @@
       folderPath.title = folder;
 
       const version = s.app && s.app.version ? String(s.app.version).replace(/^v/i, '') : '';
-      setText(versionText, version ? `FastCompute V${version}` : 'FastCompute');
+      const fix = s.app && Number(s.app.hotfix) > 0 ? ` (hotfix ${Number(s.app.hotfix)})` : '';
+      setText(versionText, version ? `FastCompute V${version}${fix}` : 'FastCompute');
       if (FC.system) setText(emailBtn, FC.system.supportEmail());
 
       paintAccount(s);

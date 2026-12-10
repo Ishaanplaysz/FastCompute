@@ -236,8 +236,8 @@
       good: 'Good for browsing the web and apps with windows.',
     },
     {
-      os: 'ubuntu2604', name: 'Ubuntu 26.04', icon: 'desktop', short: 'The newest, with a dark look.',
-      what: 'A newer desktop with windows and a dark look. It gets updates until 2031. Needs at least 2 GB of memory.',
+      os: 'ubuntu2604', name: 'Ubuntu 26.04', icon: 'desktop', short: 'The newest, with long support.',
+      what: 'A newer desktop with windows and Firefox. It gets updates until 2031. Needs at least 2 GB of memory.',
       good: 'Good for a desktop that stays up to date for a long time.',
     },
     {

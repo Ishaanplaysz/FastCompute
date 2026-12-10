@@ -18,6 +18,7 @@ const {
   app, BrowserWindow, Menu, Tray, dialog, ipcMain, nativeImage, nativeTheme, net: electronNet, protocol, safeStorage, session, shell, utilityProcess,
 } = require('electron');
 const { registerSchemes, handleProtocol } = require('./protocol');
+const hotfix = require('./hotfix-boot').get(); // set up by app/main/boot.js before anything else was loaded
 const { METHOD_NAMES } = require('../shared/contract');
 const { mergeConfig } = require('../../engine/defaults');
 
@@ -72,6 +73,55 @@ process.stdout.on?.('error', () => {});
 process.stderr.on?.('error', () => {});
 process.on('uncaughtException', (err) => log(`uncaught: ${err.stack || err.message}`));
 process.on('unhandledRejection', (err) => log(`unhandled: ${err?.stack || err}`));
+hotfix.setLog(log);
+
+// ---------------------------------------------------------------------------- hotfix on trial
+
+// A hotfix that was just put in (app/main/hotfix-boot.js) stays only when FastCompute runs fine with it: the engine
+// started, the window talked to it and nothing broke for a minute. Two engine crashes, a broken window or no start
+// within 5 minutes take it back out, and FastCompute starts again as it was before.
+const trial = hotfix.status().trial;
+const TRIAL_OK_MS = 60 * 1000;
+const TRIAL_START_MS = 5 * 60 * 1000;
+let trialFailures = 0;
+let trialEngineUp = false;
+let trialUiUp = false;
+let trialOkTimer = null;
+let trialDone = !trial;
+if (trial) {
+  log(`hotfix ${trial.number}: on trial (start ${trial.boots})`);
+  setTimeout(() => {
+    if (!trialDone && !(trialEngineUp && trialUiUp)) undoHotfix('FastCompute did not start within 5 minutes');
+  }, TRIAL_START_MS).unref?.();
+}
+function trialProgress(what) {
+  if (trialDone) return;
+  if (what === 'engine') trialEngineUp = true;
+  if (what === 'ui') trialUiUp = true;
+  if (trialEngineUp && trialUiUp && !trialOkTimer) {
+    trialOkTimer = setTimeout(() => {
+      if (trialDone) return;
+      trialDone = true;
+      hotfix.markOk();
+    }, TRIAL_OK_MS);
+  }
+}
+function trialFailed(reason, { now = false } = {}) {
+  if (trialDone) return false;
+  trialFailures += 1;
+  log(`hotfix ${trial.number}: ${reason} (${trialFailures})`);
+  if (now || trialFailures >= 2) {
+    undoHotfix(reason);
+    return true;
+  }
+  return false;
+}
+function undoHotfix(reason) {
+  if (trialDone) return;
+  trialDone = true;
+  clearTimeout(trialOkTimer);
+  restartApp({ afterEngineStopped: () => hotfix.rollback(reason) });
+}
 
 // ---------------------------------------------------------------------------- config + local test hub
 
@@ -158,9 +208,10 @@ function startEngine() {
     engineProc = null;
     for (const p of pending.values()) p.reject(new Error('FastCompute restarted. Please try again.'));
     pending.clear();
+    if (!quitting && trialFailed(`the engine stopped (${code})`)) return;
     if (!quitting) setTimeout(startEngine, 2000);
   });
-  engineProc.postMessage({ type: 'init', profile: PROFILE, config: overrides });
+  engineProc.postMessage({ type: 'init', profile: PROFILE, config: { ...overrides, packaged: app.isPackaged } });
 }
 
 // The engine reads config.json by itself, so the installed app's own files (see readConfig) are handed over here.
@@ -202,9 +253,11 @@ function onEngineMessage(msg) {
     case 'started':
       log('engine started');
       markStarted?.();
+      trialProgress('engine');
       break;
     case 'fatal':
       log(`engine failed to start: ${msg.error}`);
+      if (trialFailed(`the engine could not start: ${msg.error}`, { now: true })) break;
       dialog.showErrorBox('FastCompute could not start', String(msg.error));
       break;
     default:
@@ -367,6 +420,15 @@ async function handleBridge({ op, args = {} }) {
       }, 500);
       return null;
     }
+    // The engine downloaded and checked a hotfix (engine/hotfix.js) and nobody is using this PC: start FastCompute
+    // again; app/main/boot.js puts the fix in at that start, before any of its files is loaded.
+    case 'restartForHotfix': {
+      if (!hotfix.status().enabled) throw new Error('Hotfixes only go in in the installed FastCompute.');
+      const n = Number(args.number) || 0;
+      log(`hotfix ${n}: restarting FastCompute to put it in`);
+      setTimeout(() => restartApp(), 300);
+      return null;
+    }
     default:
       throw new Error(`unknown bridge op ${op}`);
   }
@@ -482,6 +544,10 @@ function createWindow() {
   win.once('ready-to-show', () => {
     if (!START_HIDDEN) win.show();
   });
+  win.webContents.on('render-process-gone', (_e, details) => trialFailed(`the window stopped (${details?.reason || 'unknown'})`));
+  win.webContents.on('did-fail-load', (_e, code, desc, _url, isMainFrame) => {
+    if (isMainFrame) trialFailed(`the window did not load (${desc || code})`, { now: true });
+  });
   win.on('close', (e) => {
     if (quitting || !keepRunningInBackground()) return;
     e.preventDefault();
@@ -500,6 +566,7 @@ ipcMain.handle('fc:call', async (event, method, params) => {
   const url = event.senderFrame?.url || '';
   if (!url.startsWith('fc://app/')) throw new Error('not allowed');
   if (!ALLOWED.has(method)) throw new Error(`unknown method ${method}`);
+  trialProgress('ui'); // the window's code runs (a hotfix on trial)
   return callEngine(method, params);
 });
 
@@ -608,7 +675,20 @@ function removeOldTurboMenu() {
 
 // ---------------------------------------------------------------------------- app lifecycle
 
-if (!app.requestSingleInstanceLock()) {
+// Starts FastCompute again: stops everything like a normal quit (mini-PCs keep their disks), runs afterEngineStopped
+// (a hotfix being taken back out) and opens again, hidden when the window was not showing.
+let afterStop = null;
+function restartApp({ afterEngineStopped = null } = {}) {
+  afterStop = afterEngineStopped;
+  const args = app.isPackaged ? [] : [ROOT];
+  if (PROFILE !== 'default') args.push(`--profile=${PROFILE}`);
+  if (!win || win.isDestroyed() || !win.isVisible()) args.push('--hidden');
+  app.relaunch({ args });
+  quitting = true;
+  app.quit();
+}
+
+if (!app.hasSingleInstanceLock() && !app.requestSingleInstanceLock()) {
   app.quit();
 } else {
   app.on('second-instance', () => {
@@ -639,6 +719,14 @@ if (!app.requestSingleInstanceLock()) {
     e.preventDefault();
     stopEngine().finally(() => {
       engineStopped = true;
+      if (afterStop) {
+        try {
+          afterStop();
+        } catch (err) {
+          log(`after stop: ${err.message}`);
+        }
+        afterStop = null;
+      }
       try {
         gpuRunner?.close();
       } catch {

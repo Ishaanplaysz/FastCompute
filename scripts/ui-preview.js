@@ -47,6 +47,10 @@ let win = null;
 let finished = false;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// If the console that started the preview goes away, writing to it fails (EPIPE). Without these, Electron shows an
+// error box that blocks everything, even the hard timeout.
+process.stdout.on('error', () => {});
+process.stderr.on('error', () => {});
 const log = (...a) => console.log('[preview]', ...a);
 function problem(msg) {
   report.problems.push(msg);
@@ -1174,6 +1178,31 @@ async function tour() {
     await closeOverlays();
     await waitShown('#btn-update');
     report.checks.updateWaitingPill = await js(`document.getElementById('btn-update').title`);
+  });
+
+  // An important fix (hotfix) went in by itself: "Important notice" once with what was fixed; Settings shows it.
+  await step('hotfix-notice', async () => {
+    await open('hotfix');
+    await waitShown('.dialog-hotfix-notice #btn-hotfix-notice-ok');
+    report.checks.hotfixNotice = await js(`({ title: document.querySelector('.dialog-hotfix-notice .dialog-title').textContent,
+      text: document.getElementById('hotfix-notice-text').textContent, notes: document.getElementById('hotfix-notice-notes').textContent })`);
+    await shot('98-hotfix-notice', 'Important notice: an important fix went in by itself, and what was fixed');
+    await click('#btn-hotfix-notice-ok');
+    await waitGone('.dialog-hotfix-notice');
+    await waitFor(`FC.state.hotfixNotice === null && window.fcMock.debug.calls.includes('hotfix.noticeSeen')`, 'hotfix.noticeSeen');
+    await click('#btn-settings');
+    await waitShown('#about-version-text');
+    report.checks.hotfixVersion = await js(`document.getElementById('about-version-text').textContent`);
+    await closeOverlays();
+  });
+
+  await step('hotfix-rolled-back', async () => {
+    await open('hotfixback');
+    await waitShown('.dialog-hotfix-notice #btn-hotfix-notice-ok');
+    report.checks.hotfixBack = await js(`document.getElementById('hotfix-notice-text').textContent`);
+    await shot('99-hotfix-rolled-back', 'Important notice: a fix that did not work well here was taken back out');
+    await click('#btn-hotfix-notice-ok');
+    await waitGone('.dialog-hotfix-notice');
   });
 
   await step('downloading', async () => {

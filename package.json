@@ -4,7 +4,7 @@
   "version": "0.0.1.9",
   "description": "Share and rent CPU, RAM, GPU and storage with credits, peer to peer.",
   "private": true,
-  "main": "app/main/main.js",
+  "main": "app/main/boot.js",
   "scripts": {
     "deps": "node scripts/dev.mjs install",
     "start": "node scripts/dev.mjs start",

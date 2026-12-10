@@ -53,6 +53,13 @@ class BuildMeter {
     this.reset();
   }
 
+  // The same step again (the guest tries a download again): count again from nothing, but the bar does not go back.
+  again() {
+    const best = this.best;
+    this.reset();
+    this.best = best;
+  }
+
   /** The guest's received bytes so far. Returns true when more came in since the last time. */
   net(bytes) {
     const b = Number(bytes);
@@ -135,7 +142,7 @@ class BuildMeter {
       f = Math.min(0.9, Math.max(0.5 * (this.idxFiles / INDEX_FILES) + 0.5 * (this.idxBytes / INDEX_BYTES), 0.9 * (bytes / INDEX_BYTES)));
       detail = `downloaded ${mb(bytes)} MB of package lists`;
     }
-    if (f === null) return null;
+    if (f === null) return this.best ? { fraction: this.best, detail: '' } : null;
     this.best = Math.max(this.best, Math.min(0.99, f));
     return { fraction: this.best, detail };
   }

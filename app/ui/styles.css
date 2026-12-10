@@ -638,7 +638,9 @@ body.block-raised .dialog-layer > .dialog-backdrop:not(.is-raised) { display: no
 
 /* Updates, What's new, Help, Report */
 .notes-text { max-height: min(36vh, 300px); overflow-y: auto; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--inset); white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.55; }
-.update-body, .help-body, .report-body { display: flex; flex-direction: column; gap: 10px; min-height: 0; }
+.update-body, .help-body, .report-body, .hotfix-notice-body { display: flex; flex-direction: column; gap: 10px; min-height: 0; }
+.hotfix-notice-body .dialog-text { margin: 0; }
+.hotfix-notice-what { margin: 4px 0 0; font-weight: 600; }
 .update-progress { display: flex; flex-direction: column; gap: 8px; }
 .update-progress .progress { height: 8px; border-radius: 4px; }
 .update-progress-text { font-variant-numeric: tabular-nums; }

@@ -575,6 +575,10 @@ class Updater extends EventEmitter {
     return this._notices.filter((n) => !this._dismissed.has(n.id)).map((n) => ({ ...n }));
   }
 
+  isDismissed(id) {
+    return this._dismissed.has(id);
+  }
+
   dismissNotice(id) {
     if (typeof id !== 'string' || !NOTICE_ID_RE.test(id) || this._dismissed.has(id)) return this.notices();
     this._dismissed.add(id);

@@ -1141,30 +1141,32 @@ test('ad farming: claims keep the IP, a ban blocks the account, the 2nd banned a
 test('app versions: the newest and the one before work, older apps are out of support', async () => {
   const info = await db.call(null, 'hub_info');
   assert.equal(info.hub, 13);
-  assert.equal(info.latest, '0.0.1.7');
-  assert.equal(info.min, '0.0.1.4');
+  assert.equal(info.latest, '0.0.1.9');
+  assert.equal(info.min, '0.0.1.7');
   assert.match(info.download, /^https:\/\/github\.com\/Ishaanplaysz\/FastCompute\/releases\/latest$/);
   assert.equal(info.support, 'Support.FastCompute@gmail.com');
   await assert.rejects(db.call(null, 'ensure_profile'), /not signed in/, 'only hub_info works signed out');
 
   const u = await user('versions');
   const as = (v) => db.call(u, 'ensure_profile', {}, { 'x-fastcompute-version': v === undefined ? null : v });
-  for (const ok of ['0.0.1.4', 'V0.0.1.4', '0.0.1.6', '0.0.1.7', '0.0.2']) assert.ok(await as(ok), `${ok} works`);
-  await assert.rejects(as('0.0.1.2'), /This version of FastCompute \(V0\.0\.1\.2\) is out of support\. Please update to the newest version \(V0\.0\.1\.7\)/);
+  // V0.0.1.8 was taken back (8 Dec 2026), so V0.0.1.9 still serves V0.0.1.7 (the release before that people have).
+  for (const ok of ['0.0.1.7', 'V0.0.1.7', '0.0.1.8', '0.0.1.9', '0.0.2']) assert.ok(await as(ok), `${ok} works`);
+  await assert.rejects(as('0.0.1.2'), /This version of FastCompute \(V0\.0\.1\.2\) is out of support\. Please update to the newest version \(V0\.0\.1\.9\)/);
+  await assert.rejects(as('0.0.1.6'), /\(V0\.0\.1\.6\) is out of support/, 'V0.0.1.9 serves V0.0.1.7 and newer');
   await assert.rejects(as('0.0.0.9'), /out of support/);
   // Apps that don't say their version (or say nonsense) count as 0.0.1.3: out of support since V0.0.1.6.
   await assert.rejects(as(undefined), /\(V0\.0\.1\.3\) is out of support.*releases\/latest/);
   await assert.rejects(as('0.0.1.3'), /out of support/);
   await assert.rejects(as('not-a-version'), /out of support/);
 
-  // A later release (0.0.1.8, serving 0.0.1.7 and newer) moves the window on: 0.0.1.4 stops working.
-  await db.query(`update hub_meta set latest_app = '0.0.1.8', min_app = '0.0.1.7'`);
+  // A later release (0.0.2.0, serving 0.0.1.9 and newer) moves the window on: 0.0.1.8 stops working.
+  await db.query(`update hub_meta set latest_app = '0.0.2.0', min_app = '0.0.1.9'`);
   try {
-    await assert.rejects(as('0.0.1.4'), /\(V0\.0\.1\.4\) is out of support\. Please update to the newest version \(V0\.0\.1\.8\)/);
-    assert.ok(await as('0.0.1.7'));
-    assert.ok(await as('0.0.1.8'));
+    await assert.rejects(as('0.0.1.8'), /\(V0\.0\.1\.8\) is out of support\. Please update to the newest version \(V0\.0\.2\.0\)/);
+    assert.ok(await as('0.0.1.9'));
+    assert.ok(await as('0.0.2.0'));
   } finally {
-    await db.query(`update hub_meta set latest_app = '0.0.1.7', min_app = '0.0.1.4'`);
+    await db.query(`update hub_meta set latest_app = '0.0.1.9', min_app = '0.0.1.7'`);
   }
 });
 

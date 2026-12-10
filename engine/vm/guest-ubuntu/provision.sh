@@ -1,7 +1,7 @@
 #!/bin/sh
-# FastCompute Ubuntu desktop image provisioning: Ubuntu 24.04 (fc-ubuntu-v3), 26.04 (fc-ubuntu2604-v1) and 26.10
-# (fc-ubuntu2610-v1). The file "fc-variant" on the build disk says which ("ubuntu2604 newlook"); "newlook" also gives it
-# a newer, darker look.
+# FastCompute Ubuntu desktop image provisioning: Ubuntu 24.04 (fc-ubuntu-v4), 26.04 (fc-ubuntu2604-v2) and 26.10
+# (fc-ubuntu2610-v2). The file "fc-variant" on the build disk says which ("ubuntu2604 newlook"). Every version gets
+# Ubuntu's own look (Yaru, the Ubuntu font and wallpaper, a top bar and a dock on the left).
 # Runs once as root inside the builder VM: cloud-init (NoCloud) runs it as user-data. The other files are on the
 # same "cidata" disk; fc-unlock, fc-lock, fc-setpass, fc-seed-apply, sshd_config, proxy.sh and sudoers-fc are shared
 # with the Alpine image (engine/vm/guest). Progress goes to the serial console as "FCB:<percent>:<text>"; the host
@@ -19,17 +19,76 @@ APT="apt-get -y -q -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force
 
 ok=0
 NETMON=
+WHY=
+STEP_PCT=0
+STEP_TEXT=
 finish() {
 	rc=$?
 	# Never stop half way here: the host waits for this power-off.
 	set +e
 	[ -n "$NETMON" ] && kill "$NETMON" 2>/dev/null
-	if [ "$ok" = 1 ]; then echo "FCB:100:done"; else echo "FCB-ERROR:provisioning failed (exit $rc), see the log above"; fi
+	if [ "$ok" = 1 ]; then echo "FCB:100:done"; else echo "FCB-ERROR:${WHY:-provisioning failed (exit $rc), see the log above}"; fi
 	sync
 	(sleep 5; poweroff) </dev/null >/dev/null 2>&1 &
 }
 trap finish EXIT
-step() { echo "FCB:$1:$2"; }
+step() { STEP_PCT=$1; STEP_TEXT=$2; echo "FCB:$1:$2"; }
+
+# Ubuntu's download servers are a group of machines behind one name. On 9 Dec 2026 four of the nine were missing files
+# that the package lists already named ("404 Not Found" for libheif1 and libcups2t64, for over an hour), and apt stops
+# at the first missing file: two image builds failed. So a failed apt step tries again (4 tries in all): first it
+# asks every machine of that name for the files apt still needs and uses one that has them all, then it gets fresh
+# package lists and runs the step again.
+APT_TRIES=4
+apt_try() {
+	try=1
+	while :; do
+		if "$@"; then return 0; else rc=$?; fi
+		if [ "$try" -ge "$APT_TRIES" ]; then
+			WHY="Ubuntu's download servers did not send every file it needs (tried $APT_TRIES times)"
+			return "$rc"
+		fi
+		try=$((try + 1))
+		echo "apt stopped (exit $rc), trying again ($try of $APT_TRIES)"
+		echo "FCB:$STEP_PCT:$STEP_TEXT, try $try of $APT_TRIES"
+		case " $* " in
+			*" update "*) sleep $((try * 10)) ;;
+			*)
+				pick_servers "$@" || true
+				sleep $((try * 10))
+				dpkg --configure -a || true
+				apt-get -o Acquire::Retries=3 update -q || true
+				;;
+		esac
+	done
+}
+
+# The files the apt command "$@" still has to download: for each server name, use a machine that has all of them
+# (an /etc/hosts line, removed again in step 70).
+pick_servers() {
+	command -v curl >/dev/null 2>&1 || return 0
+	"$@" --print-uris -qq 2>/dev/null | sed -n "s/^'\([a-z]*:\/\/[^']*\)'.*/\1/p" | while read -r url; do
+		[ -e "/var/cache/apt/archives/${url##*/}" ] || echo "$url"
+	done > /tmp/fc-missing || true
+	n=$(grep -c . /tmp/fc-missing || true)
+	[ "$n" -gt 0 ] && [ "$n" -le 20 ] || return 0
+	for host in $(sed 's#^[a-z]*://\([^/:]*\).*#\1#' /tmp/fc-missing | sort -u); do
+		urls=$(grep "://$host/" /tmp/fc-missing || true)
+		[ -n "$urls" ] || continue
+		sed -i "/ $host # fc-build\$/d" /etc/hosts
+		for ip in $(getent ahostsv4 "$host" | awk '{ print $1 }' | sort -u); do
+			all=1
+			for url in $urls; do
+				curl -fsI -m 15 --resolve "$host:80:$ip" --resolve "$host:443:$ip" "$url" >/dev/null 2>&1 || { all=0; break; }
+			done
+			if [ "$all" = 1 ]; then
+				echo "$ip $host # fc-build" >> /etc/hosts
+				echo "$host: using $ip, it has the missing files"
+				break
+			fi
+		done
+	done
+}
 
 # The host's progress bar moves every second while this computer downloads (apt prints nothing while one big file
 # comes in): the bytes received so far ("FCNET:<bytes>"), once a second, on the SECOND serial port (ttyS1, only the
@@ -82,10 +141,10 @@ fi
 dpkg --configure -a
 
 step 15 "updating the package index"
-apt-get -o Acquire::Retries=3 update -q
+apt_try apt-get -o Acquire::Retries=3 update -q
 
 step 20 "installing the base packages"
-$APT install --no-install-recommends openssh-server sudo cryptsetup cryptsetup-bin e2fsprogs util-linux psmisc \
+apt_try $APT install --no-install-recommends openssh-server sudo cryptsetup cryptsetup-bin e2fsprogs util-linux psmisc \
 	bash curl ca-certificates gnupg python3 python3-pip python3-venv git nano htop zip unzip iproute2 dbus-x11
 # Ubuntu 25.10 and newer use sudo-rs; the classic sudo (sudo.ws) is still there. The mini-PC's sudo rules
 # (sudoers-fc) are made and checked for the classic one, so use it where both exist.
@@ -98,64 +157,238 @@ fi
 echo "sudo: $(sudo -V 2>/dev/null | head -n 1)"
 
 step 35 "installing the desktop"
-# The newest Ubuntu also gets a newer look: a dark theme (Arc-Dark), new icons (Papirus) and the Ubuntu font, if this
-# Ubuntu has them.
+# Ubuntu's own look on every version: the Yaru theme, icons and mouse pointer, the Ubuntu font and wallpaper, a black
+# top bar with the clock in the middle and a dock on the left (only what this Ubuntu has; the rest falls back).
+# No see-through effects (compositing off) and no blinking cursors: less to redraw, so the screen feels quicker,
+# also through private mode.
 LOOK=""
-if [ "$NEWLOOK" = 1 ]; then
-	for p in arc-theme papirus-icon-theme fonts-ubuntu; do
-		apt-cache show "$p" >/dev/null 2>&1 && LOOK="$LOOK $p"
-	done
-fi
-$APT install --no-install-recommends xfce4-session xfwm4 xfce4-panel xfdesktop4 xfdesktop4-data xfce4-settings xfconf \
+for p in yaru-theme-gtk yaru-theme-icon ubuntu-wallpapers arc-theme; do
+	if apt-cache show "$p" >/dev/null 2>&1; then LOOK="$LOOK $p"; fi
+done
+# The Ubuntu font: fonts-ubuntu, or fonts-ubuntu-classic where that is missing (26.04 has both, and they conflict).
+if apt-cache show fonts-ubuntu >/dev/null 2>&1; then LOOK="$LOOK fonts-ubuntu"
+elif apt-cache show fonts-ubuntu-classic >/dev/null 2>&1; then LOOK="$LOOK fonts-ubuntu-classic"; fi
+apt_try $APT install --no-install-recommends xfce4-session xfwm4 xfce4-panel xfdesktop4 xfdesktop4-data xfce4-settings xfconf \
 	thunar xfce4-terminal xfce4-notifyd xfce4-appfinder mousepad ristretto exo-utils \
 	tigervnc-standalone-server elementary-xfce-icon-theme adwaita-icon-theme \
-	fonts-dejavu-core fonts-liberation2 xfonts-base at-spi2-core $LOOK
-# Start straight into the normal panel (XFCE would otherwise ask "default or empty panel?" and the desktop waits),
-# and open web links in Firefox and terminals in xfce4-terminal without asking.
-install -d -m 0755 /etc/xdg/xfce4/xfconf/xfce-perchannel-xml
-cp /etc/xdg/xfce4/panel/default.xml /etc/xdg/xfce4/xfconf/xfce-perchannel-xml/xfce4-panel.xml
+	fonts-dejavu-core fonts-liberation2 xfonts-base fontconfig at-spi2-core $LOOK
+# Open web links in Firefox and terminals in xfce4-terminal without asking.
 printf 'WebBrowser=firefox\nTerminalEmulator=xfce4-terminal\nFileManager=thunar\n' > /etc/xdg/xfce4/helpers.rc
-if [ "$NEWLOOK" = 1 ]; then
-	theme=Adwaita-dark
-	[ -d /usr/share/themes/Arc-Dark ] && theme=Arc-Dark
-	icons=elementary-xfce-dark
-	[ -d /usr/share/icons/Papirus-Dark ] && icons=Papirus-Dark
-	font="DejaVu Sans 10"
-	[ -d /usr/share/fonts/truetype/ubuntu ] && font="Ubuntu 11"
-	cat > /etc/xdg/xfce4/xfconf/xfce-perchannel-xml/xsettings.xml <<EOF
+XC=/etc/xdg/xfce4/xfconf/xfce-perchannel-xml
+install -d -m 0755 "$XC" /etc/xdg/xfce4/terminal /etc/skel/.config/gtk-3.0
+has_font() { fc-list : family 2>/dev/null | tr ',' '\n' | grep -qx "$1"; }
+theme=Adwaita; [ -d /usr/share/themes/Yaru ] && theme=Yaru
+icons=elementary-xfce; [ -d /usr/share/icons/Yaru ] && icons=Yaru
+cursor=Adwaita; [ -d /usr/share/icons/Yaru/cursors ] && cursor=Yaru
+wm=Default; [ -d /usr/share/themes/Arc/xfwm4 ] && wm=Arc
+font="DejaVu Sans 10"; bold="DejaVu Sans Bold 10"; mono="DejaVu Sans Mono 11"
+if has_font "Ubuntu Sans"; then font="Ubuntu Sans 11"; bold="Ubuntu Sans Bold 11"
+elif has_font "Ubuntu"; then font="Ubuntu 11"; bold="Ubuntu Bold 11"; fi
+if has_font "Ubuntu Sans Mono"; then mono="Ubuntu Sans Mono 12"
+elif has_font "Ubuntu Mono"; then mono="Ubuntu Mono 13"; fi
+wall=""
+for w in /usr/share/backgrounds/warty-final-ubuntu.png /usr/share/backgrounds/warty-final-ubuntu.jpg; do
+	if [ -f "$w" ]; then wall=$w; break; fi
+done
+[ -n "$wall" ] || wall=$(ls -S /usr/share/backgrounds/*.png /usr/share/backgrounds/*.jpg 2>/dev/null | head -n 1)
+style=0; [ -n "$wall" ] && style=5
+cat > "$XC/xsettings.xml" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <channel name="xsettings" version="1.0">
   <property name="Net" type="empty">
     <property name="ThemeName" type="string" value="$theme"/>
     <property name="IconThemeName" type="string" value="$icons"/>
+    <property name="CursorBlink" type="bool" value="false"/>
+    <property name="EnableEventSounds" type="bool" value="false"/>
   </property>
   <property name="Gtk" type="empty">
     <property name="FontName" type="string" value="$font"/>
+    <property name="MonospaceFontName" type="string" value="$mono"/>
+    <property name="CursorThemeName" type="string" value="$cursor"/>
+    <property name="CursorThemeSize" type="int" value="24"/>
+    <property name="EnableAnimations" type="bool" value="false"/>
+    <property name="DecorationLayout" type="string" value="menu:minimize,maximize,close"/>
   </property>
   <property name="Xft" type="empty">
     <property name="Antialias" type="int" value="1"/>
+    <property name="Hinting" type="int" value="1"/>
     <property name="HintStyle" type="string" value="hintslight"/>
     <property name="RGBA" type="string" value="rgb"/>
   </property>
 </channel>
 EOF
-	if [ -d "/usr/share/themes/$theme/xfwm4" ]; then
-		cat > /etc/xdg/xfce4/xfconf/xfce-perchannel-xml/xfwm4.xml <<EOF
+cat > "$XC/xfwm4.xml" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <channel name="xfwm4" version="1.0">
   <property name="general" type="empty">
-    <property name="theme" type="string" value="$theme"/>
-    <property name="title_font" type="string" value="$font"/>
+    <property name="theme" type="string" value="$wm"/>
+    <property name="title_font" type="string" value="$bold"/>
+    <property name="title_alignment" type="string" value="center"/>
+    <property name="button_layout" type="string" value="|HMC"/>
+    <property name="use_compositing" type="bool" value="false"/>
+    <property name="workspace_count" type="int" value="1"/>
   </property>
 </channel>
 EOF
-	fi
-	echo "look: theme $theme, icons $icons, font $font"
-fi
+{
+	printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' '<channel name="xfce4-desktop" version="1.0">' \
+		'  <property name="backdrop" type="empty">' '    <property name="screen0" type="empty">'
+	# The private screen's monitor is VNC-0; the other names are what older/other X servers call it.
+	for m in monitorVNC-0 monitor0 monitorscreen; do
+		cat <<EOF
+      <property name="$m" type="empty">
+        <property name="workspace0" type="empty">
+          <property name="color-style" type="int" value="0"/>
+          <property name="rgba1" type="array">
+            <value type="double" value="0.172549"/>
+            <value type="double" value="0.000000"/>
+            <value type="double" value="0.117647"/>
+            <value type="double" value="1.000000"/>
+          </property>
+          <property name="image-style" type="int" value="$style"/>
+          <property name="last-image" type="string" value="$wall"/>
+        </property>
+      </property>
+EOF
+	done
+	cat <<'EOF'
+    </property>
+  </property>
+  <property name="desktop-icons" type="empty">
+    <property name="icon-size" type="uint" value="48"/>
+    <property name="file-icons" type="empty">
+      <property name="show-filesystem" type="bool" value="false"/>
+    </property>
+  </property>
+</channel>
+EOF
+} > "$XC/xfce4-desktop.xml"
+# The dock: Firefox, Files, Terminal, Text Editor and Settings (the ones this Ubuntu has), the open windows, and the
+# "Show Apps" button at the bottom, like Ubuntu's. (Firefox is installed in the next step.)
+ids=""
+plugins=""
+n=10
+for d in firefox.desktop thunar.desktop xfce4-terminal.desktop org.xfce.mousepad.desktop xfce-settings-manager.desktop; do
+	[ "$d" = firefox.desktop ] || [ -f "/usr/share/applications/$d" ] || continue
+	n=$((n + 1))
+	ids="$ids        <value type=\"int\" value=\"$n\"/>
+"
+	plugins="$plugins    <property name=\"plugin-$n\" type=\"string\" value=\"launcher\">
+      <property name=\"items\" type=\"array\">
+        <value type=\"string\" value=\"$d\"/>
+      </property>
+    </property>
+"
+done
+cat > "$XC/xfce4-panel.xml" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<channel name="xfce4-panel" version="1.0">
+  <property name="configver" type="int" value="2"/>
+  <property name="panels" type="array">
+    <value type="int" value="1"/>
+    <value type="int" value="2"/>
+    <property name="dark-mode" type="bool" value="true"/>
+    <property name="panel-1" type="empty">
+      <property name="position" type="string" value="p=6;x=0;y=0"/>
+      <property name="length" type="uint" value="100"/>
+      <property name="position-locked" type="bool" value="true"/>
+      <property name="size" type="uint" value="30"/>
+      <property name="icon-size" type="uint" value="16"/>
+      <property name="background-style" type="uint" value="1"/>
+      <property name="background-rgba" type="array">
+        <value type="double" value="0.000000"/>
+        <value type="double" value="0.000000"/>
+        <value type="double" value="0.000000"/>
+        <value type="double" value="1.000000"/>
+      </property>
+      <property name="plugin-ids" type="array">
+        <value type="int" value="1"/>
+        <value type="int" value="2"/>
+        <value type="int" value="3"/>
+        <value type="int" value="4"/>
+      </property>
+    </property>
+    <property name="panel-2" type="empty">
+      <property name="mode" type="uint" value="1"/>
+      <property name="position" type="string" value="p=6;x=0;y=0"/>
+      <property name="length" type="uint" value="100"/>
+      <property name="position-locked" type="bool" value="true"/>
+      <property name="size" type="uint" value="56"/>
+      <property name="icon-size" type="uint" value="40"/>
+      <property name="background-style" type="uint" value="1"/>
+      <property name="background-rgba" type="array">
+        <value type="double" value="0.105882"/>
+        <value type="double" value="0.105882"/>
+        <value type="double" value="0.105882"/>
+        <value type="double" value="1.000000"/>
+      </property>
+      <property name="plugin-ids" type="array">
+${ids}        <value type="int" value="20"/>
+        <value type="int" value="21"/>
+        <value type="int" value="22"/>
+      </property>
+    </property>
+  </property>
+  <property name="plugins" type="empty">
+    <property name="plugin-1" type="string" value="separator">
+      <property name="expand" type="bool" value="true"/>
+      <property name="style" type="uint" value="0"/>
+    </property>
+    <property name="plugin-2" type="string" value="clock">
+      <property name="mode" type="uint" value="2"/>
+      <property name="digital-layout" type="uint" value="3"/>
+      <property name="digital-time-format" type="string" value="%b %-d  %H:%M"/>
+      <property name="digital-time-font" type="string" value="$bold"/>
+      <property name="digital-format" type="string" value="%b %-d  %H:%M"/>
+      <property name="tooltip-format" type="string" value="%A %-d %B %Y"/>
+    </property>
+    <property name="plugin-3" type="string" value="separator">
+      <property name="expand" type="bool" value="true"/>
+      <property name="style" type="uint" value="0"/>
+    </property>
+    <property name="plugin-4" type="string" value="systray">
+      <property name="square-icons" type="bool" value="true"/>
+    </property>
+${plugins}    <property name="plugin-20" type="string" value="tasklist">
+      <property name="show-labels" type="bool" value="false"/>
+      <property name="flat-buttons" type="bool" value="true"/>
+      <property name="show-handle" type="bool" value="false"/>
+      <property name="grouping" type="uint" value="1"/>
+    </property>
+    <property name="plugin-21" type="string" value="separator">
+      <property name="expand" type="bool" value="true"/>
+      <property name="style" type="uint" value="0"/>
+    </property>
+    <property name="plugin-22" type="string" value="applicationsmenu">
+      <property name="button-icon" type="string" value="view-app-grid-symbolic"/>
+      <property name="show-button-title" type="bool" value="false"/>
+    </property>
+  </property>
+</channel>
+EOF
+# Terminal: the Ubuntu font on Ubuntu's dark purple (xfconf for xfce4-terminal 1.1+, terminalrc for older ones).
+cat > "$XC/xfce4-terminal.xml" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<channel name="xfce4-terminal" version="1.0">
+  <property name="font-name" type="string" value="$mono"/>
+  <property name="font-use-system" type="bool" value="false"/>
+  <property name="color-foreground" type="string" value="#FFFFFF"/>
+  <property name="color-background" type="string" value="#300A24"/>
+  <property name="color-cursor" type="string" value="#FFFFFF"/>
+  <property name="misc-cursor-blinks" type="bool" value="false"/>
+  <property name="misc-menubar-default" type="bool" value="false"/>
+  <property name="scrolling-bar" type="string" value="TERMINAL_SCROLLBAR_NONE"/>
+</channel>
+EOF
+printf '[Configuration]\nFontName=%s\nColorForeground=#FFFFFF\nColorBackground=#300A24\nColorCursor=#FFFFFF\nMiscCursorBlinks=FALSE\nMiscMenubarDefault=FALSE\nScrollingBar=TERMINAL_SCROLLBAR_NONE\n' \
+	"$mono" > /etc/xdg/xfce4/terminal/terminalrc
+# White text and icons on the black top bar and the dark dock, even if a theme has no dark variant for panels.
+printf '.xfce4-panel { color: #ffffff; }\n.xfce4-panel label { color: #ffffff; }\n' > /etc/skel/.config/gtk-3.0/gtk.css
+echo "look: theme $theme, icons $icons, cursor $cursor, windows $wm, font $font, mono $mono, wallpaper ${wall:-none}"
 
 step 50 "installing Firefox (from Mozilla, not a snap)"
 install -d -m 0755 /etc/apt/keyrings
-curl -fsSL https://packages.mozilla.org/apt/repo-signing-key.gpg -o /etc/apt/keyrings/packages.mozilla.org.asc
+curl -fsSL --retry 5 --retry-delay 5 https://packages.mozilla.org/apt/repo-signing-key.gpg -o /etc/apt/keyrings/packages.mozilla.org.asc
 # (A throw-away GnuPG folder: Ubuntu 26.04's gpg stops when ~/.gnupg does not exist, 24.04's made it.)
 gpgtmp=$(mktemp -d)
 fpr=$(gpg --homedir "$gpgtmp" --batch --with-colons --import-options show-only --import /etc/apt/keyrings/packages.mozilla.org.asc 2>/dev/null | awk -F: '$1 == "fpr" { print $10; exit }')
@@ -164,8 +397,8 @@ rm -rf "$gpgtmp"
 [ "$fpr" = 35BAA0B33E9EB396F59CA838C0BA5CE6DC6315A3 ] || { echo "Mozilla key fingerprint mismatch: $fpr"; exit 1; }
 echo "deb [signed-by=/etc/apt/keyrings/packages.mozilla.org.asc] https://packages.mozilla.org/apt mozilla main" > /etc/apt/sources.list.d/mozilla.list
 printf 'Package: *\nPin: origin packages.mozilla.org\nPin-Priority: 1000\n' > /etc/apt/preferences.d/mozilla
-apt-get update -q
-$APT install --no-install-recommends firefox
+apt_try apt-get -o Acquire::Retries=3 update -q
+apt_try $APT install --no-install-recommends firefox
 install -d -m 0755 /etc/firefox/policies
 cat > /etc/firefox/policies/policies.json <<'EOF'
 {
@@ -175,7 +408,11 @@ cat > /etc/firefox/policies/policies.json <<'EOF'
     "DisableTelemetry": true,
     "DontCheckDefaultBrowser": true,
     "OverrideFirstRunPage": "",
-    "NoDefaultBookmarks": true
+    "NoDefaultBookmarks": true,
+    "Preferences": {
+      "general.smoothScroll": { "Value": false, "Status": "default" },
+      "ui.prefersReducedMotion": { "Value": 1, "Status": "default" }
+    }
   }
 }
 EOF

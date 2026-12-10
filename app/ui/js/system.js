@@ -377,6 +377,39 @@
     });
   }
 
+  // "Important notice" once after a hotfix: an important fix that went in by itself (what was fixed), or one that was
+  // taken back out because FastCompute did not run well with it (hotfix.noticeSeen hides it).
+  let hotfixOpen = false;
+  let hotfixShown = null;
+  function checkHotfixNotice(s, blocking) {
+    const n = s.hotfixNotice && typeof s.hotfixNotice === 'object' ? s.hotfixNotice : null;
+    if (!n || hotfixOpen || blocking || !s.ready || FC.dialogCount()) return;
+    const key = `${str(n.kind)}|${str(n.number)}|${str(n.notes).length}`;
+    if (hotfixShown === key) return;
+    hotfixShown = key;
+    hotfixOpen = true;
+    const v = vname(obj(s.app).version);
+    const fix = `hotfix ${num(n.number) || ''}`.trim();
+    const body = n.kind === 'rolled-back'
+      ? h('div', { class: 'hotfix-notice-body' },
+        h('p', { class: 'dialog-text', id: 'hotfix-notice-text', text: `An important fix for FastCompute (${fix}${v ? ` for ${v}` : ''}) did not work well on this PC, so FastCompute went back to how it was before. Nothing was lost.` }),
+        h('p', { class: 'dialog-text', text: 'The fix will come again in the next update.' }))
+      : h('div', { class: 'hotfix-notice-body' },
+        h('p', { class: 'dialog-text', id: 'hotfix-notice-text', text: `FastCompute got an important fix (${fix}${v ? ` for ${v}` : ''}). It was put in by itself, and FastCompute started again for it.` }),
+        h('p', { class: 'dialog-text hotfix-notice-what', text: 'What was fixed:' }),
+        notesBox(str(n.notes) || 'Bug fixes.', 'hotfix-notice-notes'));
+    const d = FC.dialog({
+      title: 'Important notice',
+      body,
+      className: 'dialog-small dialog-hotfix-notice',
+      actions: [{ label: 'OK', kind: 'primary', value: true, id: 'btn-hotfix-notice-ok' }],
+    });
+    d.closed.then(() => {
+      hotfixOpen = false;
+      quiet('hotfix.noticeSeen').catch(() => {});
+    });
+  }
+
   // ---------------------------------------------------------------- Email us
   FC.emailUs = async function (button, ticket) {
     try {
@@ -779,6 +812,7 @@
       const blocking = paintLayer(s);
       paintUpdate(s, blocking);
       checkWhatsNew(s, blocking);
+      checkHotfixNotice(s, blocking);
     },
     supportEmail: () => supportEmail,
   };

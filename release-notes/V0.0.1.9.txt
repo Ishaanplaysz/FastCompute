@@ -13,11 +13,13 @@ What is new:
   still there too). Every Ubuntu has a desktop and Firefox, and needs 2 GB
   of memory or more:
   - Ubuntu 24.04: the older one. It starts the fastest.
-  - Ubuntu 26.04 LTS: the newest Ubuntu with long support. It has a new
-    dark look: a dark theme, new icons and the Ubuntu font. It gets
+  - Ubuntu 26.04 LTS: the newest Ubuntu with long support. It gets
     updates until 2031.
   - Ubuntu 26.10: the very newest Ubuntu. It gets updates until about
     July 2027.
+- Every Ubuntu looks like real Ubuntu: its own theme, icons, font and
+  wallpaper, a top bar and a dock. No see-through effects, so the
+  screen feels quicker.
 - Your rented PC now has a login. The username is fc, and you get a new
   password for every rental. You see it in My stuff (press Show or Copy),
   and in the "Starting your computer" window when your computer is ready.
@@ -48,6 +50,11 @@ What is new:
   Before, it always started at 4 cores, 8 GB of memory and 40 GB of disk,
   so a big PC looked smaller than it really was. The PC you get is always
   exactly what you picked.
+- Fixed: getting Ubuntu 26.04 or 26.10 ready could stop with "provisioning
+  failed (exit 100)". Now it tries other Ubuntu download servers by itself.
+- Hotfixes: an important fix can come without a new version. FastCompute
+  puts it in by itself when nobody is using your PC (at most 1 hour later),
+  then an "Important notice" tells you what was fixed.
 
 Also in this version (from V0.0.1.8):
 

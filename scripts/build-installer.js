@@ -226,6 +226,11 @@ function main() {
   const { devDependencies, scripts, allowScripts, ...runtimePkg } = pkg;
   void devDependencies; void scripts; void allowScripts;
   fs.writeFileSync(path.join(RES_APP, 'package.json'), `${JSON.stringify(runtimePkg, null, 2)}\n`);
+  // What a hotfix of this version starts from (scripts/make-hotfix.js --changed): every file a hotfix may change.
+  fs.mkdirSync(OUT, { recursive: true });
+  const shipped = { version: pkg.version, built: new Date().toISOString(), files: require('./make-hotfix.js').hotfixableFiles(RES_APP) };
+  fs.writeFileSync(path.join(OUT, `shipped-files-V${pkg.version}.json`), `${JSON.stringify(shipped, null, 2)}\n`);
+  console.log(`  ${Object.keys(shipped.files).length} hotfixable files listed in shipped-files-V${pkg.version}.json`);
 
   step('npm packages');
   const pkgs = runtimePackages();

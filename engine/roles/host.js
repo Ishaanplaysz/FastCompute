@@ -675,7 +675,9 @@ class HostRole extends EventEmitter {
     }, (e) => {
       this.desktopPromises.delete(os);
       this.log(`${os} image: ${e.message}`);
-      this.desktops[os] = { state: 'error', progress: 0, text: e.message };
+      // The whole story (with the setup computer's last screen) is in the log; the app shows one short line.
+      const why = String(e.message || e).split('\n')[0].replace(/^.*? build failed: /, '');
+      this.desktops[os] = { state: 'error', progress: 0, text: `Could not get ready: ${why}. FastCompute tries again by itself later.` };
       this.emit('changed');
       throw e;
     });

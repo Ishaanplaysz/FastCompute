@@ -92,6 +92,26 @@ test('Ubuntu setup progress: while one big file downloads, the bytes the guest r
   assert.deepEqual(m.read(), { fraction: 0.5 + 0.5 * (2 / 6), detail: 'installed 1 of 3 parts' });
 });
 
+test('Ubuntu setup progress: a step that starts again (a download tried again) counts again, the bar does not go back', () => {
+  const m = new BuildMeter();
+  m.step();
+  m.line('0 upgraded, 10 newly installed, 0 to remove and 0 not upgraded.');
+  m.line('Need to get 20.0 MB of archives.');
+  m.line('Get:1 http://security.ubuntu.com/ubuntu x/main amd64 libheif1 amd64 1 [10.0 MB]');
+  assert.deepEqual(m.read(), { fraction: 0.25, detail: 'downloading 10 of 20 MB' });
+  m.again(); // "installing the desktop, try 2 of 4"
+  assert.deepEqual(m.read(), { fraction: 0.25, detail: '' }, 'holds the bar while it waits and gets fresh lists');
+  m.line('0 upgraded, 2 newly installed, 0 to remove and 0 not upgraded.');
+  m.line('Need to get 4.0 MB of archives.');
+  assert.deepEqual(m.read(), { fraction: 0.25, detail: 'downloading 0 of 4 MB' }, 'the new try has its own numbers');
+  m.line('Fetched 4.0 MB in 2s (2,000 kB/s)');
+  for (const p of ['a', 'b']) {
+    m.line(`Unpacking ${p} (1) ...`);
+    m.line(`Setting up ${p} (1) ...`);
+  }
+  assert.deepEqual(m.read(), { fraction: 1 * 0.99, detail: 'installed 2 of 2 parts' });
+});
+
 test('Ubuntu setup progress: the whole bar is shared out by time, in order, from 30 to 77', () => {
   assert.equal(mapSetup(0), 30);
   assert.equal(mapSetup(100), 77);
@@ -129,7 +149,7 @@ test("the renter is root inside the mini-PC, so a screen log that grows too big 
 test('three Ubuntu desktops: 24.04, 26.04 and 26.10, each its own image file and official download', () => {
   const img = require('../engine/vm/ubuntu-image');
   assert.deepEqual(img.DESKTOP_OSES, ['ubuntu', 'ubuntu2604', 'ubuntu2610']);
-  assert.deepEqual(img.DESKTOP_OSES.map((os2) => img.variantOf(os2).VERSION), ['fc-ubuntu-v3', 'fc-ubuntu2604-v1', 'fc-ubuntu2610-v1']);
+  assert.deepEqual(img.DESKTOP_OSES.map((os2) => img.variantOf(os2).VERSION), ['fc-ubuntu-v4', 'fc-ubuntu2604-v2', 'fc-ubuntu2610-v2']);
   for (const os2 of img.DESKTOP_OSES) {
     const v = img.variantOf(os2);
     assert.match(v.base, /^https:\/\/cloud-images\.ubuntu\.com\/releases\/[a-z]+\/release$/);

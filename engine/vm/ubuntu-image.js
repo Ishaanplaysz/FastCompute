@@ -1,6 +1,6 @@
 'use strict';
-// Builds and verifies the Ubuntu desktop images for "Build your PC": Ubuntu 24.04 LTS (os 'ubuntu', fc-ubuntu-v3.qcow2),
-// Ubuntu 26.04 LTS (os 'ubuntu2604') and Ubuntu 26.10 (os 'ubuntu2610'), the two newest with a newer dark look, each with
+// Builds and verifies the Ubuntu desktop images for "Build your PC": Ubuntu 24.04 LTS (os 'ubuntu', fc-ubuntu-v4.qcow2),
+// Ubuntu 26.04 LTS (os 'ubuntu2604') and Ubuntu 26.10 (os 'ubuntu2610'), all with Ubuntu's own look, each with
 // a light desktop (XFCE), Firefox and a private screen (VNC inside the mini-PC only). Same mini-PC rules as the Alpine
 // terminal image (engine/vm/base-image.js): the renter's encrypted data disk, encrypted swap, the SSH users fc and
 // fcnet, and no network except the pipe to the renter's own internet.
@@ -19,18 +19,19 @@ const { runBuilder, hashFile } = require('./base-image');
 
 const fsp = fs.promises;
 // Bump a VERSION whenever its guest changes: existing mini-PCs' root disks are overlays on the old file, so an image is
-// never replaced in place. (v3 / 2604-v1 / 2610-v1, 9 Dec 2026: the renter's password for sudo, fc-setpass.)
+// never replaced in place. (v3 / 2604-v1 / 2610-v1, 9 Dec 2026: the renter's password for sudo, fc-setpass.
+// v4 / 2604-v2 / 2610-v2, 10 Dec 2026: Ubuntu's own look on every version, no compositing.)
 const VARIANTS = {
   ubuntu: {
-    os: 'ubuntu', VERSION: 'fc-ubuntu-v3', name: 'Ubuntu 24.04', match: /^Ubuntu 24\.04/,
+    os: 'ubuntu', VERSION: 'fc-ubuntu-v4', name: 'Ubuntu 24.04', match: /^Ubuntu 24\.04/,
     file: 'ubuntu-24.04-server-cloudimg-amd64.img', base: 'https://cloud-images.ubuntu.com/releases/noble/release',
   },
   ubuntu2604: {
-    os: 'ubuntu2604', VERSION: 'fc-ubuntu2604-v1', name: 'Ubuntu 26.04', match: /^Ubuntu 26\.04/, newLook: true,
+    os: 'ubuntu2604', VERSION: 'fc-ubuntu2604-v2', name: 'Ubuntu 26.04', match: /^Ubuntu 26\.04/, newLook: true,
     file: 'ubuntu-26.04-server-cloudimg-amd64.img', base: 'https://cloud-images.ubuntu.com/releases/resolute/release',
   },
   ubuntu2610: {
-    os: 'ubuntu2610', VERSION: 'fc-ubuntu2610-v1', name: 'Ubuntu 26.10', match: /^Ubuntu 26\.10/, newLook: true,
+    os: 'ubuntu2610', VERSION: 'fc-ubuntu2610-v2', name: 'Ubuntu 26.10', match: /^Ubuntu 26\.10/, newLook: true,
     file: 'ubuntu-26.10-server-cloudimg-amd64.img', base: 'https://cloud-images.ubuntu.com/releases/stonking/release',
   },
 };

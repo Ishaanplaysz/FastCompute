@@ -170,9 +170,10 @@ flowchart LR
   IP). The host's internet is never used, and the host can't see where the traffic goes. The mini-PC has
   internet while your app is connected to it.
 * **Systems**: **Terminal** and **Alpine Linux** run the same small Alpine Linux image (`fc-base-v4`), which comes
-  with Python, Git, nano, htop, ffmpeg and zip ready. **Ubuntu Linux** comes in three versions, each with XFCE and
-  Firefox (2 GB RAM or more): Ubuntu 24.04 (`fc-ubuntu-v3`), Ubuntu 26.04 LTS (`fc-ubuntu2604-v1`, with the new dark
-  look) and Ubuntu 26.10 (`fc-ubuntu2610-v1`). `engine/vm/ubuntu-image.js` builds them on the host from the official
+  with Python, Git, nano, htop, ffmpeg and zip ready. **Ubuntu Linux** comes in three versions, each with XFCE dressed in
+  Ubuntu's own look (Yaru theme and icons, the Ubuntu font and wallpaper, a top bar with the clock and a dock on the
+  left) and Firefox (2 GB RAM or more): Ubuntu 24.04 (`fc-ubuntu-v4`), Ubuntu 26.04 LTS (`fc-ubuntu2604-v2`) and
+  Ubuntu 26.10 (`fc-ubuntu2610-v2`). `engine/vm/ubuntu-image.js` builds them on the host from the official
   Ubuntu cloud images (checked against Ubuntu's `SHA256SUMS`). The screen is a private VNC screen inside the mini-PC
   (127.0.0.1 only); your app reaches it through SSH inside the encrypted tunnel (`desktop.open`). Every PC with the
   app (64-bit Intel or AMD, at least 6 GB free) makes the systems ready once, in the background, as soon as it
@@ -365,6 +366,18 @@ old program files are replaced, sign-in, settings, files and mini-PC images stay
 one before work; older apps get "This version is out of support" and must update. Known problems can be shown
 in every app by editing `status/notices.json` on GitHub. Release steps: [RELEASING.md](RELEASING.md).
 
+**Hotfixes:** an important fix for the SAME version, without a new installer (from V0.0.1.9). The app looks for a
+signed `hotfix.json` on its own version's GitHub release (`engine/hotfix.js`: 45 seconds after start, then every 30
+minutes). It only uses one marked critical, downloads the changed files and checks their size and SHA-256, waits until
+nobody uses this PC and this PC uses no rented computer (at most 1 hour), then restarts FastCompute. At the next start,
+before anything is loaded, `app/main/hotfix-boot.js` backs up the files it changes and copies the new ones in. The
+hotfix is on trial until FastCompute has run fine for a minute; two engine crashes, a broken window, no start within
+5 minutes or two starts that never got that far take it back out by itself (and it is never put in again). Afterwards an "Important notice" says what
+was fixed (or that it was taken back out), and Settings shows "V0.0.1.9 (hotfix 1)". A hotfix may only change or
+add files in `engine/`, `app/ui/`, `app/shared/` and `support/` (never `app/main`, `vendor`, images or
+`package.json`), and only works on published releases. Installing the same version again puts its own files back:
+the app notices and gets the hotfix again. How to make one: [RELEASING.md](RELEASING.md#hotfixes).
+
 **Code signing:** `scripts/sign-windows.js` signs the app and installer automatically once a code-signing
 certificate is set up in `%LOCALAPPDATA%\FastCompute\release-keys\windows-signing.json` (see RELEASING.md).
 Until then the setup file is not code-signed, so on other PCs Windows SmartScreen asks first: More info, then
@@ -416,6 +429,7 @@ node scripts\dev.mjs node scripts\vm-smoke.js               # mini-PC checks (un
 node scripts\dev.mjs node scripts\tor-smoke.js              # two Tor instances: onion reachability + speed
 node scripts\dev.mjs node scripts\android-e2e.js --apk <apk> --out <folder> --serial <device>  # phone app on an emulator
 node scripts\dev.mjs node scripts\update-e2e.js <old setup.exe> <new setup.exe>  # real in-app update (see RELEASING.md)
+node scripts\dev.mjs node scripts\hotfix-e2e.js <setup.exe>  # real hotfix on an installed copy: in, notice, kept; a broken one taken back out
 ```
 
 </details>
@@ -441,8 +455,10 @@ node scripts\dev.mjs node scripts\update-e2e.js <old setup.exe> <new setup.exe> 
 | `legal` | Terms and Privacy Notice (`terms.txt`), the rules promise (`rules.txt`) and the host promise (`host.txt`) |
 | `support/help.txt` | The Help questions and answers (PC and phone app) |
 | `engine/updater.js` | Updates from GitHub releases (signed `latest.json`), What's new, known-problem notices |
+| `engine/hotfix.js`, `app/main/hotfix-boot.js` | Hotfixes: download and check (engine), put in / trial / take back out at the start (`app/main/boot.js`) |
 | `status/notices.json` | Known problems shown in the apps (edit on GitHub, no app update needed) |
 | `scripts/release.js` | Makes a release: checksums, signed `latest.json`, the `gh release create` command |
+| `scripts/make-hotfix.js` | Makes a signed hotfix for a released version (see RELEASING.md) |
 | `bin/fc.js` | The `fc` command (`fc status`) |
 | `docs` | The website (GitHub Pages) |
 

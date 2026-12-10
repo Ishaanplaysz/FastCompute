@@ -34,7 +34,8 @@ completely safe workspace (see `SECURITY.md` and `legal/terms.txt`).
 6. Commit and push everything. The release tag is made from `main`, and the hub update runs the tag's `setup.sql`.
 7. `node scripts\dev.mjs node scripts\release.js`. It checks the Release block, copies the files to
    `%LOCALAPPDATA%\FastCompute\release\V<version>`, writes and signs `latest.json`, writes `SHA256SUMS.txt` and
-   prints a `gh release create ...` command.
+   prints a `gh release create ...` command. It also keeps `shipped-files-V<version>.json` there (not uploaded):
+   `make-hotfix.js --changed` needs it for hotfixes of this version (see [Hotfixes](#hotfixes)).
    Optional but recommended: test the real update path first (about 25 minutes). Build a pretend next version and let the
    new installer update itself to it: `node scripts\dev.mjs node scripts\build-installer.js --version <next> --out <folder>`
    then `node scripts\dev.mjs node scripts\update-e2e.js <new setup.exe> <folder>\FastCompute-Setup-V<next>.exe`
@@ -71,6 +72,36 @@ are skipped. Upload the small files (`latest.json`, `latest.json.sig`, `SHA256SU
 On the home Wi-Fi (2026-12-08) a 200 MB test file took 145 s to upload (1.4 MB/s) plus about 1 minute for the
 workflow. The old way (16 big parts) uploaded the 385 MB installer at 1.0 MB/s because the last big parts crawled
 on single slow connections. More than about 24 uploads at once did not make it faster there.
+
+## Hotfixes
+
+A hotfix is an important fix for a version that is already out, without a new installer: only the changed files
+(from V0.0.1.9). Installed apps of that version find it on that version's GitHub release by themselves (45 seconds
+after start, then every 30 minutes), download and check it, wait until nobody uses the PC (at most 1 hour) and
+restart to put it in. Then they show an "Important notice" with what was fixed, and Settings shows the hotfix number.
+Use it only for bugs that can't wait for the next version.
+
+1. Fix the bug on the released code (the version's tag plus only the fix). A hotfix can change or add files in
+   `engine/`, `app/ui/`, `app/shared/` and `support/`. It can't delete files, and it can't change `app/main`,
+   `vendor`, the images or `package.json`: those need a new version.
+2. Run `npm test`. Write the "Important notice" text in a file: what was fixed, simple words, at most 1000 characters.
+3. `node scripts\dev.mjs node scripts\make-hotfix.js --number <n> --notes <file> --changed`
+   (`--files engine/a.js,support/help.txt` instead of `--changed` picks the files by hand). `--changed` takes every
+   hotfixable file that differs from what the installer shipped (`shipped-files-V<version>.json`: build-installer.js
+   makes it, release.js keeps it in the release folder). Number 1 is the first hotfix of a version, then 2, 3 and so
+   on. A hotfix holds ALL changes since the release, so a PC that missed hotfix 1 gets everything with hotfix 2. It
+   signs `hotfix.json` with the update key (like `latest.json`) and checks it.
+4. Run the two `gh release upload ... --clobber` commands it prints, in that order: the files first, then
+   `hotfix.json` and `hotfix.json.sig` (so an app never sees a list whose files are not there yet). Apps only find a
+   hotfix on a **published** release: a draft's files can't be downloaded.
+
+Only hotfixes marked critical are used (`--not-critical` makes one that apps ignore). A hotfix stays only when
+FastCompute runs fine with it for a minute. Two engine crashes, a broken window, no start within 5 minutes or two
+starts that never get that far take it back out on that PC by itself: it is never put in again there, and the notice
+says the fix will come with the next update (so put the fix in the next version too). A new version always replaces
+the hotfixes of the old one. To test the whole hotfix path on an installed copy (about 3 minutes):
+`node scripts\dev.mjs node scripts\hotfix-e2e.js <FastCompute-Setup-V<version>.exe>` (a test hotfix goes in, shows the
+notice and stays; a broken one is taken back out).
 
 ## One-time setup: the hub secret
 
