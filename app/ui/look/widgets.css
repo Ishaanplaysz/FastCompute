@@ -1,0 +1,144 @@
+/* Shared pieces from js/widgets.js: buttons, switches, sliders, meters, badges, toasts, dialogs, menus, empty states, skeletons. */
+/* Refines the rules in styles.css. Sizes stay the same (pages are laid out around them); this adds depth, clearer
+   states and calmer spacing. Page look files load after this one, so a page can still adjust a piece in its context. */
+
+/* ---------------------------------------------------------------- buttons */
+.btn {
+  box-shadow: 0 1px 0 rgba(1, 4, 9, 0.3), inset 0 1px 0 rgba(240, 246, 252, 0.04);
+  transition: background-color .12s var(--ease), border-color .12s var(--ease), color .12s var(--ease), box-shadow .12s var(--ease), transform .08s var(--ease);
+}
+.btn-ghost { box-shadow: none; }
+.btn-icon { transition: color .12s var(--ease); }
+/* Pressed: sinks 1px (styles.css) into a soft inner shadow */
+.btn:active:not(:disabled) { box-shadow: inset 0 1px 3px rgba(1, 4, 9, 0.45); }
+.btn-ghost:active:not(:disabled) { box-shadow: none; }
+/* Green and red solid buttons: a thin light top edge and a slightly deeper bottom, so they read as "press me".
+   The shade only darkens, so the white label keeps its contrast. */
+.btn-primary, .btn-danger-solid,
+.btn-primary:hover:not(:disabled), .btn-primary:active:not(:disabled), .btn-danger-solid:hover:not(:disabled) {
+  background-image: linear-gradient(180deg, rgba(1, 4, 9, 0) 40%, rgba(1, 4, 9, 0.16) 100%);
+}
+.btn-primary, .btn-danger-solid { box-shadow: 0 1px 0 rgba(1, 4, 9, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.14); }
+.btn-sm.is-busy::before { width: 10px; height: 10px; }
+/* Dialog buttons: a comfortable size, and they wrap instead of running off a narrow dialog */
+.dialog-actions .btn { min-width: 80px; }
+
+/* ---------------------------------------------------------------- big ON/OFF switch (ON is green, like the green "on"
+   edge on cards and the green buttons) */
+.switch {
+  width: 48px;
+  height: 26px;
+  border-radius: 13px;
+  border-color: var(--border-strong);
+  box-shadow: inset 0 1px 2px rgba(1, 4, 9, 0.4);
+  transition: background-color .15s var(--ease), border-color .15s var(--ease);
+}
+.switch:hover:not(:disabled) { border-color: #6e7681; }
+.switch-knob {
+  width: 20px;
+  height: 20px;
+  background: var(--muted);
+  box-shadow: 0 1px 2px rgba(1, 4, 9, 0.5);
+  transition: transform .15s var(--ease), width .12s var(--ease), background-color .15s var(--ease);
+}
+.switch:not([aria-checked="true"]):hover:not(:disabled) .switch-knob { background: #b1bac4; }
+/* Pressed: the knob stretches toward where it will go */
+.switch:active:not(:disabled) .switch-knob { width: 24px; }
+.switch[aria-checked="true"] { background: var(--primary); border-color: var(--primary); }
+.switch[aria-checked="true"]:hover:not(:disabled) { background: var(--primary-hover); border-color: var(--primary-hover); }
+.switch[aria-checked="true"] .switch-knob { transform: translateX(22px); background: #fff; }
+.switch[aria-checked="true"]:active:not(:disabled) .switch-knob { transform: translateX(18px); }
+.toggle-row.is-disabled .toggle-texts { cursor: not-allowed; }
+
+/* ---------------------------------------------------------------- price stepper  [-] 1.20 [+] */
+.stepper-controls { background: var(--btn); box-shadow: var(--shadow-sm); }
+.step-btn { display: grid; place-items: center; line-height: 1; transition: background-color .12s var(--ease), color .12s var(--ease); }
+.step-btn:active:not(:disabled) { background: var(--border-strong); }
+.step-display { padding: 0 10px; }
+.step-value { font-size: 15px; }
+.stepper.is-disabled .step-value { color: var(--muted); }
+
+/* ---------------------------------------------------------------- inputs and dropdowns */
+.select, .text-input { transition: border-color .12s var(--ease), box-shadow .12s var(--ease); }
+/* Dropdowns get one calm chevron (drawn with borders, no image) in place of the system arrow */
+.select-wrap > .select { display: block; -webkit-appearance: none; appearance: none; padding-right: 32px; cursor: pointer; }
+.select-wrap > .select:disabled { cursor: not-allowed; }
+.select-wrap::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  right: 13px;
+  width: 7px;
+  height: 7px;
+  margin-top: -5px;
+  border-right: 2px solid var(--muted);
+  border-bottom: 2px solid var(--muted);
+  transform: rotate(45deg);
+  pointer-events: none;
+  transition: border-color .12s var(--ease);
+}
+.select-wrap:hover::after, .select-wrap:focus-within::after { border-color: var(--fg); }
+.select-wrap:has(> .select:disabled)::after { opacity: .5; border-color: var(--muted); }
+
+/* ---------------------------------------------------------------- checkbox */
+.check-box { width: 18px; height: 18px; margin-top: 1px; border-radius: 5px; transition: background-color .12s var(--ease), border-color .12s var(--ease); }
+.check-box::after { width: 10px; height: 5px; transition: transform .12s var(--ease); }
+.check-input:focus-visible + .check-box { outline-color: var(--focus); outline-offset: 2px; }
+.check-input:disabled + .check-box { opacity: .5; }
+.check-row:has(> .check-input:disabled) { cursor: not-allowed; }
+
+/* ---------------------------------------------------------------- meters and progress bars */
+.meter-head { align-items: baseline; }
+.meter-value { font-weight: 600; }
+.meter-track, .progress { height: 8px; border-radius: 4px; }
+.meter-fill, .progress-fill, .meter.is-full .meter-fill { background-image: linear-gradient(90deg, rgba(255, 255, 255, 0), rgba(255, 255, 255, 0.16)); }
+
+/* ---------------------------------------------------------------- badges and status lines */
+.badge { font-weight: 600; }
+.status-text { overflow-wrap: anywhere; }
+.status-pct { font-weight: 600; }
+
+/* ---------------------------------------------------------------- toasts: a soft wash of the kind's colour and the
+   icon in a tinted circle */
+.toast {
+  width: min(360px, calc(100vw - 32px));
+  gap: 12px;
+  padding: 12px 8px 12px 12px;
+  background-image: linear-gradient(90deg, var(--accent-subtle), rgba(0, 0, 0, 0) 55%);
+  animation-duration: .18s;
+}
+.toast-success { background-image: linear-gradient(90deg, var(--success-subtle), rgba(0, 0, 0, 0) 55%); }
+.toast-warn { background-image: linear-gradient(90deg, var(--warning-subtle), rgba(0, 0, 0, 0) 55%); }
+.toast-error { background-image: linear-gradient(90deg, var(--danger-subtle), rgba(0, 0, 0, 0) 55%); }
+.toast-icon { display: grid; place-items: center; width: 24px; height: 24px; margin-top: -2px; border-radius: 50%; background: var(--accent-subtle); }
+.toast-success .toast-icon { background: var(--success-subtle); }
+.toast-warn .toast-icon { background: var(--warning-subtle); }
+.toast-error .toast-icon { background: var(--danger-subtle); }
+.toast.leaving { transition: opacity .16s var(--ease), transform .16s var(--ease); }
+
+/* ---------------------------------------------------------------- dialogs: more room around the title, body and buttons */
+.dialog { box-shadow: var(--shadow-lg), inset 0 1px 0 rgba(240, 246, 252, 0.06); }
+.dialog-head { padding: 18px 16px 10px 24px; }
+.dialog-title { font-size: 18px; line-height: 1.35; overflow-wrap: anywhere; }
+/* A little top room so a focused field's ring is not cut off by the scroll box */
+.dialog-body { padding: 4px 24px 24px; }
+.dialog-text { line-height: 1.55; }
+.dialog-actions { flex-wrap: wrap; padding: 14px 24px; }
+/* Closing: the card settles back a touch while the backdrop fades (styles.css) */
+.dialog-backdrop.leaving .dialog { transform: translateY(4px) scale(.99); transition: transform .15s var(--ease); }
+
+/* ---------------------------------------------------------------- pop-up menus */
+.popover { box-shadow: var(--shadow-lg), inset 0 1px 0 rgba(240, 246, 252, 0.06); }
+.popover.leaving { transform: translateY(2px); transition: opacity .12s var(--ease), transform .12s var(--ease); }
+
+/* ---------------------------------------------------------------- empty states: a soft halo around the picture */
+.empty { gap: 6px; }
+.empty-icon { margin-bottom: 14px; box-shadow: inset 0 0 0 1px var(--accent-muted), 0 0 0 6px rgba(56, 139, 253, 0.06); }
+.empty-text { line-height: 1.55; }
+
+/* ---------------------------------------------------------------- reduce motion: the endless shimmer and spinners
+   stand still (at the near-zero speed set in styles.css they would flicker) */
+@media (prefers-reduced-motion: reduce) {
+  .skel { animation: none; background: var(--border-muted); }
+  .btn.is-busy::before, .status-box[data-kind="busy"] .status-icon { animation: none; }
+}

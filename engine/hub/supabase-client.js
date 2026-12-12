@@ -83,6 +83,9 @@ class SupabaseHubClient extends EventEmitter {
       .channel(`inbox-${this.userId}`)
       .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'inbox', filter: `user_id=eq.${this.userId}` },
         () => this.emit('notify', { kind: 'inbox' }))
+      // v14: a relay connection setup message for one of my PCs (relay_send)
+      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'relay_signals', filter: `to_owner=eq.${this.userId}` },
+        () => this.emit('notify', { kind: 'relay' }))
       .subscribe();
   }
 

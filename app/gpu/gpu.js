@@ -1,8 +1,10 @@
 'use strict';
-// Hidden GPU worker page: runs the predefined WebGPU compute demos for app/main/gpu-runner.js.
-// No Node and no network here (CSP default-src 'none'); jobs arrive through window.fcGpu (preload.js).
-// Every GPU submission is kept short (well under Windows' 2 s GPU watchdog), so a job never
-// freezes the graphics driver.
+// Hidden GPU worker page: runs the predefined WebGPU compute demos, and renters' own WGSL programs
+// (custom jobs), for app/main/gpu-runner.js. No Node and no network here (CSP default-src 'none');
+// jobs arrive through window.fcGpu (preload.js), their bytes as Uint8Arrays.
+// The demos keep every GPU submission short (well under Windows' 2 s GPU watchdog), so they never
+// freeze the graphics driver. A custom job's step can be too long; then the device is lost and the
+// job fails with { stopped: true }, which the engine's GPU host counts per rental.
 (() => {
   const BAND_ROWS = 64; // fractal rows per dispatch
 
@@ -119,22 +121,50 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   ];
 
   let gpuPromise = null;
+  let currentGpu = null;
+  let lostAt = 0; // when this page last lost its GPU device, or was told the graphics card just stopped
+  const RECOVER_MS = 60 * 1000; // that long after, a failing device means "the graphics card was reset"
 
+  async function openGpu() {
+    const adapter = await navigator.gpu.requestAdapter();
+    if (!adapter) throw new Error('No usable GPU was found.');
+    const info = adapter.info || {};
+    if (info.isFallbackAdapter || adapter.isFallbackAdapter) {
+      const e = new Error('Only a software GPU is available.');
+      e.final = true;
+      throw e;
+    }
+    const device = await adapter.requestDevice();
+    const gpu = { adapter, device, info, pipelines: new Map(), lost: false };
+    currentGpu = gpu;
+    device.lost.then((l) => {
+      gpu.lost = true;
+      if (l.reason !== 'destroyed') lostAt = Date.now();
+      if (currentGpu === gpu) {
+        currentGpu = null;
+        gpuPromise = null;
+      }
+      console.warn(`GPU device lost: ${l.reason || ''} ${l.message || ''}`);
+    });
+    device.addEventListener('uncapturederror', (e) => console.error(`WebGPU error: ${e.error && e.error.message}`));
+    return gpu;
+  }
+
+  // Right after Windows reset the graphics card, the GPU process only has the old ("removed") device
+  // and getting a new one keeps failing; then the app starts a new GPU process and tries again.
   function getGpu() {
     if (!gpuPromise) {
       gpuPromise = (async () => {
         if (!navigator.gpu) throw new Error('WebGPU is not available on this computer.');
-        const adapter = await navigator.gpu.requestAdapter();
-        if (!adapter) throw new Error('No usable GPU was found.');
-        const info = adapter.info || {};
-        if (info.isFallbackAdapter || adapter.isFallbackAdapter) throw new Error('Only a software GPU is available.');
-        const device = await adapter.requestDevice();
-        device.lost.then((l) => {
-          gpuPromise = null;
-          console.warn(`GPU device lost: ${l.reason || ''} ${l.message || ''}`);
-        });
-        device.addEventListener('uncapturederror', (e) => console.error(`WebGPU error: ${e.error && e.error.message}`));
-        return { adapter, device, info, pipelines: new Map() };
+        try {
+          return await openGpu();
+        } catch (e) {
+          if (e.final || Date.now() - lostAt > RECOVER_MS) throw e;
+          console.warn(`GPU not ready after a reset: ${shortLine(e && e.message)}`);
+          const gone = new Error('The graphics card is restarting. Try again in a moment.');
+          gone.gpuGone = true;
+          throw gone;
+        }
       })();
       gpuPromise.catch(() => {
         gpuPromise = null;
@@ -301,6 +331,174 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     }
   }
 
+  // ---- custom jobs: the renter's own WGSL program (already checked by app/main/gpu-runner.js) ----
+  // Buffer i is @group(0) @binding(i) var<storage, read_write>; every pass is its own submission.
+  const CUSTOM_BUDGET_MS = 45 * 1000; // no new passes after this (the app stops any job at 60 s)
+  const MAX_IN_FLIGHT = 4; // passes waiting on the GPU at once, so a stopped job leaves little work behind
+
+  function stoppedError() {
+    const e = new Error('The graphics card stopped.');
+    e.stopped = true;
+    return e;
+  }
+
+  // the first line of a GPU message, kept short
+  function shortLine(text, max = 120) {
+    const line = String(text || '').split('\n').map((l) => l.trim()).find(Boolean) || 'unknown problem';
+    return line.length > max ? `${line.slice(0, max - 3)}...` : line;
+  }
+
+  function pipelineProblem(line, count, limits) {
+    if (/entry ?point/i.test(line)) return 'Your GPU program needs a function called main, marked @compute with a @workgroup_size.';
+    if (/workgroup/i.test(line)) {
+      return `Your program's @workgroup_size or var<workgroup> memory is too big for this graphics card (at most ${limits.maxComputeInvocationsPerWorkgroup} threads in a workgroup).`;
+    }
+    const last = count - 1;
+    return `Your GPU program does not match its buffers. Every buffer must be var<storage, read_write> at @group(0) @binding(0)${last ? ` to @binding(${last})` : ''}.`;
+  }
+
+  function dispatchProblem(line) {
+    if (/binding size/i.test(line)) return 'A buffer is smaller than your program needs. Make the buffer bigger or the array in your program smaller.';
+    return `The GPU could not run your program: ${line}`;
+  }
+
+  async function custom(job) {
+    const begun = performance.now();
+    const gpu = await getGpu();
+    const { device } = gpu;
+    const { limits } = device;
+    const lost = device.lost.then(() => {
+      throw stoppedError();
+    });
+    lost.catch(() => {});
+    const guard = (p) => Promise.race([p, lost]);
+    const pop = () => Promise.race([device.popErrorScope().catch(() => null), lost.catch(() => null)]);
+    const count = job.buffers.length;
+    const [x, y, z] = job.workgroups;
+    const most = limits.maxComputeWorkgroupsPerDimension;
+    if (x > most || y > most || z > most) {
+      throw new Error(`This graphics card can run at most ${most.toLocaleString('en-US')} workgroups in each direction.`);
+    }
+    if (count > limits.maxStorageBuffersPerShaderStage) {
+      throw new Error(`This graphics card can give one program at most ${limits.maxStorageBuffersPerShaderStage} buffers.`);
+    }
+    const biggest = Math.min(limits.maxStorageBufferBindingSize, limits.maxBufferSize);
+    if (job.buffers.some((b) => b.size > biggest)) {
+      throw new Error(`This graphics card can use buffers of at most ${biggest.toLocaleString('en-US')} bytes.`);
+    }
+
+    // compile (the compiler's messages say more than the error scope would)
+    device.pushErrorScope('validation');
+    const module = device.createShaderModule({ code: job.code });
+    let compiled;
+    try {
+      compiled = await guard(module.getCompilationInfo());
+    } finally {
+      await pop();
+    }
+    const mistake = compiled.messages.find((m) => m.type === 'error');
+    if (mistake) {
+      throw new Error(mistake.lineNum > 0
+        ? `Your GPU program has a mistake on line ${mistake.lineNum}: ${shortLine(mistake.message)}`
+        : `Your GPU program has a mistake: ${shortLine(mistake.message)}`);
+    }
+
+    // one storage buffer per binding, in an explicit layout
+    device.pushErrorScope('validation');
+    let layout = null;
+    let pipeline = null;
+    let problem = null;
+    try {
+      layout = device.createBindGroupLayout({
+        entries: job.buffers.map((_b, i) => ({ binding: i, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } })),
+      });
+      pipeline = await guard(device.createComputePipelineAsync({
+        layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }),
+        compute: { module, entryPoint: 'main' },
+      }));
+    } catch (e) {
+      if (e && e.stopped) {
+        await pop();
+        throw e;
+      }
+      problem = e;
+    }
+    const scoped = await pop();
+    if (problem || scoped) throw new Error(pipelineProblem(shortLine((problem || scoped).message), count, limits));
+
+    const buffers = [];
+    const staging = [];
+    try {
+      device.pushErrorScope('out-of-memory');
+      device.pushErrorScope('validation');
+      for (const b of job.buffers) {
+        buffers.push(device.createBuffer({ size: b.size, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST }));
+        if (b.read) staging.push(device.createBuffer({ size: b.size, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }));
+      }
+      job.buffers.forEach((b, i) => {
+        if (b.data) device.queue.writeBuffer(buffers[i], 0, b.data);
+      });
+      const bindGroup = device.createBindGroup({ layout, entries: buffers.map((buffer, i) => ({ binding: i, resource: { buffer } })) });
+      const encode = () => {
+        const enc = device.createCommandEncoder();
+        const pass = enc.beginComputePass();
+        pass.setPipeline(pipeline);
+        pass.setBindGroup(0, bindGroup);
+        pass.dispatchWorkgroups(x, y, z);
+        pass.end();
+        return enc.finish();
+      };
+      const first = encode();
+      const invalid = await pop();
+      const noMemory = await pop();
+      if (noMemory) throw new Error('This graphics card does not have enough free memory for your buffers right now.');
+      if (invalid) throw new Error(dispatchProblem(shortLine(invalid.message)));
+
+      const started = performance.now();
+      const waiting = [];
+      for (let p = 0; p < job.passes; p++) {
+        if (performance.now() - begun > CUSTOM_BUDGET_MS) {
+          throw new Error(`Your program ran for more than ${CUSTOM_BUDGET_MS / 1000} seconds, so it was stopped. Use fewer passes or less work in each pass.`);
+        }
+        device.queue.submit([p === 0 ? first : encode()]);
+        const done = device.queue.onSubmittedWorkDone();
+        done.catch(() => {});
+        waiting.push(done);
+        if (waiting.length >= MAX_IN_FLIGHT) await guard(waiting.shift());
+      }
+      await guard(device.queue.onSubmittedWorkDone());
+      const gpuSeconds = (performance.now() - started) / 1000;
+
+      if (staging.length) {
+        const enc = device.createCommandEncoder();
+        let k = 0;
+        job.buffers.forEach((b, i) => {
+          if (b.read) enc.copyBufferToBuffer(buffers[i], 0, staging[k++], 0, b.size);
+        });
+        device.queue.submit([enc.finish()]);
+        await guard(Promise.all(staging.map((s) => s.mapAsync(GPUMapMode.READ))));
+      }
+      const outputs = staging.map((s) => {
+        const bytes = new Uint8Array(s.getMappedRange().slice(0));
+        s.unmap();
+        return bytes;
+      });
+      if (gpu.lost) throw stoppedError();
+      const times = job.passes === 1 ? 'once' : `${job.passes.toLocaleString('en-US')} times`;
+      const took = gpuSeconds < 0.005 ? 'less than 0.01 seconds' : `${gpuSeconds.toFixed(2)} seconds`;
+      return { outputs, text: `Ran your program ${times} in ${took}`, gpuSeconds };
+    } catch (e) {
+      if (e && e.stopped) throw e;
+      // a failed map or wait just as the device goes away: report the stop, not its side effect
+      await Promise.race([lost.catch(() => null), new Promise((resolve) => setTimeout(resolve, 100))]);
+      if (gpu.lost) throw stoppedError();
+      throw e;
+    } finally {
+      for (const b of buffers) b.destroy();
+      for (const s of staging) s.destroy();
+    }
+  }
+
   async function info() {
     try {
       const gpu = await getGpu();
@@ -313,22 +511,31 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
         description: String(i.description || ''),
       };
     } catch (e) {
+      if (e && e.gpuGone) throw e;
       return { supported: false, reason: String((e && e.message) || e) };
     }
   }
 
   async function runJob(job) {
     if (job && job.type === 'info') return info();
+    if (job && job.type === 'custom') return custom(job);
     if (job && job.demo === 'fractal') return fractal(job);
     if (job && job.demo === 'speedtest') return speedtest();
     throw new Error('Unknown GPU job.');
   }
 
   window.fcGpu.onJob(async ({ id, job }) => {
+    if (job && job.afterStop) lostAt = Date.now(); // the last job stopped the graphics card (maybe in an old window)
     try {
       window.fcGpu.reply({ id, ok: true, result: await runJob(job) });
     } catch (e) {
-      window.fcGpu.reply({ id, ok: false, error: String((e && e.message) || e) });
+      window.fcGpu.reply({
+        id,
+        ok: false,
+        error: String((e && e.message) || e),
+        stopped: !!(e && e.stopped),
+        gpuGone: !!(e && e.gpuGone),
+      });
     }
   });
   window.fcGpu.reply({ id: 'ready' });

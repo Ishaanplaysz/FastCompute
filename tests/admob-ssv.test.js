@@ -136,7 +136,7 @@ test('end to end on the local hub: a verified callback pays 50 credits once, a r
   const db = await HubDb.open();
   try {
     const uid = await db.upsertUser({ provider: 'dev', sub: 'ssv-e2e', email: 'ssv-e2e@local.test', meta: { full_name: 'ssv' } });
-    await db.call(uid, 'ensure_profile');
+    await db.call(uid, 'ensure_profile', { p_pc_code: crypto.createHash('sha256').update('ssv-e2e-pc').digest('hex') }); // 200 free credits
     await db.call(uid, 'accept_terms', { p_version: '0.1.0', p_age_group: 'adult' });
     const rpc = async (fn, args) => (await db.query(`select ${fn}($1, $2::uuid, $3) as j`, [args.p_transaction, args.p_user, args.p_ad_unit])).rows[0].j;
     const keys = ssv.keyStore(fakeKeys().fetchFn);

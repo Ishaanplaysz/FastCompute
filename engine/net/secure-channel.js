@@ -2,10 +2,15 @@
 // End-to-end encrypted, mutually authenticated channel over any byte stream (Tor, TCP, ...).
 //
 // Handshake (length-prefixed JSON):
-//   initiator -> responder  HELLO   { v, eph, id, nonce, purpose }
-//   responder -> initiator  WELCOME { v, eph, id, nonce, sig }      sig = Ed25519(responder, H || "responder")
+//   initiator -> responder  HELLO   { v, eph, id, nonce, purpose, kem? }
+//   responder -> initiator  WELCOME { v, eph, id, nonce, kct?, sig } sig = Ed25519(responder, H || "responder")
 //   initiator -> responder  AUTH    { sig }                         sig = Ed25519(initiator, H || "initiator")
-// H = SHA-256(HELLO bytes || WELCOME bytes without sig). Keys = HKDF(X25519(eph, eph'), salt H).
+// H = SHA-256(HELLO bytes || WELCOME bytes without sig). Keys = HKDF(X25519(eph, eph') [|| ML-KEM secret], salt H).
+// Quantum-safe lock (V0.0.2.0): HELLO carries an ML-KEM-768 key (NIST FIPS 203) and WELCOME the ciphertext made
+// with it, and both secrets go into the keys ("hybrid", as in Chrome and Signal), so traffic recorded today can not be
+// opened later by a quantum computer. Both fields are inside H, which both sides sign, so nobody in the middle can
+// remove them. An app without ML-KEM (FastCompute before V0.0.2.0, or Node older than 24.7) leaves them out and the
+// channel uses X25519 alone, as before.
 // Afterwards every frame is AES-256-GCM with a per-direction key and counter nonce. (Not ChaCha20:
 // Electron's crypto library does not offer it to Node code, and AES-GCM is hardware-accelerated anyway.)
 // Frame plaintext: 1 type byte (0 = data, 1 = end) + payload.
@@ -15,6 +20,7 @@ const { devicePublicKey } = require('../identity');
 
 const VERSION = 2;
 const CIPHER = 'aes-256-gcm';
+const KEM = 'ml-kem-768';
 const MAX_FRAME = 64 * 1024;
 const MAX_PAYLOAD = MAX_FRAME - 64;
 const MAX_HANDSHAKE = 8 * 1024;
@@ -92,7 +98,7 @@ function nonceFor(counter) {
 }
 
 class SecureStream extends Duplex {
-  constructor(socket, { sendKey, recvKey, reader, peer, purpose }) {
+  constructor(socket, { sendKey, recvKey, reader, peer, purpose, pq = false }) {
     super({ allowHalfOpen: true });
     this.socket = socket;
     this.sendKey = sendKey;
@@ -102,6 +108,7 @@ class SecureStream extends Duplex {
     this.reader = reader;
     this.peer = peer;
     this.purpose = purpose;
+    this.pq = pq; // true: the quantum-safe lock (X25519 + ML-KEM-768) is on
     this.ended = false;
     this.drainWait = null;
 
@@ -301,10 +308,41 @@ function x25519Public(b64) {
   return crypto.createPublicKey({ key: Buffer.concat([Buffer.from('302a300506032b656e032100', 'hex'), raw]), format: 'der', type: 'spki' });
 }
 
-function deriveKeys(myEph, theirEphB64, transcriptHash) {
+function deriveKeys(myEph, theirEphB64, transcriptHash, pqSecret = null) {
   const shared = crypto.diffieHellman({ privateKey: myEph.privateKey, publicKey: x25519Public(theirEphB64) });
-  const okm = Buffer.from(crypto.hkdfSync('sha256', shared, transcriptHash, Buffer.from('fastcompute channel v2'), 64));
+  const ikm = pqSecret ? Buffer.concat([shared, pqSecret]) : shared;
+  const info = pqSecret ? 'fastcompute channel v3 x25519+ml-kem-768' : 'fastcompute channel v2';
+  const okm = Buffer.from(crypto.hkdfSync('sha256', ikm, transcriptHash, Buffer.from(info), 64));
   return { i2r: okm.subarray(0, 32), r2i: okm.subarray(32, 64) };
+}
+
+// ML-KEM needs Node 24.7+ (FastCompute's Electron has it). Checked once, with a full round.
+let kemOk = null;
+function kemAvailable() {
+  if (kemOk === null) {
+    kemOk = false;
+    if (typeof crypto.encapsulate === 'function' && typeof crypto.decapsulate === 'function') {
+      try {
+        const k = crypto.generateKeyPairSync(KEM);
+        const e = crypto.encapsulate(k.publicKey);
+        kemOk = crypto.decapsulate(k.privateKey, e.ciphertext).equals(e.sharedKey);
+      } catch {
+        kemOk = false;
+      }
+    }
+  }
+  return kemOk;
+}
+
+function kemPublic(b64) {
+  let key;
+  try {
+    key = crypto.createPublicKey({ key: Buffer.from(b64, 'base64'), format: 'der', type: 'spki' });
+  } catch {
+    throw new Error('bad hello');
+  }
+  if (key.asymmetricKeyType !== KEM) throw new Error('bad hello');
+  return key;
 }
 
 const sign = (key, hash, role) => crypto.sign(null, Buffer.concat([hash, Buffer.from(role)]), key).toString('base64');
@@ -316,12 +354,12 @@ const verify = (pubB64, hash, role, sig) => {
   }
 };
 
-// identity = { publicKey: base64 Ed25519, privateKey: KeyObject }
+// identity = { publicKey: base64 Ed25519, privateKey: KeyObject }; pq: false = X25519 alone (like apps before V0.0.2.0)
 function secureConnect(socket, opts) {
   return guarded(socket, () => connectHandshake(socket, opts));
 }
 
-// authorize(peerPublicKey, purpose) -> true | string (refusal reason)
+// authorize(peerPublicKey, purpose) -> true | string (refusal reason); pq: false = ignore the ML-KEM key (like old apps)
 function secureAccept(socket, opts) {
   return guarded(socket, () => acceptHandshake(socket, opts));
 }
@@ -343,33 +381,48 @@ async function guarded(socket, handshake) {
   }
 }
 
-async function connectHandshake(socket, { identity, expectedPeer, purpose, timeoutMs = 60000 }) {
+async function connectHandshake(socket, { identity, expectedPeer, purpose, timeoutMs = 60000, pq = true }) {
   const reader = new FrameReader(MAX_HANDSHAKE);
   const eph = ephemeral();
-  const hello = Buffer.from(JSON.stringify({
-    v: VERSION, eph: eph.pub, id: identity.publicKey, nonce: crypto.randomBytes(16).toString('base64'), purpose,
-  }));
+  const kem = pq && kemAvailable() ? crypto.generateKeyPairSync(KEM) : null;
+  const helloObj = { v: VERSION, eph: eph.pub, id: identity.publicKey, nonce: crypto.randomBytes(16).toString('base64'), purpose };
+  if (kem) helloObj.kem = kem.publicKey.export({ format: 'der', type: 'spki' }).toString('base64');
+  const hello = Buffer.from(JSON.stringify(helloObj));
   socket.write(frame(hello));
 
   const welcomeRaw = await readMessage(socket, reader, timeoutMs);
   const welcome = parseJson(welcomeRaw);
   if (welcome.error) throw new Error(`host refused: ${welcome.error}`);
   if (welcome.v !== VERSION || welcome.id !== expectedPeer) throw new Error('connected to the wrong computer');
-  const unsigned = Buffer.from(JSON.stringify({ v: welcome.v, eph: welcome.eph, id: welcome.id, nonce: welcome.nonce }));
+  const unsignedObj = { v: welcome.v, eph: welcome.eph, id: welcome.id, nonce: welcome.nonce };
+  // An answer to an ML-KEM key nobody sent, or not text, is never right.
+  if (welcome.kct !== undefined && (!kem || typeof welcome.kct !== 'string')) throw new Error('bad welcome');
+  if (welcome.kct !== undefined) unsignedObj.kct = welcome.kct;
+  const unsigned = Buffer.from(JSON.stringify(unsignedObj));
   const hash = crypto.createHash('sha256').update(hello).update(unsigned).digest();
   if (!verify(welcome.id, hash, 'responder', welcome.sig)) throw new Error('host failed the identity check');
 
+  // (an older host answers without kct: it signed the HELLO with our key in it, so this was its own choice)
+  let pqSecret = null;
+  if (welcome.kct !== undefined) {
+    try {
+      pqSecret = crypto.decapsulate(kem.privateKey, Buffer.from(welcome.kct, 'base64'));
+    } catch {
+      throw new Error('bad welcome');
+    }
+  }
   socket.write(frame(Buffer.from(JSON.stringify({ sig: sign(identity.privateKey, hash, 'initiator') }))));
-  const keys = deriveKeys(eph, welcome.eph, hash);
+  const keys = deriveKeys(eph, welcome.eph, hash, pqSecret);
   reader.limit = MAX_FRAME + 64;
-  return new SecureStream(socket, { sendKey: keys.i2r, recvKey: keys.r2i, reader, peer: welcome.id, purpose });
+  return new SecureStream(socket, { sendKey: keys.i2r, recvKey: keys.r2i, reader, peer: welcome.id, purpose, pq: !!pqSecret });
 }
 
-async function acceptHandshake(socket, { identity, authorize, timeoutMs = 60000 }) {
+async function acceptHandshake(socket, { identity, authorize, timeoutMs = 60000, pq = true }) {
   const reader = new FrameReader(MAX_HANDSHAKE);
   const helloRaw = await readMessage(socket, reader, timeoutMs);
   const hello = parseJson(helloRaw);
   if (hello.v !== VERSION || typeof hello.id !== 'string' || typeof hello.eph !== 'string') throw new Error('bad hello');
+  if (hello.kem !== undefined && typeof hello.kem !== 'string') throw new Error('bad hello');
   const verdict = await authorize(hello.id, hello.purpose || {});
   if (verdict !== true) {
     socket.end(frame(Buffer.from(JSON.stringify({ error: typeof verdict === 'string' ? verdict : 'not allowed' }))));
@@ -378,15 +431,23 @@ async function acceptHandshake(socket, { identity, authorize, timeoutMs = 60000 
 
   const eph = ephemeral();
   const unsignedObj = { v: VERSION, eph: eph.pub, id: identity.publicKey, nonce: crypto.randomBytes(16).toString('base64') };
+  let pqSecret = null;
+  if (hello.kem !== undefined && pq && kemAvailable()) {
+    const { sharedKey, ciphertext } = crypto.encapsulate(kemPublic(hello.kem));
+    pqSecret = sharedKey;
+    unsignedObj.kct = ciphertext.toString('base64');
+  }
   const unsigned = Buffer.from(JSON.stringify(unsignedObj));
   const hash = crypto.createHash('sha256').update(helloRaw).update(unsigned).digest();
   socket.write(frame(Buffer.from(JSON.stringify({ ...unsignedObj, sig: sign(identity.privateKey, hash, 'responder') }))));
 
   const auth = parseJson(await readMessage(socket, reader, timeoutMs));
   if (!verify(hello.id, hash, 'initiator', auth.sig)) throw new Error('peer failed the identity check');
-  const keys = deriveKeys(eph, hello.eph, hash);
+  const keys = deriveKeys(eph, hello.eph, hash, pqSecret);
   reader.limit = MAX_FRAME + 64;
-  return new SecureStream(socket, { sendKey: keys.r2i, recvKey: keys.i2r, reader, peer: hello.id, purpose: hello.purpose || {} });
+  return new SecureStream(socket, {
+    sendKey: keys.r2i, recvKey: keys.i2r, reader, peer: hello.id, purpose: hello.purpose || {}, pq: !!pqSecret,
+  });
 }
 
 // After the handshake the responder sends one status line: {"ok":true} or {"ok":false,"message":"...","retry":true}
@@ -445,4 +506,4 @@ function readStatus(stream, timeoutMs = 120000) {
   });
 }
 
-module.exports = { secureConnect, secureAccept, sendStatus, readStatus };
+module.exports = { secureConnect, secureAccept, sendStatus, readStatus, kemAvailable };

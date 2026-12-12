@@ -96,6 +96,9 @@
     const quit = h('div', { class: 'flash flash-warn rental-quit', hidden: true });
     const meters = { cpu: ui.meter({ label: 'CPU', icon: '' }), ram: ui.meter({ label: 'Memory', icon: '' }), disk: ui.meter({ label: 'Disk', icon: '' }) };
     const meterBox = h('div', { class: 'rental-meters' }, meters.cpu.el, meters.ram.el, meters.disk.el);
+    // The live CPU, memory and disk numbers are under Details.
+    const more = ui.details();
+    more.body.append(meterBox);
     const msg = h('div', { class: 'rental-msg' });
     const money = h('div', { class: 'rental-money' });
     const desk = ui.button('Open desktop', { kind: 'primary', size: 'sm', icon: 'desktop', data: { act: 'desktop' } });
@@ -107,9 +110,9 @@
     const login = ui.loginRow({ id: `rent-login-${String(c.computerId || '').replace(/[^\w-]/g, '')}` });
     const el = h('article', { class: 'card rental computer', data: { computer: c.computerId } },
       h('div', { class: 'rental-head' }, icon, h('div', { class: 'rental-titles' }, title, sub), badge.el),
-      quit, start, parts, msg, meterBox, login.el, money,
+      quit, start, parts, msg, login.el, money, more.el,
       h('div', { class: 'rental-actions' }, desk, term, conn, stop, report));
-    el.fcRefs = { icon, title, sub, badge, start, stepText, stepPct, fill, bar, watch, parts, quit, meters, meterBox, msg, money, desk, term, conn, stop, report, login };
+    el.fcRefs = { icon, title, sub, badge, start, stepText, stepPct, fill, bar, watch, parts, quit, meters, more: more.el, msg, money, desk, term, conn, stop, report, login };
     desk.addEventListener('click', () => FC.openDesktop(el.fcBrain));
     term.addEventListener('click', () => FC.openTerminal(el.fcBrain));
     watch.addEventListener('click', () => (FC.openBoot ? FC.openBoot(el.fcBrain) : null));
@@ -169,13 +172,12 @@
       x.meters.ram.set(num(sp.ramGb) ? (num(u.ramGb) / num(sp.ramGb)) * 100 : 0, `${fmt.gb(u.ramGb)} of ${fmt.gb(sp.ramGb)}`);
       x.meters.disk.set(num(sp.diskGb) ? (num(u.diskGb) / num(sp.diskGb)) * 100 : 0, `${fmt.gb(u.diskGb)} of ${fmt.gb(sp.diskGb)}`);
     }
-    show(x.meterBox, ready);
+    show(x.more, ready);
     const live = c.parts.filter((r) => !DONE.includes(r.state));
     const spent = c.parts.reduce((a, r) => a + num(r.spentCredits), 0);
     const rate = live.reduce((a, r) => a + num(r.ratePerHour), 0);
-    const since = lead.startedAt && !Number.isNaN(Date.parse(lead.startedAt))
-      ? (new Date(lead.startedAt).toDateString() === new Date().toDateString() ? fmt.time(lead.startedAt) : fmt.date(lead.startedAt)) : '';
-    setText(x.money, [`Spent ${fmt.credits(spent)} credits`, live.length ? `${fmt.credits(rate)} credits per hour` : '', since ? `since ${since}` : ''].filter(Boolean).join(' · '));
+    // "14.15 credits/hour · spent 3.20" while it runs.
+    setText(x.money, live.length ? `${fmt.credits(rate)} credits/hour · spent ${fmt.credits(spent)}` : `Spent ${fmt.credits(spent)} credits`);
     const ubuntu = FC.isDesktopOs(os);
     show(x.desk, ready && ubuntu);
     show(x.term, ready);

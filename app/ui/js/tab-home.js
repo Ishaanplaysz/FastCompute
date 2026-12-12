@@ -32,27 +32,25 @@
     t.testLogin = h('button', { class: 'link-btn', type: 'button', id: 'home-test-login', text: 'Use a test login instead', hidden: true,
       on: { click: () => FC.openTestLogin() } });
     t.welcome.append(
-      h('img', { class: 'welcome-logo', src: 'img/logo-full.png', alt: 'FastCompute', width: 280, height: 191 }),
+      FC.ui.logoPieces({ cls: 'welcome-logo', src: 'img/logo-full.png', width: 280, height: 191 }),
       h('h2', { class: 'welcome-title', text: 'Share and rent computer power' }),
       h('p', { class: 'welcome-text', text: 'Earn credits when others use your spare CPU, memory, graphics card or disk. Spend them to rent more power when you need it.' }),
       h('div', { class: 'welcome-actions' }, t.saved.el, t.or, google),
-      h('p', { class: 'welcome-note', text: 'New accounts get 200 free credits.' }),
+      h('p', { class: 'welcome-note' }, FC.icon('sparkle', 14), 'New accounts get 200 free credits.'),
       t.testLogin,
     );
 
     // Signed in: the main actions, then the numbers that matter (credits first), then what you share and rent.
     const tile = (id, icon, label, main) => {
       const value = h('div', { class: 'stat-tile-value', id });
-      const sub = h('div', { class: 'stat-tile-sub' });
       const el = h('div', { class: `stat-tile${main ? ' stat-tile-main' : ''}` },
-        h('div', { class: 'stat-tile-label' }, FC.icon(icon, 14), h('span', { text: label })), value, sub);
-      return { el, value, sub };
+        h('div', { class: 'stat-tile-label' }, FC.icon(icon, 14), h('span', { text: label })), value);
+      return { el, value };
     };
+    // Trust Score and what you earned are in the wallet.
     t.tiles = {
       credits: tile('home-balance', 'coin', 'Credits', true),
       hours: tile('home-hours', 'clock', 'Bonus hours'),
-      trust: tile('home-trust', 'shield', 'Trust Score'),
-      earned: tile('home-earned', 'activity', 'Earned today'),
     };
     const walletBtn = ui.button('Open wallet', { kind: 'soft', size: 'sm', icon: 'wallet', id: 'home-wallet', onClick: () => FC.openWallet() });
     const creditsCard = ui.card({ icon: 'coin', title: 'Your credits', extra: walletBtn });
@@ -75,7 +73,7 @@
 
     const rentCard = ui.card({ icon: 'box', title: 'What you rent' });
     t.rentText = h('p', { class: 'card-text', id: 'home-rent-summary' });
-    const view = ui.button('View my stuff', { kind: 'soft', size: 'sm', id: 'home-view-mystuff', onClick: () => FC.goTab('mystuff') });
+    const view = ui.button('View my stuff', { kind: 'soft', size: 'sm', icon: 'box', id: 'home-view-mystuff', onClick: () => FC.goTab('mystuff') });
     rentCard.body.append(h('div', { class: 'split-row' }, t.rentText, view));
 
     const rentBtn = ui.button('Find computer power', { kind: 'primary', icon: 'search', id: 'home-rent', onClick: () => FC.goRent('all') });
@@ -144,7 +142,7 @@
   function shareState(kind, s) {
     const sh = s.sharing[kind];
     if (kind === 'gpu' && s.machine.gpuSupported === false) return ['Not available', 'grey', 'This graphics card cannot be shared.'];
-    if (!sh.enabled) return ['Off', 'grey', 'Turn it on to earn credits.'];
+    if (!sh.enabled) return ['Off', 'grey', ''];
     const st = fromStatus(sh.status);
     if (st) return st;
     // Only rows from Share your PC count (old engines may still send other shareAs values).
@@ -181,14 +179,7 @@
     }
     const x = t.tiles;
     setText(x.credits.value, fmt.credits(u.credits));
-    setText(x.credits.sub, 'Use them to rent');
     setText(x.hours.value, String(Math.round(num(u.cashHours) * 100) / 100));
-    setText(x.hours.sub, 'Free rental time');
-    setText(x.trust.value, String(num(u.trust)));
-    setText(x.trust.sub, 'Higher is better');
-    setText(x.earned.value, fmt.credits(s.sharing.earnedToday));
-    setText(x.earned.sub, `All time: ${fmt.credits(s.sharing.earnedTotal)}`);
-    x.earned.sub.title = `All time: ${fmt.credits(s.sharing.earnedTotal)} credits`;
     const requests = s.hosting.filter((x) => x.state === 'requested');
     FC.syncList(t.requestList, requests, (x) => x.id, createRequest, updateRequest);
     show(t.requestsCard.el, requests.length > 0);

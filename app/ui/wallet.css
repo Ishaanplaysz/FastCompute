@@ -1,36 +1,67 @@
 /* Wallet dialog (one currency: credits), Trust Score badges and the Recommended hosts on the Rent page. */
 .wallet-amount { margin-left: auto; padding: 1px 8px; border-radius: 2em; background: var(--success-subtle); color: var(--success); font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; }
 .wallet-amount:empty { display: none; }
+/* Wallet window (js/wallet.js). Every rule starts with .dialog-wallet so it wins over the shared look files. */
 .dialog-wallet { width: min(600px, 100%); }
-.wallet { display: flex; flex-direction: column; gap: 12px; }
-.wallet-block { display: flex; flex-direction: column; gap: 8px; padding: 14px 16px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--canvas); }
-.wallet-block-title { margin: 0; font-size: 14px; font-weight: 600; }
-.wallet-line { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.5; }
-.wallet-big { font: 600 28px/1.2 var(--font-display); font-variant-numeric: tabular-nums; }
-/* Your credits: the big number with a coin, on a soft green tint */
-.wallet-hero { border-color: var(--success-muted); background: linear-gradient(180deg, var(--success-subtle), transparent 85%), var(--canvas); }
-.wallet-hero-row { display: flex; align-items: center; gap: 12px; }
-.wallet-hero-icon { flex: none; display: grid; place-items: center; width: 44px; height: 44px; border-radius: 50%; background: var(--success-subtle); color: var(--success); box-shadow: inset 0 0 0 1px var(--success-muted); }
-.wallet-hero .wallet-big { font-size: 32px; }
-.wallet-unit { margin-left: 6px; color: var(--muted); font: 500 14px/1 var(--font); }
-.wallet-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; align-items: stretch; }
-@media (max-width: 640px) { .wallet-pair { grid-template-columns: 1fr; } }
-.wallet-progress { display: flex; flex-direction: column; gap: 6px; }
-.wallet-progress-text { font-size: 12px; font-variant-numeric: tabular-nums; }
-.wallet-earn { display: flex; flex-direction: column; gap: 10px; }
-.wallet-earn-item { display: flex; align-items: center; gap: 12px; }
-.wallet-earn-icon { flex: none; display: grid; place-items: center; width: 32px; height: 32px; border-radius: 50%; background: var(--accent-subtle); color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent-muted); }
-.wallet-earn-texts { flex: 1; min-width: 0; display: flex; flex-direction: column; }
-.wallet-earn-title { font-weight: 600; }
-.wallet-earn-sub { color: var(--muted); font-size: 12px; }
-.wallet-trust-kinds { display: flex; flex-wrap: wrap; gap: 8px; }
-.trust-chip { display: inline-flex; align-items: center; gap: 6px; height: 24px; padding: 0 8px; border: 1px solid var(--border); border-radius: 2em; font-size: 12px; }
-.wallet-history { display: flex; flex-direction: column; max-height: 220px; overflow-y: auto; }
-.wallet-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 12px; align-items: center; padding: 8px 0; border-top: 1px solid var(--border-muted); font-size: 13px; }
-.wallet-row:first-child { border-top: 0; }
-.wallet-row-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.wallet-row-value { text-align: right; min-width: 110px; }
-.wallet-row[data-tone="in"] .wallet-row-value { color: var(--success); }
+.dialog-wallet .wallet { display: flex; flex-direction: column; gap: 12px; }
+.dialog-wallet .wallet-block { display: flex; flex-direction: column; gap: 10px; min-width: 0; padding: 16px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--canvas); }
+.dialog-wallet .wallet-block-title { display: flex; align-items: center; gap: 8px; margin: 0; color: var(--fg); font: 600 14px/1.4 var(--font); }
+.dialog-wallet .wallet-block-icon { flex: none; display: grid; place-items: center; width: 24px; height: 24px; border-radius: var(--radius); background: var(--accent-subtle); color: var(--accent); }
+.dialog-wallet #wallet-earn-block .wallet-block-icon { background: var(--success-subtle); color: var(--success); }
+.dialog-wallet #wallet-trust-block .wallet-block-icon { background: var(--warning-subtle); color: var(--warning); }
+.dialog-wallet #wallet-history-block .wallet-block-icon { background: var(--nav-hover); color: var(--fg); }
+.dialog-wallet .wallet-line { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.5; }
+.dialog-wallet .wallet-big { min-width: 0; color: var(--fg); font: 600 30px/1.2 var(--font-display); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+
+/* The balance is the hero: a big friendly number next to a coin, on a soft green card. */
+.dialog-wallet .wallet-hero { gap: 12px; padding: 20px; border-color: var(--success-muted); background: linear-gradient(135deg, var(--success-subtle), transparent 70%), var(--canvas); }
+.dialog-wallet .wallet-hero-row { display: flex; align-items: center; gap: 16px; min-width: 0; }
+.dialog-wallet .wallet-hero-icon { flex: none; display: grid; place-items: center; width: 56px; height: 56px; border-radius: 50%; background: var(--success-subtle); color: var(--success); box-shadow: inset 0 0 0 1px var(--success-muted); }
+.dialog-wallet .wallet-hero-texts { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.dialog-wallet .wallet-hero .wallet-block-title { color: var(--muted); }
+.dialog-wallet .wallet-hero-amount { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 8px; min-width: 0; }
+.dialog-wallet .wallet-hero .wallet-big { font-size: 44px; line-height: 1.1; letter-spacing: -0.01em; }
+.dialog-wallet .wallet-unit { color: var(--muted); font: 500 16px/1.2 var(--font); }
+/* Under the balance: what sharing earned (green dot) and credits on hold with their time (yellow note). */
+.dialog-wallet .wallet-hero .wallet-line { display: flex; align-items: flex-start; gap: 8px; }
+.dialog-wallet .wallet-hero .wallet-line::before { content: ""; flex: none; width: 8px; height: 8px; margin-top: 5px; border-radius: 50%; background: var(--success); }
+.dialog-wallet #wallet-held { padding: 8px 12px; border: 1px solid var(--warning-muted); border-radius: var(--radius); background: var(--warning-subtle); color: var(--fg); }
+.dialog-wallet #wallet-held::before { background: var(--warning); }
+
+/* Bonus hours (with its meter) and Trust Score side by side. */
+.dialog-wallet .wallet-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; align-items: stretch; }
+@media (max-width: 640px) { .dialog-wallet .wallet-pair { grid-template-columns: 1fr; } }
+.dialog-wallet .wallet-progress { display: flex; flex-direction: column; gap: 8px; }
+.dialog-wallet .wallet-progress-text { color: var(--fg); font-size: 12px; line-height: 1.45; font-variant-numeric: tabular-nums; }
+.dialog-wallet .wallet-progress .progress { height: 10px; border-radius: 5px; background: var(--border-muted); box-shadow: inset 0 0 0 1px var(--border); }
+.dialog-wallet .wallet-progress .progress-fill { border-radius: inherit; background: linear-gradient(90deg, var(--accent), var(--success)); }
+.dialog-wallet .wallet-trust-kinds { display: flex; flex-wrap: wrap; gap: 8px; }
+.dialog-wallet .trust-chip { display: inline-flex; align-items: center; gap: 6px; min-height: 26px; padding: 2px 10px; border: 1px solid var(--border); border-radius: 2em; background: var(--surface-2); font-size: 12px; }
+.dialog-wallet .trust-chip strong { color: var(--fg); font-weight: 600; }
+
+/* How to get more credits: one soft tile per way. */
+.dialog-wallet .wallet-earn { display: flex; flex-direction: column; gap: 8px; }
+.dialog-wallet .wallet-earn-item { display: flex; align-items: center; gap: 12px; min-width: 0; padding: 10px 12px; border: 1px solid var(--border-muted); border-radius: var(--radius-md); background: var(--surface); }
+.dialog-wallet .wallet-earn-icon { flex: none; display: grid; place-items: center; width: 36px; height: 36px; border-radius: 50%; background: var(--accent-subtle); color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent-muted); }
+.dialog-wallet #wallet-earn-share .wallet-earn-icon { background: var(--success-subtle); color: var(--success); box-shadow: inset 0 0 0 1px var(--success-muted); }
+.dialog-wallet .wallet-earn-texts { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.dialog-wallet .wallet-earn-title { color: var(--fg); font-weight: 600; line-height: 1.4; }
+.dialog-wallet .wallet-earn-sub { color: var(--muted); font-size: 12px; line-height: 1.45; }
+.dialog-wallet .wallet-earn-item > .btn { flex: none; }
+
+/* History: an icon (coin = credits, clock = Bonus hours, shield = Trust), what happened with its date under it,
+   and the amount as a pill on the right (green when it is something you got). Long text wraps, never cut off. */
+.dialog-wallet .wallet-history { display: flex; flex-direction: column; max-height: 280px; overflow-y: auto; }
+.dialog-wallet .wallet-history .skeleton { padding: 6px 0; }
+.dialog-wallet .wallet-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; grid-template-areas: "icon text value" "icon when value"; column-gap: 12px; align-items: center; padding: 10px 4px 10px 0; border-top: 1px solid var(--border-muted); font-size: 13px; }
+.dialog-wallet .wallet-row:first-child { border-top: 0; }
+.dialog-wallet .wallet-row-icon { grid-area: icon; display: grid; place-items: center; width: 32px; height: 32px; border-radius: 50%; background: var(--nav-hover); color: var(--muted); }
+.dialog-wallet .wallet-row[data-tone="in"] .wallet-row-icon { background: var(--success-subtle); color: var(--success); }
+.dialog-wallet .wallet-row-text { grid-area: text; min-width: 0; color: var(--fg); font-weight: 500; line-height: 1.35; overflow-wrap: anywhere; }
+.dialog-wallet .wallet-row-when { grid-area: when; min-width: 0; font-size: 12px; line-height: 1.35; }
+.dialog-wallet .wallet-row-value { grid-area: value; justify-self: end; padding: 3px 10px; border-radius: 2em; background: var(--nav-hover); color: var(--fg); font-weight: 600; white-space: nowrap; }
+.dialog-wallet .wallet-row[data-tone="in"] .wallet-row-value { background: var(--success-subtle); color: var(--success); }
+.dialog-wallet .wallet-empty { padding: 16px 12px; border: 1px dashed var(--border); border-radius: var(--radius-md); font-size: 13px; text-align: center; }
 
 /* Trust Score badge on offers */
 .trust-badge { gap: 4px; }
@@ -41,7 +72,6 @@
 .recommended { display: flex; flex-direction: column; gap: 8px; margin-bottom: 16px; }
 .recommended-head { display: flex; align-items: baseline; gap: 8px; }
 .recommended-title { margin: 0; font-size: 14px; font-weight: 600; }
-.recommended-sub { color: var(--muted); font-size: 12px; }
 .recommended-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 8px; }
 .rec-card { display: flex; flex-direction: column; gap: 6px; padding: 12px 14px; border: 1px solid var(--accent-muted); border-radius: var(--radius-md); background: var(--accent-subtle); transition: border-color .12s; }
 .rec-card-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }

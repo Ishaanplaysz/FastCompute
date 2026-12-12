@@ -49,13 +49,11 @@
   }
 
   function mount(panel) {
-    t.earned = h('div', { class: 'pill pill-soft', id: 'mystuff-earned' });
-    const head = h('div', { class: 'earned-line' }, t.earned);
     t.rentals = h('div', { class: 'rental-grid', id: 'mystuff-rentals' });
     t.rentEmpty = ui.empty({
       icon: 'box',
       title: "You're not renting anything yet",
-      text: 'Rent a computer, keep files safe or try GPU magic.',
+      text: 'Rent a computer, keep files safe or try a GPU.',
       actions: [ui.button('Find something to rent', { kind: 'primary', icon: 'search', onClick: () => FC.goRent('all') })],
     });
     const reg = ui.button('Sign in', { kind: 'primary', onClick: () => FC.showRegisterPrompt() });
@@ -78,11 +76,12 @@
       t.statusBoxes[kind] = ui.status({ id: `mystuff-status-${kind}`, label: statusLabels[kind] });
       t.shareStatus.appendChild(t.statusBoxes[kind].el);
     }
+    // "Things I rent" / "Things I share" with a small picture in front.
+    const section = (icon, text) => h('h2', { class: 'section-title' }, h('span', { class: 'section-icon', aria: { hidden: 'true' } }, FC.icon(icon)), text);
     panel.append(
-      head,
-      h('h2', { class: 'section-title', text: 'Things I rent' }), t.rentals, t.rentEmpty, t.rentSignedOut,
+      section('desktop', 'Things I rent'), t.rentals, t.rentEmpty, t.rentSignedOut,
       t.files.el,
-      h('h2', { class: 'section-title', text: 'Things I share' }), t.shareStatus, t.hosting, t.shareEmpty, t.shareWaiting,
+      section('share', 'Things I share'), t.shareStatus, t.hosting, t.shareEmpty, t.shareWaiting,
       t.gpuDemo.el,
     );
   }
@@ -103,6 +102,9 @@
     for (const m of Object.values(meters)) meterBox.appendChild(m.el);
     if (!meterBox.children.length) meterBox.hidden = true;
     const extra = h('div', { class: 'rental-extra' });
+    // The live numbers (CPU, RAM, disk, GPU time) are under Details.
+    const more = ui.details();
+    more.body.append(meterBox, extra);
     const money = h('div', { class: 'rental-money' });
     const msg = h('div', { class: 'rental-msg' });
     const term = ui.button('Open terminal', { kind: 'primary', size: 'sm', icon: 'terminal', data: { act: 'terminal' } });
@@ -120,8 +122,8 @@
     const login = ui.loginRow({ id: `rent-login-${String(r.id || '').replace(/[^\w-]/g, '')}` });
     const el = h('article', { class: 'card rental' },
       h('div', { class: 'rental-head' }, icon, h('div', { class: 'rental-titles' }, title, spec), badge.el),
-      quit, working, msg, meterBox, extra, login.el, money, h('div', { class: 'rental-actions' }, desk, term, conn, earn, again, stop, report));
-    el.fcRefs = { icon, title, badge, spec, working, meters, meterBox, extra, money, msg, desk, term, conn, earn, again, stop, quit, quitText, report, login };
+      quit, working, msg, login.el, money, more.el, h('div', { class: 'rental-actions' }, desk, term, conn, earn, again, stop, report));
+    el.fcRefs = { icon, title, badge, spec, working, meters, meterBox, extra, more: more.el, money, msg, desk, term, conn, earn, again, stop, quit, quitText, report, login };
     quitStop.addEventListener('click', () => stopRental(el.fcRental, quitStop));
     desk.addEventListener('click', () => FC.openDesktop(el.fcRental));
     term.addEventListener('click', () => FC.openTerminal(el.fcRental));
@@ -130,12 +132,6 @@
     again.addEventListener('click', () => FC.goRent(el.fcRental && el.fcRental.kind === 'gpu' ? 'gpu' : 'cpu'));
     stop.addEventListener('click', () => stopRental(el.fcRental, stop));
     return el;
-  }
-
-  function sinceText(iso) {
-    const d = new Date(iso);
-    if (Number.isNaN(d.getTime())) return '';
-    return d.toDateString() === new Date().toDateString() ? fmt.time(iso) : fmt.date(iso);
   }
 
   // "Host #A7F3 is leaving at 2:30 PM. Your PC will move to another host by itself (your files come along)."
@@ -174,13 +170,15 @@
     if (x.meters.stored) x.meters.stored.set(num(sp.gb) ? (num(u.storedGb) / num(sp.gb)) * 100 : 0, `${fmt.gb(u.storedGb)} of ${fmt.gb(sp.gb)}`);
     show(x.meterBox, running && x.meterBox.children.length > 0);
     setText(x.extra, r.kind === 'gpu' && u.gpuSeconds !== undefined ? `${num(u.gpuSeconds).toFixed(1)} GPU-seconds used` : '');
-    const since = r.startedAt ? sinceText(r.startedAt) : '';
-    const hasRate = r.ratePerHour !== undefined && r.ratePerHour !== null;
+    show(x.more, !x.meterBox.hidden || !!x.extra.textContent);
+    // "14.15 credits/hour · spent 3.20" while it runs.
+    const rate = r.ratePerHour !== undefined && r.ratePerHour !== null && !DONE.includes(r.state);
     let moneyParts;
     if (r.state === 'requested') moneyParts = [hoursPay ? 'Pays with Bonus hours' : '', timeLeft(r.requestExpiresAt)];
     else if (r.state === 'denied') moneyParts = [];
-    else if (hoursPay) moneyParts = ['Paid with Bonus hours', `${fmt.cashHours(r.hoursUsed)} used`, since ? `since ${since}` : ''];
-    else moneyParts = [`Spent ${fmt.credits(r.spentCredits)} credits`, hasRate ? `${fmt.credits(r.ratePerHour)} credits/hour` : '', since ? `since ${since}` : ''];
+    else if (hoursPay) moneyParts = ['Paid with Bonus hours', `${fmt.cashHours(r.hoursUsed)} used`];
+    else if (rate) moneyParts = [`${fmt.credits(r.ratePerHour)} credits/hour`, `spent ${fmt.credits(r.spentCredits)}`];
+    else moneyParts = [`Spent ${fmt.credits(r.spentCredits)} credits`];
     setText(x.money, moneyParts.filter(Boolean).join(' · '));
     show(x.money, !!x.money.textContent);
     setText(x.msg, r.message || (noHours ? 'You ran out of Bonus hours. Share your PC to earn more.' : DEFAULT_MSG[r.state]) || '');
@@ -267,8 +265,6 @@
 
   function update(s) {
     const signedIn = !!s.user;
-    setText(t.earned, `Earned today: ${fmt.credits(s.sharing.earnedToday)} credits · All time: ${fmt.credits(s.sharing.earnedTotal)} credits`);
-    show(t.earned, signedIn);
     // Parts assembled together (same computerId) show as one computer card (computers.js).
     const items = FC.rentalItems ? FC.rentalItems(s.rentals) : s.rentals;
     FC.syncList(t.rentals, items, (r) => r.id,

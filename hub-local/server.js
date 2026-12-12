@@ -15,6 +15,7 @@ if (process.env.NODE_PATH) require('node:module').Module._initPaths();
 //   -> { id, op: 'logout' }                              <- { id, result: {} }
 //   -> { id, op: 'rpc', fn, args }                       <- { id, result } | { id, error }   (signed out: hub_info only)
 //   <- { op: 'notify', kind: 'inbox' }                   (new inbox item for this user)
+//   <- { op: 'notify', kind: 'relay' }                   (a relay connection setup message for one of this user's PCs)
 //
 // Small HTTP facade shaped like Supabase (for the Android app and other HTTP-only clients):
 //   POST /auth/v1/dev-login                 { name }                       -> session
@@ -308,6 +309,11 @@ async function startHub({ port = 8787, host = '127.0.0.1', dataDir = null, googl
   await db.onInbox((uid) => {
     for (const ws of sockets.get(uid) || []) {
       if (ws.readyState === ws.OPEN) ws.send(JSON.stringify({ op: 'notify', kind: 'inbox' }));
+    }
+  });
+  await db.onRelay((uid) => {
+    for (const ws of sockets.get(uid) || []) {
+      if (ws.readyState === ws.OPEN) ws.send(JSON.stringify({ op: 'notify', kind: 'relay' }));
     }
   });
 

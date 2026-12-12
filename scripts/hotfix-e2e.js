@@ -2,16 +2,19 @@
 // FastCompute real hotfix test, on the installed app (like a new PC):
 //  1. a signed, critical hotfix 1 appears on a local stand-in for the version's GitHub release: the app downloads and
 //     checks it, restarts by itself, the fix is in (a changed help text and an added file), the "Important notice" is
-//     there once, and after running fine for a minute the fix stays;
+//     there once, and after running fine for 15 seconds the fix stays;
 //  2. the same version is installed again over it (its setup puts its own files back): the app notices, gets hotfix 1
 //     again and puts it in again;
 //  3. a broken hotfix 2 (the engine can not start with it): the app restarts, the engine fails, FastCompute takes the fix
 //     back out by itself and starts again on hotfix 1 (notice: taken back out). Hotfix 2 is never downloaded again.
 // Run: node scripts\dev.mjs node scripts\hotfix-e2e.js <FastCompute-Setup-V<version>.exe>
 // Needs %LOCALAPPDATA%\FastCompute\release-keys\update-signing-private.pem (the app only trusts hotfixes signed with it).
-// Installs a test copy in %TEMP%\fc-hotfix-test with its own data folder, keeps the real install's Windows registration
-// (uninstall entry + Start menu shortcut) aside and restores it at the end. Takes about 5-10 minutes.
+// Installs a test copy in %TEMP%\fc-hotfix-test with its own data folder (its setup and uninstaller get it too), keeps the
+// real install's Windows registration (uninstall entry + Start menu shortcut) aside and restores it at the end (the
+// shortcut right after every setup), and stops everything that runs from the test folder before it is uninstalled or
+// deleted. Takes about 5-10 minutes.
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const http = require('node:http');
 const crypto = require('node:crypto');
@@ -22,7 +25,11 @@ const { startHub } = require(path.join(ROOT, 'hub-local', 'server.js'));
 const SETUP = process.argv[2];
 if (!SETUP || !fs.existsSync(SETUP)) throw new Error('usage: hotfix-e2e.js <FastCompute-Setup-V<version>.exe>');
 const VERSION = /V([\d.]+)\.exe$/.exec(SETUP)[1];
-const BASE = path.join(process.env.TEMP, 'fc-hotfix-test');
+// %TEMP% can be an 8.3 short path (C:\Users\DNANDA~1\...) while Windows names running programs by their long path
+// (C:\Users\dnandargi\...): the test folder is the long one, so the test copy's processes can be found.
+const TMP = os.tmpdir();
+const LONG_TMP = fs.realpathSync.native(TMP);
+const BASE = path.join(LONG_TMP, 'fc-hotfix-test');
 const APP = path.join(BASE, 'app');
 const RES = path.join(APP, 'resources', 'app');
 const LAD = path.join(BASE, 'lad');
@@ -52,10 +59,48 @@ const check = (name, ok, detail = '') => {
   log(`${ok ? 'PASS' : 'FAIL'} ${name}${detail ? ` (${detail})` : ''}`);
 };
 
-function appProcesses() {
-  const out = execFileSync('powershell.exe', ['-NoProfile', '-Command',
-    `Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith('${APP}', [StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { "$($_.ProcessId) $($_.Name)" }`], { encoding: 'utf8' });
-  return out.split(/\r?\n/).filter(Boolean);
+// A program path in its long form (a process started through the short %TEMP% path, as older runs did, is named by it).
+const longForm = (p) => (p.toLowerCase().startsWith(`${TMP.toLowerCase()}${path.sep}`) ? LONG_TMP + p.slice(TMP.length) : p);
+// Is file inside dir (a long path: BASE or a folder in it)? Not case-sensitive, like Windows.
+const inside = (file, dir) => longForm(path.resolve(file)).toLowerCase().startsWith(`${path.resolve(dir).toLowerCase()}${path.sep}`);
+
+// The running processes whose program is inside dir (the whole test folder by default), as { pid, exe, helper }
+// (helper: an Electron helper process, started with --type=...).
+function testProcesses(dir = BASE) {
+  const out = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+    `Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath } | ForEach-Object { "$($_.ProcessId) $([int]($_.CommandLine -match '--type=')) $($_.ExecutablePath)" }`],
+  { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, windowsHide: true });
+  return out.split(/\r?\n/).map((l) => /^(\d+) ([01]) (.+)$/.exec(l.trim())).filter(Boolean)
+    .map(([, pid, helper, exe]) => ({ pid: Number(pid), helper: helper === '1', exe })).filter((p) => inside(p.exe, dir));
+}
+
+// Stops everything that runs from the test folder (the test copy and its helpers, a copy opened some other way, a setup):
+// taskkill per PID with its child processes, never by name (the real FastCompute keeps running), until none is left or
+// 15 seconds have passed. Returns the ones still running: the folder may only be uninstalled or deleted when none is.
+async function stopTestProcesses(why) {
+  const end = Date.now() + 15_000;
+  const tried = new Set();
+  let list;
+  try {
+    list = testProcesses();
+    while (list.length && Date.now() < end) {
+      for (const p of list) {
+        tried.add(p.pid);
+        spawnSync('taskkill.exe', ['/PID', String(p.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+      }
+      await sleep(500);
+      list = testProcesses();
+    }
+  } catch (e) {
+    // Not known what runs there, so count it as running: nothing is uninstalled or deleted.
+    list = [{ pid: 0, exe: `(the process list failed: ${String(e.message).split('\n')[0]})` }];
+  }
+  const stopped = [...tried].filter((pid) => !list.some((p) => p.pid === pid));
+  const parts = [];
+  if (stopped.length) parts.push(`stopped ${stopped.join(', ')}`);
+  if (list.length) parts.push(`STILL RUNNING: ${list.map((p) => `${p.pid} ${p.exe}`).join(', ')}`);
+  log(`test copy processes ${why}: ${parts.join('; ') || 'none running'}`);
+  return list;
 }
 
 function findControl() {
@@ -166,7 +211,7 @@ const appLog = () => {
 };
 
 async function main() {
-  for (const line of appProcesses()) process.kill(Number(line.split(' ')[0]));
+  if ((await stopTestProcesses('left from an earlier run')).length) throw new Error(`a test copy still runs from ${BASE}`);
   fs.rmSync(BASE, { recursive: true, force: true });
   fs.mkdirSync(DATA, { recursive: true });
 
@@ -175,6 +220,16 @@ async function main() {
   const hadLnk = fs.existsSync(START_LNK);
   if (hadLnk) fs.copyFileSync(START_LNK, LNK_BACKUP);
   log(`kept the real install's registration aside (uninstall entry ${hadKey}, Start menu ${hadLnk})`);
+  // Each test setup points the Start menu's FastCompute at the test copy (same AppId); put the real one back at once, or
+  // FastCompute opened from Start during the test is the test copy on the real data folder.
+  const realShortcutBack = () => {
+    try {
+      if (hadLnk) fs.copyFileSync(LNK_BACKUP, START_LNK);
+      else fs.rmSync(START_LNK, { force: true });
+    } catch (e) {
+      log(`could not put the real Start menu shortcut back yet: ${e.message}`);
+    }
+  };
 
   const hub = await startHub({ port: 0 });
   const rel = await releaseServer();
@@ -184,16 +239,19 @@ async function main() {
     updates: { baseUrl: rel.url, noticesUrl: `${rel.url}/notices.json` },
     hotfix: { baseUrl: rel.url, firstMs: 3000, everyMs: 8000, pollMs: 1000, maxWaitMs: 120000, restartDelayMs: 1500 },
   }, null, 2));
+  // Everything that can start the test copy (this test, its setup, its uninstaller) gets this: the test copy's own data
+  // folder, never the real one.
+  const env = { ...process.env, LOCALAPPDATA: LAD, FASTCOMPUTE_PREPARE_IMAGES: '0' };
+  for (const k of ['NODE_PATH', 'FASTCOMPUTE_DEPS', 'FASTCOMPUTE_HUB', 'ELECTRON_RUN_AS_NODE', 'FASTCOMPUTE_IMAGES', 'FASTCOMPUTE_VENDOR']) delete env[k];
 
   try {
     log(`installing ${path.basename(SETUP)} into ${APP}`);
-    const inst = spawnSync(SETUP, INSTALL_ARGS, { stdio: 'ignore' });
+    const inst = spawnSync(SETUP, INSTALL_ARGS, { env, stdio: 'ignore' });
+    realShortcutBack();
     const pkg = readJson(inApp('package.json')) || {};
     check('installed; the app starts through app/main/boot.js', inst.status === 0 && pkg.main === 'app/main/boot.js' && fs.existsSync(inApp('app/main/hotfix-boot.js')),
       `exit ${inst.status}, main ${pkg.main}`);
 
-    const env = { ...process.env, LOCALAPPDATA: LAD, FASTCOMPUTE_PREPARE_IMAGES: '0' };
-    for (const k of ['NODE_PATH', 'FASTCOMPUTE_DEPS', 'FASTCOMPUTE_HUB', 'ELECTRON_RUN_AS_NODE', 'FASTCOMPUTE_IMAGES', 'FASTCOMPUTE_VENDOR']) delete env[k];
     spawn(path.join(APP, 'FastCompute.exe'), ['--hidden'], { env, detached: true, stdio: 'ignore' }).unref();
     let call = await control(0);
     const legal = await call('legal.get');
@@ -214,9 +272,9 @@ async function main() {
     rel.publish(1, { 'support/help.txt': help1, 'engine/hotfix-e2e-marker.js': marker1 }, notes1);
     log('published hotfix 1; waiting for the app to get it and restart by itself');
     call = await control(t1, 4 * 60_000);
-    s = await waitFor('hotfix 1 in the state', async () => {
+    s = await waitFor('hotfix 1 in the state (signed in again)', async () => {
       const st = await call('app.getState');
-      return st.app.hotfix === 1 ? st : null;
+      return st.app.hotfix === 1 && st.user ? st : null;
     }, 60_000);
     check('the app restarted by itself with hotfix 1 in', s.app.hotfix === 1 && s.user && s.user.name === 'hftest', `hotfix ${s.app.hotfix}, ${s.user && s.user.name}`);
     const help = await call('support.help');
@@ -227,20 +285,20 @@ async function main() {
     const st1 = readJson(path.join(HOTFIX, 'state.json'));
     check('hotfix 1 is on trial first, with a backup', st1 && st1.trial && st1.trial.number === 1 && fs.existsSync(path.join(HOTFIX, 'backup', '1', 'list.json')),
       JSON.stringify(st1 && st1.trial));
-    const kept = await waitFor('hotfix 1 to stay (a minute of running fine)', async () => {
+    const kept = await waitFor('hotfix 1 to stay (15 seconds of running fine)', async () => {
       const st = readJson(path.join(HOTFIX, 'state.json'));
       return st && !st.trial && st.current && st.current.number === 1 ? st : null;
     }, 3 * 60_000, 2000);
-    check('after a minute of running fine hotfix 1 stays (backup removed)', kept && !fs.existsSync(path.join(HOTFIX, 'backup', '1')));
+    check('after 15 seconds of running fine hotfix 1 stays (backup removed)', kept && !fs.existsSync(path.join(HOTFIX, 'backup', '1')));
     await call('hotfix.noticeSeen');
     s = await call('app.getState');
     check('the notice is gone after OK', s.hotfixNotice === null);
 
     // ---- 2. the same version installed again: its setup puts its own files back
-    for (const line of appProcesses()) process.kill(Number(line.split(' ')[0]));
-    await waitFor('the app to close', () => appProcesses().length === 0, 30_000);
+    if ((await stopTestProcesses('before installing the same version again')).length) throw new Error('the app did not close');
     log('installing the same setup again over it');
-    const re = spawnSync(SETUP, INSTALL_ARGS, { stdio: 'ignore' });
+    const re = spawnSync(SETUP, INSTALL_ARGS, { env, stdio: 'ignore' });
+    realShortcutBack();
     check('the same version installed again: its own files are back', re.status === 0
       && String(readApp('support/help.txt')) === help0 && readApp('engine/hotfix-e2e-marker.js') === null, `exit ${re.status}`);
     const t3 = Date.now();
@@ -277,11 +335,12 @@ async function main() {
     }, 'Broken on purpose (hotfix e2e 2).');
     log('published broken hotfix 2; waiting for: restart, engine fails, taken back out, start again');
     call = await control(t2, 6 * 60_000);
-    s = await waitFor('the app back on hotfix 1', async () => {
+    // The notice is in the state at once; the saved account signs in again a moment later.
+    s = await waitFor('the app back on hotfix 1 (signed in again)', async () => {
       const st = await call('app.getState');
-      return st.hotfixNotice && st.hotfixNotice.kind === 'rolled-back' ? st : null;
+      return st.hotfixNotice && st.hotfixNotice.kind === 'rolled-back' && st.user ? st : null;
     }, 60_000);
-    check('hotfix 2 was taken back out by itself; the app runs on hotfix 1 again', s.app.hotfix === 1 && s.user && s.user.name === 'hftest', `hotfix ${s.app.hotfix}`);
+    check('hotfix 2 was taken back out by itself; the app runs on hotfix 1 again', s.app.hotfix === 1 && s.user && s.user.name === 'hftest', `hotfix ${s.app.hotfix}, ${s.user && s.user.name}`);
     check('"Important notice": taken back out', s.hotfixNotice && s.hotfixNotice.number === 2, JSON.stringify(s.hotfixNotice));
     const v = readApp('engine/version.js');
     check('the broken file is back as it was', v && sha(v) === sha(versionJs));
@@ -302,17 +361,11 @@ async function main() {
     const text = appLog();
     if (text) console.log(text.split('\n').filter((l) => /hotfix|engine (exited|started|failed)|FastCompute starting/.test(l)).slice(-30).join('\n'));
   } finally {
-    for (const line of appProcesses()) {
-      try {
-        process.kill(Number(line.split(' ')[0]));
-      } catch {
-        // gone
-      }
-    }
-    await sleep(3000);
+    // Nothing may run from the test folder while it is uninstalled or deleted: a copy still running there breaks.
+    const running = await stopTestProcesses('before uninstalling the test copy');
     const un = path.join(APP, 'unins000.exe');
-    if (fs.existsSync(un)) spawnSync(un, ['/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'], { stdio: 'ignore' });
-    for (let i = 0; i < 60 && fs.existsSync(path.join(APP, 'FastCompute.exe')); i++) await sleep(1000);
+    if (!running.length && fs.existsSync(un)) spawnSync(un, ['/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'], { env, stdio: 'ignore' });
+    for (let i = 0; i < 60 && !running.length && fs.existsSync(path.join(APP, 'FastCompute.exe')); i++) await sleep(1000);
     log(`test copy uninstalled: ${!fs.existsSync(path.join(APP, 'FastCompute.exe'))}`);
     if (hadKey) spawnSync('reg.exe', ['import', REG_BACKUP], { stdio: 'ignore' });
     if (hadLnk && !fs.existsSync(START_LNK)) fs.copyFileSync(LNK_BACKUP, START_LNK);
@@ -322,7 +375,9 @@ async function main() {
     fs.rmSync(LNK_BACKUP, { force: true });
     rel.server.close();
     await hub.close?.();
-    fs.rmSync(BASE, { recursive: true, force: true, maxRetries: 5, retryDelay: 500 });
+    const left = await stopTestProcesses('before deleting the test folder');
+    if (left.length) check('nothing runs from the test folder when it is deleted', false, `${BASE} is kept`);
+    else fs.rmSync(BASE, { recursive: true, force: true, maxRetries: 5, retryDelay: 500 });
   }
   const failed = results.filter((r) => !r.ok);
   log(`${results.length - failed.length}/${results.length} passed${failed.length ? `; FAILED: ${failed.map((r) => r.name).join('; ')}` : ' - ALL GOOD'}`);

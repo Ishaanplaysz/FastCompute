@@ -1831,8 +1831,9 @@ async function walletAfterRefresh(want, timeout = 30_000) {
 }
 
 /**
- * Hub v9 ad safety on the Wallet, for a fresh account: each answer the hub can give (a hint, the 3-hour limit, a
- * 6-hour pause, a warning, a reward checked by AdMob, a blocked account), with a real test ad where one is needed.
+ * Hub v14 ad safety on the Wallet, for a fresh account: each answer the hub can give this app (no limit on how many,
+ * "Still here?" after 3 hours, a 6-hour pause, a warning, a reward checked by AdMob, a blocked account), with a real
+ * test ad where one is needed.
  */
 async function adSafetyChecks(hub) {
   let nodes;
@@ -1845,30 +1846,56 @@ async function adSafetyChecks(hub) {
   const uid = row.id;
   const q = (sql) => hub.sql(sql, [uid]);
   const addClaims = (n) => hub.sql(`insert into ad_claims (user_id, created_at) select $1, now() - interval '10 minutes' from generate_series(1, ${n})`, [uid]);
+  // One ad every 15 minutes for the last 3 hours and 10 minutes, without a 20-minute break.
+  const addStreak = () => hub.sql(`insert into ad_claims (user_id, created_at) select $1, now() - make_interval(mins => m)
+    from generate_series(10, 190, 15) m`, [uid]);
   const reset = async () => {
     await q('delete from ad_claims where user_id = $1');
     await q(`update profiles set next_ad_at = null, ad_ban_until = null, ban_until = null, banned_at = null, ban_reason = null, ad_strikes = 0,
-      ad_last_strike_at = null, ad_strike_ends_at = null, ad_forgiven_at = null where id = $1`);
+      ad_last_strike_at = null, ad_strike_ends_at = null, ad_forgiven_at = null, ad_still_asked_at = null, ad_keep_going_at = null where id = $1`);
   };
   tapNow('tab_wallet');
   ({ nodes } = await ui.waitFor((ns) => /\d/.test(ui.textOf(ns, 'platform_balance') || ''), { timeout: 30_000 }));
   check('ads: a new account may watch an ad ("Watch an ad (+50 credits)")', ui.find(nodes, 'Watch an ad (+50 credits)') && !ui.find(nodes, 'ad_hint'));
 
-  // 30 ads in 3 hours and no other use of FastCompute: a yellow hint above the button (ads still allowed).
-  await addClaims(30);
-  ({ nodes } = await walletAfterRefresh((ns) => ui.find(ns, 'ad_hint')));
-  check('ads: many ads and no other use shows the hub\'s "take a break" hint above the button',
-    /take a break/.test(ui.textOf(nodes, 'ad_hint') || '') && ui.find(nodes, 'ad_hint').y < ui.find(nodes, 'watch_ad').y, ui.textOf(nodes, 'ad_hint'));
-  shot('40-ads-hint.png');
+  // No limit on how many: 40 ads in the last 3 hours (more than the old limit of 35), and ads are still allowed.
+  await addClaims(40);
+  ({ nodes } = await walletAfterRefresh((ns) => ui.find(ns, 'watch_ad')?.enabled === 'true'));
+  check('ads: no limit on how many (40 ads in 3 hours, the button is on, no limit note)',
+    ui.find(nodes, 'watch_ad')?.enabled === 'true' && !ui.find(nodes, 'ad_limit') && !ui.find(nodes, 'ad_hint'), ui.textOf(nodes, 'ad_status'));
+  shot('40-ads-no-limit.png');
 
-  // 35 in 3 hours: the limit, with the hub's words and an H:MM:SS countdown; the button is off.
-  await addClaims(5);
-  ({ nodes } = await walletAfterRefresh((ns) => /^More ads in \d:\d\d:\d\d$/.test(ui.textOf(ns, 'ad_status') || '')));
-  check('ads: the 3-hour limit shows the hub\'s words and an H:MM:SS countdown',
-    /35 ads in 3 hours/.test(ui.textOf(nodes, 'ad_limit') || '') && /^More ads in 2:[45]\d:\d\d$/.test(ui.textOf(nodes, 'ad_status') || ''),
-    `${ui.textOf(nodes, 'ad_status')} / ${ui.textOf(nodes, 'ad_limit')}`);
-  check('ads: the button is off while the limit lasts', ui.find(nodes, 'watch_ad')?.enabled === 'false');
-  shot('41-ads-limit.png');
+  // 3 hours of ads without a break: "Still here?" with the hub's words and Keep going instead of the ad button.
+  await reset();
+  await addStreak();
+  ({ nodes } = await walletAfterRefresh((ns) => ui.find(ns, 'ad_keep_going')));
+  check('ads: after 3 hours of ads the hub asks "Still here?", with Keep going instead of the ad button',
+    /Still here\?/.test(ui.textOf(nodes, 'ad_still_here') || '') && ui.find(nodes, 'ad_keep_going')?.enabled === 'true' && !ui.find(nodes, 'watch_ad')
+      && ui.textOf(nodes, 'ad_status') === 'More ads after you tap Keep going.',
+    `${ui.textOf(nodes, 'ad_status')} / ${ui.textOf(nodes, 'ad_still_here')}`);
+  shot('41-ads-still-here.png');
+  tapNow('ad_keep_going');
+  ({ nodes } = await ui.waitFor((ns) => ui.find(ns, 'watch_ad')?.enabled === 'true' && !ui.find(ns, 'ad_still_here'), { timeout: 30_000 })
+    .catch(() => ({ nodes: ui.dump() })));
+  const [kept] = await q('select ad_keep_going_at, ad_strikes from profiles where id = $1');
+  check('ads: Keep going brings the ad button back (the hub noted it, no strike)',
+    ui.find(nodes, 'watch_ad')?.enabled === 'true' && Boolean(kept.ad_keep_going_at) && Number(kept.ad_strikes) === 0,
+    `${ui.textOf(nodes, 'ad_status')} / keep going at ${kept.ad_keep_going_at}, strikes ${kept.ad_strikes}`);
+
+  // A warning: an earlier strike long forgiven, then "Still here?" answered faster than a person can (like a bot).
+  // (adb can't tap within 0.7 seconds, so the hub's ask time is moved forward instead.)
+  await reset();
+  await q(`update profiles set ad_strikes = 1, ad_last_strike_at = now() - interval '3 days', ad_strike_ends_at = now() - interval '2 days'
+    where id = $1`);
+  await addStreak();
+  ({ nodes } = await walletAfterRefresh((ns) => ui.find(ns, 'ad_keep_going')));
+  await q(`update profiles set ad_still_asked_at = now() + interval '10 minutes' where id = $1`);
+  tapNow('ad_keep_going');
+  ({ nodes } = await ui.waitFor((ns) => ui.find(ns, 'ad_warning'), { timeout: 30_000 }).catch(() => ({ nodes: ui.dump() })));
+  check('ads: a bot-like answer gets an orange warning with the hub\'s words, and a countdown',
+    /only a warning/.test(ui.textOf(nodes, 'ad_warning') || '') && /^Next ad in \d/.test(ui.textOf(nodes, 'ad_status') || ''),
+    `${ui.textOf(nodes, 'ad_status')} / ${ui.textOf(nodes, 'ad_warning')}`);
+  shot('43-ads-warning.png');
 
   // A 6-hour pause (1st strike): a red card and "Ads come back in 5:59:59".
   await reset();
@@ -1890,22 +1917,6 @@ async function adSafetyChecks(hub) {
     ui.find(nodes, 'watch_ad')?.enabled === 'true' && !ui.find(nodes, 'ad_paused'), ui.textOf(nodes, 'ad_status'));
 
   if (!args.includes('--skip-ad')) {
-    // A warning: an earlier strike long forgiven, then a claim that breaks the volume rule. Not paid; orange card.
-    await reset();
-    await q(`update profiles set ad_strikes = 1, ad_last_strike_at = now() - interval '3 days', ad_strike_ends_at = now() - interval '2 days'
-      where id = $1`);
-    await addClaims(34);
-    ({ nodes } = await walletAfterRefresh((ns) => ui.find(ns, 'watch_ad')?.enabled === 'true', 90_000));
-    const [{ credits_micro: beforeWarn }] = await q('select credits_micro from profiles where id = $1');
-    await watchTestAd();
-    ({ nodes } = await ui.waitFor((ns) => ui.find(ns, 'ad_warning'), { timeout: 30_000 }).catch(() => ({ nodes: ui.dump() })));
-    const [{ credits_micro: afterWarn }] = await q('select credits_micro from profiles where id = $1');
-    check('ads: a bot-like claim gets an orange warning with the hub\'s words, and a countdown',
-      /only a warning/.test(ui.textOf(nodes, 'ad_warning') || '') && /^Next ad in \d/.test(ui.textOf(nodes, 'ad_status') || ''),
-      `${ui.textOf(nodes, 'ad_status')} / ${ui.textOf(nodes, 'ad_warning')}`);
-    check('ads: the ad that hit the rule was not paid', String(afterWarn) === String(beforeWarn), `${beforeWarn} -> ${afterWarn}`);
-    shot('43-ads-warning.png');
-
     // AdMob server-side verification: the app does not claim; it says "Checking your reward..." until the hub pays.
     await reset();
     await hub.sql('update hub_meta set ads_ssv = true where id = 1');

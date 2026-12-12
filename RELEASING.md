@@ -3,8 +3,9 @@
 ## How versions work
 
 - A version has four numbers, like `0.0.1.4`. Its GitHub tag is `V` + the version: `V0.0.1.4`.
-- The hub supports two app versions: the newest (`latest_app`) and the one before it (`min_app`). Both keep
-  working. Anything older is out of support: it asks people to update before they can use FastCompute.
+- The hub serves every version from `min_app` (the first version of the current big Alpha series, see Version numbers)
+  up to the newest (`latest_app`). Anything older is out of support: it asks people to update before they can use
+  FastCompute.
 - So every hub change in `supabase/setup.sql` must only add things. Never remove or rename a function, a
   parameter or a returned field that the previous app uses, and give every new parameter a default.
 
@@ -20,11 +21,20 @@
 Every stage keeps the safety note: we built in as much safety as we could, but FastCompute can not guarantee a
 completely safe workspace (see `SECURITY.md` and `legal/terms.txt`).
 
+## Version numbers
+
+- Numbers may skip (for example V0.0.2.4 straight to V0.0.2.9): the jump tells people several builds were made and bugs
+  were fixed on the way. The app, the hub and the Android versionCode only compare numbers, so a gap is fine.
+- A big Alpha update (like V0.0.2.0) starts a series. Every version of that series keeps working until the next big
+  Alpha update comes, so `min_app` stays at the series' first version (0.0.2.0 for every 0.0.2.x), except versions we
+  turn off for good on purpose (for example a broken one). The hub only has a lowest version (`min_app`) today, so
+  turning off one version in the middle of a series needs a block list (still to build).
+
 ## Release steps
 
 1. Bump the version in `package.json` (`"version"`) and in `android/app/build.gradle.kts` (`appVersion`).
-2. Bump the Release block near the end of `supabase/setup.sql`: `latest_app` = the new version, `min_app` = the
-   previous version (and `hub_version` + 1 when the hub changed).
+2. Bump the Release block near the end of `supabase/setup.sql`: `latest_app` = the new version, `min_app` = the oldest
+   version that should still work (see Version numbers above; and `hub_version` + 1 when the hub changed).
 3. Write `release-notes/V<version>.txt`: short lines, simple words.
 4. Build the installer: `node scripts\dev.mjs node scripts\build-installer.js`
    (makes `%LOCALAPPDATA%\FastCompute\installer\output\FastCompute-Setup-V<version>.exe`).
@@ -43,7 +53,9 @@ completely safe workspace (see `SECURITY.md` and `legal/terms.txt`).
    sign-in kept and "What's new").
 8. Run that command with your own GitHub account (`gh auth login` once first). To check everything before people
    can see it, add `--draft`, then publish the draft on GitHub (Releases, Edit, untick "Set as a pre-release",
-   **Publish release**).
+   **Publish release**). Before you publish, check that the draft's tag is `V<version>`: a draft can carry an
+   `untagged-...` placeholder, and publishing then makes that the public tag and fails the hub check in step 9. When
+   publishing through the API, send `tag_name` and `target_commitish` in the same PATCH as `draft: false`.
 9. Publishing the release starts the **Update the hub** workflow (Actions tab). It runs `supabase/setup.sql` on the
    live hub and checks that `hub_info()` now says the new version. Then the apps see the update.
 
@@ -96,8 +108,9 @@ Use it only for bugs that can't wait for the next version.
    hotfix on a **published** release: a draft's files can't be downloaded.
 
 Only hotfixes marked critical are used (`--not-critical` makes one that apps ignore). A hotfix stays only when
-FastCompute runs fine with it for a minute. Two engine crashes, a broken window, no start within 5 minutes or two
-starts that never get that far take it back out on that PC by itself: it is never put in again there, and the notice
+FastCompute runs fine with it for 15 seconds. Two engine crashes, a broken window, no start within 5 minutes or two
+starts that never get that far (crashes, Task Manager or a power cut; a normal Quit or Windows shutting down does not
+count) take it back out on that PC by itself: it is never put in again there, and the notice
 says the fix will come with the next update (so put the fix in the next version too). A new version always replaces
 the hotfixes of the old one. To test the whole hotfix path on an installed copy (about 3 minutes):
 `node scripts\dev.mjs node scripts\hotfix-e2e.js <FastCompute-Setup-V<version>.exe>` (a test hotfix goes in, shows the

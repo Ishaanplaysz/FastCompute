@@ -28,6 +28,7 @@
 </head>
 <body>
 <a class="skip-link" href="#main">Skip to content</a>
+<div class="scroll-progress" aria-hidden="true"></div>
 
 <header class="site-header">
   <div class="wrap header-inner">
@@ -48,29 +49,42 @@
 
   <section class="hero" aria-labelledby="hero-title">
     <svg class="hero-net" viewBox="0 0 1200 560" preserveAspectRatio="xMidYMid slice" aria-hidden="true" focusable="false">
+      <defs>
+        <symbol id="net-pc" viewBox="0 0 24 24"><rect x="2.5" y="3.5" width="19" height="13" rx="2.2"/><path d="M8.5 20.5h7M12 16.5v4"/></symbol>
+      </defs>
       <g class="net-lines" fill="none" stroke="currentColor" stroke-width="1.2">
         <path d="M70 110 210 240 120 400 270 480M210 240 330 120M70 110 330 120M1130 120 990 250 1080 410 930 490M990 250 870 130M1130 120 870 130"/>
         <path class="net-far" d="M330 120C500 40 700 40 870 130M270 480C480 560 720 560 930 490M120 400C40 300 40 200 70 110M1080 410C1160 300 1160 200 1130 120"/>
       </g>
+      <g class="net-packets" fill="none" stroke-linecap="round">
+        <path class="pk-glow pk-1" pathLength="100" d="M330 120C500 40 700 40 870 130"/><path class="pk pk-1" pathLength="100" d="M330 120C500 40 700 40 870 130"/>
+        <path class="pk-glow pk-2" pathLength="100" d="M930 490C720 560 480 560 270 480"/><path class="pk pk-2" pathLength="100" d="M930 490C720 560 480 560 270 480"/>
+        <path class="pk-glow pk-3" pathLength="100" d="M70 110 210 240 120 400 270 480"/><path class="pk pk-3" pathLength="100" d="M70 110 210 240 120 400 270 480"/>
+        <path class="pk-glow pk-4" pathLength="100" d="M930 490 1080 410 990 250 1130 120"/><path class="pk pk-4" pathLength="100" d="M930 490 1080 410 990 250 1130 120"/>
+        <path class="pk-glow pk-5" pathLength="100" d="M70 110 330 120"/><path class="pk pk-5" pathLength="100" d="M70 110 330 120"/>
+        <path class="pk-glow pk-6" pathLength="100" d="M1130 120 870 130"/><path class="pk pk-6" pathLength="100" d="M1130 120 870 130"/>
+        <path class="pk-glow pk-7" pathLength="100" d="M120 400C40 300 40 200 70 110"/><path class="pk pk-7" pathLength="100" d="M120 400C40 300 40 200 70 110"/>
+        <path class="pk-glow pk-8" pathLength="100" d="M1080 410C1160 300 1160 200 1130 120"/><path class="pk pk-8" pathLength="100" d="M1080 410C1160 300 1160 200 1130 120"/>
+      </g>
       <g class="net-nodes">
-        <circle class="net-halo d1" cx="70" cy="110" r="16"/><circle class="net-dot" cx="70" cy="110" r="4.5"/>
-        <circle class="net-halo d2" cx="210" cy="240" r="16"/><circle class="net-dot" cx="210" cy="240" r="4.5"/>
-        <circle class="net-halo d3" cx="120" cy="400" r="16"/><circle class="net-dot" cx="120" cy="400" r="4.5"/>
-        <circle class="net-halo d4" cx="270" cy="480" r="16"/><circle class="net-dot" cx="270" cy="480" r="4.5"/>
-        <circle class="net-halo d2" cx="330" cy="120" r="16"/><circle class="net-dot" cx="330" cy="120" r="4.5"/>
-        <circle class="net-halo d3" cx="1130" cy="120" r="16"/><circle class="net-dot" cx="1130" cy="120" r="4.5"/>
-        <circle class="net-halo d1" cx="990" cy="250" r="16"/><circle class="net-dot" cx="990" cy="250" r="4.5"/>
-        <circle class="net-halo d4" cx="1080" cy="410" r="16"/><circle class="net-dot" cx="1080" cy="410" r="4.5"/>
-        <circle class="net-halo d2" cx="930" cy="490" r="16"/><circle class="net-dot" cx="930" cy="490" r="4.5"/>
-        <circle class="net-halo d1" cx="870" cy="130" r="16"/><circle class="net-dot" cx="870" cy="130" r="4.5"/>
+        <circle class="net-halo d1" cx="70" cy="110" r="22"/><use class="net-pc" href="#net-pc" x="56" y="96" width="28" height="28"/>
+        <circle class="net-halo d2" cx="210" cy="240" r="22"/><use class="net-pc" href="#net-pc" x="196" y="226" width="28" height="28"/>
+        <circle class="net-halo d3" cx="120" cy="400" r="22"/><use class="net-pc" href="#net-pc" x="106" y="386" width="28" height="28"/>
+        <circle class="net-halo d4" cx="270" cy="480" r="22"/><use class="net-pc" href="#net-pc" x="256" y="466" width="28" height="28"/>
+        <circle class="net-halo d2" cx="330" cy="120" r="22"/><use class="net-pc" href="#net-pc" x="316" y="106" width="28" height="28"/>
+        <circle class="net-halo d3" cx="1130" cy="120" r="22"/><use class="net-pc" href="#net-pc" x="1116" y="106" width="28" height="28"/>
+        <circle class="net-halo d1" cx="990" cy="250" r="22"/><use class="net-pc" href="#net-pc" x="976" y="236" width="28" height="28"/>
+        <circle class="net-halo d4" cx="1080" cy="410" r="22"/><use class="net-pc" href="#net-pc" x="1066" y="396" width="28" height="28"/>
+        <circle class="net-halo d2" cx="930" cy="490" r="22"/><use class="net-pc" href="#net-pc" x="916" y="476" width="28" height="28"/>
+        <circle class="net-halo d1" cx="870" cy="130" r="22"/><use class="net-pc" href="#net-pc" x="856" y="116" width="28" height="28"/>
       </g>
     </svg>
     <div class="wrap hero-inner">
       <div class="hero-logo-wrap">
         <img class="hero-logo" src="img/wordmark.webp" width="800" height="547" alt="FastCompute" fetchpriority="high">
       </div>
-      <p class="badge badge-alpha hero-badge">Alpha <span class="badge-sep" aria-hidden="true"></span> <span data-version>V0.0.1.9</span></p>
-      <h1 id="hero-title" class="hero-title">Share your computer's spare power. Rent more when you need it.</h1>
+      <p class="badge badge-alpha hero-badge">Alpha <span class="badge-sep" aria-hidden="true"></span> <span data-version>V0.0.2.0</span></p>
+      <h1 id="hero-title" class="hero-title">Share your computer's <span class="grad-text">spare power</span>. Rent more when you need it.</h1>
       <p class="hero-lead">FastCompute is like a torrent, but for computer power. Rent parts from other people and build your own computer. Share your PC when you are not using it. Pay with credits.</p>
       <div class="hero-actions">
         <a class="btn btn-primary btn-lg" id="hero-download" href="#download"><svg class="btn-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" focusable="false"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M5 19.5h14"/></svg><span id="hero-download-label">Download</span></a>
@@ -78,10 +92,11 @@
       </div>
       <p class="hero-note" id="hero-note">Free for Windows and Android.</p>
       <ul class="hero-facts">
-        <li><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" focusable="false"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" d="m12 3.5 2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8-4.3-4.1 5.9-.9Z"/></svg><span><strong>200 free credits</strong> when you sign up</span></li>
+        <li><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" focusable="false"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" d="m12 3.5 2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8-4.3-4.1 5.9-.9Z"/></svg><span><strong><span class="count" data-count="200">200</span> free credits</strong> when you sign up</span></li>
         <li><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" focusable="false"><rect x="5" y="10.5" width="14" height="10" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path fill="none" stroke="currentColor" stroke-width="1.8" d="M8 10.5V8a4 4 0 0 1 8 0v2.5"/></svg><span><strong>Locked and encrypted</strong> mini-PCs</span></li>
         <li><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" focusable="false"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" d="M4 7.5A1.5 1.5 0 0 1 5.5 6h13A1.5 1.5 0 0 1 20 7.5V10a2 2 0 0 0 0 4v2.5a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 16.5V14a2 2 0 0 0 0-4Z"/><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-dasharray="2 2.2" d="M14.5 6.5v11"/></svg><span><strong>No real money</strong>: you pay with credits</span></li>
       </ul>
+      <a class="scroll-cue" href="#power"><span class="sr-only">Scroll down</span></a>
     </div>
   </section>
 
@@ -93,23 +108,23 @@
         <p>Share what you don't use. Rent what you need.</p>
       </div>
       <ul class="power-grid">
-        <li class="power-card reveal">
-          <svg class="power-icon" viewBox="0 0 24 24" width="44" height="44" aria-hidden="true" focusable="false"><g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><rect x="7" y="7" width="10" height="10" rx="1.5"/><rect x="10" y="10" width="4" height="4" rx=".5"/><path d="M9.5 3.5V7M14.5 3.5V7M9.5 17v3.5M14.5 17v3.5M3.5 9.5H7M3.5 14.5H7M17 9.5h3.5M17 14.5h3.5"/></g></svg>
+        <li class="power-card is-cpu reveal">
+          <svg class="power-icon" viewBox="0 0 24 24" width="44" height="44" aria-hidden="true" focusable="false"><g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><rect x="7" y="7" width="10" height="10" rx="1.5"/><rect class="cpu-core" x="10" y="10" width="4" height="4" rx=".5"/><path class="cpu-pins" d="M9.5 3.5V7M14.5 3.5V7M9.5 17v3.5M14.5 17v3.5M3.5 9.5H7M3.5 14.5H7M17 9.5h3.5M17 14.5h3.5"/></g></svg>
           <h3>CPU</h3>
           <p>The brain of the computer. It does the thinking.</p>
         </li>
-        <li class="power-card reveal">
-          <svg class="power-icon" viewBox="0 0 24 24" width="44" height="44" aria-hidden="true" focusable="false"><g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><rect x="2.5" y="6" width="19" height="10" rx="1.2"/><rect x="5" y="8.5" width="3" height="4.5" rx=".4"/><rect x="10.5" y="8.5" width="3" height="4.5" rx=".4"/><rect x="16" y="8.5" width="3" height="4.5" rx=".4"/><path d="M5 16v3M8 16v3M11 16v3M14 16v3M17 16v3M20 16v3"/></g></svg>
+        <li class="power-card is-ram reveal">
+          <svg class="power-icon" viewBox="0 0 24 24" width="44" height="44" aria-hidden="true" focusable="false"><g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><rect x="2.5" y="6" width="19" height="10" rx="1.2"/><rect class="ram-chip" x="5" y="8.5" width="3" height="4.5" rx=".4"/><rect class="ram-chip c2" x="10.5" y="8.5" width="3" height="4.5" rx=".4"/><rect class="ram-chip c3" x="16" y="8.5" width="3" height="4.5" rx=".4"/><path d="M5 16v3M8 16v3M11 16v3M14 16v3M17 16v3M20 16v3"/></g></svg>
           <h3>RAM</h3>
           <p>Memory for the work the computer is doing right now.</p>
         </li>
-        <li class="power-card reveal">
-          <svg class="power-icon" viewBox="0 0 24 24" width="44" height="44" aria-hidden="true" focusable="false"><g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><rect x="2.5" y="6" width="17" height="11" rx="1.2"/><circle cx="9" cy="11.5" r="3"/><circle cx="9" cy="11.5" r=".8"/><path d="M14.5 9.5h2.5M14.5 13.5h2.5M19.5 8.5h2M5 17v2.5M8 17v2.5M11 17v2.5"/></g></svg>
+        <li class="power-card is-gpu reveal">
+          <svg class="power-icon" viewBox="0 0 24 24" width="44" height="44" aria-hidden="true" focusable="false"><g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><rect x="2.5" y="6" width="17" height="11" rx="1.2"/><g class="gpu-fan"><circle cx="9" cy="11.5" r="3"/><path d="M9 11.5V9.1M9 11.5l2.08 1.2M9 11.5l-2.08 1.2"/></g><path d="M14.5 9.5h2.5M14.5 13.5h2.5M19.5 8.5h2M5 17v2.5M8 17v2.5M11 17v2.5"/></g></svg>
           <h3>GPU</h3>
           <p>The graphics card. It is great at pictures and doing lots of maths at once.</p>
         </li>
-        <li class="power-card reveal">
-          <svg class="power-icon" viewBox="0 0 24 24" width="44" height="44" aria-hidden="true" focusable="false"><g fill="none" stroke="currentColor" stroke-width="1.5"><ellipse cx="12" cy="6" rx="7" ry="2.5"/><path d="M5 6v12c0 1.4 3.1 2.5 7 2.5s7-1.1 7-2.5V6M5 12c0 1.4 3.1 2.5 7 2.5s7-1.1 7-2.5"/></g></svg>
+        <li class="power-card is-storage reveal">
+          <svg class="power-icon" viewBox="0 0 24 24" width="44" height="44" aria-hidden="true" focusable="false"><g fill="none" stroke="currentColor" stroke-width="1.5"><ellipse class="disk-top" cx="12" cy="6" rx="7" ry="2.5"/><path d="M5 6v12c0 1.4 3.1 2.5 7 2.5s7-1.1 7-2.5V6M5 12c0 1.4 3.1 2.5 7 2.5s7-1.1 7-2.5"/><circle class="disk-led" cx="15.5" cy="17.3" r="1"/></g></svg>
           <h3>Storage</h3>
           <p>Space to keep your files. They are kept on 2 PCs.</p>
         </li>
@@ -160,10 +175,10 @@
             <div class="device laptop">
               <div class="laptop-lid">
                 <div class="screen">
-                  <img class="shot is-active" data-shot="1" src="img/pc-home.webp" width="1100" height="760" decoding="async" alt="The FastCompute Home screen with 200 credits, Bonus hours and a Trust Score">
+                  <img class="shot is-active" data-shot="1" src="img/pc-home.webp" width="1100" height="760" decoding="async" alt="The FastCompute Home screen with 200 credits and Bonus hours">
                   <img class="shot" data-shot="2" src="img/pc-sign-in.webp" width="1100" height="760" loading="lazy" decoding="async" alt="The sign in window with a Continue with Google button and a note about 200 free credits">
                   <img class="shot" data-shot="3" src="img/pc-rent.webp" width="1100" height="760" loading="lazy" decoding="async" alt="The Rent page, where every offer has an Add to cart button">
-                  <img class="shot" data-shot="4" src="img/pc-parts.webp" width="1100" height="786" loading="lazy" decoding="async" alt="My cart with a PC, a graphics card and storage, the total price and a big Assemble button">
+                  <img class="shot" data-shot="4" src="img/pc-parts.webp" width="1100" height="760" loading="lazy" decoding="async" alt="My cart with a PC, a graphics card and storage, the total price and a big Assemble button">
                   <img class="shot" data-shot="5" src="img/pc-share.webp" width="1100" height="760" loading="lazy" decoding="async" alt="The Share your PC page with cores, memory, disk space and prices">
                   <img class="shot" data-shot="6" src="img/pc-wallet.webp" width="1100" height="760" loading="lazy" decoding="async" alt="The Wallet with credits, Bonus hours and Trust Score">
                   <img class="shot" data-shot="8" src="img/pc-safety.webp" width="1100" height="760" loading="lazy" decoding="async" alt="Settings with Private mode turned on, which hides your IP address">
@@ -231,7 +246,7 @@
             <p>Open <strong>Rent</strong> and see what people share. Press <strong>Add to cart</strong> on the parts you want:</p>
             <ul class="ticks">
               <li><strong>A PC</strong>: the brain of your computer. Cores, memory and disk, all from one PC.</li>
-              <li><strong>A graphics card</strong>: GPU power from anyone who shares one.</li>
+              <li><strong>A graphics card</strong>: GPU power from anyone who shares one. Your computer can send GPU programs to it, but games and normal apps can't use it.</li>
               <li><strong>Storage</strong>: space for your files. It is kept on 2 PCs, and you pay once per GB.</li>
             </ul>
             <p>Your cart can have one PC. The brain (CPU) and the memory (RAM) of a computer have to be in the same PC.</p>
@@ -295,7 +310,7 @@
             <p>Watch a short ad and get <strong>50 credits</strong>.</p>
             <ul class="ticks">
               <li>You can watch 1 ad every 5 minutes.</li>
-              <li>You can watch up to 35 ads in 3 hours.</li>
+              <li>After 3 hours of ads, tap Keep going to watch more.</li>
             </ul>
             <p>No bots, please. If a bot or an auto-clicker watches ads, the ads stop for a while. If it happens again, the account is blocked.</p>
           </li>
@@ -305,7 +320,7 @@
             <h3>Safety and privacy</h3>
             <p>We put many locks on FastCompute:</p>
             <ul class="ticks">
-              <li><strong>Tor</strong> hides IP addresses. An IP address is like your computer's home address on the internet.</li>
+              <li>Turn on <strong>Hide my IP</strong> in Settings and <strong>Tor</strong> hides IP addresses (it is slower, so it is off at the start). An IP address is like your computer's home address on the internet.</li>
               <li>Everything travels through an <strong>encrypted tunnel</strong>. Encrypted means scrambled, so nobody else can read it. SSH adds one more lock inside.</li>
               <li>The mini-PC can't see the host's files or home network.</li>
               <li>The mini-PC uses the renter's own internet connection, not the host's.</li>
@@ -386,7 +401,7 @@
             <code id="dl-android-sha"></code>
           </details>
           <div class="dl-qr">
-            <img src="img/qr-download.svg" width="104" height="104" alt="QR code that opens this download page on your phone">
+            <span class="qr-frame"><img src="img/qr-download.svg" width="104" height="104" alt="QR code that opens this download page on your phone"></span>
             <p>On a computer? Point your phone's camera at this code to open this page on your phone.</p>
           </div>
         </div>
@@ -395,18 +410,20 @@
       <p class="dl-released" id="dl-released" hidden></p>
 
       <div class="whatsnew reveal">
-        <h3>New in V0.0.1.9</h3>
+        <h3><svg class="sparkle" viewBox="0 0 24 24" width="24" height="24" aria-hidden="true" focusable="false"><path class="sparkle-big" d="M10 2.5c.6 4.6 2.4 6.4 7 7-4.6.6-6.4 2.4-7 7-.6-4.6-2.4-6.4-7-7 4.6-.6 6.4-2.4 7-7Z"/><path class="sparkle-small" d="M18.5 13.5c.3 2.2 1.1 3 3.3 3.3-2.2.3-3 1.1-3.3 3.3-.3-2.2-1.1-3-3.3-3.3 2.2-.3 3-1.1 3.3-3.3Z"/></svg>New in V0.0.2.0</h3>
         <ul class="ticks">
-          <li><strong>Fixed:</strong> big computers (16 cores or more) could not start ("QEMU exited during boot"). They start now.</li>
-          <li><strong>Three Ubuntus.</strong> Pick Ubuntu 24.04 (it starts the fastest), Ubuntu 26.04 LTS (updates until 2031) or Ubuntu 26.10 (the very newest). Every one looks like real Ubuntu: its own theme, font and wallpaper, a top bar and a dock.</li>
-          <li><strong>Install apps.</strong> Your rented PC has a login (fc) and a new password every time. Use <strong>sudo</strong> to install apps. The host never sees your password.</li>
-          <li><strong>Pick Ubuntu right away.</strong> Even on a PC that is still getting it ready: you watch the download and setup live, every second, and Ubuntu starts right in front of you. Free until it is on.</li>
-          <li><strong>Use Alpine instead</strong> or <strong>Cancel</strong> (free) while you wait.</li>
-          <li><strong>Ready sooner.</strong> Every PC gets the Ubuntus ready as soon as FastCompute opens (one time, about 3 GB), with a live bar for each on the Share page.</li>
-          <li><strong>Fixed:</strong> <strong>Add to cart</strong> now starts at the most the host shares. You get exactly what you pick.</li>
-          <li><strong>Fixed:</strong> getting Ubuntu 26.04 or 26.10 ready could stop with "provisioning failed". Now it tries again by itself.</li>
-          <li><strong>Hotfixes.</strong> An important fix can come without a new version. FastCompute puts it in by itself when nobody is using your PC, and an <strong>Important notice</strong> tells you what was fixed.</li>
-          <li><strong>Watch your computer start</strong>, <strong>places</strong> (1 to 4 people on one PC) and <strong>Delete my account</strong> in the phone app.</li>
+          <li><strong>Faster response time.</strong> PCs now talk straight to each other, so what you type shows up right away. If a router blocks that, FastCompute asks it to open a way in (like torrent apps do) or goes through Tor by itself. The other PC can see your IP address. To hide it, turn on <strong>Hide my IP</strong> in Settings (it uses Tor, which is slower).</li>
+          <li><strong>Use a rented graphics card from inside your computer.</strong> Type <strong>curl gpu.fastcompute.internal</strong> in your computer's terminal to see how. It runs GPU programs, not games or normal apps.</li>
+          <li><strong>Fair free credits.</strong> The free 200 credits come once per PC or phone, and once per Google account.</li>
+          <li><strong>No cheating.</strong> Your app checks how busy your rented PC really is, so hosts only charge for real use. Credits got by cheating are taken back.</li>
+          <li><strong>Quantum-safe lock.</strong> The private connection between two PCs now also uses ML-KEM-768, a lock that even future quantum computers can't open.</li>
+          <li><strong>Safer for hosts.</strong> Mini-PCs run with low rights: even someone who broke out of one could not change the host's files.</li>
+          <li><strong>Phone ads:</strong> no limit on how many, still one every 5 minutes. After 3 hours the app asks "Still here?".</li>
+          <li><strong>Internet is never charged.</strong> Your rented PC always uses your own internet.</li>
+          <li><strong>New accounts</strong> get what they earn by sharing 24 hours later ("on hold" in the Wallet).</li>
+          <li><strong>Fixed:</strong> an update that stopped half way could break FastCompute, and closing it twice right after a fix could take the fix out.</li>
+          <li>The logo comes together when FastCompute opens.</li>
+          <li><strong>Cleaner screens:</strong> fewer words and numbers. Extra numbers are under "Details".</li>
         </ul>
         <p class="whatsnew-more"><a id="dl-notes" href="https://github.com/Ishaanplaysz/FastCompute/releases">All changes in this version</a></p>
       </div>
@@ -442,7 +459,7 @@
         </details>
         <details class="faq-item reveal">
           <summary><h3>How do I get credits?</h3></summary>
-          <p>You get 200 free credits when you sign up. You earn more when people use what you share. In the phone app you can also watch an ad for 50 credits: one every 5 minutes, up to 35 in 3 hours.</p>
+          <p>You get 200 free credits when you sign up (once per PC or phone). You earn more when people use what you share. In the phone app you can also watch an ad for 50 credits, one every 5 minutes.</p>
         </details>
         <details class="faq-item reveal">
           <summary><h3>What can I do on my rented computer?</h3></summary>

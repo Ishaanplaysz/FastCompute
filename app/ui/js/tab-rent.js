@@ -37,6 +37,8 @@
   let visible = false;
   let polling = false;
   let timer = 0;
+  let lastPrivate = null;
+  const privateOn = (s = FC.state) => !!(s && s.settings && s.settings.privateMode);
 
   // A PC split into places (slots, hub v11): one person can never rent more than one place (slotCap).
   const capOf = (o) => {
@@ -47,8 +49,9 @@
     for (const k of ['cores', 'ramGb', 'diskGb']) if (out[k] !== undefined && s[k] !== undefined) out[k] = Math.min(num(out[k]), num(s[k]));
     return out;
   };
-  // "2 of 3 places free" for PCs shared with more than one person at the same time.
-  const placesText = (o) => (o.kind === 'minipc' && num(o.slots) > 1 ? `${num(o.slotsFree)} of ${num(o.slots)} places free` : '');
+  // A PC shared with more than one person at the same time (hub v11 places): "1 place left" only when one is left
+  // (PCs with no free place are not listed).
+  const placesText = (o) => (o.kind === 'minipc' && num(o.slots) > 1 && num(o.slotsFree) === 1 ? '1 place left' : '');
   const pricesOf = (o) => (o.prices && typeof o.prices === 'object' ? o.prices : {});
   function estimate(o, p) {
     if (o.kind === 'gpu') return num(p.gpuMinute) * 60;
@@ -144,6 +147,12 @@
     paint();
   }
 
+  // The number boxes (Min cores ... Max credits/hour) open with the Filters button.
+  function openNums(open) {
+    show(t.fNums, open);
+    t.fMore.setAttribute('aria-expanded', open ? 'true' : 'false');
+  }
+
   function numFilter(id, label, key, step) {
     const input = h('input', { class: 'text-input filter-num', type: 'number', id, min: '0', step: String(step || 1), placeholder: 'Any' });
     input.addEventListener('input', debounce(() => {
@@ -154,9 +163,22 @@
   }
 
   // ---------------------------------------------------------------- page: the two tabs
+  // A small picture in front of each tab's word (the svg is aria-hidden, so the word stays the tab's name).
+  function addIcons(el, id, icons) {
+    for (const [value, name] of Object.entries(icons)) {
+      const b = el.querySelector(`#${id}-${value}`);
+      const svg = b ? FC.icon(name) : null;
+      if (svg) b.prepend(h('span', { class: 'seg-icon' }, svg));
+    }
+  }
+  // What each offer is, as a small coloured tile (PC, GPU or storage).
+  const KIND_ICON = { minipc: 'cpu', gpu: 'gpu', storage: 'storage' };
+  const kindIcon = (kind) => h('span', { class: 'kind-icon', data: { kind: kind || '' } }, FC.icon(KIND_ICON[kind] || 'server', 14));
+
   function mount(panel) {
     t.views = ui.segmented({ id: 'rent-view', label: 'Rent or share', options: VIEWS, value: view, onChange: (v) => setView(v) });
     t.views.el.classList.add('segmented-big');
+    addIcons(t.views.el, 'rent-view', { market: 'cart', 'share-pc': 'share' });
     t.panes = {};
     for (const v of VIEWS) {
       const pane = h('div', { class: 'rent-pane', id: `rent-pane-${v.value}`, role: 'tabpanel', aria: { labelledby: `rent-view-${v.value}` } });
@@ -222,6 +244,7 @@
       f.cat = v;
       paint();
     } });
+    addIcons(t.cats.el, 'rent-cat', { all: 'list', cpu: 'cpu', ram: 'ram', gpu: 'gpu', storage: 'storage' });
 
     t.fOnline = ui.checkbox({ label: 'Online now', id: 'rent-f-online', checked: true, onChange: (v) => { f.online = v; paint(); } });
     t.fFast = ui.checkbox({ label: 'Fast', id: 'rent-f-fast', onChange: (v) => { f.fast = v; paint(); } });
@@ -229,14 +252,18 @@
     t.fRam = numFilter('rent-f-ram', 'Min RAM (GB)', 'minRam');
     t.fDisk = numFilter('rent-f-disk', 'Min storage (GB)', 'minDisk', 10);
     t.fPrice = numFilter('rent-f-price', 'Max credits/hour', 'maxPrice', 0.5);
+    t.fNums = h('div', { class: 'filter-nums', id: 'rent-f-nums', hidden: true }, t.fCores.el, t.fRam.el, t.fDisk.el, t.fPrice.el);
+    t.fMore = ui.button('Filters', { kind: 'soft', size: 'sm', icon: 'filter', id: 'rent-f-more', onClick: () => openNums(t.fNums.hidden) });
+    t.fMore.classList.add('filter-more');
+    t.fMore.setAttribute('aria-controls', t.fNums.id);
+    t.fMore.setAttribute('aria-expanded', 'false');
     t.clear = h('button', { class: 'link-btn', type: 'button', id: 'rent-f-clear', text: 'Clear filters', on: { click: () => clearFilters() } });
 
-    t.count = h('div', { class: 'result-count', id: 'rent-count', aria: { live: 'polite' } });
+    // How many hosts match: for screen readers only.
+    t.count = h('div', { class: 'sr-only', id: 'rent-count', aria: { live: 'polite' } });
     t.recList = h('div', { class: 'recommended-list', id: 'rent-recommended-list' });
     t.rec = h('section', { class: 'recommended', id: 'rent-recommended', hidden: true },
-      h('div', { class: 'recommended-head' },
-        h('h2', { class: 'recommended-title', text: 'Recommended' }),
-        h('span', { class: 'recommended-sub', text: 'The hosts people trust most' })),
+      h('div', { class: 'recommended-head' }, h('span', { class: 'recommended-icon' }, FC.icon('sparkle')), h('h2', { class: 'recommended-title', text: 'Recommended' })),
       t.recList);
     t.list = h('div', { class: 'market', id: 'rent-results', role: 'table', aria: { label: 'Available hosts' } });
     t.head = h('div', { class: 'market-head', role: 'row' },
@@ -246,14 +273,20 @@
     t.skel.hidden = true;
     const clearBtn = ui.button('Clear filters', { kind: 'soft', onClick: () => clearFilters() });
     t.empty = ui.empty({ icon: 'search', title: 'No hosts match', text: 'Try fewer filters.', actions: [clearBtn] });
+    // Private mode on: the engine leaves out PCs that can only be reached on the direct line (they would see the IP).
+    t.privNote = h('div', { class: 'market-note', id: 'rent-private-note', hidden: true },
+      h('span', { text: 'Private mode is on, so you only see PCs you can reach without showing your IP. ' }),
+      h('button', { class: 'link-btn', type: 'button', text: 'Settings', on: { click: () => FC.openSettings() } }));
 
     panel.append(
       h('div', { class: 'market-toolbar' }, searchBox, refresh),
       h('div', { class: 'market-cats' }, t.cats.el, t.count),
       h('div', { class: 'filter-bar', id: 'rent-filters' },
         h('div', { class: 'filter-checks' }, t.fOnline.el, t.fFast.el),
-        h('div', { class: 'filter-nums' }, t.fCores.el, t.fRam.el, t.fDisk.el, t.fPrice.el),
-        t.clear),
+        t.fMore,
+        t.clear,
+        t.fNums),
+      t.privNote,
       t.rec,
       h('div', { class: 'market-box' }, t.head, t.list, t.skel, t.msg),
       t.empty,
@@ -283,6 +316,8 @@
   const hasDesktop = (o) => desktopReady(o) || desktopSoon(o);
   const DESKTOP_BADGE = ['Ubuntu', 'grey'];
   const DESKTOP_SOON_BADGE = ['Ubuntu soon', 'grey'];
+  // That host has Private mode on: this PC reaches it through Tor (slower).
+  const TOR_BADGE = ['Private: slower', 'grey'];
   const desktopBadge = (o) => (desktopReady(o) ? badge(...DESKTOP_BADGE) : desktopSoon(o) ? badge(...DESKTOP_SOON_BADGE) : null);
 
   function trustBadge(o) {
@@ -301,14 +336,14 @@
   function updateRec(el, o) {
     el.fcOffer = o;
     setCartButton(el.fcBtn, o);
-    const sig = JSON.stringify([o.host, o.hostName, o.kind, o.trust, specText(o), perHour(o), takesHours(o), desktopReady(o), desktopSoon(o)]);
+    const sig = JSON.stringify([o.host, o.hostName, o.kind, o.trust, specText(o), perHour(o), takesHours(o), desktopReady(o), desktopSoon(o), !!o.viaTor]);
     if (el.dataset.sig === sig) return;
     el.dataset.sig = sig;
     const name = `${hostLabel(o)} · ${KIND_NAME[o.kind] || 'Offer'}`;
-    const tags = [desktopBadge(o), takesHours(o) ? badge(...HOURS_BADGE) : null].filter(Boolean);
+    const tags = [desktopBadge(o), takesHours(o) ? badge(...HOURS_BADGE) : null, o.viaTor ? badge(...TOR_BADGE) : null].filter(Boolean);
     // (No null children here: replaceChildren would show the word "null".)
     el.replaceChildren(
-      h('div', { class: 'rec-card-top' }, h('span', { class: 'rec-card-host', text: name, title: name }), trustBadge(o)),
+      h('div', { class: 'rec-card-top' }, kindIcon(o.kind), h('span', { class: 'rec-card-host', text: name, title: name }), trustBadge(o)),
       h('span', { class: 'rec-card-spec', text: specText(o) }),
       ...(tags.length ? [h('span', { class: 'rec-card-tags' }, ...tags)] : []),
       h('div', { class: 'rec-card-bottom' }, h('span', { class: 'rec-card-price num', text: recPriceText(o) }), el.fcBtn));
@@ -325,11 +360,12 @@
     const add = ui.button('Add to cart', { kind: 'primary', size: 'sm', icon: 'cart', data: { act: 'add' } });
     // Renting one thing right away (and paying with Bonus hours) still works; the cart is the main way.
     const btn = h('button', { class: 'link-btn market-rent-now', type: 'button', text: 'Rent now', data: { act: 'rent' } });
+    const kicon = h('span', { class: 'kind-icon' });
     const el = h('div', { class: 'market-row offer', role: 'row' },
-      h('div', { class: 'market-cell' }, host, h('div', { class: 'market-line' }, kind, badges)),
+      h('div', { class: 'market-cell market-cell-host' }, kicon, host, h('div', { class: 'market-line' }, kind, badges)),
       h('div', { class: 'market-cell' }, spec, sub),
       rel, price, h('div', { class: 'market-action' }, add, btn));
-    el.fcRefs = { host, kind, badges, spec, sub, rel, price, btn, add };
+    el.fcRefs = { host, kind, badges, spec, sub, rel, price, btn, add, kicon };
     btn.addEventListener('click', () => openRentDialog(el.fcOffer));
     add.addEventListener('click', () => addToCart(el.fcOffer, add));
     return el;
@@ -347,17 +383,28 @@
     const online = o.online !== false;
     setText(r.host, hostLabel(o));
     setText(r.kind, KIND_NAME[o.kind] || 'Offer');
-    const key = `${online}|${!!o.fast}|${o.kind}|${takesHours(o)}|${desktopReady(o)}|${desktopSoon(o)}`;
+    const iconName = KIND_ICON[o.kind] || 'server';
+    if (r.kicon.dataset.icon !== iconName) {
+      r.kicon.dataset.icon = iconName;
+      // (No null children: replaceChildren would show the word "null".)
+      r.kicon.replaceChildren(...[FC.icon(iconName, 14)].filter(Boolean));
+    }
+    if (r.kicon.dataset.kind !== (o.kind || '')) r.kicon.dataset.kind = o.kind || '';
+    const key = `${online}|${!!o.fast}|${o.kind}|${takesHours(o)}|${desktopReady(o)}|${desktopSoon(o)}|${!!o.viaTor}`;
     if (r.badges.dataset.key !== key) {
       r.badges.dataset.key = key;
       const list = [online ? badge('Online', 'green') : badge('Offline', 'grey')];
       if (o.fast) list.push(badge('Fast', 'blue'));
       if (hasDesktop(o)) list.push(desktopBadge(o));
       if (takesHours(o)) list.push(badge(...HOURS_BADGE));
+      if (o.viaTor) list.push(badge(...TOR_BADGE));
       r.badges.replaceChildren(...list);
     }
     setText(r.spec, specText(o));
-    setText(r.sub, o.kind === 'minipc' ? o.cpuModel || '' : o.kind === 'storage' ? 'Kept on 2 computers' : '');
+    // The CPU's name shows in the Add to cart window, and when you point at the specs.
+    const cpu = o.kind === 'minipc' ? String(o.cpuModel || '') : '';
+    if (r.spec.title !== cpu) r.spec.title = cpu;
+    setText(r.sub, o.kind === 'storage' ? 'Kept on 2 computers' : '');
     const relKey = `${num(o.trust)}`;
     if (r.rel.dataset.key !== relKey) {
       r.rel.dataset.key = relKey;
@@ -374,6 +421,7 @@
 
   function paint() {
     if (!t.list) return;
+    show(t.privNote, privateOn());
     const list = sorted(offers.filter(matches));
     FC.syncList(t.list, list, (o) => o.offerId || `${o.host}|${o.kind}`, createRow, updateRow);
     const recs = recommended(list);
@@ -393,6 +441,8 @@
     show(t.head, list.length > 0);
     show(t.list.parentElement, !nothing);
     show(t.clear, filtersActive());
+    const nums = [f.minCores, f.minRam, f.minDisk, f.maxPrice].filter((v) => v > 0).length;
+    ui.setLabel(t.fMore, nums ? `Filters (${nums})` : 'Filters');
   }
 
   let loadSeq = 0;
@@ -741,6 +791,14 @@
     // The share tab is kept up to date even when hidden, so switching to it is instant.
     update(s) {
       cartChanged(s);
+      // Private mode turned on or off: the engine lists other PCs now, so load the list again.
+      const priv = privateOn(s);
+      if (priv !== lastPrivate) {
+        const changed = lastPrivate !== null;
+        lastPrivate = priv;
+        if (t.privNote) show(t.privNote, priv);
+        if (changed && visible) load(false);
+      }
       for (const v of [FC.views.sharePc]) {
         try {
           v.update(s);

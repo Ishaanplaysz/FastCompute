@@ -39,14 +39,20 @@
 //     id: string, name: string, email: string|null,
 //     avatar: string|null,                   // data: URL of the Google picture, null = show blank avatar
 //     alias: string,                         // anonymous public name, e.g. 'A7F3' (shown as "Host #A7F3")
-//     credits: number,                       // 200 free at sign-up; earn more by sharing or with ads in the phone app
+//     credits: number,                       // 200 free at sign-up (once per PC, hub v14); earn more by sharing or with ads in the phone app
 //     cashHours: number,                     // Bonus hours: free rental hours (1 for every 500 credits earned by sharing,
 //                                            //   +0.25 for every full hour as a backup host)
 //     cashProgress: number, cashHourCredits: number,   // credits earned toward the next Bonus hour / per hour (500)
 //     backupMinutes: number,                 // minutes as a backup host toward the next +0.25 Bonus hour (60 needed)
 //     trust: number, trustByKind: { renter, minipc, gpu, storage },   // Trust Score (starts at 0, no maximum)
 //     fee: number,                           // platform fee: hosts get (1 - fee) of what renters pay (0.5)
-//     nextAdAt: string|null                  // phone app: next ad allowed at
+//     nextAdAt: string|null,                 // phone app: next ad allowed at
+//     heldCredits: number,                   // hub v14: earned by sharing but on hold (new accounts: added 24 hours later)
+//     heldNextAt: string|null, heldUntil: string|null,   // when the next / the last held credits are added
+//     newAccount: boolean,                   // used FastCompute on fewer than 7 days (its earnings are held)
+//     gift: null | { given: boolean, note: 'pc_used'|'rejoined'|'needs_update'|null }
+//                                            //   ^ the free 200 credits; not given: this PC already gave them (pc_used),
+//                                            //     this Google account had them before (rejoined), or an old app (needs_update)
 //   },
 //   legal: { termsVersion: string, rulesVersion: string,   // texts: legal.get
 //            hostVersion: string,            // host rules ("Before you share this PC"): agreeHost for sharing.update
@@ -250,7 +256,8 @@ const METHODS = {
     + 'ws://127.0.0.1:<port>/<secret> address carrying its screen (VNC/RFB, e.g. for noVNC). Size 800x600..3840x2160, default 1600x900',
   'desktop.close': '({ rentalId }) -> {}  closes the screen address (the desktop keeps running inside the PC)',
 
-  'wallet.history': '() -> { ledger: [{ amount, unit: "credits"|"cash_hours", reason, at }], trust: [{ kind, delta, reason, at }] }',
+  'wallet.history': '() -> { ledger: [{ amount, unit: "credits"|"cash_hours", reason, at, hold: "held"|"released"|"taken_back"|null, holdUntil: string|null }], '
+    + 'trust: [{ kind, delta, reason, at }] }  (hub v14: hold "held" = earned by a new account, added at holdUntil; reason "taken_back" = cheating)',
 
   'terminal.open': '({ rentalId }) -> { termId }',
   'terminal.write': '({ termId, data }) -> {}',

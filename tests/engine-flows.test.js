@@ -13,7 +13,11 @@ const { spawn } = require('node:child_process');
 // A fixed, made-up PC, so sharing limits are the same on every machine (and no PowerShell/QEMU probing).
 const MACHINE = { cpuModel: 'Test CPU', cores: 8, ramGb: 16, gpuName: null, gpuSupported: false, accel: 'tcg', diskFreeGb: 200 };
 const machineModule = require.resolve('../engine/machine');
-require.cache[machineModule] = { id: machineModule, filename: machineModule, loaded: true, exports: { detectMachine: async () => ({ ...MACHINE }) } };
+require.cache[machineModule] = { id: machineModule, filename: machineModule, loaded: true, exports: {
+  detectMachine: async () => ({ ...MACHINE }),
+  // A made-up code for each PC (profile), like engine/machine.js gives in local hub mode.
+  pcCode: async ({ extra = '' } = {}) => crypto.createHash('sha256').update(`test-pc:${extra}`).digest('hex'),
+} };
 
 const { startHub } = require('../hub-local/server');
 const { Engine } = require('../engine/engine');
@@ -21,6 +25,7 @@ const { createStandaloneBridge } = require('../engine/bridge');
 const { startControlServer } = require('../engine/control');
 const { defaultRoot } = require('../engine/profile');
 const { APP_VERSION } = require('../engine/version');
+const { hubError } = require('../engine/hub/errors');
 const legal = require('../engine/legal');
 
 const { termsVersion: TERMS, rulesVersion: RULES, hostVersion: HOST } = legal.load();
@@ -71,9 +76,12 @@ async function mk(profileName) {
   return e;
 }
 
+// Someone else on their own PC (their own PC code, so their own free 200 credits). They used FastCompute on 7 days,
+// so what they earn is not held for 24 hours (that is tested in hub-db.test.js).
 async function dbUser(name) {
   const uid = await hub.db.upsertUser({ provider: 'dev', sub: `db-${name}`, email: `${name}@db.test`, meta: { full_name: name } });
-  await hub.db.call(uid, 'ensure_profile');
+  await hub.db.call(uid, 'ensure_profile', { p_pc_code: crypto.createHash('sha256').update(`db-pc:${name}`).digest('hex') });
+  await hub.db.query('update profiles set use_days = 7 where id = $1', [uid]);
   await hub.db.call(uid, 'accept_terms', { p_version: TERMS, p_age_group: 'adult' });
   return uid;
 }
@@ -383,6 +391,44 @@ test('the state has every field the UI contract documents (app/shared/contract.j
   assert.equal(hank.state().hosting[0].renter.startsWith('Renter #'), true);
 });
 
+test('a new account\'s earnings from sharing wait 24 hours: "on hold" in the wallet, then added by themselves', async (t) => {
+  // hank started using FastCompute today (a new account); hal rents a mini-PC from him.
+  await hank.call('sharing.update', { kind: 'minipc', enabled: true, agreeHost: HOST, cores: 2, ramGb: 2, diskGb: 10 });
+  t.after(() => hank.call('sharing.update', { kind: 'minipc', enabled: false }).catch(() => {}));
+  const offer = await waitFor(async () => {
+    const o = await offerOf(hank);
+    return o?.active ? o : null;
+  }, 20000, "hank's share");
+  const hal = await dbUser('hal');
+  const halDev = await dbDevice(hal, 'hal-pc');
+  const rental = await hub.db.call(hal, 'create_rental', {
+    p_offer: offer.id, p_renter_device: halDev, p_spec: { cores: 1, ram_gb: 1, disk_gb: 1 }, p_backup: false, p_agreed_rules: RULES,
+  });
+  t.after(() => hub.db.call(hal, 'end_rental', { p_rental: rental.rental_id }).catch(() => {}));
+  await hank.freshSync();
+  const before = { state: hank.state().user, micro: await micro(hank.user.id) };
+  assert.equal(before.state.newAccount, true);
+
+  await hub.db.query("update rentals set last_report = now() - interval '600 seconds' where id = $1", [rental.rental_id]);
+  await hub.db.call(hank.user.id, 'report_usage', { p_rental: rental.rental_id, p_device: hank.identity.deviceId, p_usage: { cpu_core_s: 600 } });
+  await hank.freshSync();
+  const held = hank.state().user;
+  assert.equal(await micro(hank.user.id), before.micro, 'nothing is added yet');
+  assert.ok(held.heldCredits > before.state.heldCredits, `on hold: ${held.heldCredits}`);
+  const until = Date.parse(held.heldUntil);
+  assert.ok(until > Date.now() + 23.9 * 3600e3 && until <= Date.now() + 24 * 3600e3 + 60e3, held.heldUntil);
+  const rows = (await hank.call('wallet.history')).ledger.filter((l) => l.hold === 'held');
+  assert.ok(rows.length >= 1 && rows.every((l) => l.amount > 0 && l.holdUntil), JSON.stringify(rows));
+
+  // 24 hours later (a made-up time): the next sync adds them by itself.
+  const { rows: due } = await hub.db.query(
+    "update ledger set hold_until = now() - interval '1 second' where user_id = $1 and hold_state = 'held' returning delta_micro", [hank.user.id]);
+  await hank.freshSync();
+  assert.equal(await micro(hank.user.id) - before.micro, due.reduce((sum, r) => sum + Number(r.delta_micro), 0), 'the held credits were added');
+  assert.equal(hank.state().user.heldCredits, 0);
+  assert.ok((await hank.call('wallet.history')).ledger.some((l) => l.hold === 'released'));
+});
+
 test('a problem report with the app\'s notes leaves private things out and gets a ticket number', async () => {
   const logs = path.join(ROOT, 'logs');
   fs.mkdirSync(logs, { recursive: true });
@@ -479,6 +525,12 @@ test('an app the hub no longer serves is out of support; a hub older than the ap
   assert.equal(s.support.message, `This version of FastCompute (V${APP_VERSION}) is out of support. Please update to the newest version (V99.0.0.1) to keep using FastCompute.`);
   await assert.rejects(rita.call('wallet.history'), (e) => e.outOfSupport === true);
   assert.equal(rita.state().support.state, 'out_of_support');
+  // The hub's own words end with the download link: they never replace the app's sentence, whichever comes first.
+  assert.equal(rita.state().support.message, s.support.message, 'the hub\'s answer after hub_info keeps the app\'s sentence');
+  rita.outOfSupport = null;
+  rita.noteHubError(hubError('42501', `This version of FastCompute (V${APP_VERSION}) is out of support. Please update to the newest `
+    + 'version (V99.0.0.1) to keep using FastCompute: https://github.com/Ishaanplaysz/FastCompute/releases/latest', 'out_of_support'));
+  assert.equal(rita.state().support.message, s.support.message, 'the hub\'s answer first: the same sentence, without the link');
   await restore();
   await rita.checkHub();
   assert.deepEqual(rita.state().support, { state: 'ok', latest: meta.latest_app, min: meta.min_app, message: null });
@@ -600,7 +652,10 @@ test('at most 8 accounts are kept on one PC; the one used longest ago leaves fir
   await pc.switchAccount({ id: ids[1] });
   assert.deepEqual(names(), ['fam2*', 'fam9', 'fam8', 'fam7', 'fam6', 'fam5', 'fam4', 'fam3']);
   assert.equal(pc.state().user.name, 'fam2');
-  assert.equal(pc.toasts.filter((t) => t.text === WELCOME).length, 9, 'each new account was welcomed once');
+  assert.equal(pc.state().user.credits, 0);
+  assert.equal(pc.toasts.filter((t) => t.text === WELCOME).length, 1, 'the free 200 credits come once per PC');
+  assert.equal(pc.toasts.filter((t) => t.text.startsWith('Welcome! This PC already gave its free 200 credits')).length, 8,
+    'the other new accounts are told why they start with 0');
 });
 
 test('fc status shows the credits and rentals of the app running on this PC', async (t) => {

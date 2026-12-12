@@ -6,6 +6,13 @@
   let uid = 0;
   const nextId = (prefix) => `${prefix}-${++uid}`;
 
+  // The logo in four pieces that come together, then glow (styles.css .logo-pieces). Screen readers hear `label`.
+  ui.logoPieces = function ({ src, cls, width, height, label = 'FastCompute' }) {
+    const img = (c) => h('img', { class: c, src, alt: '', width, height, draggable: false });
+    return h('div', { class: `logo-pieces ${cls || ''}`.trim(), role: 'img', aria: { label } },
+      img('logo-piece p1'), img('logo-piece p2'), img('logo-piece p3'), img('logo-piece p4'), img('logo-whole'));
+  };
+
   // After the user touches a control we ignore incoming state for a moment, so a state push that was
   // already on its way does not flick the control back.
   const HOLD_MS = 1800;
@@ -46,7 +53,7 @@
       h('span', { class: 'switch-word switch-off', text: 'OFF', aria: { hidden: 'true' } }),
       h('span', { class: 'switch-knob', aria: { hidden: 'true' } }),
     );
-    const subEl = h('span', { class: 'toggle-sub', text: sub || '' });
+    const subEl = h('span', { class: 'toggle-sub', text: sub || '', hidden: !sub });
     const texts = h(
       'label',
       { class: compact ? 'sr-only' : 'toggle-texts', htmlFor: swId },
@@ -96,7 +103,10 @@
             sw.disabled = !!opts.disabled;
             el.classList.toggle('is-disabled', !!opts.disabled);
           }
-          if (opts.sub !== undefined) setText(subEl, opts.sub);
+          if (opts.sub !== undefined) {
+            setText(subEl, opts.sub);
+            show(subEl, !!opts.sub);
+          }
         }
         latest = !!value;
         applyLatest();
@@ -520,6 +530,17 @@
     );
     const el = h('section', { class: `card ${className || ''}`.trim(), id }, head, body);
     return { el, head, body };
+  };
+
+  // A "Details" link that shows or hides extra numbers (closed at first). Put them in .body.
+  ui.details = function ({ id, label = 'Details', className } = {}) {
+    const body = h('div', { class: 'details-body' });
+    const el = h('details', { class: `details ${className || ''}`.trim(), id },
+      h('summary', { class: 'details-summary' },
+        h('span', { text: label }),
+        h('span', { class: 'details-chev', aria: { hidden: 'true' } }, FC.icon('chevron', 12))),
+      body);
+    return { el, body };
   };
 
   ui.empty = function ({ icon, title, text, actions, className }) {

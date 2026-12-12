@@ -13,8 +13,14 @@ no frameworks, no build step, no web fonts, no trackers.
   opens it from Me > Delete my account. When the hub keeps or deletes different things, change this page too.
 - `404.html`: the "page not found" page. GitHub Pages shows it for any address that does not exist. Its links
   start with `/FastCompute/` so they work from any folder.
-- `css/site.css`: the look. The colours come from the app (`app/ui/styles.css`).
-- `js/site.js`: the scroll walkthrough and the download buttons.
+- `css/site.css`: the look and the animations. The colours come from the app (`app/ui/styles.css`). The
+  animations: soft colour lights that drift, power dots that fly between PCs at the top, a glow on the cards
+  that follows the mouse, and a few small moving parts. Animations that never end pause while their part of the
+  page is off screen. People who ask their computer or phone for less motion get no animations at all: everything
+  is shown at once.
+- `js/site.js`: the scroll walkthrough and the download buttons. It also counts up the 200 free credits, moves
+  the mouse glow and the PCs at the top a little with the mouse, gives the header a shadow when you scroll, and
+  tells `css/site.css` which parts of the page are on screen.
 - `img/`: app screenshots (WebP), the logos, `og.jpg` (the 1200 x 630 picture that chat apps show for a link to
   the site) and `qr-download.svg` (a QR code for `https://ishaanplaysz.github.io/FastCompute/#download`).
 - `.nojekyll`: tells GitHub Pages to serve the files as they are.
@@ -62,8 +68,9 @@ here.
 
 The page sets a strict Content-Security-Policy in a `<meta>` tag: scripts, styles and images only from this
 site, and network requests only to `api.github.com`. Inline scripts, inline `style` attributes and files from
-other sites are blocked, so put new code in `js/site.js` and new styles in `css/site.css`. The Privacy and
-404 pages run no scripts at all.
+other sites are blocked, so put new code in `js/site.js` and new styles in `css/site.css`. For the mouse glow,
+`js/site.js` only sets CSS custom properties (like `--mx`) with `element.style.setProperty`, which the policy
+allows. The Privacy and 404 pages run no scripts at all.
 
 ## The QR code and the link picture
 

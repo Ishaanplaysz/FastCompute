@@ -37,32 +37,41 @@
     '',
     'minipc login:',
   ];
-  const UBUNTU = [
-    'SeaBIOS (version rel-1.16.3)',
-    'Booting from Hard Disk...',
-    '[    0.000000] Linux version 6.8.0-49-generic (buildd@lcy02-amd64-103) #49-Ubuntu SMP PREEMPT_DYNAMIC',
-    '[    0.000000] Command line: BOOT_IMAGE=/vmlinuz-6.8.0-49-generic root=/dev/vda1 ro console=ttyS0',
-    '[    0.016230] Memory: 8012344K/8388088K available',
-    '[    0.230118] smpboot: Allowing 4 CPUs, 0 hotplug CPUs',
-    '[    1.441092] EXT4-fs (vda1): mounted filesystem with ordered data mode',
-    '[    2.002311] systemd[1]: systemd 255.4-1ubuntu8 running in system mode',
-    '[  OK  ] Created slice system-getty.slice.',
-    '[  OK  ] Started Journal Service.',
-    '[  OK  ] Finished Load Kernel Modules.',
-    '[  OK  ] Reached target Local File Systems.',
-    '         Starting Network Configuration...',
-    '[  OK  ] Started Network Configuration.',
-    '[  OK  ] Reached target Network.',
-    '[  OK  ] Started OpenBSD Secure Shell server.',
-    '[  OK  ] Started User Login Management.',
-    '         Starting Light Display Manager...',
-    '[  OK  ] Started Light Display Manager.',
-    '[  OK  ] Reached target Graphical Interface.',
-    '',
-    'Ubuntu 24.04.1 LTS minipc ttyS0',
-    '',
-    'minipc login:',
-  ];
+  // Each Ubuntu's own kernel, systemd and login line, as in FastCompute's real image builds (fc-ubuntu*.build.log).
+  const BOOT_INFO = {
+    ubuntu: { kernel: '6.8.0-147-generic', build: 'buildd@lcy02-amd64-081', n: 147, systemd: '255.4-1ubuntu8.18', login: 'Ubuntu 24.04.5 LTS' },
+    ubuntu2604: { kernel: '7.0.0-44-generic', build: 'buildd@lcy02-amd64-068', n: 44, systemd: '259.9-0ubuntu0.1', login: 'Ubuntu 26.04.1 LTS' },
+    ubuntu2610: { kernel: '7.3.0-11-generic', build: 'buildd@lcy02-amd64-053', n: 11, systemd: '261.3-0ubuntu3', login: 'Ubuntu 26.10' },
+  };
+  const ubuntuBoot = (os) => {
+    const b = BOOT_INFO[os] || BOOT_INFO.ubuntu;
+    return [
+      'SeaBIOS (version rel-1.16.3)',
+      'Booting from Hard Disk...',
+      `[    0.000000] Linux version ${b.kernel} (${b.build}) #${b.n}-Ubuntu SMP PREEMPT_DYNAMIC`,
+      `[    0.000000] Command line: BOOT_IMAGE=/vmlinuz-${b.kernel} root=LABEL=cloudimg-rootfs ro console=tty1 console=ttyS0`,
+      '[    0.016230] Memory: 8012344K/8388088K available',
+      '[    0.230118] smpboot: Allowing 4 CPUs, 0 hotplug CPUs',
+      '[    1.441092] EXT4-fs (vda1): mounted filesystem with ordered data mode',
+      `[    2.002311] systemd[1]: systemd ${b.systemd} running in system mode`,
+      '[  OK  ] Created slice system-getty.slice.',
+      '[  OK  ] Started Journal Service.',
+      '[  OK  ] Finished Load Kernel Modules.',
+      '[  OK  ] Reached target Local File Systems.',
+      '         Starting Network Configuration...',
+      '[  OK  ] Started Network Configuration.',
+      '[  OK  ] Reached target Network.',
+      '[  OK  ] Started OpenBSD Secure Shell server.',
+      '[  OK  ] Started User Login Management.',
+      '         Starting Light Display Manager...',
+      '[  OK  ] Started Light Display Manager.',
+      '[  OK  ] Reached target Graphical Interface.',
+      '',
+      `${b.login} minipc ttyS0`,
+      '',
+      'minipc login:',
+    ];
+  };
 
   // [from second, start] for each demo; null start = ready. Ubuntu first waits while the host gets Ubuntu ready (image:
   // the download, then the setup), with the host's own progress (prep), like a host that has never made it before.
@@ -133,7 +142,7 @@
       let os = demo ? (isDesk(demo[1]) ? demo[1] : 'alpine') : real.os || 'terminal';
       if (switched.has(id)) os = 'alpine';
       const p = plan(os);
-      const text = isDesk(os) ? UBUNTU : ALPINE;
+      const text = isDesk(os) ? ubuntuBoot(os) : ALPINE;
       const shown = Math.max(0, Math.min(text.length, Math.round(((t - p.bootFrom) / (p.bootTo - p.bootFrom)) * text.length)));
       const base = {
         found: true, os, host: real ? real.host : 'Host #E5D2', hostName: real ? real.hostName : 'maya_pc', startedAt: new Date(began.get(id)).toISOString(),

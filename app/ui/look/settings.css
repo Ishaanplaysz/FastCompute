@@ -1,0 +1,99 @@
+/* Settings window and the Terms/rules/licenses dialogs (js/settings.js, js/legal.js). */
+
+/* ---------------------------------------------------------------- Settings: two columns of tidy cards.
+   Each card: a heading with a small icon on a lighter strip, then its controls. Secondary text is 13px. */
+.dialog.dialog-settings { width: min(800px, 100%); }
+.dialog-settings .dialog-body { gap: 16px; }
+.dialog-settings .settings-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; align-items: start; }
+.dialog-settings .settings-col { gap: 16px; min-width: 0; }
+.dialog-settings .settings-section { gap: 12px; min-width: 0; padding: 0 14px 14px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface); box-shadow: var(--shadow-sm); }
+.dialog-settings .settings-title { display: flex; align-items: center; gap: 10px; min-height: 44px; margin: 0 -14px; padding: 8px 14px; border-bottom: 1px solid var(--border); border-radius: calc(var(--radius-md) - 1px) calc(var(--radius-md) - 1px) 0 0; background: var(--surface-2); color: var(--fg); font: 600 14px/1.4 var(--font-display); letter-spacing: 0; text-transform: none; }
+.settings-title-icon { flex: none; display: grid; place-items: center; width: 26px; height: 26px; border-radius: var(--radius); background: var(--accent-subtle); color: var(--accent); }
+.settings-title-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.dialog-settings .toggle-sub, .dialog-settings .settings-note, .dialog-settings .speed-note, .dialog-settings .account-email, .dialog-settings .field-error { font-size: 13px; line-height: 1.45; }
+.dialog-settings .toggle-title { overflow-wrap: anywhere; }
+
+/* Privacy: the switch, then a status box with a coloured dot (grey off, amber turning on, green on, red problem) */
+.dialog-settings .status-line { display: flex; align-items: flex-start; gap: 8px; padding: 8px 12px; border: 1px solid var(--border-muted); border-radius: var(--radius); background: var(--canvas); font-size: 13px; line-height: 1.45; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.dialog-settings .status-line::before { content: ""; flex: none; width: 8px; height: 8px; margin-top: 6px; border-radius: 50%; background: #6e7681; }
+.dialog-settings .status-line:empty { display: none; }
+.dialog-settings .status-line[data-mode="ready"] { border-color: var(--success-muted); background: var(--success-subtle); }
+.dialog-settings .status-line[data-mode="ready"]::before { background: var(--success); }
+.dialog-settings .status-line[data-mode="starting"] { border-color: var(--warning-muted); background: var(--warning-subtle); }
+.dialog-settings .status-line[data-mode="starting"]::before { background: var(--warning); }
+.dialog-settings .status-line[data-mode="error"] { border-color: var(--danger-muted); background: var(--danger-subtle); }
+.dialog-settings .status-line[data-mode="error"]::before { background: var(--danger); }
+.dialog-settings .progress-tor { height: 8px; margin-top: -6px; border-radius: 4px; }
+
+/* Account */
+.dialog-settings .settings-account { gap: 12px; }
+.dialog-settings .settings-account-main { gap: 12px; }
+.dialog-settings .account-avatar { flex: none; width: 40px; height: 40px; }
+.dialog-settings .account-names { display: flex; flex-direction: column; gap: 1px; }
+.dialog-settings .account-name, .dialog-settings .account-email { white-space: normal; overflow-wrap: anywhere; }
+
+/* Username: the box under the switch */
+.dialog-settings .settings-name-box { gap: 8px; padding: 12px; border: 1px solid var(--border-muted); border-radius: var(--radius-md); background: var(--canvas); }
+.dialog-settings .settings-name-row .btn { flex: none; height: 32px; padding: 0 14px; font-size: 14px; }
+.dialog-settings .settings-name-saved { color: var(--success); overflow-wrap: anywhere; }
+
+/* This PC: Speed boost box (icon colour follows the state) and the storage folder row */
+.dialog-settings .speed-box { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 10px 12px; padding: 12px 14px; border-color: var(--border-muted); background: var(--canvas); }
+.speed-icon { display: grid; place-items: center; width: 32px; height: 32px; border-radius: 50%; background: var(--accent-subtle); color: var(--accent); }
+.dialog-settings .speed-texts { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.dialog-settings .speed-title { overflow-wrap: anywhere; }
+.dialog-settings .speed-box > .btn { grid-column: 2; justify-self: start; }
+.dialog-settings .speed-box[data-mode="fast"] { border-color: var(--success-muted); }
+.speed-box[data-mode="fast"] .speed-icon { background: var(--success-subtle); color: var(--success); }
+.speed-box[data-mode="slow"] .speed-icon, .speed-box[data-mode="reboot"] .speed-icon { background: var(--warning-subtle); color: var(--warning); }
+.dialog-settings .folder-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 12px; padding: 10px 12px 10px 14px; border: 1px solid var(--border-muted); border-radius: var(--radius-md); background: var(--canvas); }
+.dialog-settings .folder-icon { display: grid; place-items: center; width: 32px; height: 32px; border-radius: var(--radius); background: var(--accent-subtle); color: var(--accent); }
+.dialog-settings .folder-texts { gap: 2px; }
+.dialog-settings .folder-label { color: var(--fg); font-size: 14px; font-weight: 600; }
+.dialog-settings .folder-path { color: var(--muted); white-space: normal; overflow-wrap: anywhere; line-height: 1.45; }
+.dialog-settings .folder-row .btn-ghost { border-color: var(--btn-border); background: var(--btn); box-shadow: 0 1px 0 rgba(1, 4, 9, 0.3); }
+.dialog-settings .folder-row .btn-ghost:hover:not(:disabled) { border-color: rgba(240, 246, 252, 0.16); background: var(--btn-hover); }
+
+/* About: logo + version, updates, the four legal texts (buttons fill each row evenly), email and Help */
+.dialog-settings .settings-legal { gap: 12px; }
+.dialog-settings .about-version { padding: 8px 14px 8px 10px; border-color: var(--border-muted); background: var(--canvas); font: 600 16px/1.4 var(--font-display); overflow-wrap: anywhere; }
+.dialog-settings .about-logo { width: 72px; }
+/* "Check for updates" says nothing yet: no empty gap (the status line stays in place for screen readers) */
+.dialog-settings #about-update-text:empty { margin-top: -12px; }
+.dialog-settings .settings-links .btn { flex: 1 1 auto; }
+.dialog-settings .settings-note .link-btn { font-size: inherit; text-align: left; text-decoration: underline; text-underline-offset: 2px; overflow-wrap: anywhere; }
+@media (max-width: 720px) { .dialog-settings .settings-grid { grid-template-columns: minmax(0, 1fr); } }
+
+/* ---------------------------------------------------------------- Terms and Privacy, the rules, the host rules.
+   Long text: lines of at most ~68 characters, 1.6 line height, numbered parts set apart by a thin line. */
+.legal-body { gap: 10px; }
+.legal-version:not(:empty) { align-self: flex-start; display: inline-flex; align-items: center; min-height: 22px; padding: 0 10px; border: 1px solid var(--border); border-radius: 2em; background: var(--canvas); font-variant-numeric: tabular-nums; }
+.legal-version:empty { display: none; }
+.legal-text { padding: 14px 18px; border-color: var(--border); background: var(--canvas); line-height: 1.6; max-height: min(44vh, 480px); }
+.dialog-rules .legal-text { padding: 14px 16px; max-height: none; }
+.legal-text > * { max-width: 68ch; }
+.legal-text > :last-child { margin-bottom: 0; }
+.legal-doc-title { margin: 0 0 6px; font: 600 16px/1.4 var(--font-display); }
+.legal-para { margin: 0 0 10px; }
+.legal-heading { margin: 20px 0 8px; padding-top: 16px; border-top: 1px solid var(--border-muted); font: 600 16px/1.4 var(--font-display); }
+.legal-text > .legal-heading:first-child { margin-top: 0; padding-top: 0; border-top: 0; }
+.legal-subheading { margin: 14px 0 6px; }
+.legal-list { margin: 0 0 12px; padding-left: 22px; }
+.legal-list li { margin: 4px 0; padding-left: 2px; }
+.legal-list > li::marker { color: var(--accent); }
+.legal-sublist { margin: 6px 0 2px; }
+.legal-sublist > li::marker { color: var(--muted); }
+.legal-term { font-weight: 600; color: var(--fg); }
+.terms-choices .os-input { width: 16px; height: 16px; margin-top: 2px; }
+
+/* ---------------------------------------------------------------- Open-source licenses: search with an icon, list, text */
+.licenses-search { position: relative; flex: none; }
+.licenses-search-icon { position: absolute; left: 10px; top: 50%; display: flex; color: var(--muted); transform: translateY(-50%); pointer-events: none; }
+.licenses-search .text-input { padding-left: 34px; }
+.licenses-search .text-input::-webkit-search-cancel-button { filter: invert(.7); }
+.licenses-list { background: var(--canvas); }
+.license-row { gap: 1px; padding: 7px 10px; transition: background-color .12s; }
+.license-detail { gap: 8px; }
+.license-title { font: 600 16px/1.4 var(--font-display); }
+.license-kind { align-self: flex-start; padding: 1px 10px; border: 1px solid var(--accent-muted); border-radius: 2em; background: var(--accent-subtle); font-size: 12px; font-weight: 500; overflow-wrap: anywhere; }
+.license-text { padding: 14px 16px; background: var(--canvas); line-height: 1.55; }

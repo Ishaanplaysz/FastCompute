@@ -1,7 +1,9 @@
 'use strict';
 // How computers reach each other:
 //   * 'tor'  - private mode: hosts publish an onion address, renters connect through Tor (IP stays hidden)
-//   * 'tcp'  - direct mode / testing: hosts listen on a TCP port and publish ip:port
+//   * 'tcp'  - direct mode / testing: hosts listen on a TCP port and publish ip:port. In direct mode the same listener
+//              also gets an onion address once Tor is ready (addOnion): the backup way in when a router blocks the
+//              direct line, and the way in for renters with Private mode on.
 // Every connection is then wrapped in the encrypted, authenticated channel (secure-channel.js).
 const net = require('node:net');
 const { EventEmitter } = require('node:events');
@@ -17,30 +19,60 @@ class Transport extends EventEmitter {
     this.server = null;
     this.address = null;
     this.onionId = null;
+    this.gen = 0; // +1 on every close: an onion that was still being made for an old listener is taken down
   }
 
-  // Starts accepting connections. Returns the address to publish in the hub.
+  // Starts accepting connections. Returns the address to publish in the hub. If the onion address could not be made
+  // (Tor not ready), the listener stays and the next call tries again (it never returns a null address).
   async listen(onSocket) {
-    if (this.server) return this.address;
-    this.server = net.createServer({ pauseOnConnect: true }, (socket) => {
-      socket.setNoDelay(true);
-      socket.setKeepAlive(true, 30000);
-      onSocket(socket);
-    });
-    await new Promise((resolve, reject) => {
-      this.server.once('error', reject);
-      this.server.listen(0, this.bindHost, resolve);
-    });
+    if (this.server && this.address) return this.address;
+    if (!this.server) {
+      const server = net.createServer({ pauseOnConnect: true }, (socket) => {
+        socket.setNoDelay(true);
+        socket.setKeepAlive(true, 30000);
+        onSocket(socket);
+      });
+      await new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(0, this.bindHost, resolve);
+      });
+      this.server = server;
+    }
     const port = this.server.address().port;
     if (this.mode === 'tor') {
-      const saved = this.profile.readSecret('onion-key');
-      const { serviceId, keyBlob } = await this.tor.publish(port, saved?.keyBlob || null);
-      if (!saved || saved.keyBlob !== keyBlob) this.profile.writeSecret('onion-key', { keyBlob });
-      this.onionId = serviceId;
-      this.address = { onion: `${serviceId}.onion`, port: 443 };
+      if (!this.tor) throw new Error('Private mode (Tor) is not running yet');
+      this.onionId = await this.publishOnion(port, true);
+      this.address = { onion: `${this.onionId}.onion`, port: 443 };
     } else {
       this.address = { tcp: `${this.publicHost}:${port}` };
     }
+    return this.address;
+  }
+
+  // The onion service for this listener's port (the saved key keeps the address the same every time).
+  async publishOnion(port, waitForUpload) {
+    const saved = this.profile.readSecret('onion-key');
+    const { serviceId, keyBlob } = await this.tor.publish(port, saved?.keyBlob || null, { waitForUpload });
+    if (!saved || saved.keyBlob !== keyBlob) this.profile.writeSecret('onion-key', { keyBlob });
+    return serviceId;
+  }
+
+  // Direct mode: give the open listener an onion address too. Resolves with the new address, or null when there is no
+  // listener (or it closed while Tor was making the address). Renters' Tor keeps trying for a while, so the address is
+  // published as soon as Tor has it (the directory upload follows within a minute or so).
+  async addOnion() {
+    const server = this.server;
+    const gen = this.gen;
+    if (!server || !this.address || !this.tor) return null;
+    if (this.address.onion) return this.address;
+    const serviceId = await this.publishOnion(server.address().port, false);
+    if (gen !== this.gen || this.server !== server || !this.address) {
+      // closed meanwhile: take this onion down, unless a newer listener already uses the same address
+      if (this.onionId !== serviceId) await this.tor.unpublish(serviceId).catch(() => {});
+      return null;
+    }
+    this.onionId = serviceId;
+    this.address = { ...this.address, onion: `${serviceId}.onion`, port: 443 };
     return this.address;
   }
 
@@ -74,11 +106,14 @@ class Transport extends EventEmitter {
   }
 
   async close() {
-    if (this.onionId) await this.tor.unpublish(this.onionId);
+    this.gen++;
+    const id = this.onionId;
     this.onionId = null;
-    if (this.server) await new Promise((resolve) => this.server.close(() => resolve()));
+    if (id && this.tor) await this.tor.unpublish(id);
+    const server = this.server;
     this.server = null;
     this.address = null;
+    if (server) await new Promise((resolve) => server.close(() => resolve()));
   }
 }
 

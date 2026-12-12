@@ -10,7 +10,11 @@ const path = require('node:path');
 
 const MACHINE = { cpuModel: 'Test CPU', cores: 8, ramGb: 16, gpuName: null, gpuSupported: false, accel: 'tcg', diskFreeGb: 200 };
 const machineModule = require.resolve('../engine/machine');
-require.cache[machineModule] = { id: machineModule, filename: machineModule, loaded: true, exports: { detectMachine: async () => ({ ...MACHINE }) } };
+require.cache[machineModule] = { id: machineModule, filename: machineModule, loaded: true, exports: {
+  detectMachine: async () => ({ ...MACHINE }),
+  // A made-up code for each PC (profile), like engine/machine.js gives in local hub mode.
+  pcCode: async ({ extra = '' } = {}) => crypto.createHash('sha256').update(`test-pc:${extra}`).digest('hex'),
+} };
 
 const { startHub } = require('../hub-local/server');
 const { Engine } = require('../engine/engine');
@@ -117,7 +121,8 @@ test('the cart: one PC only, amounts must fit the host, warnings, and it is kept
   cart = await rita.call('cart.add', { kind: 'gpu', offerId: offers.gpu });
   assert.equal(cart.items[1].perHour, 6);
   assert.equal(cart.perHour, 9.1);
-  assert.deepEqual(cart.warnings.map((w) => w.part), ['storage']);
+  assert.deepEqual(cart.warnings.map((w) => [w.part, w.level]), [['gpu', 'info'], ['storage', 'info']]);
+  assert.match(cart.warnings[0].text, /^Your computer can send GPU programs .* curl gpu\.fastcompute\.internal /);
 
   await assert.rejects(rita.call('cart.update', { id: pc.id, cores: 9 }), { message: 'That PC has only 4 cores free.' });
   cart = await rita.call('cart.update', { id: pc.id, cores: 3 });

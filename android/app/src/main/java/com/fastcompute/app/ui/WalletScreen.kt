@@ -65,6 +65,15 @@ fun WalletScreen(vm: AppViewModel, openDeveloper: (() -> Unit)?, onOpenCredits: 
         )
         PageColumn(Modifier.testTag("wallet_screen")) {
             account.error?.let { Banner(it, Fc.Danger) }
+            // Hub v14: credits were taken back for cheating (the one warning before a ban), shown for 30 days.
+            profile?.cheatWarnedAt?.takeIf { now - it < 30L * 24 * 3_600_000 }?.let {
+                Banner(
+                    "We took back credits that were got by cheating. This is your only warning: " +
+                        "if it happens again, your account will be banned from FastCompute.",
+                    Fc.Danger,
+                    Modifier.testTag("cheat_warning"),
+                )
+            }
             CreditsBlock(vm, profile, now, elapsed)
             // Hubs without Bonus hours send no cash_hours: then the block is hidden.
             profile?.cashHours?.let { CashHoursBlock(it, profile) }
@@ -110,17 +119,30 @@ private fun CreditsBlock(vm: AppViewModel, profile: Profile?, now: Long, elapsed
             BigAmount(profile?.creditsMicro?.let { Format.credits(it) } ?: "-", "credits", valueTag = "platform_balance")
             Spacer(Modifier.height(Gap.Tiny))
             Muted("Use credits to rent computers. Share your PC to earn more.")
+            // Hub v14: what a new account earned by sharing waits 24 hours, then it is added by itself.
+            val held = profile?.heldMicro?.takeIf { it > 0 }
+            if (held != null) {
+                Spacer(Modifier.height(Gap.Small))
+                Text(
+                    "+${Format.credits(held)} credits on hold" + (profile?.heldUntil?.let { " until ${Format.dayAndTime(it, now)}" } ?: ""),
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = Fc.Warning,
+                    modifier = Modifier.testTag("held_credits"),
+                )
+                Muted("New accounts get what they earn by sharing 24 hours later.", small = true)
+            }
         }
         Spacer(Modifier.height(Gap.Normal))
         HorizontalDivider(color = Fc.Border)
         Spacer(Modifier.height(Gap.Normal))
-        // The hub's own words, above the button: a hint (yellow), a warning (orange), a pause (red) or the limit.
+        // The hub's own words, above the button: a hint (yellow), a warning (orange), a pause (red), "Still here?" or the limit.
         val notice = state?.notice
         if (state != null && notice != null && !checking) {
             when {
                 state.status == AdState.ALLOWED -> AdNote(notice, Fc.Warning, "ad_hint")
                 state.status == AdState.WARNING -> AdNote(notice, Fc.Severe, "ad_warning")
                 state.status == AdState.BANNED_6H -> AdNote(notice, Fc.Danger, "ad_paused")
+                state.stillHere -> AdNote(notice, Fc.Accent, "ad_still_here")
                 state.status == AdState.LIMIT -> AdNote(notice, Fc.Accent, "ad_limit")
                 state.blocksAccount -> AdNote(notice, Fc.Danger, "ad_blocked")
             }
@@ -128,14 +150,25 @@ private fun CreditsBlock(vm: AppViewModel, profile: Profile?, now: Long, elapsed
         val waiting = if (safety) state?.allowed != true else oldWait > 0
         val canTap = profile != null && !waiting && !claiming && !checking &&
             adStatus != RewardedAds.Status.Loading && adStatus != RewardedAds.Status.Showing
-        PrimaryButton(
-            text = "Watch an ad (+$reward credits)",
-            onClick = { activity?.let { vm.watchAd(it) } },
-            enabled = canTap,
-            busy = claiming || checking,
-            icon = R.drawable.ic_play,
-            modifier = Modifier.fillMaxWidth().testTag("watch_ad"),
-        )
+        if (state?.stillHere == true) {
+            // Hub v14: after 3 hours of ads without a break the person answers "Still here?" before more ads.
+            PrimaryButton(
+                text = "Keep going",
+                onClick = { vm.keepGoing() },
+                enabled = profile != null && !claiming && !checking,
+                icon = R.drawable.ic_play,
+                modifier = Modifier.fillMaxWidth().testTag("ad_keep_going"),
+            )
+        } else {
+            PrimaryButton(
+                text = "Watch an ad (+$reward credits)",
+                onClick = { activity?.let { vm.watchAd(it) } },
+                enabled = canTap,
+                busy = claiming || checking,
+                icon = R.drawable.ic_play,
+                modifier = Modifier.fillMaxWidth().testTag("watch_ad"),
+            )
+        }
         Spacer(Modifier.height(Gap.Medium))
         Text(
             "+$reward credits - you keep all $reward, no fee",
@@ -156,6 +189,7 @@ private fun CreditsBlock(vm: AppViewModel, profile: Profile?, now: Long, elapsed
             }
             // The timer ended: the hub is asked again (ads are never assumed to be allowed).
             state != null && state.waits -> "Checking..."
+            state != null && state.stillHere -> "More ads after you tap Keep going."
             state != null && state.blocksAccount -> "Ads are off for this account."
             safety && state == null -> "Checking..."
             oldWait > 0 -> "Next ad in ${Format.countdown(oldWait)}"

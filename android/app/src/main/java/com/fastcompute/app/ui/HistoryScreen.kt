@@ -183,6 +183,13 @@ private fun CreditRow(entry: LedgerEntry, info: RentalInfo?, now: Long) {
                     modifier = Modifier.testTag("credit_title"),
                 )
                 entry.at?.let { Muted(Format.dayAndTime(it, now), small = true) }
+                // Hub v14: what a new account earned waits 24 hours; earnings got by cheating are taken back.
+                val hold = when (entry.hold) {
+                    LedgerEntry.HELD -> "On hold" + (entry.holdUntil?.let { " until " + Format.dayAndTime(it, now) } ?: "")
+                    LedgerEntry.TAKEN_BACK -> "Taken back (cheating)"
+                    else -> null
+                }
+                hold?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = Fc.Warning, modifier = Modifier.testTag("credit_hold")) }
             }
             Spacer(Modifier.width(Gap.Medium))
             Text(

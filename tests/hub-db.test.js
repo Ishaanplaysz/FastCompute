@@ -11,9 +11,15 @@ const CREDIT = 1_000_000;
 const APP_VERSION = require('../package.json').version;
 let db;
 
-async function user(name, { terms = true } = {}) {
+// A test person's PC code (v14: the free 200 credits come once per PC or phone): each name is its own PC.
+const pcCode = (name) => crypto.createHash('sha256').update(`test-pc:${name}`).digest('hex');
+
+// fresh: a new account (fewer than 7 days of use: what it earns by sharing waits 24 hours). Most tests use accounts
+// that are not new any more, so credits count at once.
+async function user(name, { terms = true, fresh = false, pc = name } = {}) {
   const uid = await db.upsertUser({ provider: 'dev', sub: name, email: `${name}@local.test`, meta: { full_name: name } });
-  await db.call(uid, 'ensure_profile');
+  await db.call(uid, 'ensure_profile', pc === null ? {} : { p_pc_code: pcCode(pc) });
+  if (!fresh) await db.query('update profiles set use_days = 7 where id = $1', [uid]);
   if (terms) await db.call(uid, 'accept_terms', { p_version: '0.1.0', p_age_group: 'adult' });
   return uid;
 }
@@ -439,7 +445,7 @@ test('upgrading a hub that had Cash credits (v2/v3) keeps accounts, credits and 
   try {
     const mk = async (name) => {
       const uid = await old.upsertUser({ provider: 'dev', sub: name, email: `${name}@local.test`, meta: { full_name: name } });
-      await old.call(uid, 'ensure_profile');
+      await old.call(uid, 'ensure_profile', { p_pc_code: pcCode(name) });
       await old.call(uid, 'accept_terms', { p_version: '0.1.0', p_age_group: 'adult' });
       return uid;
     };
@@ -1138,35 +1144,37 @@ test('ad farming: claims keep the IP, a ban blocks the account, the 2nd banned a
 
 // ---------------------------------------------------------------------------- v8: app versions, Help
 
-test('app versions: the newest and the one before work, older apps are out of support', async () => {
+test('app versions: the current big Alpha series works, older apps are out of support', async () => {
   const info = await db.call(null, 'hub_info');
-  assert.equal(info.hub, 13);
-  assert.equal(info.latest, '0.0.1.9');
-  assert.equal(info.min, '0.0.1.7');
+  assert.equal(info.hub, 14);
+  assert.equal(info.latest, '0.0.2.0');
+  assert.equal(info.min, '0.0.2.0');
   assert.match(info.download, /^https:\/\/github\.com\/Ishaanplaysz\/FastCompute\/releases\/latest$/);
   assert.equal(info.support, 'Support.FastCompute@gmail.com');
   await assert.rejects(db.call(null, 'ensure_profile'), /not signed in/, 'only hub_info works signed out');
 
   const u = await user('versions');
   const as = (v) => db.call(u, 'ensure_profile', {}, { 'x-fastcompute-version': v === undefined ? null : v });
-  // V0.0.1.8 was taken back (8 Dec 2026), so V0.0.1.9 still serves V0.0.1.7 (the release before that people have).
-  for (const ok of ['0.0.1.7', 'V0.0.1.7', '0.0.1.8', '0.0.1.9', '0.0.2']) assert.ok(await as(ok), `${ok} works`);
-  await assert.rejects(as('0.0.1.2'), /This version of FastCompute \(V0\.0\.1\.2\) is out of support\. Please update to the newest version \(V0\.0\.1\.9\)/);
-  await assert.rejects(as('0.0.1.6'), /\(V0\.0\.1\.6\) is out of support/, 'V0.0.1.9 serves V0.0.1.7 and newer');
+  // V0.0.2.0 starts a big Alpha series: it serves V0.0.2.0 and newer. V0.0.1.9 can't reach PCs on the direct line.
+  for (const ok of ['0.0.2.0', 'V0.0.2.0', '0.0.2', '0.0.2.1']) assert.ok(await as(ok), `${ok} works`);
+  await assert.rejects(as('0.0.1.9'), /\(V0\.0\.1\.9\) is out of support\. Please update to the newest version \(V0\.0\.2\.0\)/);
+  await assert.rejects(as('0.0.1.2'), /This version of FastCompute \(V0\.0\.1\.2\) is out of support\. Please update to the newest version \(V0\.0\.2\.0\)/);
+  await assert.rejects(as('0.0.1.8'), /\(V0\.0\.1\.8\) is out of support/);
+  await assert.rejects(as('0.0.1.7'), /\(V0\.0\.1\.7\) is out of support/);
   await assert.rejects(as('0.0.0.9'), /out of support/);
   // Apps that don't say their version (or say nonsense) count as 0.0.1.3: out of support since V0.0.1.6.
   await assert.rejects(as(undefined), /\(V0\.0\.1\.3\) is out of support.*releases\/latest/);
   await assert.rejects(as('0.0.1.3'), /out of support/);
   await assert.rejects(as('not-a-version'), /out of support/);
 
-  // A later release (0.0.2.0, serving 0.0.1.9 and newer) moves the window on: 0.0.1.8 stops working.
-  await db.query(`update hub_meta set latest_app = '0.0.2.0', min_app = '0.0.1.9'`);
+  // A later release of the same series (0.0.2.1) keeps serving the whole series (min_app stays 0.0.2.0).
+  await db.query(`update hub_meta set latest_app = '0.0.2.1', min_app = '0.0.2.0'`);
   try {
-    await assert.rejects(as('0.0.1.8'), /\(V0\.0\.1\.8\) is out of support\. Please update to the newest version \(V0\.0\.2\.0\)/);
-    assert.ok(await as('0.0.1.9'));
+    await assert.rejects(as('0.0.1.9'), /\(V0\.0\.1\.9\) is out of support\. Please update to the newest version \(V0\.0\.2\.1\)/);
     assert.ok(await as('0.0.2.0'));
+    assert.ok(await as('0.0.2.1'));
   } finally {
-    await db.query(`update hub_meta set latest_app = '0.0.1.9', min_app = '0.0.1.7'`);
+    await db.query(`update hub_meta set latest_app = '0.0.2.0', min_app = '0.0.2.0'`);
   }
 });
 
@@ -1181,7 +1189,7 @@ test('Help: problem reports and user reports get a ticket number; the reporter n
 
   await assert.rejects(db.call(renter, 'submit_ticket', { p_kind: 'problem', p_text: ' ' }), /a few words/);
   const t = await db.call(renter, 'submit_ticket', { p_kind: 'problem', p_text: 'My PC did not start', p_logs: 'line 1', p_platform: 'pc' },
-    { 'x-fastcompute-version': '0.0.1.7' });
+    { 'x-fastcompute-version': '0.0.2.1' });
   assert.match(t.ticket, /^FC-\d{6}$/);
   const report = await db.call(renter, 'submit_ticket', { p_kind: 'report', p_text: '', p_rental: r.rental_id, p_reason: 'rude' });
   assert.deepEqual(Object.keys(report), ['ticket'], 'only the ticket number comes back');
@@ -1191,7 +1199,7 @@ test('Help: problem reports and user reports get a ticket number; the reporter n
 
   const rows = (await db.query('select code, kind, reason, reported_user, app_version, platform, logs from support_tickets where user_id in ($1, $2) order by id', [renter, host])).rows;
   assert.deepEqual(rows.map((x) => [x.code, x.kind, x.reason, x.reported_user, x.app_version, x.platform, x.logs]), [
-    [t.ticket, 'problem', null, null, '0.0.1.7', 'pc', 'line 1'],
+    [t.ticket, 'problem', null, null, '0.0.2.1', 'pc', 'line 1'],
     [report.ticket, 'report', 'rude', host, APP_VERSION, '', null],
     [back.ticket, 'report', 'mining', renter, APP_VERSION, '', null],
   ]);
@@ -1209,10 +1217,15 @@ async function pastAds(uid, secondsAgo, ip = null) {
   await db.query('update profiles set next_ad_at = null where id = $1', [uid]);
 }
 
+// The v9 ad rules (at most 35 ads in 3 hours) stay for apps before V0.0.2.0; these tests are such an app (let in again
+// for each test: V0.0.1.9 is out of support since V0.0.2.0). v14's
+// rules for newer apps (no limit, "Still here?") are tested further down.
+const V9_ADS_APP = { 'x-fastcompute-version': '0.0.1.9' };
+
 // n earlier ads inside the last 3 hours with uneven gaps, like a person (290 s apart, give or take a minute).
 const humanAds = (n) => Array.from({ length: n }, (_, i) => (i + 1) * 290 + (i % 7) * 13);
 
-const claimAd = (uid, ip = '10.20.0.1') => db.call(uid, 'claim_ad_reward', {}, { 'x-forwarded-for': ip });
+const claimAd = (uid, ip = '10.20.0.1') => db.call(uid, 'claim_ad_reward', {}, { ...V9_ADS_APP, 'x-forwarded-for': ip });
 
 async function adProfile(uid) {
   const { rows } = await db.query(`select ad_strikes, ad_ban_until, ban_until, banned_at, ban_reason, next_ad_at, ip_offence_counted
@@ -1222,7 +1235,8 @@ async function adProfile(uid) {
 
 const secondsUntil = (iso) => (new Date(iso) - Date.now()) / 1000;
 
-test('ad safety: 5 minutes between ads, and every answer has a status (older apps still get their fields)', async () => {
+test('ad safety: 5 minutes between ads, and every answer has a status (older apps still get their fields)', async (t) => {
+  await allowOldApps(t); // (V0.0.1.9 is out of support since V0.0.2.0; the hub still has its ad rules)
   const u = await user('ads-basic');
   const first = await claimAd(u);
   assert.equal(first.status, 'allowed');
@@ -1242,17 +1256,18 @@ test('ad safety: 5 minutes between ads, and every answer has a status (older app
   assert.equal(await credits(u), 250 * CREDIT, 'waiting pays nothing');
 
   // ad_status: the same answer without claiming; the profile carries it too.
-  const s = await db.call(u, 'ad_status');
+  const s = await db.call(u, 'ad_status', {}, V9_ADS_APP);
   assert.equal(s.status, 'cooldown_active');
-  const p = await db.call(u, 'ensure_profile');
+  const p = await db.call(u, 'ensure_profile', {}, V9_ADS_APP);
   assert.equal(p.ad.status, 'cooldown_active');
   assert.ok(secondsUntil(p.next_ad_at) > 290);
   await db.query(`update profiles set next_ad_at = null where id = $1`, [u]);
-  assert.equal((await db.call(u, 'ad_status')).status, 'allowed');
-  assert.equal((await db.call(u, 'ensure_profile')).next_ad_at, null);
+  assert.equal((await db.call(u, 'ad_status', {}, V9_ADS_APP)).status, 'allowed');
+  assert.equal((await db.call(u, 'ensure_profile', {}, V9_ADS_APP)).next_ad_at, null);
 });
 
-test('ad safety: people who really use FastCompute watch 35 ads in 3 hours, then wait (no strike)', async () => {
+test('ad safety: people who really use FastCompute watch 35 ads in 3 hours, then wait (no strike)', async (t) => {
+  await allowOldApps(t); // (V0.0.1.9 is out of support since V0.0.2.0; the hub still has its ad rules)
   const u = await user('ads-real');
   await device(u, 'pc-ads-real'); // the PC app is open: real use
   await pastAds(u, humanAds(34));
@@ -1268,12 +1283,13 @@ test('ad safety: people who really use FastCompute watch 35 ads in 3 hours, then
   assert.match(n36.notice, /35 ads in 3 hours/);
   // The oldest of the 35 is about 9925 s old: room again in about 875 s.
   assert.ok(n36.retry_after_seconds > 850 && n36.retry_after_seconds < 900, `retry ${n36.retry_after_seconds}`);
-  assert.equal((await db.call(u, 'ad_status')).status, 'limit_reached');
+  assert.equal((await db.call(u, 'ad_status', {}, V9_ADS_APP)).status, 'limit_reached');
   assert.equal(await credits(u), 250 * CREDIT, 'only the 35th ad paid');
   assert.equal((await adProfile(u)).ad_strikes, 0);
 });
 
-test('ad safety: 35 ads in 3 hours with no real use is strike 1: ads pause for 6 hours', async () => {
+test('ad safety: 35 ads in 3 hours with no real use is strike 1: ads pause for 6 hours', async (t) => {
+  await allowOldApps(t); // (V0.0.1.9 is out of support since V0.0.2.0; the hub still has its ad rules)
   const u = await user('ads-bot');
   await pastAds(u, humanAds(33));
   const n34 = await claimAd(u, '10.20.0.2');
@@ -1281,7 +1297,7 @@ test('ad safety: 35 ads in 3 hours with no real use is strike 1: ads pause for 6
   assert.match(n34.notice, /take a break/, 'a warning before the limit for people who only watch ads');
 
   await db.query(`update profiles set next_ad_at = null where id = $1`, [u]);
-  assert.match((await db.call(u, 'ad_status')).notice, /take a break/);
+  assert.match((await db.call(u, 'ad_status', {}, V9_ADS_APP)).notice, /take a break/);
   const hit = await claimAd(u, '10.20.0.2');
   assert.equal(hit.status, 'banned_6h');
   assert.equal(hit.ok, false);
@@ -1297,12 +1313,13 @@ test('ad safety: 35 ads in 3 hours with no real use is strike 1: ads pause for 6
 
   // During the pause: ads answer banned_6h, everything else still works.
   assert.equal((await claimAd(u)).status, 'banned_6h');
-  assert.equal((await db.call(u, 'ad_status')).status, 'banned_6h');
-  assert.ok(await db.call(u, 'ensure_profile'));
+  assert.equal((await db.call(u, 'ad_status', {}, V9_ADS_APP)).status, 'banned_6h');
+  assert.ok(await db.call(u, 'ensure_profile', {}, V9_ADS_APP));
   assert.equal(await credits(u), 250 * CREDIT);
 });
 
-test('ad safety: strike 2 blocks the account for 90 days, strike 3 for good, and the IP rule counts them', async () => {
+test('ad safety: strike 2 blocks the account for 90 days, strike 3 for good, and the IP rule counts them', async (t) => {
+  await allowOldApps(t); // (V0.0.1.9 is out of support since V0.0.2.0; the hub still has its ad rules)
   const host = await user('ads-host');
   const hostDev = await device(host, 'pc-ads-host');
   const offer = await share(host, hostDev);
@@ -1323,9 +1340,9 @@ test('ad safety: strike 2 blocks the account for 90 days, strike 3 for good, and
   const left = secondsUntil(s2.ban_expires_at);
   assert.ok(left > 89.9 * 86400 && left <= 90 * 86400);
   assert.match(s2.notice, /blocked from FastCompute until \d\d \w{3} \d{4} because of using a bot or auto-clicker for ads/);
-  await assert.rejects(db.call(a, 'ensure_profile'),
+  await assert.rejects(db.call(a, 'ensure_profile', {}, V9_ADS_APP),
     /This Google account is banned from FastCompute until \d\d \w{3} \d{4} for using a bot or auto-clicker for ads\..*Support\.FastCompute@gmail\.com/);
-  assert.equal((await db.call(a, 'ad_status')).status, 'banned_90d', 'ad answers say so instead of failing');
+  assert.equal((await db.call(a, 'ad_status', {}, V9_ADS_APP)).status, 'banned_90d', 'ad answers say so instead of failing');
   assert.equal((await rental(r.rental_id)).end_reason, 'account_banned', 'a blocked account stops renting');
   assert.equal((await adProfile(a)).ip_offence_counted, true);
   assert.equal((await db.query(`select offences from ip_bans where ip = '10.9.9.9'`)).rows[0].offences, 1);
@@ -1336,9 +1353,9 @@ test('ad safety: strike 2 blocks the account for 90 days, strike 3 for good, and
   await pastAds(b, humanAds(34), '10.9.9.9');
   assert.equal((await claimAd(b, '10.9.9.9')).status, 'banned_90d');
   const neighbour = await user('ads-neighbour');
-  await assert.rejects(db.call(neighbour, 'ensure_profile', {}, { 'x-forwarded-for': '10.9.9.9' }),
+  await assert.rejects(db.call(neighbour, 'ensure_profile', {}, { ...V9_ADS_APP, 'x-forwarded-for': '10.9.9.9' }),
     /FastCompute is blocked on this internet connection until \d\d \w{3} \d{4} because of ad farming/);
-  assert.ok(await db.call(neighbour, 'ensure_profile', {}, { 'x-forwarded-for': '10.9.9.10' }));
+  assert.ok(await db.call(neighbour, 'ensure_profile', {}, { ...V9_ADS_APP, 'x-forwarded-for': '10.9.9.10' }));
 
   // After the 90 days, doing it again within 24 hours: blocked for good. Credits already given stay.
   const before = await credits(a);
@@ -1350,14 +1367,15 @@ test('ad safety: strike 2 blocks the account for 90 days, strike 3 for good, and
   assert.equal(s3.ban_expires_at, null);
   assert.equal(s3.retry_after_seconds, null);
   assert.match(s3.notice, /blocked from FastCompute for good because of using a bot or auto-clicker for ads/);
-  await assert.rejects(db.call(a, 'ensure_profile'), /banned from FastCompute for using a bot or auto-clicker for ads/);
+  await assert.rejects(db.call(a, 'ensure_profile', {}, V9_ADS_APP), /banned from FastCompute for using a bot or auto-clicker for ads/);
   assert.equal(await credits(a), before);
   const levels = (await db.query(`select level from ad_strikes where user_id = $1 order by id`, [a])).rows.map((x) => x.level);
   assert.deepEqual(levels, [2, 3]);
   assert.equal((await db.query(`select offences from ip_bans where ip = '10.9.9.11'`)).rows.length, 0, 'an account counts toward IP blocks once');
 });
 
-test('ad safety: forgiven once more than 24 hours after a strike, and forgotten 30 days after it ended', async () => {
+test('ad safety: forgiven once more than 24 hours after a strike, and forgotten 30 days after it ended', async (t) => {
+  await allowOldApps(t); // (V0.0.1.9 is out of support since V0.0.2.0; the hub still has its ad rules)
   const u = await user('ads-forgive');
   await db.query(`update profiles set ad_strikes = 1, ad_last_strike_at = now() - interval '2 days',
       ad_strike_ends_at = now() - interval '42 hours', ad_ban_until = now() - interval '42 hours' where id = $1`, [u]);
@@ -1386,7 +1404,8 @@ test('ad safety: forgiven once more than 24 hours after a strike, and forgotten 
   assert.equal((await adProfile(v)).ad_strikes, 1);
 });
 
-test('ad safety: 12 ads in a row with almost exactly the same gaps look like a script, even below the limit', async () => {
+test('ad safety: 12 ads in a row with almost exactly the same gaps look like a script, even below the limit', async (t) => {
+  await allowOldApps(t); // (V0.0.1.9 is out of support since V0.0.2.0; the hub still has its ad rules)
   const bot = await user('ads-script');
   await device(bot, 'pc-ads-script'); // even with real use
   await pastAds(bot, Array.from({ length: 11 }, (_, i) => 300.4 * (i + 1)));
@@ -1408,9 +1427,10 @@ test('ad safety: 12 ads in a row with almost exactly the same gaps look like a s
   assert.equal((await claimAd(few)).status, 'allowed');
 });
 
-test('ad safety: AdMob verified rewards pay once each; with SSV on, the app claim only checks', async () => {
+test('ad safety: AdMob verified rewards pay once each; with SSV on, the app claim only checks', async (t) => {
+  await allowOldApps(t); // (V0.0.1.9 is out of support since V0.0.2.0; the hub still has its ad rules)
   const u = await user('ads-ssv');
-  await db.call(u, 'ad_status', {}, { 'x-forwarded-for': '10.7.7.7' }); // remembers the app's IP
+  await db.call(u, 'ad_status', {}, { ...V9_ADS_APP, 'x-forwarded-for': '10.7.7.7' }); // remembers the app's IP
   const ssv = async (tx, who = u) => (await db.query(`select ssv_ad_reward($1, $2, 'unit-1') as j`, [tx, who])).rows[0].j;
   const paid = await ssv('tx-1');
   assert.equal(paid.status, 'allowed');
@@ -1439,7 +1459,8 @@ test('ad safety: AdMob verified rewards pay once each; with SSV on, the app clai
   }
 });
 
-test('ad safety: admin tools list strikes, clear them, and unbanning lifts a 90-day block', async () => {
+test('ad safety: admin tools list strikes, clear them, and unbanning lifts a 90-day block', async (t) => {
+  await allowOldApps(t); // (V0.0.1.9 is out of support since V0.0.2.0; the hub still has its ad rules)
   const u = await user('ads-admin');
   await pastAds(u, humanAds(34));
   assert.equal((await claimAd(u)).status, 'banned_6h');
@@ -1448,7 +1469,7 @@ test('ad safety: admin tools list strikes, clear them, and unbanning lifts a 90-
   await assert.rejects(db.call(u, 'admin_clear_ad_strikes', { p_who: 'ads-admin@local.test' }), /unknown function/);
   await db.query(`select admin_clear_ad_strikes('ads-admin@local.test')`);
   await db.query(`delete from ad_claims where user_id = $1`, [u]);
-  assert.equal((await db.call(u, 'ad_status')).status, 'allowed');
+  assert.equal((await db.call(u, 'ad_status', {}, V9_ADS_APP)).status, 'allowed');
   assert.equal((await adProfile(u)).ad_strikes, 0);
 
   const v = await user('ads-admin-90');
@@ -1457,14 +1478,15 @@ test('ad safety: admin tools list strikes, clear them, and unbanning lifts a 90-
   await pastAds(v, humanAds(34));
   assert.equal((await claimAd(v)).status, 'banned_90d');
   await db.query(`select admin_unban_account('ads-admin-90@local.test')`);
-  assert.ok(await db.call(v, 'ensure_profile'));
+  assert.ok(await db.call(v, 'ensure_profile', {}, V9_ADS_APP));
   assert.equal((await adProfile(v)).ad_strikes, 0);
 });
 
 // ---------------------------------------------------------------------------- v10: price limits, storage paid once, usernames
 
-// V0.0.1.7 knows the price limits and storage paid per GB; older apps (friends' V0.0.1.6 test builds, V0.0.1.4) don't.
-const NEW_APP = { 'x-fastcompute-version': '0.0.1.7' };
+// Apps from V0.0.1.7 know the price limits and storage paid per GB; older apps (friends' V0.0.1.6 test builds, V0.0.1.4)
+// don't. (V0.0.2.0 knows them too.)
+const NEW_APP = { 'x-fastcompute-version': '0.0.2.0' };
 const OLD_APP = { 'x-fastcompute-version': '0.0.1.6' };
 
 // Apps older than V0.0.1.7 are out of support since V0.0.1.8. The hub still has their rules, so these tests let them
@@ -1702,10 +1724,15 @@ test('admin_delete_account: ends the rentals, deletes the account and its data, 
   assert.deepEqual(await offerUsed(offer.id), { cores: 0, ram_gb: 0, disk_gb: 0 }, 'the host\'s space is free again');
   await assert.rejects(db.query(`select admin_delete_account('leaver@local.test')`), /no account leaver@local.test/);
 
-  // Signing in again later with the same Google account starts a new, empty account.
-  const back = await user('leaver');
+  // Signing in again later with the same Google account starts a new, empty account. v14: without a new free 200
+  // (only a scrambled code of the Google account was kept, never the e-mail), even on a PC that never gave it.
+  const { rows: kept14 } = await db.query('select id_hash from deleted_accounts');
+  assert.ok(kept14.some((k) => /^[0-9a-f]{64}$/.test(k.id_hash)), 'a scrambled code is kept');
+  assert.ok(!JSON.stringify(kept14).includes('leaver'), 'not the e-mail');
+  const back = await user('leaver', { pc: 'leaver-new-pc' });
   assert.notEqual(back, leaver);
-  assert.equal(await credits(back), 200 * CREDIT);
+  assert.equal(await credits(back), 0);
+  assert.deepEqual((await profile(back)).gift_note, 'rejoined');
 
   // Banned or blocked accounts stay until the ban ends (so a ban can't be dodged), unless the admin says so.
   const cheat = await user('leaver-cheat');
@@ -1905,7 +1932,7 @@ test('v10 upgrade: prices above the limits are lowered, storage gets a price per
     assert.deepEqual(await prices('offers', store.id), { gb: 2.5 * CREDIT, gb_day: 250000 }, 'storage: 10 days of the old price');
     assert.deepEqual(await prices('rentals', s.rental_id), { gb: 2.5 * CREDIT, gb_day: 250000 });
   }
-  assert.equal((await db.call(null, 'hub_info')).hub, 13);
+  assert.equal((await db.call(null, 'hub_info')).hub, 14);
 });
 // ---------------------------------------------------------------------------- v12: Ubuntu getting ready
 
@@ -1949,7 +1976,8 @@ test('v13: list_offers says how far a PC is with the newer Ubuntus (26.04, 26.10
   assert.deepEqual(await listed({ accel: 'tcg', ubuntu2604_state: 'ready', ubuntu2604_pct: 'abc' }), { ubuntu2604: { state: 'ready', pct: null } });
   assert.deepEqual(await listed({ accel: 'tcg', ubuntu_ready: true }), {}, 'an older app says nothing about them');
 });
-test('v12: a host before V0.0.1.9 rents out at most 15 cores (its mini-PCs crash with 16+), newer hosts any number', async () => {
+test('v12: a host before V0.0.1.9 rents out at most 15 cores (its mini-PCs crash with 16+), newer hosts any number', async (t) => {
+  await allowOldApps(t); // V0.0.1.8 is out of support since V0.0.2.0
   const OLD = { 'x-fastcompute-version': '0.0.1.8' };
   const oldHost = await user('cores-old-host');
   const oldDev = await device(oldHost, 'pc-cores-old');
@@ -1986,4 +2014,369 @@ test('v12: a host before V0.0.1.9 rents out at most 15 cores (its mini-PCs crash
   // Updating the app lifts the limit at its next sync.
   await db.call(oldHost, 'device_sync', { p_device: oldDev, p_info: { accel: 'whpx' } });
   assert.equal((await listed(null)).find((o) => o.offer_id === oldOffer.id).available.cores, 20);
+});
+
+// ---------------------------------------------------------------------------
+// v14: credit safety
+
+const NEW_ADS_APP = { 'x-fastcompute-version': '0.0.2.0' };
+
+test('v14 free credits: 200 once per PC or phone; more accounts on it get none; old apps get it after updating', async () => {
+  const a = await user('gift-a', { pc: 'gift-pc' });
+  const b = await user('gift-b', { pc: 'gift-pc' });
+  assert.equal(await credits(a), 200 * CREDIT);
+  assert.equal(await credits(b), 0, 'the 2nd account on that PC gets nothing');
+  assert.deepEqual((await db.call(b, 'ensure_profile', { p_pc_code: pcCode('gift-pc') })).gift, { given: false, at: null, note: 'pc_used' });
+  const pa = await db.call(a, 'ensure_profile', { p_pc_code: pcCode('gift-pc') });
+  assert.equal(pa.gift.given, true);
+  assert.equal(pa.credits_micro, 200 * CREDIT, 'exactly once');
+
+  // An app before V0.0.2.0 sends no code: nothing yet ("needs_update"), then the 200 with the first new code.
+  const old = await user('gift-old', { pc: null });
+  assert.equal(await credits(old), 0);
+  assert.equal((await db.call(old, 'ensure_profile')).gift.note, 'needs_update');
+  await db.call(old, 'ensure_profile', { p_pc_code: 'not-a-code' });
+  assert.equal(await credits(old), 0, 'something that is not a scrambled code counts as none');
+  assert.equal((await db.call(old, 'ensure_profile', { p_pc_code: pcCode('gift-old-new-pc') })).credits_micro, 200 * CREDIT);
+  // The same account on another new PC: no 2nd gift, and that PC's free 200 counts as used.
+  assert.equal((await db.call(old, 'ensure_profile', { p_pc_code: pcCode('gift-pc-2') })).credits_micro, 200 * CREDIT);
+  const c = await user('gift-c', { pc: 'gift-pc-2' });
+  assert.equal(await credits(c), 0);
+  const { rows } = await db.query("select count(*)::int as n from ledger where user_id = $1 and reason = 'signup_bonus'", [old]);
+  assert.equal(rows[0].n, 1);
+  // The hub keeps only scrambled codes, never a real PC or phone ID.
+  assert.ok((await db.query('select code_hash from pc_codes')).rows.every((r) => /^[0-9a-f]{64}$/.test(r.code_hash)));
+});
+
+test('v14 linked accounts: two accounts on the same PC or phone cannot rent from each other, and are never the backup', async () => {
+  const host = await user('link-host', { pc: 'link-pc' });
+  const sib = await user('link-sib', { pc: 'link-pc' }); // a brother or sister on the same PC
+  await db.query('update profiles set credits_micro = $2 where id = $1', [sib, 100 * CREDIT]);
+  const hostDev = await device(host, 'link-host-pc');
+  const sibDev = await device(sib, 'link-sib-pc');
+  const offer = await share(host, hostDev, { cores: 4, ram_gb: 8, disk_gb: 50 });
+  const sees = async (uid) => (await db.call(uid, 'list_offers', { p_kind: 'minipc', p_need: null, p_limit: 50 }))
+    .some((o) => o.offer_id === offer.id);
+  assert.equal(await sees(sib), false, 'they do not see each other\'s shares');
+  await assert.rejects(db.call(sib, 'create_rental', { p_offer: offer.id, p_renter_device: sibDev, p_spec: spec, p_backup: false }),
+    /You cannot rent from an account that uses the same computer or phone as you\./);
+  const other = await user('link-other');
+  assert.equal(await sees(other), true, 'everyone else does');
+
+  // The backup PC is never an account on the renter's own PC.
+  const renter = await user('link-renter', { pc: 'link-pc-2' });
+  const brother = await user('link-brother', { pc: 'link-pc-2' });
+  const renterDev = await device(renter, 'link-renter-pc');
+  const brotherDev = await device(brother, 'link-brother-pc');
+  await share(brother, brotherDev, { cores: 4, ram_gb: 8, disk_gb: 50 });
+  await db.query("update devices set last_seen = now() - interval '5 minutes' where id <> all($1::uuid[])", [[hostDev, renterDev, brotherDev]]);
+  const r = await db.call(renter, 'create_rental', { p_offer: offer.id, p_renter_device: renterDev, p_spec: spec, p_backup: true });
+  assert.equal((await rental(r.rental_id)).standby_device, null, 'the brother\'s PC is not the backup');
+  const helper = await user('link-helper');
+  const helperDev = await device(helper, 'link-helper-pc');
+  await share(helper, helperDev, { cores: 4, ram_gb: 8, disk_gb: 50 });
+  await rewind(r.rental_id, 60);
+  await db.call(host, 'report_usage', { p_rental: r.rental_id, p_device: hostDev, p_usage: { cpu_core_s: 30 } });
+  assert.equal((await rental(r.rental_id)).standby_device, helperDev, 'someone else\'s PC is');
+});
+
+test('v14 new accounts: what they earn waits 24 hours, then counts; after 7 different days of use it counts at once', async () => {
+  const host = await user('hold-host', { fresh: true });
+  const renter = await user('hold-renter');
+  const hostDev = await device(host, 'hold-host-pc');
+  const renterDev = await device(renter, 'hold-renter-pc');
+  const offer = await share(host, hostDev, { cores: 4, ram_gb: 8, disk_gb: 50 }, { cpu_core_h: 10 * CREDIT });
+  const r = await db.call(renter, 'create_rental', {
+    p_offer: offer.id, p_renter_device: renterDev, p_spec: { cores: 2, ram_gb: 1, disk_gb: 1 }, p_backup: false,
+  });
+  await rewind(r.rental_id, 3600);
+  const rep = await db.call(host, 'report_usage', {
+    p_rental: r.rental_id, p_device: hostDev, p_usage: { cpu_core_s: 2 * 3600, net_gb: 50 },
+  });
+  // 2 core-hours at 10 credits = 20; the host keeps half. Internet is never charged (a mini-PC uses the renter's own).
+  assert.equal(rep.earned_micro, 10 * CREDIT);
+  assert.equal(await credits(renter), 180 * CREDIT, '20 credits, nothing for 50 GB of internet');
+  assert.equal(await credits(host), 200 * CREDIT, 'on hold, not counted yet');
+  let p = await db.call(host, 'ensure_profile', { p_pc_code: pcCode('hold-host') });
+  assert.deepEqual([p.held_micro, p.new_account, p.use_days, Number(p.cash_hours)], [10 * CREDIT, true, 1, 0]);
+  assert.ok(secondsUntil(p.held_until) > 24 * 3600 - 120 && secondsUntil(p.held_until) <= 24 * 3600, 'counts in 24 hours');
+  assert.equal((await db.call(host, 'list_ledger', { p_limit: 1 }))[0].hold_state, 'held');
+
+  // 24 hours later it counts (at the next sign-in, sync or rental).
+  await db.query("update ledger set hold_until = now() - interval '1 second' where user_id = $1 and hold_state = 'held'", [host]);
+  await db.call(host, 'device_sync', { p_device: hostDev });
+  assert.equal(await credits(host), 210 * CREDIT);
+  p = await db.call(host, 'ensure_profile', { p_pc_code: pcCode('hold-host') });
+  assert.deepEqual([p.held_micro, p.held_until], [0, null]);
+  assert.equal((await db.call(host, 'list_ledger', { p_limit: 1 }))[0].hold_state, 'released');
+
+  // Days of use count once a day; after 7 different days the account is not new and earnings count at once.
+  await db.call(host, 'device_sync', { p_device: hostDev });
+  assert.equal((await profile(host)).use_days, 1, 'the same day counts once');
+  for (let i = 0; i < 6; i++) {
+    await db.query('update profiles set last_use_day = current_date - 1 where id = $1', [host]);
+    await db.call(host, 'device_sync', { p_device: hostDev });
+  }
+  p = await db.call(host, 'ensure_profile', { p_pc_code: pcCode('hold-host') });
+  assert.deepEqual([p.use_days, p.new_account], [7, false]);
+  await rewind(r.rental_id, 1800);
+  await db.call(host, 'report_usage', { p_rental: r.rental_id, p_device: hostDev, p_usage: { cpu_core_s: 2 * 1800 } });
+  assert.equal(await credits(host), 215 * CREDIT, 'at once');
+});
+
+test('v14 use check: a host that reports far more CPU than the renter measured goes on the cheat list, once', async () => {
+  const host = await user('check-host');
+  const renter = await user('check-renter');
+  const hostDev = await device(host, 'check-host-pc');
+  const renterDev = await device(renter, 'check-renter-pc');
+  const offer = await share(host, hostDev, { cores: 8, ram_gb: 16, disk_gb: 100 });
+  const r = await db.call(renter, 'create_rental', {
+    p_offer: offer.id, p_renter_device: renterDev, p_spec: { cores: 4, ram_gb: 2, disk_gb: 5 }, p_backup: false,
+  });
+  await rewind(r.rental_id, 1800);
+  // The host says all 4 cores were busy for 30 minutes; the renter's mini-PC saw almost nothing.
+  await db.call(host, 'report_usage', { p_rental: r.rental_id, p_device: hostDev, p_usage: { cpu_core_s: 4 * 1800 } });
+  const charged = await credits(renter);
+  await assert.rejects(db.call(host, 'report_renter_usage', { p_rental: r.rental_id, p_usage: { period_s: 1800, cpu_s: 60 } }),
+    /not your rental/);
+  assert.deepEqual(await db.call(renter, 'report_renter_usage', { p_rental: r.rental_id, p_usage: { period_s: 1800, cpu_s: 60 } }),
+    { ok: true });
+  await db.call(renter, 'report_renter_usage', { p_rental: r.rental_id, p_usage: { period_s: 300, cpu_s: 10 } });
+  const { rows } = await db.query('select user_id, kind, status, details from cheat_flags where rental_id = $1', [r.rental_id]);
+  assert.equal(rows.length, 1, 'once per rental');
+  assert.deepEqual([rows[0].user_id, rows[0].kind, rows[0].status, Number(rows[0].details.host_cores_busy)],
+    [host, 'use_mismatch', 'open', 4]);
+  assert.equal(await credits(renter), charged, 'it changes no credits by itself (a person decides)');
+  const report = (await db.query('select * from admin_credit_cheat_report(7)')).rows;
+  assert.ok(report.some((x) => x.kind === 'use_mismatch' && x.account === 'check-host@local.test'
+    && x.other_account === 'check-renter@local.test'));
+
+  // A fair host (about what the renter measured, plus a little for running the mini-PC) is never listed.
+  const fair = await db.call(renter, 'create_rental', {
+    p_offer: offer.id, p_renter_device: renterDev, p_spec: { cores: 2, ram_gb: 2, disk_gb: 5 }, p_backup: false,
+  });
+  await rewind(fair.rental_id, 1800);
+  await db.call(host, 'report_usage', { p_rental: fair.rental_id, p_device: hostDev, p_usage: { cpu_core_s: 1.2 * 1800 } });
+  await db.call(renter, 'report_renter_usage', { p_rental: fair.rental_id, p_usage: { period_s: 1800, cpu_s: 1800 } });
+  assert.equal((await db.query('select count(*)::int as n from cheat_flags where rental_id = $1', [fair.rental_id])).rows[0].n, 0);
+
+  // The renter's measurements are kept 7 days (Privacy page).
+  await db.query("update renter_reports set created_at = now() - interval '8 days' where rental_id = $1", [fair.rental_id]);
+  await db.query('select _delete_old_records()');
+  assert.equal((await db.query('select count(*)::int as n from renter_reports where rental_id = $1', [fair.rental_id])).rows[0].n, 0);
+});
+
+test('v14 take back: from credits on hold first; the first time a warning, the next time a ban', async () => {
+  const host = await user('cheat-host', { fresh: true });
+  const renter = await user('cheat-renter');
+  const hostDev = await device(host, 'cheat-host-pc');
+  const renterDev = await device(renter, 'cheat-renter-pc');
+  const offer = await share(host, hostDev, { cores: 4, ram_gb: 8, disk_gb: 50 }, { cpu_core_h: 10 * CREDIT });
+  const r = await db.call(renter, 'create_rental', {
+    p_offer: offer.id, p_renter_device: renterDev, p_spec: { cores: 2, ram_gb: 1, disk_gb: 1 }, p_backup: false,
+  });
+  await rewind(r.rental_id, 3600);
+  await db.call(host, 'report_usage', { p_rental: r.rental_id, p_device: hostDev, p_usage: { cpu_core_s: 7200 } }); // 10 on hold
+  await assert.rejects(db.call(host, 'admin_take_back', { p_who: 'cheat-host@local.test', p_credits: 4 }), /unknown function/,
+    'apps cannot call it');
+  const first = (await db.query("select admin_take_back('cheat-host@local.test', 4) as j")).rows[0].j;
+  assert.deepEqual([first.taken_back_micro, first.from_hold_micro, first.warned, first.banned], [4 * CREDIT, 4 * CREDIT, true, false]);
+  const p = await db.call(host, 'ensure_profile', { p_pc_code: pcCode('cheat-host') });
+  assert.deepEqual([p.held_micro, p.credits_micro], [6 * CREDIT, 200 * CREDIT], 'the rest stays on hold, credits untouched');
+  assert.ok(Date.parse(p.cheat_warned_at) > Date.now() - 60e3, 'the phone app (no inbox) sees the warning in the profile');
+  const inbox = (await db.call(host, 'device_sync', { p_device: hostDev })).inbox;
+  assert.ok(inbox.some((i) => i.kind === 'cheat_warning' && /only warning/.test(i.payload.text)), 'told in the app');
+
+  const second = (await db.query("select admin_take_back('cheat-host@local.test', 26, 'faking usage') as j")).rows[0].j;
+  assert.deepEqual([second.taken_back_micro, second.from_hold_micro, second.warned, second.banned],
+    [26 * CREDIT, 6 * CREDIT, false, true]);
+  assert.equal(await credits(host), 180 * CREDIT, 'what was not on hold came from their credits');
+  await assert.rejects(db.call(host, 'ensure_profile'), /banned from FastCompute for faking usage/);
+});
+
+test('v14 ads (apps V0.0.2.0+): no limit, still 5 minutes apart, and "Still here?" after 3 hours without a break', async () => {
+  const u = await user('ads-new');
+  const claim = () => db.call(u, 'claim_ad_reward', {}, NEW_ADS_APP);
+  const first = await claim();
+  assert.deepEqual([first.status, first.ok, first.window_limit], ['allowed', true, null]);
+  assert.equal((await claim()).status, 'cooldown_active', 'still 5 minutes apart');
+  // 40 more ads over 3 hours and 15 minutes (more than the old limit of 35), never a break of 20 minutes.
+  await pastAds(u, Array.from({ length: 40 }, (_, i) => 300 + i * 290 + (i % 5) * 17));
+  const asked = await db.call(u, 'ad_status', {}, NEW_ADS_APP);
+  assert.equal(asked.status, 'still_here');
+  assert.match(asked.notice, /Still here\?/);
+  const notPaid = await claim();
+  assert.deepEqual([notPaid.status, notPaid.ok], ['still_here', false], 'no ad pays until they tap Keep going');
+  await db.query("update profiles set ad_still_asked_at = now() - interval '2 seconds' where id = $1", [u]);
+  assert.equal((await db.call(u, 'ad_keep_going', {}, NEW_ADS_APP)).status, 'allowed');
+  const paid = await claim();
+  assert.deepEqual([paid.status, paid.ok], ['allowed', true]);
+  // A 20-minute break starts a new 3 hours.
+  const v = await user('ads-new-break');
+  await pastAds(v, [60, ...Array.from({ length: 40 }, (_, i) => 1300 + i * 290)]);
+  assert.equal((await db.call(v, 'ad_status', {}, NEW_ADS_APP)).status, 'allowed');
+});
+
+test('v14 ads: tapping "Keep going" faster than anyone can read the question is a bot strike', async () => {
+  const u = await user('ads-new-bot');
+  await pastAds(u, Array.from({ length: 40 }, (_, i) => 60 + i * 290 + (i % 5) * 17));
+  assert.equal((await db.call(u, 'ad_status', {}, NEW_ADS_APP)).status, 'still_here');
+  assert.equal((await db.call(u, 'ad_keep_going', {}, NEW_ADS_APP)).status, 'banned_6h');
+  assert.equal((await adProfile(u)).ad_strikes, 1);
+  assert.deepEqual((await db.query('select reason from ad_strikes where user_id = $1', [u])).rows.map((x) => x.reason), ['tap']);
+});
+
+test('v14 upgrade: accounts from before v14 keep their credits, count as having had the free 200, and are not new', async () => {
+  const old = await HubDb.open();
+  try {
+    const uid = await old.upsertUser({ provider: 'dev', sub: 'pre14', email: 'pre14@local.test', meta: {} });
+    // An account made by hub v13: the 200 in its credit history, no v14 fields.
+    await old.query("insert into profiles (id, display_name, alias, credits_micro) values ($1, 'pre14', 'P14A', 200000000)", [uid]);
+    await old.query("insert into ledger (user_id, delta_micro, reason) values ($1, 200000000, 'signup_bonus')", [uid]);
+    const setupSql = fs.readFileSync(path.join(__dirname, '..', 'supabase', 'setup.sql'), 'utf8');
+    await old.db.exec(setupSql);
+    await old.db.exec(setupSql);
+    const { rows } = await old.query('select gift_at is not null as gifted, use_days, credits_micro from profiles where id = $1', [uid]);
+    assert.deepEqual([rows[0].gifted, rows[0].use_days, Number(rows[0].credits_micro)], [true, 7, 200 * CREDIT]);
+    // Updating the app (it now sends a PC code): no 2nd 200, and that PC's free 200 counts as used.
+    const p = await old.call(uid, 'ensure_profile', { p_pc_code: pcCode('pre14-pc') });
+    assert.deepEqual([p.credits_micro, p.new_account], [200 * CREDIT, false]);
+    assert.equal((await old.query('select gift_user from pc_codes where code_hash = $1', [pcCode('pre14-pc')])).rows[0].gift_user, uid);
+  } finally {
+    await old.close();
+  }
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// v14: the private relay (Cloudflare TURN). The hub hands relay passes only to the PCs of a running rental and passes
+// their connection setup messages; Cloudflare is called with the http extension (a fake one here).
+
+const pubkeyOf = async (dev) => (await db.query('select pubkey from devices where id = $1', [dev])).rows[0].pubkey;
+const setRelay = async (...args) => (await db.query(
+  'select admin_set_relay($1, $2, $3, $4::jsonb, $5) as j', [args[0], args[1] ?? null, args[2] ?? null,
+    args[3] === undefined || args[3] === null ? null : JSON.stringify(args[3]), args.length > 4 ? args[4] : 900])).rows[0].j;
+
+async function relayRental(name) {
+  const host = await user(`${name}-host`);
+  const hostDev = await device(host, `${name}-hpc`);
+  const offer = await share(host, hostDev, { cores: 2, ram_gb: 2, disk_gb: 10 });
+  const renter = await user(`${name}-renter`);
+  const renterDev = await device(renter, `${name}-rpc`);
+  const r = await db.call(renter, 'create_rental', {
+    p_offer: offer.id, p_renter_device: renterDev, p_spec: { cores: 1, ram_gb: 1, disk_gb: 5 }, p_backup: false,
+  });
+  return { host, hostDev, renter, renterDev, rental: r.rental_id };
+}
+
+test('relay: off at first; then passes and setup messages only for the PCs of a running rental', async () => {
+  const x = await relayRental('relay1');
+  assert.equal((await db.call(null, 'hub_info')).relay, false, 'the relay is off until an admin saves a key');
+  assert.deepEqual(await db.call(x.renter, 'relay_ticket', { p_rental: x.rental, p_device: x.renterDev }), { relay: false });
+  assert.equal((await db.call(x.renter, 'device_sync', { p_device: x.renterDev })).relay.on, false);
+
+  const servers = [{ urls: ['turn:127.0.0.1:3478?transport=udp'], username: 'u1', credential: 'p1' }];
+  assert.equal((await setRelay('static', null, null, servers)).relay, 'static');
+  assert.equal((await db.call(null, 'hub_info')).relay, true);
+  const t = await db.call(x.renter, 'relay_ticket', { p_rental: x.rental, p_device: x.renterDev });
+  assert.deepEqual([t.relay, t.ice_servers], [true, servers]);
+  assert.ok(Date.parse(t.expires_at) > Date.now() + 11 * 3600e3, 'a pass works for 12 hours');
+  assert.equal((await db.call(x.host, 'relay_ticket', { p_rental: x.rental, p_device: x.hostDev })).relay, true);
+  const stranger = await user('relay1-stranger');
+  const strangerDev = await device(stranger, 'relay1-spc');
+  await assert.rejects(db.call(stranger, 'relay_ticket', { p_rental: x.rental, p_device: strangerDev }), /not your rental/);
+  await assert.rejects(db.call(stranger, 'relay_ticket', { p_rental: x.rental, p_device: x.renterDev }), /unknown device/);
+
+  // The renter's offer goes to the host's PC only (the hub knows it by its public key), and is gone once read.
+  const hostKey = await pubkeyOf(x.hostDev);
+  const renterKey = await pubkeyOf(x.renterDev);
+  const offer = { t: 'offer', sdp: 'v=0 (relay candidates only)' };
+  const sent = await db.call(x.renter, 'relay_send', { p_rental: x.rental, p_device: x.renterDev, p_to: hostKey, p_link: 'a1b2c3d4e5f60718', p_payload: offer });
+  assert.ok(sent.id > 0);
+  assert.equal((await db.call(x.host, 'device_sync', { p_device: x.hostDev })).relay.waiting, 1);
+  const box = await db.call(x.host, 'relay_inbox', { p_device: x.hostDev, p_after: 0 });
+  assert.deepEqual(box.map((m) => [m.rental_id, m.from, m.link, m.payload]), [[x.rental, renterKey, 'a1b2c3d4e5f60718', offer]]);
+  assert.deepEqual(await db.call(x.renter, 'relay_inbox', { p_device: x.renterDev, p_after: 0 }), [], 'not for the sender');
+  assert.deepEqual(await db.call(x.host, 'relay_inbox', { p_device: x.hostDev, p_after: box[0].id }), [], 'read ones are deleted');
+  await db.call(x.host, 'relay_send', { p_rental: x.rental, p_device: x.hostDev, p_to: renterKey, p_link: 'a1b2c3d4e5f60718', p_payload: { t: 'answer', sdp: 'x' } });
+  assert.equal((await db.call(x.renter, 'relay_inbox', { p_device: x.renterDev })).length, 1);
+
+  await assert.rejects(db.call(stranger, 'relay_send', { p_rental: x.rental, p_device: strangerDev, p_to: hostKey, p_link: 'a1b2c3d4e5f60718', p_payload: offer }), /not your rental/);
+  await assert.rejects(db.call(x.renter, 'relay_send', { p_rental: x.rental, p_device: x.renterDev, p_to: await pubkeyOf(strangerDev), p_link: 'a1b2c3d4e5f60718', p_payload: offer }), /not part of this rental/);
+  await assert.rejects(db.call(x.renter, 'relay_send', { p_rental: x.rental, p_device: x.renterDev, p_to: hostKey, p_link: 'NOT-HEX!', p_payload: offer }), /bad link/);
+  await assert.rejects(db.call(x.renter, 'relay_send', { p_rental: x.rental, p_device: x.renterDev, p_to: hostKey, p_link: 'a1b2c3d4e5f60718', p_payload: { t: 'x'.repeat(20001) } }), /bad relay message/);
+
+  // Clients never see the relay key, the passes or other people's messages.
+  const asClient = (sql) => db.db.transaction(async (tx) => {
+    await tx.query(`select set_config('request.jwt.claim.sub', $1, true)`, [stranger]);
+    await tx.query('set local role authenticated');
+    return tx.query(sql);
+  });
+  await assert.rejects(asClient('select * from relay_config'), /permission denied/);
+  await assert.rejects(asClient('select * from relay_tickets'), /permission denied/);
+  assert.equal((await asClient('select * from relay_signals')).rows.length, 0, 'only messages to my own PCs');
+  await assert.rejects(db.call(x.host, 'admin_set_relay', { p_provider: 'off' }), /unknown function/);
+
+  // When the rental ends: no more passes or messages, and the waiting ones are gone.
+  await db.call(x.renter, 'relay_send', { p_rental: x.rental, p_device: x.renterDev, p_to: hostKey, p_link: 'a1b2c3d4e5f60719', p_payload: offer });
+  await db.call(x.renter, 'end_rental', { p_rental: x.rental });
+  assert.equal((await db.query('select count(*)::int as n from relay_signals where rental_id = $1', [x.rental])).rows[0].n, 0);
+  await assert.rejects(db.call(x.renter, 'relay_ticket', { p_rental: x.rental, p_device: x.renterDev }), /ended/);
+  await assert.rejects(db.call(x.renter, 'relay_send', { p_rental: x.rental, p_device: x.renterDev, p_to: hostKey, p_link: 'a1b2c3d4e5f60718', p_payload: offer }), /ended/);
+  await setRelay('off');
+  assert.equal((await db.call(null, 'hub_info')).relay, false);
+});
+
+test('relay: Cloudflare passes from the hub, a key check, the monthly limit and cancelling passes of ended rentals', async () => {
+  // A fake Cloudflare (the http extension is not in the test database): it logs calls and answers like Cloudflare.
+  await db.query(`create table if not exists relay_http_log (n serial, method text, url text, token text, body text)`);
+  await db.query(`create or replace function public._relay_http(p_method text, p_url text, p_token text, p_body text, p_timeout_ms int,
+                                                               out status int, out content text)
+    language plpgsql volatile as $f$
+    begin
+      insert into relay_http_log (method, url, token, body) values (p_method, p_url, p_token, p_body);
+      status := coalesce(nullif(current_setting('fc.fake_cf_status', true), '')::int, 201);
+      content := json_build_object('iceServers', json_build_array(
+        json_build_object('urls', json_build_array('stun:stun.cloudflare.com:3478')),
+        json_build_object('urls', json_build_array('turn:turn.cloudflare.com:3478?transport=udp', 'turns:turn.cloudflare.com:443?transport=tcp'),
+                          'username', 'cf-user-' || lpad((select count(*) from relay_http_log)::text, 6, '0'), 'credential', 'cfpass')))::text;
+    end $f$`);
+  const keyId = '2b9c5ee75e3a45f034f2a9d688661035';
+  const secret = '1343cc60164de434e91fb662a6303594af2626442877167f2d84be7ba4fde842';
+
+  await db.query(`select set_config('fc.fake_cf_status', '401', false)`);
+  const bad = await setRelay('cloudflare', keyId, secret);
+  assert.equal(bad.relay, 'off', 'a key that does not work leaves the relay off');
+  assert.match(bad.problem, /said no \(401\)/);
+  assert.equal((await db.call(null, 'hub_info')).relay, false);
+  await db.query(`select set_config('fc.fake_cf_status', '', false)`);
+  await assert.rejects(setRelay('cloudflare', 'not-a-key', secret), /Paste the TURN key id/);
+  assert.deepEqual(await setRelay('cloudflare', keyId, secret, null, 2), { relay: 'cloudflare', works: true, month_gb_limit: 2 });
+
+  const x = await relayRental('relay2');
+  const t = await db.call(x.renter, 'relay_ticket', { p_rental: x.rental, p_device: x.renterDev });
+  assert.equal(t.relay, true);
+  assert.equal(t.ice_servers.length, 1, 'only the TURN servers (the app never uses STUN: no direct lines)');
+  assert.equal(t.ice_servers[0].credential, 'cfpass');
+  const log = (await db.query('select method, url, token, body from relay_http_log order by n')).rows;
+  assert.deepEqual(log.at(-1), {
+    method: 'POST', url: `https://rtc.live.cloudflare.com/v1/turn/keys/${keyId}/credentials/generate-ice-servers`,
+    token: secret, body: '{"ttl": 43200}',
+  });
+
+  // The monthly limit: 2 GB went through the relay, so no more passes (the apps use Tor).
+  await db.call(x.renter, 'relay_report', { p_device: x.renterDev, p_bytes: 1.5e9 });
+  await db.call(x.host, 'relay_report', { p_device: x.hostDev, p_bytes: 0.6e9 });
+  assert.deepEqual(await db.call(x.renter, 'relay_ticket', { p_rental: x.rental, p_device: x.renterDev }), { relay: false, reason: 'month_limit' });
+  await db.query('delete from relay_usage');
+
+  // The rental ends: the next pass anyone gets also cancels its pass at Cloudflare.
+  await db.call(x.renter, 'end_rental', { p_rental: x.rental });
+  const y = await relayRental('relay3');
+  await db.call(y.renter, 'relay_ticket', { p_rental: y.rental, p_device: y.renterDev });
+  const revoke = (await db.query(`select url from relay_http_log where url like '%/revoke' order by n`)).rows.map((r) => r.url);
+  assert.deepEqual(revoke, [`https://rtc.live.cloudflare.com/v1/turn/keys/${keyId}/credentials/${t.ice_servers[0].username}/revoke`]);
+  assert.ok((await db.query('select revoked_at from relay_tickets where username = $1', [t.ice_servers[0].username])).rows[0].revoked_at);
+  const status = (await db.query('select admin_relay_status() as j')).rows[0].j;
+  assert.equal(status.relay, 'cloudflare');
+  await setRelay('off');
 });

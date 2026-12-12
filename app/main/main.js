@@ -32,6 +32,10 @@ const DEFAULT_HUB = 'ws://127.0.0.1:8787';
 
 app.setPath('userData', path.join(DATA_ROOT, 'electron', PROFILE));
 app.setAppUserModelId('FastCompute');
+// Direct lines (engine/net/relay.js, Private mode off) offer this PC's real local addresses instead of the random
+// ".local" names Chromium hides them behind, so two PCs on the same home network find each other without going round
+// the router. (Relay links never send these addresses: relay.js strips them.)
+app.commandLine.appendSwitch('disable-features', 'WebRtcHideLocalIpsWithMdns');
 registerSchemes(protocol);
 
 let win = null;
@@ -44,6 +48,7 @@ let quitting = false;
 let engineStopped = false;
 let lastState = null;
 let gpuRunner = null;
+let relayRunner = null;
 const pending = new Map();
 let nextId = 1;
 
@@ -78,10 +83,11 @@ hotfix.setLog(log);
 // ---------------------------------------------------------------------------- hotfix on trial
 
 // A hotfix that was just put in (app/main/hotfix-boot.js) stays only when FastCompute runs fine with it: the engine
-// started, the window talked to it and nothing broke for a minute. Two engine crashes, a broken window or no start
-// within 5 minutes take it back out, and FastCompute starts again as it was before.
+// started, the window talked to it and nothing broke for 15 seconds. Two engine crashes, a broken window or no start
+// within 5 minutes take it back out, and FastCompute starts again as it was before. Closing FastCompute normally
+// (Quit, or Windows shutting down) during the trial does not count as a failed start (only crashes do).
 const trial = hotfix.status().trial;
-const TRIAL_OK_MS = 60 * 1000;
+const TRIAL_OK_MS = 15 * 1000;
 const TRIAL_START_MS = 5 * 60 * 1000;
 let trialFailures = 0;
 let trialEngineUp = false;
@@ -121,6 +127,15 @@ function undoHotfix(reason) {
   trialDone = true;
   clearTimeout(trialOkTimer);
   restartApp({ afterEngineStopped: () => hotfix.rollback(reason) });
+}
+// A normal close while the hotfix is on trial: this start does not count against it, but only if FastCompute really
+// started with it (the engine and the window were up, nothing failed) and only the 15-second wait was cut short. A
+// start that never worked still counts, so a hotfix that breaks the start is taken out after a few tries.
+function trialCleanExit() {
+  if (!trial || trialDone || trialFailures > 0 || !(trialEngineUp && trialUiUp)) return;
+  trialDone = true;
+  clearTimeout(trialOkTimer);
+  hotfix.cleanExit();
 }
 
 // ---------------------------------------------------------------------------- config + local test hub
@@ -358,11 +373,21 @@ async function handleBridge({ op, args = {} }) {
       if (!safeStorage.isEncryptionAvailable()) throw new Error('Windows secret storage is not available');
       return safeStorage.encryptString(String(args.text)).toString('base64');
     case 'unprotect':
-      return safeStorage.decryptString(Buffer.from(String(args.blob), 'base64'));
+      try {
+        return safeStorage.decryptString(Buffer.from(String(args.blob), 'base64'));
+      } catch (e) {
+        // "unreadable:" = Windows can't open this blob at all (not a passing problem): the engine then starts with a new
+        // key instead of not starting (engine/profile.js unlockSecrets).
+        throw new Error(safeStorage.isEncryptionAvailable() ? `unreadable: ${e.message}` : e.message);
+      }
     case 'gpuRun':
       return getGpuRunner().run(args);
     case 'gpuInfo':
       return getGpuRunner().info();
+    // The private relay (engine/net/relay.js): opens the hidden WebRTC window and sends the engine a MessagePort to it.
+    case 'relayStart':
+      if (!relayRunner) relayRunner = require('./relay-runner').createRelayRunner({ log: (l) => log(`relay: ${l}`) });
+      return relayRunner.start(engineProc);
     case 'setLoginItem': {
       const extra = ['--hidden', `--profile=${PROFILE}`];
       app.setLoginItemSettings(app.isPackaged
@@ -557,6 +582,8 @@ function createWindow() {
       tray.displayBalloon?.({ title: 'FastCompute is still running', content: 'Your sharing and rentals keep going. Right-click the tray icon to quit.' });
     }
   });
+  // Windows is shutting down or signing out (it may not wait for a normal quit): not a failed start of a hotfix.
+  win.on('session-end', () => trialCleanExit());
   win.loadURL('fc://app/index.html');
 }
 
@@ -576,7 +603,8 @@ ipcMain.handle('fc:call', async (event, method, params) => {
 // When it is ready, the main window opens the computer (terminal or Ubuntu desktop) and the small window closes.
 // Closing it does not stop the computer. Ops (window.fc.window(op, args)):
 //   openBoot { rentalId }      opens (or brings to the front) the window for that mini-PC
-//   openComputer { rentalId }  shows the main window and asks it to open that computer (event 'app.openComputer')
+//   openComputer { rentalId, auto }  shows the main window and asks it to open that computer (event 'app.openComputer';
+//                              auto = the window's own timer: skipped there if the user already opened that computer)
 //   close                      closes the calling "Starting your computer" window
 const bootWins = new Map(); // rentalId -> BrowserWindow
 const cleanRentalId = (v) => (typeof v === 'string' && /^[\w-]{1,80}$/.test(v) ? v : null);
@@ -620,11 +648,11 @@ function openBootWindow(rentalId) {
   bw.loadURL(`fc://app/boot.html?id=${encodeURIComponent(rentalId)}`);
 }
 
-function openComputerInMain(rentalId) {
+function openComputerInMain(rentalId, auto) {
   const fresh = !win || win.isDestroyed();
   showWindow();
   const send = () => {
-    if (win && !win.isDestroyed()) win.webContents.send('fc:event', 'app.openComputer', { rentalId });
+    if (win && !win.isDestroyed()) win.webContents.send('fc:event', 'app.openComputer', { rentalId, auto: auto === true });
   };
   if (fresh || win.webContents.isLoading()) win.webContents.once('did-finish-load', send);
   else send();
@@ -644,7 +672,7 @@ ipcMain.handle('fc:window', async (event, op, args) => {
     case 'openComputer': {
       const id = cleanRentalId(a.rentalId);
       if (!id) throw new Error('unknown computer');
-      openComputerInMain(id);
+      openComputerInMain(id, a.auto === true);
       return null;
     }
     case 'close': {
@@ -715,6 +743,7 @@ if (!app.hasSingleInstanceLock() && !app.requestSingleInstanceLock()) {
 
   app.on('before-quit', (e) => {
     quitting = true;
+    trialCleanExit();
     if (engineStopped) return;
     e.preventDefault();
     stopEngine().finally(() => {
@@ -729,6 +758,11 @@ if (!app.hasSingleInstanceLock() && !app.requestSingleInstanceLock()) {
       }
       try {
         gpuRunner?.close();
+      } catch {
+        // ignore
+      }
+      try {
+        relayRunner?.close();
       } catch {
         // ignore
       }

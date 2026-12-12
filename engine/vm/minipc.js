@@ -16,6 +16,7 @@ const { Qmp } = require('./qmp');
 const { buildFatImage } = require('./fat');
 const { ensureBaseImage } = require('./base-image');
 const { procStats, processInfo, pidAlive } = require('./proc-stats');
+const lowrights = require('./lowrights');
 
 const fsp = fs.promises;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -206,6 +207,8 @@ class MiniPC extends EventEmitter {
       const accel = await qemu.resolveAccel(this.accel);
       this.accelUsed = accel;
       this._checkAborted();
+      // Low rights: QEMU may only write in this mini-PC's own folder (engine/vm/lowrights.js).
+      this.lowRights = await lowrights.prepare({ exe: paths.qemuSystemExe(), dirs: [this.dir], log: (l) => this.log(l) });
       await this._launch(accel);
       await this._waitForSsh(t0 + this.bootTimeoutMs);
       this.bootMs = Date.now() - t0;
@@ -616,6 +619,10 @@ class MiniPC extends EventEmitter {
     const qmp = this._qmp;
     const info = await qemu.imageInfo(data, { shared: true });
     await qemu.qemuImg(['create', '-q', '-f', 'qcow2', part, String(info['virtual-size'])]);
+    // A low-rights QEMU may only write its own folder: the backup file (made elsewhere) is opened up for it while it
+    // writes, and set back to normal before anyone uses it (engine/vm/lowrights.js).
+    const lowTarget = !!this.lowRights;
+    if (lowTarget) await lowrights.labelFile(part, 'Low');
     const node = `fcbk${Date.now().toString(36)}`;
     const jobId = `${node}job`;
     let jobError = null;
@@ -688,6 +695,8 @@ class MiniPC extends EventEmitter {
         }
       }
     }
+    // Only after a good backup (a failed one is deleted): back to normal rights, or the backup does not count.
+    if (lowTarget) await lowrights.labelFile(part, 'Medium');
   }
 
   /** Brings an encrypted data-disk backup into place (first start on a standby host). */

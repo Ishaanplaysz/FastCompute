@@ -74,7 +74,8 @@ test('switching accounts on one PC (local hub)', async (t) => {
   const bob = e.user.id;
   assert.notEqual(bob, alice);
   assert.deepEqual(list(), ['bob*', 'alice']);
-  assert.equal(e.state().user.credits, 200);
+  assert.equal(e.state().user.credits, 0, 'the free 200 credits come once per PC: alice got them');
+  assert.deepEqual(e.state().user.gift, { given: false, note: 'pc_used' });
   assert.equal(e.profile.settings.sharing.minipc.enabled, false, 'switching stops sharing on this PC');
   const { rows } = await hub.db.query('select state from rentals where id = $1', [rentalId]);
   assert.equal(rows[0].state, 'ended', "switching stopped alice's rental on this PC");

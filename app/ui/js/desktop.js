@@ -23,9 +23,11 @@
     again.addEventListener('click', () => {
       if (session) connect(session);
     });
-    const cover = h('div', { class: 'desktop-cover', id: 'desktop-cover', role: 'status', aria: { live: 'polite' } }, coverText, coverBar, again);
+    const coverIcon = h('span', { class: 'desktop-cover-icon', aria: { hidden: 'true' } }, FC.icon('desktop', 30));
+    const cover = h('div', { class: 'desktop-cover', id: 'desktop-cover', role: 'status', aria: { live: 'polite' } }, coverIcon, coverText, coverBar, again);
     const stage = h('div', { class: 'desktop-stage', id: 'desktop-stage' }, cover);
-    layer.append(h('div', { class: 'term-bar' }, h('div', { class: 'term-titles' }, title, hint), status, full, close), stage);
+    const icon = h('span', { class: 'term-icon', aria: { hidden: 'true' } }, FC.icon('desktop', 20));
+    layer.append(h('div', { class: 'term-bar' }, icon, h('div', { class: 'term-titles' }, title, hint), status, full, close), stage);
     refs = { title, status, full, cover, coverText, coverBar, again, stage, frame: null, demo: null };
   }
 
@@ -163,6 +165,7 @@
 
   FC.openDesktop = function (rental) {
     if (!rental || !FC.requireAccount()) return;
+    if (FC.noteComputerOpened) FC.noteComputerOpened(rental.id);
     if (session) FC.closeDesktop();
     if (FC.closeTerminal) FC.closeTerminal();
     if (!layer) build();

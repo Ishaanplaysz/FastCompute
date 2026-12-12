@@ -8,6 +8,8 @@
 //
 // Writes <out>\NN-name.png plus report.json (console messages, layout warnings, checks).
 // Default out folder: %LOCALAPPDATA%\FastCompute\dev\ui-shots. Quits by itself; hard timeout 7 minutes (--timeout ms).
+// --only step1,step2 runs some steps only. Always include signed-out (it opens the page) and, for the signed-in
+// steps, sign-in: without them the run just waits for the hard timeout.
 const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -283,7 +285,18 @@ function pixelStats(img) {
 }
 
 async function shot(name, note) {
-  await js('new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))');
+  // Entry animations (a panel sliding in, the logo coming together) are shown finished, so every picture is the same;
+  // endless ones (spinners, the loading glow) stay as they are.
+  await js(`document.getAnimations().forEach((a) => { try { if (a.effect && a.effect.getComputedTiming().iterations !== Infinity) a.finish(); } catch (e) { /* ignore */ } }); true`);
+  // Two frames, so the picture is painted. A hidden window sometimes stops making frames (after many steps): then ask
+  // for a repaint instead of waiting forever.
+  const frames = () => js('new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))');
+  const late = (ms) => new Promise((r) => setTimeout(() => r(false), ms));
+  if (!(await Promise.race([frames(), late(2000)]))) {
+    log(`(${name}: no frames for 2 s, asking for a repaint)`);
+    win.webContents.invalidate();
+    await Promise.race([frames(), late(2000)]);
+  }
   await sleep(450);
   const img = await win.webContents.capturePage();
   const file = path.join(OUT, `${name}.png`);
@@ -419,6 +432,18 @@ async function tour() {
     await open('loading');
     await sleep(700);
     await shot('00-loading', 'engine not ready yet');
+    // "Reduce motion" (Windows: Settings > Accessibility > Visual effects > Animation effects off): the logo just shows.
+    const dbg = win.webContents.debugger;
+    dbg.attach('1.3');
+    try {
+      await dbg.sendCommand('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] });
+      await open('loading');
+      report.checks.logoReducedMotion = await js(`(() => { const p = document.querySelector('.loading .logo-pieces');
+        return { animations: p.getAnimations({ subtree: true }).length, whole: getComputedStyle(p.querySelector('.logo-whole')).opacity }; })()`);
+      await dbg.sendCommand('Emulation.setEmulatedMedia', { features: [] });
+    } finally {
+      dbg.detach();
+    }
   });
 
   await step('signed-out', async () => {
@@ -427,7 +452,11 @@ async function tour() {
     const methods = await js('window.fcMock.debug.methods');
     report.checks.mockMissingMethods = METHOD_NAMES.filter((m) => !methods.includes(m));
     report.checks.mockExtraMethods = methods.filter((m) => !METHOD_NAMES.includes(m));
-    report.checks.imagesSignedOut = await js(`['.brand-logo', '#avatar-btn img', '.welcome-logo'].map((s) => { const i = document.querySelector(s); return s + ':' + (i && i.complete ? i.naturalWidth : 0); })`);
+    report.checks.imagesSignedOut = await js(`['.brand-logo', '#avatar-btn img', '.welcome-logo .logo-whole', '.welcome-logo .logo-piece.p4'].map((s) => { const i = document.querySelector(s); return s + ':' + (i && i.complete ? i.naturalWidth : 0); })`);
+    // The Home logo comes together by itself (no help): after 2.5 s its pieces are back in place and the whole logo shows.
+    await sleep(2500);
+    report.checks.welcomeLogoDone = await js(`(() => { const w = document.querySelector('.welcome-logo .logo-whole'); const p = document.querySelector('.welcome-logo .logo-piece.p1');
+      return { whole: getComputedStyle(w).opacity, piece: getComputedStyle(p).transform, label: document.querySelector('.welcome-logo').getAttribute('aria-label') }; })()`);
     report.checks.noRangeInputs = await js(`document.querySelectorAll('input[type=range]').length === 0`);
     await clearToasts();
     await shot('01-home-signed-out', 'first screen: welcome + Continue with Google');
@@ -555,10 +584,15 @@ async function tour() {
     await shot('13-rent-search', 'search "rtx"');
     await setValue('#rent-search', '');
     await click('#rent-cat-cpu');
+    // The number boxes are behind the Filters button (closed at first).
+    report.checks.rentFiltersClosed = await js(`document.getElementById('rent-f-nums').hidden && document.getElementById('rent-f-more').getAttribute('aria-expanded') === 'false'`);
+    await click('#rent-f-more');
+    await waitShown('#rent-f-cores');
     await setValue('#rent-f-cores', 8);
     await click('#rent-f-fast');
     await sleep(400);
     report.checks.rentNoInternet = await js(`!document.getElementById('rent-f-internet') && ![...document.querySelectorAll('#rent-results .badge')].some((b) => b.textContent.trim() === 'Internet')`);
+    report.checks.rentFiltersLabel = await js(`document.querySelector('#rent-f-more .btn-label').textContent`);
     await shot('14-rent-filtered', 'CPU category, min 8 cores, fast only');
     await setValue('#rent-f-cores', 99);
     await sleep(400);
@@ -681,7 +715,7 @@ async function tour() {
     await click('#btn-wallet');
     await waitShown('#wallet-credits');
     await waitFor(`!/Loading/.test(document.getElementById('wallet-history').textContent)`, 'wallet history');
-    report.checks.walletText = await js(`['wallet-credits', 'wallet-hours', 'wallet-hours-progress', 'wallet-hours-line', 'wallet-backup-line', 'wallet-fee', 'wallet-trust'].map((id) => (document.getElementById(id) || {}).textContent)`);
+    report.checks.walletText = await js(`['wallet-credits', 'wallet-earned', 'wallet-hours', 'wallet-hours-progress', 'wallet-backup-minutes', 'wallet-trust'].map((id) => (document.getElementById(id) || {}).textContent)`);
     report.checks.walletPhoneNote = await js(`/phone app/.test(document.getElementById('wallet-phone-note').textContent)`);
     report.checks.walletNoCashCredits = await js(`!/Cash credits|Platform credits|Get paid in/i.test(document.querySelector('.dialog-wallet').textContent)`);
     await clearToasts();
@@ -1365,6 +1399,10 @@ async function tour() {
       await bootPage('demo-ubuntu2604', 4);
       report.checks.bootUbuntu2604 = await js(`[document.getElementById('boot-title').textContent, document.getElementById('boot-step').textContent]`);
       await shot('92b-boot-ubuntu-2604-setup', 'Ubuntu 26.04: Getting Ubuntu 26.04 ready (the host downloads it, one time)');
+      await bootPage('demo-ubuntu2604', 17.7);
+      report.checks.bootUbuntu2604Screen = await js(`[document.getElementById('boot-step').textContent, document.getElementById('boot-free').textContent,
+        document.getElementById('boot-screen-text').textContent.split('\\n').filter((l) => /Linux version|Ubuntu 26/.test(l))]`);
+      await shot('92c-boot-ubuntu-2604-starting', 'Ubuntu 26.04 starting: progress, free note, its own screen (kernel 7.0, "Ubuntu 26.04.1 LTS")');
       await bootPage('demo-ubuntu2604', 30);
       await waitShown('#boot-login-show');
       await click('#boot-login-show');

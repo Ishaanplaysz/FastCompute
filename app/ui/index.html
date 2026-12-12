@@ -10,6 +10,16 @@
   <link rel="stylesheet" href="styles.css">
   <link rel="stylesheet" href="wallet.css">
   <link rel="stylesheet" href="cart.css">
+  <link rel="stylesheet" href="look/base.css">
+  <link rel="stylesheet" href="look/widgets.css">
+  <link rel="stylesheet" href="look/nav.css">
+  <link rel="stylesheet" href="look/system.css">
+  <link rel="stylesheet" href="look/home.css">
+  <link rel="stylesheet" href="look/rent.css">
+  <link rel="stylesheet" href="look/share.css">
+  <link rel="stylesheet" href="look/mystuff.css">
+  <link rel="stylesheet" href="look/settings.css">
+  <link rel="stylesheet" href="look/windows.css">
   <script src="js/util.js" defer></script>
   <script src="js/icons.js" defer></script>
   <script src="js/widgets.js" defer></script>
@@ -33,7 +43,13 @@
 <body class="is-loading" data-tab="home">
   <div id="loading" class="loading" role="status" aria-live="polite">
     <div class="loading-inner">
-      <img class="loading-logo" src="img/logo-mark.png" alt="" width="56" height="56">
+      <div class="loading-logo logo-pieces" aria-hidden="true">
+        <img class="logo-piece p1" src="img/logo-mark.png" alt="" width="56" height="56">
+        <img class="logo-piece p2" src="img/logo-mark.png" alt="" width="56" height="56">
+        <img class="logo-piece p3" src="img/logo-mark.png" alt="" width="56" height="56">
+        <img class="logo-piece p4" src="img/logo-mark.png" alt="" width="56" height="56">
+        <img class="logo-whole" src="img/logo-mark.png" alt="" width="56" height="56">
+      </div>
       <div class="loading-title">FastCompute</div>
       <p id="loading-text" class="loading-text">Starting…</p>
       <div class="loading-bar" aria-hidden="true"><span></span></div>

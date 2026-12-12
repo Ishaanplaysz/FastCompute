@@ -36,7 +36,7 @@
   <div class="wrap">
     <h1>Privacy</h1>
     <p class="doc-lead">What FastCompute keeps about you, and what it never sees.</p>
-    <p class="doc-updated">Last updated on 8 December 2026. This is a short version of the Privacy Notice in the FastCompute Terms (version 0.1.2, section 7). If the two ever say different things, the Terms win.</p>
+    <p class="doc-updated">Last updated on 12 December 2026. This is a short version of the Privacy Notice in the FastCompute Terms (version 0.1.3, section 7). If the two ever say different things, the Terms win.</p>
 
     <h2>What the hub keeps</h2>
     <p>The FastCompute hub runs on Supabase. It keeps:</p>
@@ -46,17 +46,20 @@
       <li>Your username, but only if you turn on "Show a username instead of my ID". Turning it off deletes it.</li>
       <li>Your credits, Bonus hours and Trust Score, and what you share.</li>
       <li>Facts about shared PCs: the CPU model, the number of cores, the memory size, the graphics card name, and whether the Ubuntu desktop is ready. They help match renters with hosts.</li>
-      <li>How to reach a shared PC: a Tor onion address, or in Direct mode its IP address and port. Only the other side of a rental sees it.</li>
+      <li>How to reach a shared PC: if Private mode is on, a Tor onion address (only the other side of a rental gets it). If it is off (as it is at the start), only a mark that the PC connects directly.</li>
+      <li>Connection setup messages: when the two PCs of a rental connect directly, each one sends the other a short setup message through the hub. It holds that PC's IP addresses (the one on the internet and the ones in its home network). The hub deletes it within minutes: soon after it is read, and after about 10 minutes at the latest.</li>
       <li>Rental records: what each rental used, when, and the credits or Bonus hours it cost.</li>
       <li>Which version of the Terms and rules you agreed to and when, and whether you said you are 18 or older, or under 18 with a parent's or guardian's OK.</li>
       <li>Ad safety records: the IP address used when you get credits for an ad, kept for 90 days. Banned accounts and IP addresses stay on the ban list while the ban lasts.</li>
+      <li>A scrambled code of each PC or phone you sign in on. It is made with SHA-256 on your device, so your device's real ID never leaves it. It makes sure the free 200 credits come once per PC or phone, and that accounts on one PC or phone can't rent from each other.</li>
+      <li>Use checks: while you rent a computer, your app tells the hub how busy that computer's processor was (processor seconds only, never what you run on it). This checks that hosts only charge for real use.</li>
     </ul>
 
     <h2>Why we keep it</h2>
     <ul class="ticks">
       <li>To sign you in and keep your account, credits and Bonus hours.</li>
       <li>To run FastCompute: show what people share, match renters with hosts, connect them, and count what each rental uses and costs.</li>
-      <li>To keep FastCompute fair and safe: the Trust Score, the rules, reports, bans, and the checks against ad farming and bots.</li>
+      <li>To keep FastCompute fair and safe: the Trust Score, the rules, reports, bans, and the checks against ad farming, bots and cheating for credits.</li>
       <li>To answer your Help reports and emails.</li>
     </ul>
 
@@ -79,8 +82,8 @@
       <li>Supabase runs the FastCompute hub, so it stores the data above for us, on servers in Australia.</li>
       <li>Google: "Sign in with Google" tells FastCompute your name, email address and picture. Google AdMob shows the ads in the Android app (see above).</li>
       <li>GitHub hosts this website and the app downloads. When you open the website, download FastCompute, or the apps check for updates, GitHub sees your IP address.</li>
-      <li>In the PC app, connections between PCs go through the Tor network, unless you choose Direct mode. Tor only carries encrypted data.</li>
-      <li>Other users see your ID or your username. The other side of a rental gets the address it needs to connect: a Tor onion address, or in Direct mode an IP address and port.</li>
+      <li>In the PC app, the two PCs of a rental connect directly to each other. To find a direct way, the app asks free public STUN servers of Cloudflare and Google for your PC's internet address. They see your IP address, like any website you open, but nothing of the rental goes through them. When one of the two PCs has Private mode on ("Hide my IP" in Settings), they connect through the Tor network instead. Tor only carries encrypted data.</li>
+      <li>Other users see your ID or your username. When two PCs of a rental connect directly, each one can see the other's IP address. It can show your city or area, but not your home. With Private mode on, your IP address stays hidden from the other side. It only gets a Tor onion address, if it needs one to connect.</li>
     </ul>
 
     <h2>How long we keep it</h2>
@@ -88,6 +91,10 @@
       <li>Your profile, devices, shares, rentals, credit history, Trust Score, agreements and Help reports: as long as your account exists. <a href="delete-account.html">Delete your account</a> to remove them.</li>
       <li>The IP addresses of ad rewards and the usernames you used before: 90 days.</li>
       <li>Messages from the hub to your apps: 7 days.</li>
+      <li>Connection setup messages with IP addresses: a few minutes (about 10 minutes at the latest).</li>
+      <li>Use checks from rentals: 7 days.</li>
+      <li>The scrambled code of a PC or phone: kept, also after its accounts are deleted, so the free 200 credits are not given again on that device.</li>
+      <li>When an account is deleted, a scrambled code of its email address (made with SHA-256) is kept, so the same Google account does not get the free 200 credits again. The email address itself is deleted.</li>
       <li>Records of breaking the ad rules, with the IP address used: as long as your account exists.</li>
       <li>Blocked accounts and IP addresses: as long as the block lasts. How often an IP address was used for cheating is kept, so cheating again leads to a longer block.</li>
     </ul>

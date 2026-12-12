@@ -1,0 +1,88 @@
+/* Rent marketplace (js/tab-rent.js). Scoped to the Rent tab (#rent-view, #rent-pane-market) and the Rent / Add to
+   cart dialogs (.dialog-rent), so the Share your PC tab and other pages keep their own look. */
+
+/* The two big tabs at the top: Rent | Share your PC. The picked one is solid blue (white text 4.6:1). */
+#rent-view.segmented-big { gap: var(--space-1); padding: var(--space-1); border-radius: var(--radius-lg); }
+#rent-view .segmented-item { display: inline-flex; align-items: center; justify-content: center; gap: var(--space-2); min-width: 0; height: 40px; border-radius: var(--radius-md); font-size: var(--text-lg); transition: background-color .15s var(--ease), color .15s var(--ease), box-shadow .15s var(--ease); }
+#rent-view .segmented-item:hover { background: var(--nav-hover); color: var(--fg); }
+#rent-view .segmented-item[aria-selected="true"] { background: var(--accent-emphasis); color: #fff; box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12), 0 1px 3px rgba(1, 4, 9, 0.45); }
+#rent-view .segmented-item:focus-visible { outline-offset: 2px; }
+
+/* Small pictures in front of the tab and category words (the words stay the buttons' names). */
+#rent-view .seg-icon, #rent-cat .seg-icon { display: flex; flex: none; }
+#rent-cat .segmented-item .seg-icon { color: var(--muted); transition: color .15s var(--ease); }
+#rent-cat .segmented-item:hover .seg-icon, #rent-cat .segmented-item[aria-selected="true"] .seg-icon { color: var(--accent); }
+
+/* Search + Refresh: one tall, easy row. */
+#rent-pane-market .market-toolbar { align-items: center; gap: var(--space-2); }
+#rent-pane-market .search-input { display: block; height: 40px; padding-left: 38px; border-radius: var(--radius-md); }
+#rent-pane-market .search-icon { top: 50%; left: 12px; transform: translateY(-50%); transition: color .15s var(--ease); }
+#rent-pane-market .search-box:focus-within .search-icon { color: var(--accent); }
+#rent-refresh { flex: none; height: 40px; padding: 0 16px; border-radius: var(--radius-md); }
+
+/* Categories: All, CPU, RAM, GPU, Storage. The picked one gets a soft blue tint and outline. */
+#rent-pane-market .market-cats { justify-content: flex-start; flex-wrap: wrap; }
+#rent-cat.segmented { flex-wrap: wrap; gap: 2px; padding: 3px; }
+#rent-cat .segmented-item { display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 12px; transition: background-color .15s var(--ease), color .15s var(--ease), box-shadow .15s var(--ease); }
+#rent-cat .segmented-item[aria-selected="true"] { background: rgba(56, 139, 253, 0.16); color: var(--fg); box-shadow: inset 0 0 0 1px var(--accent-muted); }
+
+/* Filter bar: the checkboxes, Filters and Clear filters on one line; the number boxes open in a tidy grid below. */
+#rent-filters.filter-bar { align-items: center; gap: var(--space-3) var(--space-5); padding: var(--space-3) var(--space-4); }
+#rent-filters .filter-checks { gap: var(--space-5); }
+#rent-filters .filter-checks .check-row { gap: var(--space-2); }
+#rent-filters .link-btn { font-size: var(--text-sm); font-weight: 600; }
+#rent-filters .filter-nums { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: var(--space-3); padding-top: var(--space-3); border-top: 1px solid var(--border-muted); }
+#rent-filters .filter-field { gap: var(--space-1); min-width: 0; }
+#rent-filters .filter-label { font-weight: 600; }
+#rent-filters .filter-num { width: 100%; }
+
+/* Private mode note: a calm blue info strip with a bar on the left. */
+#rent-private-note.market-note { gap: var(--space-1) var(--space-2); padding: 10px 14px; border-color: var(--accent-muted); background: var(--accent-subtle); color: var(--fg); box-shadow: inset 3px 0 0 var(--accent); line-height: 1.45; }
+#rent-private-note .link-btn { font-size: var(--text-sm); font-weight: 600; }
+
+/* A small coloured tile with a picture of what is offered: blue = PC (CPU + RAM), green = GPU, amber = storage. */
+#rent-pane-market .kind-icon { flex: none; display: inline-grid; place-items: center; width: 28px; height: 28px; border-radius: var(--radius); background: var(--accent-subtle); color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent-muted); }
+#rent-pane-market .kind-icon[data-kind="gpu"] { background: var(--success-subtle); color: var(--success); box-shadow: inset 0 0 0 1px var(--success-muted); }
+#rent-pane-market .kind-icon[data-kind="storage"] { background: var(--warning-subtle); color: var(--warning); box-shadow: inset 0 0 0 1px var(--warning-muted); }
+
+/* Recommended: cards that share one row (3 fit at 1024 px); the price and a full-width Add to cart sit at the bottom. */
+#rent-recommended.recommended { gap: var(--space-3); margin-bottom: var(--space-2); }
+#rent-recommended .recommended-head { align-items: center; }
+#rent-recommended .recommended-icon { display: flex; color: var(--accent); }
+#rent-recommended .recommended-title { font: 600 var(--text-lg)/1.4 var(--font-display); }
+#rent-recommended .recommended-list { display: flex; flex-wrap: wrap; gap: var(--space-3); }
+#rent-recommended .rec-card { flex: 1 1 220px; min-width: 0; max-width: 360px; gap: var(--space-2); padding: 14px 16px; border-color: var(--accent-muted); background: linear-gradient(180deg, rgba(56, 139, 253, 0.1), rgba(56, 139, 253, 0.04)), var(--surface); box-shadow: var(--shadow-sm); transition: border-color .15s var(--ease), box-shadow .15s var(--ease); }
+#rent-recommended .rec-card:hover { border-color: rgba(56, 139, 253, 0.7); box-shadow: var(--shadow-md); }
+#rent-recommended .rec-card-top { align-items: center; gap: 10px; }
+#rent-recommended .rec-card-host { flex: 1; }
+#rent-recommended .rec-card-spec { font-size: var(--text-sm); line-height: 1.45; overflow-wrap: anywhere; }
+#rent-recommended .rec-card-bottom { flex-direction: column; align-items: stretch; gap: var(--space-2); margin-top: auto; padding-top: 10px; border-top: 1px solid var(--border-muted); }
+#rent-recommended .rec-card-price { min-width: 0; font-size: var(--text-md); overflow-wrap: anywhere; }
+#rent-recommended .rec-card-bottom .btn { width: 100%; height: 32px; }
+
+/* The host list: roomy rows, a soft hover, the price easy to spot. Long names and numbers wrap inside their column. */
+#rent-pane-market .market-box { box-shadow: var(--shadow-sm); }
+#rent-pane-market .market-head { padding-top: 10px; padding-bottom: 10px; letter-spacing: .01em; }
+#rent-pane-market .market-row { padding-top: 12px; padding-bottom: 12px; transition: background-color .12s var(--ease); }
+#rent-pane-market .market-row:hover { background: var(--surface-2); }
+#rent-pane-market .market-row.is-offline { opacity: .7; }
+#rent-pane-market .market-cell-host { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; column-gap: var(--space-2); row-gap: 6px; }
+#rent-pane-market .market-cell-host .kind-icon { width: 24px; height: 24px; }
+#rent-pane-market .market-cell-host .market-line { grid-column: 1 / -1; }
+#rent-pane-market .market-host { min-width: 0; line-height: 1.35; white-space: normal; overflow-wrap: anywhere; }
+#rent-pane-market .market-line { gap: 4px 6px; }
+#rent-pane-market .market-spec { line-height: 1.45; }
+#rent-pane-market .market-sub { margin-top: 2px; }
+#rent-pane-market .market-rel, #rent-pane-market .market-price { min-width: 0; overflow-wrap: anywhere; }
+#rent-pane-market .market-rel { display: flex; justify-content: flex-end; }
+#rent-pane-market .market-price { font-size: var(--text-md); line-height: 1.35; }
+#rent-pane-market .market-box .offers-msg { padding: var(--space-5) var(--space-4); }
+#rent-pane-market > .empty { padding: 40px 24px; }
+
+/* Rent and Add to cart windows: what you get on top in a small box, the cost stands out at the bottom. */
+.dialog-rent .rent-form { gap: 10px; }
+.dialog-rent .rent-form > .dialog-note:first-child, .dialog-rent .rent-form > .dialog-text:first-child { padding: 8px 12px; border: 1px solid var(--border-muted); border-radius: var(--radius-md); background: var(--canvas); color: var(--fg); font-size: var(--text-sm); line-height: 1.45; overflow-wrap: anywhere; }
+.dialog-rent .rent-form .field-row { min-height: 34px; }
+.dialog-rent .os-choice { padding: 10px 12px; }
+.dialog-rent .os-choice:has(.os-input:checked) { box-shadow: inset 0 0 0 1px var(--accent-emphasis); }
+.dialog-rent .estimate { display: flex; align-items: center; min-height: 44px; padding: 10px 14px; border-color: var(--accent-muted); background: var(--accent-subtle); color: var(--fg); font-size: var(--text-lg); line-height: 1.35; box-shadow: inset 3px 0 0 var(--accent); overflow-wrap: anywhere; }

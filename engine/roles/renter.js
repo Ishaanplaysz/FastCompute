@@ -30,6 +30,19 @@ function newPassword() {
   return groups.join('-');
 }
 
+// Hub v14 use check: how often the renter's app tells the hub how much CPU its own mini-PC used.
+const USE_CHECK_MS = 5 * 60 * 1000;
+
+// The busy CPU time in /proc/stat's first line, in seconds (USER_HZ = 100): user, nice, system, irq, softirq and steal
+// (guest time is already inside user; idle and iowait are not busy). Null when it can't be read.
+function busySeconds(procStat) {
+  const m = /^cpu\s+(.+)$/m.exec(String(procStat || ''));
+  if (!m) return null;
+  const f = m[1].trim().split(/\s+/).map(Number);
+  if (f.length < 4 || f.some((x) => !Number.isFinite(x))) return null;
+  return ((f[0] || 0) + (f[1] || 0) + (f[2] || 0) + (f[5] || 0) + (f[6] || 0) + (f[7] || 0)) / 100;
+}
+
 const END_TEXT = {
   renter_stopped: 'You stopped it.',
   renter_canceled: 'You canceled the request.',
@@ -194,6 +207,10 @@ function execWithInput(conn, command, input, timeoutMs) {
   });
 }
 
+// While a mini-PC's host has not been reached yet in private mode: a host's new private (Tor) address can take a few
+// minutes before others can reach it.
+const PRIVATE_WAIT = 'Reaching the host through private mode (this can take a few minutes)…';
+
 // One renter's live connection to one rented mini-PC. Reconnects by itself.
 class MiniPcSession extends EventEmitter {
   constructor(role, rental) {
@@ -208,7 +225,13 @@ class MiniPcSession extends EventEmitter {
     this.closed = false;
     this.attempt = 0;
     this.running = false;
+    this.reached = false; // the host answered once
     this.run();
+  }
+
+  // Private mode and the host not reached yet.
+  privateWait() {
+    return !this.reached && !!this.rental.host?.address?.onion;
   }
 
   set(state, message) {
@@ -234,7 +257,9 @@ class MiniPcSession extends EventEmitter {
             return;
           }
           this.attempt += 1;
-          this.set('connecting', e.retry ? e.message : friendly(e));
+          // e.retry: the host answered (it is still making the mini-PC), so it was reached
+          if (e.retry) this.reached = true;
+          this.set('connecting', e.retry ? e.message : this.privateWait() ? PRIVATE_WAIT : friendly(e));
           // e.retry: the host answered that it is still making the mini-PC (it already waited a while): ask again soon
           await sleep(e.retry ? 2000 : Math.min(30000, 1500 * this.attempt));
         }
@@ -249,7 +274,9 @@ class MiniPcSession extends EventEmitter {
     const identity = role.engine.identity;
     // progress: hosts that know it answer "still starting" (with what they are doing) every few seconds, so the start
     // progress bar moves; older hosts ignore it and answer once the mini-PC runs (or after about 100 s)
+    if (this.privateWait() && this.state === 'connecting' && this.message !== PRIVATE_WAIT) this.set('connecting', PRIVATE_WAIT);
     const stream = await role.openTunnel(this.rental, { ...role.sshPurpose(this.rental), progress: true }, 150000);
+    this.reached = true;
     const conn = new Client();
     await new Promise((resolve, reject) => {
       const fail = (err) => {
@@ -299,6 +326,46 @@ class MiniPcSession extends EventEmitter {
     role.markStarted(this.rental);
     this.set('ready', 'Ready');
     this.startInternet();
+    this.startUseCheck();
+  }
+
+  // Hub v14 use check: every 5 minutes, how much CPU the mini-PC itself says it used (its own /proc/stat, read over this
+  // private login) goes to the hub, which compares it with what the host reports. Hubs before v14 don't know it: it stops.
+  startUseCheck() {
+    if (this.useTimer || this.closed || this.rental.kind !== 'minipc') return;
+    this.useSample = null;
+    const tick = async () => {
+      const conn = this.conn;
+      if (!conn || this.closed || this.useBusy) return;
+      this.useBusy = true;
+      try {
+        const { code, out } = await execWithInput(conn, 'cat /proc/stat', '', 15000);
+        const busy = code === 0 ? busySeconds(out) : null;
+        if (busy === null) return;
+        const now = Date.now();
+        const last = this.useSample;
+        this.useSample = { busy, at: now };
+        if (!last || busy < last.busy) return; // the first look, or the mini-PC started again (moved or restarted)
+        const period = (now - last.at) / 1000;
+        if (period < 60) return;
+        await this.role.engine.hub.rpc('report_renter_usage', {
+          p_rental: this.id, p_usage: { period_s: Math.round(period), cpu_s: Math.round((busy - last.busy) * 10) / 10 },
+        });
+      } catch (e) {
+        if (e.hubOld) this.stopUseCheck();
+        else this.role.log(`use check ${this.id.slice(0, 8)}: ${e.message}`);
+      } finally {
+        this.useBusy = false;
+      }
+    };
+    this.useTimer = setInterval(tick, USE_CHECK_MS);
+    if (this.useTimer.unref) this.useTimer.unref();
+    tick();
+  }
+
+  stopUseCheck() {
+    clearInterval(this.useTimer);
+    this.useTimer = null;
   }
 
   // The mini-PC's internet is MY internet: its only way out (127.0.0.1:3128 inside it) is a reverse forward over
@@ -352,10 +419,17 @@ class MiniPcSession extends EventEmitter {
         }
         const ch = accept();
         const sock = net.connect({ host: '127.0.0.1', port });
+        // Which computer this connection comes from (gpu.fastcompute.internal answers for its graphics card).
+        let localPort = null;
+        sock.once('connect', () => {
+          localPort = sock.localPort;
+          role.vmPorts.set(localPort, this.id);
+        });
         inet.sockets.add(sock);
         sock.on('error', () => ch.destroy());
         ch.on('error', () => sock.destroy());
         sock.on('close', () => {
+          if (localPort !== null) role.vmPorts.delete(localPort);
           inet.sockets.delete(sock);
           ch.end();
         });
@@ -436,6 +510,7 @@ class MiniPcSession extends EventEmitter {
   close() {
     this.closed = true;
     this.stopInternet();
+    this.stopUseCheck();
     try {
       this.conn?.end();
     } catch {
@@ -461,6 +536,8 @@ class RenterRole extends EventEmitter {
     this.consoleSweep = null;
     this.storage = null;
     this.gpuClient = null;
+    this.gpuApi = null; // gpu.fastcompute.internal inside my computers (engine/vm/gpu-api.js)
+    this.vmPorts = new Map(); // this PC's end of a computer's internet connection (local port) -> its rental id
     this.cliPath = null;
     this.started = false;
   }
@@ -508,6 +585,8 @@ class RenterRole extends EventEmitter {
     }
     this.storage = null;
     this.gpuClient = null;
+    this.gpuApi = null;
+    this.vmPorts.clear();
   }
 
   onSync(s) {
@@ -543,12 +622,14 @@ class RenterRole extends EventEmitter {
       if (!this.proxyStart) {
         this.proxyStart = (async () => {
           const { NetProxy } = require('../vm/netproxy');
+          const { GPU_HOST } = require('../vm/gpu-api');
           const proxy = new NetProxy({
             allow: () => this.started && (this.engine.transportMode !== 'tor' || !!this.engine.tor?.socksPort),
             upstream: () => (this.engine.transportMode === 'tor'
               ? { type: 'socks5', host: '127.0.0.1', port: this.engine.tor?.socksPort }
               : { type: 'direct' }),
             log: (l) => this.log(`internet: ${l}`),
+            local: { [GPU_HOST]: (client, req) => this.gpuApiHandler()(client, req) },
           });
           const port = await proxy.listen();
           this.proxy = proxy;
@@ -986,21 +1067,65 @@ class RenterRole extends EventEmitter {
     throw new Error('The GPU host did not answer in time.');
   }
 
-  async runGpuDemo(demo) {
-    if (!['fractal', 'speedtest'].includes(demo)) throw new Error('Unknown GPU demo.');
+  gpuClientFor() {
     if (!this.gpuClient) {
       const { GpuClient } = require('../gpu/client');
       this.gpuClient = new GpuClient({ openTunnel: (r, p) => this.openTunnel(r, p), log: (l) => this.log(`gpu: ${l}`) });
     }
+    return this.gpuClient;
+  }
+
+  gpuCredits(rental, gpuSeconds) {
+    return toCredits((gpuSeconds / 60) * Number(rental.prices?.gpu_min || 0));
+  }
+
+  async runGpuDemo(demo) {
+    if (!['fractal', 'speedtest'].includes(demo)) throw new Error('Unknown GPU demo.');
     let rental = this.renting.find((r) => r.kind === 'gpu' && !ENDED.has(r.state) && r.host?.online !== false);
     if (!rental) {
       const { rentalId } = await this.engine.rentGpu({});
       rental = await this.waitForRental(rentalId, 30000);
     }
-    const res = await this.gpuClient.run(rental, demo);
+    const res = await this.gpuClientFor().run(rental, demo);
     const gpuSeconds = Number(res.gpuSeconds) || 0;
-    const credits = toCredits((gpuSeconds / 60) * Number(rental.prices?.gpu_min || 0));
-    return { image: res.image, text: res.text, gpuSeconds, credits };
+    return { image: res.image, text: res.text, gpuSeconds, credits: this.gpuCredits(rental, gpuSeconds) };
+  }
+
+  // The graphics card a computer of mine may use from inside (gpu.fastcompute.internal): the one assembled with it,
+  // else any graphics card I rent. Only my own computers' connections count (vmPorts).
+  gpuForComputer(pcRentalId) {
+    if (!pcRentalId) return null;
+    const gpus = this.renting.filter((r) => r.kind === 'gpu' && !ENDED.has(r.state) && r.state !== 'requested');
+    if (!gpus.length) return null;
+    const computer = this.engine.cart?.computerOf(pcRentalId) ?? null;
+    return (computer && gpus.find((r) => this.engine.cart.computerOf(r.rental_id) === computer)) || gpus[0];
+  }
+
+  gpuApiHandler() {
+    if (!this.gpuApi) {
+      const { createGpuApi } = require('../vm/gpu-api');
+      this.gpuApi = createGpuApi({
+        find: (client) => this.gpuForComputer(this.vmPorts.get(client.remotePort)),
+        describe: (r) => ({
+          name: r.gpu_name ? `${r.gpu_name} (Host #${r.host?.alias || '…'})` : `the graphics card of Host #${r.host?.alias || '…'}`,
+          price: toCredits(Number(r.prices?.gpu_min || 0)),
+        }),
+        runDemo: async (r, demo) => {
+          const res = await this.gpuClientFor().run(r, demo);
+          const gpuSeconds = Number(res.gpuSeconds) || 0;
+          return { ...res, gpuSeconds, credits: this.gpuCredits(r, gpuSeconds) };
+        },
+        runJob: async (r, job) => {
+          const client = this.gpuClientFor();
+          if (typeof client.runJob !== 'function') throw new Error('This FastCompute can\'t run your own GPU programs yet.');
+          const res = await client.runJob(r, job);
+          const gpuSeconds = Number(res.gpuSeconds) || 0;
+          return { ...res, gpuSeconds, credits: this.gpuCredits(r, gpuSeconds) };
+        },
+        log: (l) => this.log(`gpu (in a computer): ${l}`),
+      });
+    }
+    return this.gpuApi;
   }
 
   // ------------------------------------------------------------------ the `fc` command (bin/fc.js)
@@ -1288,4 +1413,4 @@ class RenterRole extends EventEmitter {
   }
 }
 
-module.exports = { RenterRole, startStep, cleanConsoleLine, ConsoleText, CONSOLE_LINES, newPassword, PASS_CHARS };
+module.exports = { RenterRole, startStep, cleanConsoleLine, ConsoleText, CONSOLE_LINES, newPassword, PASS_CHARS, busySeconds };

@@ -7,6 +7,7 @@ const { secureConnect, secureAccept, sendStatus, readStatus } = require('../engi
 const { newDeviceKey } = require('../engine/identity');
 const { GpuHost } = require('../engine/gpu/host-gpu');
 const { GpuClient } = require('../engine/gpu/client');
+const { JOB_LIMITS, GPU_STOPPED, checkJob } = require('../engine/gpu/protocol');
 
 const PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -68,9 +69,9 @@ function fakeBridge(handler) {
   return { jobs, gpuRun: async (job) => { jobs.push(job); return handler(job); } };
 }
 
-async function hostWith(bridge) {
+async function hostWith(bridge, options = {}) {
   const logs = [];
-  const gpu = new GpuHost({ bridge, log: (m) => logs.push(m) });
+  const gpu = new GpuHost({ bridge, log: (m) => logs.push(m), ...options });
   const busy = [];
   gpu.on('busy', (b) => busy.push(b));
   const { openTunnel, purposes } = await startHost((stream, purpose) => gpu.handle(stream, { rentalId: purpose.rental }));
@@ -183,4 +184,202 @@ test('a slow answer that keeps arriving is not cut off, but there is a total lim
   const r = await new GpuClient({ openTunnel, timeoutMs: 600 }).run(rental, 'speedtest');
   assert.equal(r.text, 'slow but sure');
   await assert.rejects(new GpuClient({ openTunnel, timeoutMs: 600, maxMs: 450 }).run(rental, 'speedtest'), /did not answer/);
+});
+
+// ---------------------------------------------------------------------------- custom jobs
+
+const WGSL = `@group(0) @binding(0) var<storage, read_write> a: array<u32>;
+@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) g: vec3u) { a[g.x] = a[g.x] + 1u; }`;
+const MB16 = JOB_LIMITS.maxBufferBytes;
+const words = (buf) => new Uint32Array(buf.buffer, buf.byteOffset, buf.length / 4);
+
+// The fake GPU adds 1 to every u32 of every buffer and sends back the ones with read: true.
+function addOne(job) {
+  const outputs = job.buffers.filter((b) => b.read).map((b) => {
+    const w = new Uint32Array(b.size / 4);
+    if (b.data) w.set(new Uint32Array(b.data.buffer, b.data.byteOffset, b.size / 4));
+    for (let i = 0; i < w.length; i++) w[i] += 1;
+    return new Uint8Array(w.buffer);
+  });
+  return { outputs, text: `Ran your program ${job.passes} times`, gpuSeconds: 0.02 };
+}
+
+test('a renter runs a custom GPU program: the bytes go both ways and the GPU time is billed', async () => {
+  const bridge = fakeBridge(async (job) => {
+    await sleep(30);
+    return addOne(job);
+  });
+  const { gpu, busy, logs, clientLogs, client } = await hostWith(bridge);
+  const start = Buffer.alloc(3 * 1024 * 1024); // bigger than a tunnel frame and the send buffer
+  start.writeUInt32LE(41, 0);
+  start.writeUInt32LE(0xffffffff, 4);
+  const r = await client.runJob(rental, {
+    code: WGSL,
+    workgroups: [64],
+    passes: 3,
+    buffers: [{ data: start }, { size: 16, read: false }, { size: 8 }],
+  });
+  assert.equal(r.outputs.length, 2);
+  assert.ok(Buffer.isBuffer(r.outputs[0]));
+  assert.equal(r.outputs[0].length, start.length);
+  assert.equal(r.outputs[0].readUInt32LE(0), 42);
+  assert.equal(r.outputs[0].readUInt32LE(4), 0);
+  assert.equal(r.outputs[0].readUInt32LE(start.length - 4), 1);
+  assert.deepEqual([...words(r.outputs[1])], [1, 1]);
+  assert.equal(r.text, 'Ran your program 3 times');
+  assert.ok(r.gpuSeconds > 0 && r.gpuSeconds <= 0.02, `billed ${r.gpuSeconds}`);
+
+  const job = bridge.jobs[0];
+  assert.equal(job.type, 'custom');
+  assert.equal(job.code, WGSL);
+  assert.deepEqual(job.workgroups, [64, 1, 1]);
+  assert.equal(job.passes, 3);
+  assert.deepEqual(job.buffers.map((b) => [b.size, b.read, !!b.data]), [[start.length, true, true], [16, false, false], [8, true, false]]);
+  assert.ok(Buffer.from(job.buffers[0].data).equals(start));
+  assert.ok(Math.abs(gpu.secondsFor('r-1') - r.gpuSeconds) < 1e-9);
+  assert.deepEqual(busy, [true, false]);
+  // demos still work on the same host, and both sides hang up cleanly
+  bridge.jobs.length = 0;
+  const demo = fakeBridge(async () => ({ text: 'demo', gpuSeconds: 0.01 }));
+  bridge.gpuRun = demo.gpuRun;
+  assert.equal((await client.run(rental, 'speedtest')).text, 'demo');
+  await sleep(100);
+  assert.deepEqual(logs.filter((m) => m.startsWith('gpu tunnel')), []);
+  assert.deepEqual(clientLogs, []);
+});
+
+test('a custom job may use the whole 32 MB', async () => {
+  const bridge = fakeBridge(addOne);
+  const { client } = await hostWith(bridge);
+  const r = await client.runJob(rental, { code: WGSL, workgroups: [1], buffers: [{ data: Buffer.alloc(MB16, 7) }, { size: MB16 }] });
+  assert.equal(r.outputs[0].length, MB16);
+  assert.equal(r.outputs[1].length, MB16);
+  const a = words(r.outputs[0]);
+  const b = words(r.outputs[1]);
+  assert.ok(a.every((w) => w === 0x07070708));
+  assert.ok(b.every((w) => w === 1));
+});
+
+test('custom job limits give plain errors before anything is sent', async () => {
+  const bridge = fakeBridge(() => assert.fail('the GPU must not run'));
+  const { client, purposes } = await hostWith(bridge);
+  const base = { code: WGSL, workgroups: [1], buffers: [{ size: 4 }] };
+  const bad = [
+    [{ ...base, buffers: Array.from({ length: 9 }, () => ({ size: 4 })) }, /Your GPU job can use at most 8 buffers\.$/],
+    [{ ...base, buffers: [] }, /1 to 8 buffers/],
+    [{ ...base, buffers: [{ size: MB16 + 4 }] }, /Buffer 0 must be 4 bytes to 16 MB/],
+    [{ ...base, buffers: [{ size: 4 }, { size: 6 }] }, /Buffer 1 .*steps of 4 bytes/],
+    [{ ...base, buffers: [{ size: MB16 }, { size: MB16 }, { size: 4 }] }, /together can be at most 32 MB/],
+    [{ ...base, buffers: [{ data: Buffer.alloc(8), size: 16 }] }, /exactly as long as its size/],
+    [{ ...base, buffers: [{ data: 'hello' }] }, /must be bytes/],
+    [{ ...base, buffers: [{}] }, /needs a size or starting data/],
+    [{ ...base, buffers: [{ size: 4, read: 'yes' }] }, /read must be true or false/],
+    [{ ...base, workgroups: [0] }, /workgroups must be 1 to 3 whole numbers from 1 to 65,535/],
+    [{ ...base, workgroups: [65536] }, /workgroups must be/],
+    [{ ...base, workgroups: [1, 1, 1, 1] }, /workgroups must be/],
+    [{ ...base, workgroups: [2.5] }, /workgroups must be/],
+    [{ ...base, workgroups: 64 }, /workgroups must be/],
+    [{ ...base, passes: 0 }, /passes must be a whole number from 1 to 1,000\.$/],
+    [{ ...base, passes: 1001 }, /passes must be/],
+    [{ ...base, code: 'x'.repeat(JOB_LIMITS.maxCodeChars + 1) }, /Your GPU program is too long/],
+    [{ ...base, code: '  ' }, /empty/],
+    [null, /missing/],
+  ];
+  for (const [job, message] of bad) {
+    assert.throws(() => checkJob(job), message);
+    await assert.rejects(client.runJob(rental, job), message);
+  }
+  assert.equal(purposes.length, 0);
+  assert.equal(bridge.jobs.length, 0);
+
+  const data = new Uint8Array(8);
+  const clean = checkJob({ code: WGSL, workgroups: [4, 2], buffers: [{ data }, { size: 4, read: false }], other: 1 });
+  assert.deepEqual(clean, { code: WGSL, workgroups: [4, 2, 1], passes: 1, buffers: [{ size: 8, read: true, data }, { size: 4, read: false }] });
+  assert.deepEqual(JOB_LIMITS, {
+    maxBuffers: 8, maxBufferBytes: 16 * 1024 * 1024, maxTotalBytes: 32 * 1024 * 1024, maxCodeChars: 65536, maxWorkgroups: 65535, maxPasses: 1000,
+  });
+});
+
+test('the host checks a custom job header before it reads or makes room for the bytes', async () => {
+  const bridge = fakeBridge(() => assert.fail('the GPU must not run'));
+  const { gpu, openTunnel } = await hostWith(bridge);
+  // sends only the header: if the host waited for the bytes, this would hang
+  const ask = async (over) => {
+    const stream = await openTunnel(rental, { kind: 'gpu', rental: 'r-1', epoch: 2 });
+    stream.on('error', () => {});
+    const head = { v: 1, job: 'custom', codeBytes: 10, workgroups: [1, 1, 1], passes: 1, buffers: [{ size: 4, data: true, read: true }], ...over };
+    stream.write(`${JSON.stringify(head)}\n`);
+    const chunks = [];
+    for await (const c of stream) chunks.push(c);
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  };
+  const before = process.memoryUsage().arrayBuffers;
+  const big = (n, size) => Array.from({ length: n }, () => ({ size, data: true, read: true }));
+  assert.match((await ask({ buffers: big(8, MB16) })).error, /together can be at most 32 MB/); // 128 MB
+  assert.match((await ask({ buffers: big(9, 4) })).error, /at most 8 buffers/);
+  assert.match((await ask({ buffers: big(1, MB16 * 64) })).error, /16 MB/);
+  assert.match((await ask({ codeBytes: 1024 * 1024 * 1024 })).error, /too long/);
+  assert.match((await ask({ workgroups: [1, 1, 70000] })).error, /workgroups must be/);
+  assert.match((await ask({ passes: 5000 })).error, /passes must be/);
+  assert.equal((await ask({ secret: 1 })).error, 'Bad GPU request.');
+  assert.equal((await ask({ buffers: [{ size: 4, data: true, read: true, more: 1 }] })).error, 'Bad GPU request.');
+  assert.equal((await ask({ buffers: [{ size: 4, data: 1, read: true }] })).error, 'Bad GPU request.');
+  assert.equal((await ask({ job: 'bitcoin-miner' })).error, 'Unknown GPU job.');
+  assert.match((await ask({ v: 2 })).error, /different FastCompute version/);
+  assert.ok(process.memoryUsage().arrayBuffers - before < 64 * 1024 * 1024, 'the host made room for a payload it refused');
+  assert.equal(bridge.jobs.length, 0);
+  assert.equal(gpu.secondsFor('r-1'), 0);
+  assert.equal(gpu.busy, false);
+});
+
+test('three graphics card stops lock a rental out of custom jobs for 30 minutes', async () => {
+  let now = 1000000;
+  let stop = true;
+  const bridge = fakeBridge(async (job) => {
+    if (job.type !== 'custom') return { text: 'demo ok', gpuSeconds: 0.01 };
+    if (stop) throw new Error(GPU_STOPPED);
+    return addOne(job);
+  });
+  const { gpu, client } = await hostWith(bridge, { now: () => now });
+  const job = { code: WGSL, workgroups: [1], buffers: [{ size: 4 }] };
+  for (let i = 0; i < 3; i++) {
+    await assert.rejects(client.runJob(rental, job), (e) => e.message === GPU_STOPPED && !e.retry);
+    now += 60 * 1000;
+  }
+  await assert.rejects(client.runJob(rental, job), /Your programs stopped this graphics card 3 times, so it will not run them for 29 more minutes\./);
+  assert.equal(bridge.jobs.length, 3);
+  assert.equal(gpu.secondsFor('r-1'), 0);
+  // demos and other rentals still work
+  assert.equal((await client.run(rental, 'speedtest')).text, 'demo ok');
+  stop = false;
+  assert.equal((await client.runJob({ rental_id: 'r-2', epoch: 1 }, job)).outputs[0].readUInt32LE(0), 1);
+  now += 29 * 60 * 1000;
+  assert.equal((await client.runJob(rental, job)).outputs[0].readUInt32LE(0), 1);
+
+  // stops more than 30 minutes apart do not add up
+  stop = true;
+  await assert.rejects(client.runJob(rental, job), (e) => e.message === GPU_STOPPED);
+  await assert.rejects(client.runJob(rental, job), (e) => e.message === GPU_STOPPED);
+  now += 31 * 60 * 1000;
+  await assert.rejects(client.runJob(rental, job), (e) => e.message === GPU_STOPPED);
+  stop = false;
+  assert.equal((await client.runJob(rental, job)).outputs.length, 1);
+});
+
+test('the renter checks custom job answers', async () => {
+  const job = { code: WGSL, workgroups: [1], buffers: [{ size: 4 }] };
+  const answer = (text) => startHost((stream) => {
+    stream.on('error', () => {});
+    stream.once('readable', () => stream.end(text));
+  });
+  const old = await answer(`${JSON.stringify({ ok: false, error: 'Bad GPU request.' })}\n`);
+  await assert.rejects(new GpuClient({ openTunnel: old.openTunnel }).runJob(rental, job), /older FastCompute that cannot run your own programs/);
+  const liar = await answer(`${JSON.stringify({ ok: true, result: { text: 'hi', gpuSeconds: 0.1, outputs: [8] } })}\n${'x'.repeat(8)}`);
+  await assert.rejects(new GpuClient({ openTunnel: liar.openTunnel }).runJob(rental, job), /bad result/);
+  const short = await answer(`${JSON.stringify({ ok: true, result: { text: 'hi', gpuSeconds: 0.1, outputs: [4] } })}\nab`);
+  await assert.rejects(new GpuClient({ openTunnel: short.openTunnel }).runJob(rental, job), /hung up/);
+  const busy = await answer(`${JSON.stringify({ ok: false, error: 'This GPU is busy. Try again in a moment.', retry: true })}\n`);
+  await assert.rejects(new GpuClient({ openTunnel: busy.openTunnel }).runJob(rental, job), (e) => /busy/.test(e.message) && e.retry === true);
+  const silent = await startHost((stream) => stream.on('error', () => {}));
+  await assert.rejects(new GpuClient({ openTunnel: silent.openTunnel, timeoutMs: 300 }).runJob(rental, job), /did not answer/);
 });

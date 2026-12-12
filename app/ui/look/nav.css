@@ -1,0 +1,91 @@
+/* Sidebar, brand, nav items, account row, wallet and Private mode pills (js/topbar.js). */
+
+/* Sidebar: a faint blue glow behind the logo (the colour under the text stays --inset). */
+.sidebar { background-image: linear-gradient(180deg, rgba(56, 139, 253, .07), rgba(56, 139, 253, 0) 220px); }
+
+/* Brand: the logo lines up with the nav icons and the name with the nav labels. */
+.sidebar-brand { gap: 8px; padding: 0 8px; }
+.brand-logo { filter: drop-shadow(0 0 6px rgba(68, 147, 248, .3)); }
+.brand-name { font: 700 16px/1.2 var(--font-display); letter-spacing: -.015em; color: #f0f6fc; white-space: nowrap; }
+
+/* Nav items: taller rows, each icon in a soft rounded square. */
+.nav { padding-top: 6px; }
+.nav-list { gap: 4px; }
+.nav-item { height: 38px; gap: 10px; padding: 0 6px 0 8px; transition: background-color .15s, color .15s; }
+.nav-icon { flex: none; display: grid; place-items: center; width: 24px; height: 24px; border-radius: var(--radius); background: rgba(110, 118, 129, .14); color: var(--muted); transition: background-color .15s, color .15s; }
+.nav-item:hover .nav-icon { background: rgba(177, 186, 196, .18); color: var(--fg); }
+
+/* The page you are on: a blue tint, a solid blue icon square and a small blue bar on the left edge. */
+.nav-item::before { content: ""; position: absolute; left: 0; top: 10px; bottom: 10px; width: 3px; border-radius: 3px; background: var(--accent); opacity: 0; transform: scaleY(.3); transition: opacity .15s, transform .15s var(--ease); pointer-events: none; }
+.nav-item[aria-selected="true"] { background: rgba(56, 139, 253, .14); color: #f0f6fc; font-weight: 600; }
+.nav-item[aria-selected="true"]:hover { background: rgba(56, 139, 253, .2); }
+.nav-item[aria-selected="true"] .nav-icon { background: var(--accent-emphasis); color: #fff; box-shadow: 0 1px 2px rgba(1, 4, 9, .45); }
+.nav-item[aria-selected="true"]::before { left: 0; top: 10px; bottom: 10px; width: 3px; border-radius: 3px; background: var(--accent); opacity: 1; transform: none; }
+
+/* Wallet, Private mode, Settings */
+.sidebar-bottom { gap: 4px; padding-top: 10px; }
+
+/* Wallet: the credits in a green pill. */
+#btn-wallet .wallet-amount { flex: none; margin-left: auto; padding: 0 8px; border-radius: 2em; background: var(--success-subtle); box-shadow: inset 0 0 0 1px var(--success-muted); color: var(--success); font-size: 12px; font-weight: 600; line-height: 20px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+#btn-wallet .wallet-amount:empty { display: none; }
+
+/* Private mode: the state in a small coloured pill (grey Off, green On, amber while it starts, red on a problem).
+   The shield turns the same colour. */
+#privacy-pill .privacy-state { flex: none; gap: 5px; padding: 0 6px 0 5px; border-radius: 2em; background: rgba(110, 118, 129, .12); box-shadow: inset 0 0 0 1px var(--border); color: var(--muted); font-weight: 600; line-height: 20px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+#privacy-pill .privacy-state::before { flex: none; width: 7px; height: 7px; }
+#privacy-pill[data-mode="ready"] .privacy-state { background: var(--success-subtle); box-shadow: inset 0 0 0 1px var(--success-muted); color: var(--success); }
+#privacy-pill[data-mode="starting"] .privacy-state { background: var(--warning-subtle); box-shadow: inset 0 0 0 1px var(--warning-muted); color: var(--warning); }
+#privacy-pill[data-mode="error"] .privacy-state { background: var(--danger-subtle); box-shadow: inset 0 0 0 1px var(--danger-muted); color: var(--danger); }
+#privacy-pill[data-mode="ready"] .nav-icon { color: var(--success); }
+#privacy-pill[data-mode="starting"] .nav-icon { color: var(--warning); }
+#privacy-pill[data-mode="error"] .nav-icon { color: var(--danger); }
+
+/* Account: a small card with the picture, name and credits. The arrow shows that it opens a menu. */
+.account { gap: 8px; margin-top: 6px; padding-top: 0; border-top: 0; }
+.account-row { gap: 10px; min-height: 52px; padding: 8px 10px 8px 8px; border: 1px solid var(--border-muted); border-radius: var(--radius-md); background: var(--surface); color: var(--fg); transition: background-color .15s, border-color .15s; }
+.account-row:hover { background: var(--surface-2); border-color: var(--border); }
+.account-row:active { background: var(--btn); }
+.account-row[aria-expanded="true"] { background: var(--surface-2); border-color: var(--accent-muted); }
+.account-row .avatar-img { width: 32px; height: 32px; box-shadow: 0 0 0 1px var(--border-strong); }
+.account-row-texts { flex: 1; }
+.account-row-name { font-size: 14px; }
+.account-row-credits { color: var(--success); font-weight: 600; }
+.account-row-sub { color: var(--accent); }
+body.is-switching .account-row-sub { color: var(--muted); }
+.account-row::after { content: ""; flex: none; width: 7px; height: 7px; margin: 0 3px 0 2px; border: solid var(--muted); border-width: 0 2px 2px 0; transform: translateY(2px) rotate(-135deg); transition: transform .15s var(--ease), border-color .15s; }
+.account-row:hover::after { border-color: var(--fg); }
+.account-row[aria-expanded="true"]::after { transform: translateY(-2px) rotate(45deg); }
+.account-row[aria-busy="true"]::after { visibility: hidden; }
+
+/* Signed out: one big green Sign in button. */
+.signed-out { padding: 0; }
+.signed-out #btn-register { height: 32px; font-size: 13px; font-weight: 600; background: var(--primary); border-color: rgba(240, 246, 252, .1); color: #fff; }
+.signed-out #btn-register:hover:not(:disabled) { background: var(--primary-hover); }
+.signed-out #btn-register:active:not(:disabled) { background: var(--primary-active); }
+#btn-test-login { flex: none; padding: 4px 2px; }
+
+/* Switching account: the page dims and blurs a little under a calm card. Long names wrap instead of being cut. */
+.switch-cover { background: rgba(13, 17, 23, .8); backdrop-filter: blur(3px); }
+.switch-cover-box { gap: 10px; min-width: 260px; max-width: min(420px, calc(100% - 48px)); padding: 28px 36px 24px; animation: dialog-in .18s var(--ease); }
+.switch-cover-box .spinner { width: 28px; height: 28px; margin: 0; border-width: 3px; }
+.switch-cover-text { max-width: 100%; font-size: 15px; text-align: center; white-space: normal; overflow-wrap: anywhere; }
+
+/* Account menu (pop-up): a bigger picture with a blue ring, clear numbers, credits in green. */
+.popover-account { padding: 14px; }
+.popover-account .account-head { gap: 12px; padding: 2px 2px 14px; }
+.popover-account .account-avatar { width: 44px; height: 44px; box-shadow: 0 0 0 2px var(--overlay), 0 0 0 4px var(--accent-muted); }
+.popover-account .account-name { font: 600 16px/1.3 var(--font-display); }
+.popover-account .menu-rows { gap: 8px; }
+.popover-account .menu-rows .menu-row { padding: 8px 10px; border-radius: var(--radius-md); }
+.popover-account .menu-rows .menu-row strong { font-size: 16px; }
+.popover-account #account-menu-credits { color: var(--success); }
+.account-switch-item { transition: background-color .12s; }
+.account-switch-row .avatar-img { width: 28px; height: 28px; }
+
+/* Title bar: the "Demo data" chip gets a dashed edge, so it reads as pretend. */
+.titlebar .demo-chip { border-style: dashed; }
+
+/* Windows high contrast: keep the "you are here" bar visible. */
+@media (forced-colors: active) {
+  .nav-item[aria-selected="true"]::before { forced-color-adjust: none; background: Highlight; }
+}

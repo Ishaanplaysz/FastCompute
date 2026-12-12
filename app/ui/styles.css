@@ -80,6 +80,22 @@ h1, h2, h3, p { margin: 0; }
 body:not(.is-loading) .loading { opacity: 0; visibility: hidden; pointer-events: none; }
 .loading-inner { display: flex; flex-direction: column; align-items: center; gap: 8px; }
 .loading-logo { width: 56px; height: 56px; object-fit: contain; margin-bottom: 4px; }
+/* The logo comes together: four pieces of the real logo fly in, then a soft glow (loading screen and Home). A whole
+   copy fades in on top at the end, so no seams show. With "reduce motion" it simply shows (the rule at the end). */
+.logo-pieces { position: relative; display: block; }
+.logo-pieces > img { display: block; width: 100%; height: 100%; object-fit: contain; }
+.logo-pieces > .logo-piece { position: absolute; inset: 0; }
+.logo-pieces > .logo-whole { position: relative; z-index: 1; }
+.logo-piece.p1 { clip-path: inset(0 50% 50% 0); --from: translate(-45%, -40%) rotate(-14deg); }
+.logo-piece.p2 { clip-path: inset(0 0 50% 50%); --from: translate(45%, -40%) rotate(12deg); animation-delay: 70ms !important; }
+.logo-piece.p3 { clip-path: inset(50% 50% 0 0); --from: translate(-45%, 40%) rotate(10deg); animation-delay: 140ms !important; }
+.logo-piece.p4 { clip-path: inset(50% 0 0 50%); --from: translate(45%, 40%) rotate(-12deg); animation-delay: 210ms !important; }
+.loading .logo-piece, body:not(.is-loading) .welcome-logo .logo-piece { animation: logo-piece-in .65s cubic-bezier(.2, .8, .2, 1) both; }
+.loading .logo-whole, body:not(.is-loading) .welcome-logo .logo-whole { animation: logo-whole-in .95s linear both; }
+.loading .logo-pieces { animation: logo-glow 2.4s ease-in-out .9s infinite alternate; }
+body:not(.is-loading) .welcome-logo { animation: logo-glow-once 1.6s ease-out .85s both; }
+/* The top bar logo: one small pop when FastCompute is ready */
+body:not(.is-loading) .brand-logo { animation: brand-pop .55s cubic-bezier(.2, .9, .3, 1.35) .2s both; }
 .loading-title { font: 600 20px/1.3 var(--font-display); letter-spacing: -.01em; }
 .loading-text { color: var(--muted); }
 .loading-bar { width: 180px; height: 4px; margin-top: 10px; border-radius: 4px; background: var(--border-muted); overflow: hidden; }
@@ -335,14 +351,12 @@ body:not(.is-loading) .loading { opacity: 0; visibility: hidden; pointer-events:
 @media (max-height: 820px) { .welcome { padding-top: 28px; } .welcome-logo { width: 180px; } }
 .home-grid { display: flex; flex-direction: column; gap: 16px; }
 .quick-actions { display: flex; gap: 8px; flex-wrap: wrap; }
-/* Home "Your credits": four numbers side by side (they wrap on small windows) */
+/* Home "Your credits": the numbers side by side (they wrap on small windows) */
 .stat-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }
 .stat-tile { display: flex; flex-direction: column; gap: 2px; min-width: 0; padding: 12px 14px; border: 1px solid var(--border-muted); border-radius: var(--radius-md); background: var(--canvas); }
 .stat-tile-label { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; font-weight: 500; }
 .stat-tile-label .icon { color: var(--muted); }
 .stat-tile-value { font: 600 22px/1.3 var(--font-display); font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.stat-tile-sub { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.stat-tile-main { border-color: var(--success-muted); background: linear-gradient(180deg, var(--success-subtle), transparent 80%), var(--canvas); }
 .stat-tile-main .stat-tile-label .icon { color: var(--success); }
 .card-list { padding: 0; gap: 0; }
 .card-list .list-row { padding: 12px 16px; }
@@ -369,9 +383,6 @@ body:not(.is-loading) .loading { opacity: 0; visibility: hidden; pointer-events:
 .connect-info { display: flex; flex-direction: column; gap: 8px; align-items: flex-start; }
 .connect-info .code-box { align-self: stretch; }
 .connect-key { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
-.earned-line { color: var(--muted); }
-.pill { display: inline-flex; align-items: center; gap: 6px; min-height: 26px; padding: 2px 12px; border: 1px solid var(--success-muted); border-radius: 2em; background: var(--success-subtle); color: var(--fg); font-size: 12px; font-variant-numeric: tabular-nums; }
-.pill:empty { display: none; }
 .rental-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
 @media (max-width: 1000px) { .rental-grid { grid-template-columns: 1fr; } }
 .rental { padding: 16px; gap: 12px; }
@@ -388,6 +399,14 @@ body:not(.is-loading) .loading { opacity: 0; visibility: hidden; pointer-events:
 .rental[data-state="error"] .rental-msg, .rental[data-state="out_of_credit"] .rental-msg { color: var(--danger); }
 .rental[data-state="failover"] .rental-msg { color: var(--warning); }
 .rental-meters { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+/* "Details": extra numbers behind a small link, closed at first (widgets.js ui.details) */
+.details-summary { display: inline-flex; align-items: center; gap: 4px; width: fit-content; color: var(--accent); font-size: 12px; cursor: pointer; list-style: none; border-radius: 2px; user-select: none; }
+.details-summary::-webkit-details-marker { display: none; }
+.details-summary:hover { text-decoration: underline; }
+.details-summary:focus-visible { outline-offset: 2px; }
+.details-chev { display: inline-flex; transition: transform .12s; }
+.details[open] > .details-summary .details-chev { transform: rotate(90deg); }
+.details-body { margin-top: 8px; }
 .share-desk-list { display: flex; flex-direction: column; gap: 6px; }
 .share-desk-row { display: flex; flex-direction: column; gap: 4px; }
 .rental-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: auto; }
@@ -453,7 +472,6 @@ body:not(.is-loading) .loading { opacity: 0; visibility: hidden; pointer-events:
 .menu-rows .menu-row { flex-direction: column; justify-content: flex-start; gap: 0; min-width: 0; padding: 8px 10px; border: 1px solid var(--border-muted); border-radius: var(--radius); background: var(--canvas); line-height: 1.35; }
 .menu-rows .menu-row strong { font-size: 15px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .menu-rows .menu-row .muted { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.menu-rows .menu-row:first-child { border-color: var(--success-muted); background: linear-gradient(180deg, var(--success-subtle), transparent), var(--canvas); }
 /* Account menu: the signed-in account, other accounts saved on this PC, add another, sign out */
 .popover-account { width: 300px; }
 .popover-account .account-avatar { width: 40px; height: 40px; }
@@ -689,7 +707,14 @@ body.block-raised .dialog-layer > .dialog-backdrop:not(.is-raised) { display: no
 @keyframes slide { 0% { transform: translateX(-100%); } 100% { transform: translateX(300%); } }
 @keyframes shimmer { from { background-position: 100% 0; } to { background-position: -120% 0; } }
 @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
+@keyframes logo-piece-in { from { opacity: 0; transform: var(--from); } 55% { opacity: 1; } to { opacity: 1; transform: none; } }
+@keyframes logo-whole-in { 0%, 78% { opacity: 0; } 100% { opacity: 1; } }
+@keyframes logo-glow { from { filter: drop-shadow(0 0 2px rgba(68, 147, 248, .15)); } to { filter: drop-shadow(0 0 14px rgba(68, 147, 248, .55)); } }
+@keyframes logo-glow-once { 0% { filter: drop-shadow(0 0 0 rgba(68, 147, 248, 0)); } 45% { filter: drop-shadow(0 0 16px rgba(68, 147, 248, .5)); } 100% { filter: drop-shadow(0 0 6px rgba(68, 147, 248, .18)); } }
+@keyframes brand-pop { from { opacity: 0; transform: scale(.55); } 70% { opacity: 1; transform: scale(1.12); } to { opacity: 1; transform: scale(1); } }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: .001ms !important; transition-duration: .001ms !important; } }
+/* Reduce motion: the logo simply shows (no pieces, glow or pop; the endless glow would flicker at that speed) */
+@media (prefers-reduced-motion: reduce) { .logo-pieces, .logo-pieces > img, .brand-logo { animation: none !important; } }
 
 /* Rent marketplace */
 .market-toolbar { display: flex; gap: 8px; }
@@ -706,13 +731,15 @@ body.block-raised .dialog-layer > .dialog-backdrop:not(.is-raised) { display: no
 .segmented-big { display: flex; width: 100%; padding: 4px; }
 .segmented-big .segmented-item { flex: 1; height: 36px; padding: 0 16px; font-weight: 600; }
 .rent-pane { display: flex; flex-direction: column; gap: 16px; }
-.result-count { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 .filter-bar { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px 20px; padding: 12px 16px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface); }
 .filter-checks { display: flex; gap: 16px; align-items: center; min-height: 32px; }
 .filter-checks .check-row { align-items: center; }
 .filter-checks .check-box { margin-top: 0; }
 .filter-checks .check-label { font-weight: 400; }
-.filter-nums { display: flex; gap: 12px; flex-wrap: wrap; }
+/* "Filters": the number boxes stay closed until it is pressed */
+.filter-more { align-self: center; }
+.filter-more[aria-expanded="true"] { border-color: var(--accent-muted); color: var(--accent); }
+.filter-nums { display: flex; gap: 12px; flex-wrap: wrap; flex-basis: 100%; }
 .filter-field { display: flex; flex-direction: column; gap: 2px; }
 .filter-label { font-size: 12px; color: var(--muted); }
 .filter-num { width: 112px; }
@@ -734,6 +761,8 @@ body.block-raised .dialog-layer > .dialog-backdrop:not(.is-raised) { display: no
 .market-price { font-weight: 600; }
 .market-action { display: flex; justify-content: flex-end; }
 .market-box .offers-msg { border: 0; border-radius: 0; }
+/* Private mode on: only PCs this PC can reach without showing its IP are listed */
+.market-note { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 8px 12px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface); color: var(--muted); font-size: 13px; }
 
 /* Form rows (Share page, dialogs) */
 .field-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; }

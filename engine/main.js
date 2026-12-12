@@ -57,6 +57,11 @@ function runInApp() {
       } catch (err) {
         post({ type: 'result', id: msg.id, error: err.message || String(err) });
       }
+    } else if (msg.type === 'relay-port') {
+      // The private relay's window (app/relay) sends its MessagePort along (after bridge.relayStart).
+      const relayPort = e.ports && e.ports[0];
+      if (relayPort && engine?.relay) engine.relay.attachPort(relayPort);
+      else relayPort?.close();
     } else if (msg.type === 'stop') {
       try {
         control?.close();

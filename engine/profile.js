@@ -11,11 +11,16 @@ function defaultRoot() {
   return path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'FastCompute');
 }
 
+// Settings files from before V0.0.2.0 have no privacyVersion. Private mode was on by default then, and a chosen "on"
+// can't be told apart from that default, so those PCs switch to the new default (off) once.
+const PRIVACY_VERSION = 2;
+
 function defaultSettings(machine, profileDir) {
   const cores = machine?.cores || os.cpus().length;
   const ramGb = machine?.ramGb || Math.round(os.totalmem() / 2 ** 30);
   return {
-    privateMode: true,
+    privateMode: false, // V0.0.2.0: off at the start (faster response time); on = everything through Tor
+    privacyVersion: PRIVACY_VERSION,
     startWithWindows: false,
     sharing: {
       minipc: {
@@ -140,6 +145,14 @@ class Profile {
     let changed = removed.changed;
     if (dropCashKeys(this.settings.sharing)) changed = true;
     if (fixPrices(this.settings.sharing, saved?.sharing)) changed = true;
+    if (Number(saved?.privacyVersion) !== PRIVACY_VERSION) {
+      this.switchedToFast = saved?.privateMode === true; // (the engine logs it)
+      if (this.switchedToFast) {
+        this.settings.privateMode = false;
+        changed = true;
+      }
+      this.settings.privacyVersion = PRIVACY_VERSION;
+    }
     // "Only RAM" on the whole-PC share (very old versions) is gone: that share is switched off.
     const mp = this.settings.sharing.minipc;
     if ('ramOnly' in mp) {
@@ -163,12 +176,24 @@ class Profile {
 
   // Secrets are encrypted with a random key. When running inside the app, that key is itself
   // protected by Windows (DPAPI via Electron safeStorage), so other Windows users can't read it.
+  // If Windows can't open the key any more ("unreadable": the PC went off within seconds of the very first start,
+  // before Windows saved its own part of the lock, or the folder came from another PC or Windows user), its secrets
+  // are never used: FastCompute starts with a new key (sign in again), keeps the old file beside it and sets lostKey.
+  // Any other problem (the app was too busy to answer) stops the start, so a passing problem never loses a sign-in.
   async unlockSecrets(protector) {
     const keyFile = this.path('master.key');
+    this.lostKey = null;
     if (fs.existsSync(keyFile)) {
       const stored = readJson(keyFile, null);
       if (stored?.protected && protector) {
-        this.secretKey = Buffer.from(await protector.unprotect(stored.data), 'base64');
+        try {
+          this.secretKey = Buffer.from(await protector.unprotect(stored.data), 'base64');
+        } catch (e) {
+          if (!/^unreadable\b/.test(e?.message || '')) throw e;
+          this.lostKey = e.message;
+          this.secretKey = null;
+          fs.renameSync(keyFile, this.path(`master.key.unreadable-${Date.now()}`));
+        }
       } else if (stored && !stored.protected) {
         this.secretKey = Buffer.from(stored.data, 'base64');
         if (protector) await this.saveKey(protector);

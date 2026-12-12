@@ -83,6 +83,8 @@ function createParentPortBridge(port) {
     openMail: (url) => call('openMail', { url }),
     installUpdate: ({ installer, version }) => call('installUpdate', { installer, version }, 30000),
     restartForHotfix: ({ number }) => call('restartForHotfix', { number }, 30000),
+    // The private relay: the app opens its hidden WebRTC window and sends us a MessagePort to it ({ type: 'relay-port' }).
+    relayStart: () => call('relayStart', {}, 20000),
   };
 }
 

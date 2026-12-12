@@ -239,7 +239,7 @@ function createHotfixBoot({ appDir, dataDir, appVersion, enabled = true, log = n
     st.event = { kind: 'applied', number, notes, at: st.current.at };
     save();
     rm(staged);
-    say(`hotfix ${number}: put in (${list.replaced.length} files changed, ${list.added.length} added); it is on trial until FastCompute has run fine for a minute`);
+    say(`hotfix ${number}: put in (${list.replaced.length} files changed, ${list.added.length} added); it is on trial until FastCompute has run fine for 15 seconds`);
     return true;
   }
 
@@ -305,6 +305,18 @@ function createHotfixBoot({ appDir, dataDir, appVersion, enabled = true, log = n
       save();
       rm(path.join(dataDir, 'backup', String(n)));
       say(`hotfix ${n}: FastCompute runs fine with it, so it stays`);
+      return true;
+    },
+
+    /**
+     * FastCompute was closed normally (Quit, or Windows shutting down) while a hotfix was on trial and nothing went
+     * wrong: this start does not count as one that failed. Only crashes, Task Manager and power cuts count.
+     */
+    cleanExit() {
+      if (!enabled || !st.trial || !st.trial.copied) return false;
+      st.trial.boots = Math.max(0, st.trial.boots - 1);
+      save();
+      say(`hotfix ${st.trial.number}: FastCompute was closed normally, so this start does not count`);
       return true;
     },
 

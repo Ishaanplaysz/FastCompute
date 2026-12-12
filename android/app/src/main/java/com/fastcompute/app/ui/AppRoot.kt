@@ -50,7 +50,6 @@ import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
@@ -273,11 +272,11 @@ private fun SignInScreen(vm: AppViewModel, openDeveloper: (() -> Unit)?) {
             verticalArrangement = Arrangement.Center,
         ) {
             Column(Modifier.widthIn(max = 440.dp).fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
-                // The FastCompute word logo (light text for dark backgrounds). Long-press opens the Developer screen (debug builds).
-                Image(
+                // The FastCompute word logo (light text for dark backgrounds), coming together like on the PC. Long-press
+                // opens the Developer screen (debug builds).
+                LogoComesTogether(
                     painterResource(R.drawable.logo_wordmark),
                     contentDescription = "FastCompute",
-                    contentScale = ContentScale.Fit,
                     modifier = Modifier.fillMaxWidth(0.78f).heightIn(max = 88.dp).testTag("app_title").longPress(openDeveloper),
                 )
                 Spacer(Modifier.height(Gap.Normal))

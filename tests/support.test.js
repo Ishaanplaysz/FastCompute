@@ -19,10 +19,10 @@ const write = (file, data) => {
 };
 test.after(() => fs.rmSync(ROOT, { recursive: true, force: true }));
 
-test('help.txt: version and the 27 questions', () => {
+test('help.txt: version and the 30 questions', () => {
   const help = S.loadHelp();
-  assert.equal(help.version, 5);
-  assert.equal(help.faq.length, 27);
+  assert.equal(help.version, 7);
+  assert.equal(help.faq.length, 30);
   assert.equal(help.faq[0].q, 'What is FastCompute?');
   assert.match(help.faq[0].a, /^FastCompute lets people share/);
   for (const { q, a } of help.faq) {

@@ -198,13 +198,15 @@ class NetProxy {
    *   log?: (line: string) => void, maxConnections?: number, idleTimeoutMs?: number, blockedPorts?: number[] }} [opts]
    */
   constructor({ allow = () => true, upstream = () => ({ type: 'direct' }), log = () => {},
-    maxConnections = 64, idleTimeoutMs = 5 * 60_000, blockedPorts = [25] } = {}) {
+    maxConnections = 64, idleTimeoutMs = 5 * 60_000, blockedPorts = [25], local = {} } = {}) {
     this.allow = allow;
     this.upstream = upstream;
     this.log = log;
     this.maxConnections = maxConnections;
     this.idleTimeoutMs = idleTimeoutMs;
     this.blockedPorts = new Set(blockedPorts);
+    // Addresses answered on this PC instead of the internet (http:// only): host name -> async (client, request).
+    this.local = new Map(Object.entries(local).map(([host, fn]) => [host.toLowerCase(), fn]));
     this.bytes = 0;
     this.active = 0;
     this.port = null;
@@ -282,11 +284,34 @@ class NetProxy {
     client.on('data', onData);
   }
 
+  _localFor(method, target) {
+    if (!this.local.size) return null;
+    let host;
+    if (method === 'CONNECT') {
+      host = target.replace(/:\d+$/, '');
+    } else {
+      try {
+        const url = new URL(target);
+        if (url.protocol !== 'http:') return null;
+        host = url.hostname;
+      } catch {
+        return null;
+      }
+    }
+    host = host.toLowerCase().replace(/\.$/, '');
+    const fn = this.local.get(host);
+    if (!fn) return null;
+    if (method === 'CONNECT') return async () => { throw new HttpError(400, `use http://${host}/ (not https)`); };
+    return fn;
+  }
+
   async _handle(client, head, rest) {
     const lines = head.split('\r\n');
     const m = /^([A-Z]+) (\S+) HTTP\/1\.[01]$/.exec(lines[0]);
     if (!m) throw new HttpError(400, 'malformed request');
     const [, method, target] = m;
+    const local = this._localFor(method, target);
+    if (local) return local(client, { method, target, lines, rest });
     if (!this.allow()) throw new HttpError(403, 'internet access is disabled for this mini-PC');
 
     const isConnect = method === 'CONNECT';

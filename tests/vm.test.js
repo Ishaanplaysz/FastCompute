@@ -161,3 +161,88 @@ test('three Ubuntu desktops: 24.04, 26.04 and 26.10, each its own image file and
   assert.throws(() => img.variantOf('ubuntu99'), /no Ubuntu image/);
   assert.equal(require('../engine/vm/base-image').VERSION, 'fc-base-v4');
 });
+
+test('low rights (Windows): QEMU may only write in its own mini-PC folder; if that fails, everything runs as before', { skip: process.platform !== 'win32' }, async (t) => {
+  const fs = require('node:fs');
+  const { execFileSync } = require('node:child_process');
+  const lowrights = require('../engine/vm/lowrights');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fc-lowrights-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  // A stand-in for QEMU: Windows' cmd.exe, copied (Windows starts a program at most at its file's level).
+  const exe = path.join(dir, 'fake-qemu.exe');
+  fs.copyFileSync(path.join(process.env.SystemRoot, 'System32', 'cmd.exe'), exe);
+  const vm = path.join(dir, 'vm');
+  const other = path.join(dir, 'host-files');
+  fs.mkdirSync(vm);
+  fs.mkdirSync(other);
+  fs.writeFileSync(path.join(vm, 'data.qcow2'), 'a disk from before this update');
+  const run = (cmd) => {
+    try {
+      // cmd.exe reads its own quotes: pass the line as it is (/s /c "...").
+      return execFileSync(exe, ['/d', '/s', '/c', `"${cmd}"`], {
+        encoding: 'utf8', windowsHide: true, windowsVerbatimArguments: true, stdio: ['ignore', 'pipe', 'pipe'],
+      }).trim();
+    } catch (e) {
+      return `failed: ${String(e.stderr || e.message).trim()}`;
+    }
+  };
+  lowrights.reset();
+  const logs = [];
+  assert.equal(await lowrights.prepare({ exe, dirs: [vm], log: (l) => logs.push(l) }), true);
+  assert.equal(await lowrights.isLow(exe), true);
+  assert.equal(await lowrights.isLow(path.join(vm, 'data.qcow2')), true, 'disks made before the update too');
+  assert.equal(run(`echo disk>"${path.join(vm, 'new.qcow2')}" && echo ok`), 'ok', 'it writes its own disks');
+  assert.equal(run(`echo x>>"${path.join(vm, 'data.qcow2')}" && echo ok`), 'ok');
+  assert.match(run(`echo x>"${path.join(other, 'a.txt')}" && echo ok`), /denied/i, 'but nothing outside its folder');
+  assert.equal(fs.existsSync(path.join(other, 'a.txt')), false);
+  assert.match(run(`whoami /groups | findstr /c:"Low Mandatory Level"`), /Low Mandatory Level/);
+
+  // A folder that can't get low rights: QEMU goes back to normal rights (it must be able to write its disks).
+  lowrights.reset();
+  assert.equal(await lowrights.prepare({ exe, dirs: [path.join(dir, 'no-such-folder')], log: (l) => logs.push(l) }), false);
+  assert.equal(await lowrights.isLow(exe), false);
+  assert.equal(run(`echo x>"${path.join(other, 'b.txt')}" && echo ok`), 'ok');
+  assert.ok(logs.some((l) => /low rights not used/.test(l)), logs.join(' | '));
+  // ... and stays off until FastCompute restarts.
+  assert.equal(await lowrights.prepare({ exe, dirs: [vm] }), false);
+  assert.equal(await lowrights.isLow(exe), false);
+
+  // Two mini-PCs starting at once, one folder can't be labelled: afterwards QEMU is normal and stays normal (never
+  // low with a folder it can't write).
+  lowrights.reset();
+  const both = await Promise.all([
+    lowrights.prepare({ exe, dirs: [vm] }),
+    lowrights.prepare({ exe, dirs: [path.join(dir, 'also-missing')] }),
+  ]);
+  assert.deepEqual(both, [true, false]);
+  assert.equal(await lowrights.isLow(exe), false);
+  assert.equal(await lowrights.prepare({ exe, dirs: [vm] }), false);
+  assert.equal(await lowrights.isLow(exe), false);
+
+  // Turned off after an earlier run left QEMU's file low: it is set back to normal.
+  lowrights.reset();
+  assert.equal(await lowrights.prepare({ exe, dirs: [vm] }), true);
+  assert.equal(await lowrights.isLow(exe), true);
+  lowrights.reset(); // (the app starts again)
+  process.env.FASTCOMPUTE_QEMU_LOWRIGHTS = '0';
+  try {
+    assert.equal(await lowrights.prepare({ exe, dirs: [vm] }), false, 'can be turned off');
+    assert.equal(await lowrights.isLow(exe), false, 'and then QEMU runs with normal rights again');
+  } finally {
+    delete process.env.FASTCOMPUTE_QEMU_LOWRIGHTS;
+    lowrights.reset();
+  }
+
+  // A file QEMU writes outside its folder (a live backup): opened up while it writes, normal again afterwards.
+  const backup = path.join(other, 'backup.qcow2.part');
+  fs.writeFileSync(backup, '');
+  await lowrights.prepare({ exe, dirs: [vm] });
+  assert.match(run(`echo x>>"${backup}" && echo ok`), /denied/i);
+  await lowrights.labelFile(backup, 'Low');
+  assert.equal(run(`echo x>>"${backup}" && echo ok`), 'ok');
+  await lowrights.labelFile(backup, 'Medium');
+  assert.equal(await lowrights.isLow(backup), false);
+  assert.match(run(`echo x>>"${backup}" && echo ok`), /denied/i);
+  await assert.rejects(lowrights.labelFile(path.join(other, 'gone.part'), 'Low'), /is not there/);
+  lowrights.reset();
+});

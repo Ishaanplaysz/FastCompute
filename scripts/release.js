@@ -71,9 +71,9 @@ function main() {
   const hub = hubRelease();
   if (hub.latest !== version) {
     throw new Error(`supabase/setup.sql's Release block says latest_app '${hub.latest}', but package.json is ${version}.\n` +
-      `  Update the Release block first: latest_app = '${version}', min_app = the release before it.`);
+      `  Update the Release block first: latest_app = '${version}', min_app = the first version of its big Alpha series.`);
   }
-  if (hub.min === hub.latest) console.log(`WARNING: min_app is ${hub.min} too, so the app before ${version} stops working at once`);
+  if (hub.min === hub.latest) console.log(`NOTE: min_app is ${hub.min} too (a new big Alpha series), so apps before ${version} must update at once`);
 
   const installer = arg('--installer') || path.join(LOCAL, 'installer', 'output', `FastCompute-Setup-${tag}.exe`);
   if (!fs.existsSync(installer)) throw new Error(`${installer} does not exist: build it with node scripts\\dev.mjs node scripts\\build-installer.js`);
@@ -90,6 +90,8 @@ function main() {
   const notesFile = arg('--notes') || path.join(ROOT, 'release-notes', `${tag}.txt`);
   if (!fs.existsSync(notesFile)) throw new Error(`${notesFile} does not exist: write the release notes first`);
   const notes = fs.readFileSync(notesFile, 'utf8').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').trim();
+  // The apps show at most 4000 characters of "What's new" (engine/updater.js MAX_NOTES): longer notes get cut off.
+  if (notes.length > 4000) throw new Error(`${notesFile} is ${notes.length} characters: the apps show at most 4000, so make it shorter`);
 
   const privateFile = path.join(KEYS, 'update-signing-private.pem');
   const publicFile = path.join(KEYS, 'update-signing-public.pem');

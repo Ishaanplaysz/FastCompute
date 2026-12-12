@@ -227,7 +227,10 @@ async function build(v, log, onProgress) {
   });
 
   progress(77, `packing ${v.name}`, { step: 'pack' });
-  const out = path.join(work, `${v.VERSION}.qcow2`);
+  // Packed straight into the images folder (normal rights): a file moved out of the low-rights build folder would keep
+  // its low label, and then a low-rights QEMU could change the image every Ubuntu mini-PC starts from.
+  const out = path.join(dir, `${v.VERSION}.qcow2.tmp`);
+  await fsp.rm(out, { force: true });
   let packedAt = 0;
   // qemu-img -p prints "(45.67/100%)" while it works.
   const onPack = (s) => {

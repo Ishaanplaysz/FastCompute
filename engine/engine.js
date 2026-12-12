@@ -7,13 +7,15 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { Profile, PRICE_MAX } = require('./profile');
-const { detectMachine } = require('./machine');
+const { detectMachine, pcCode } = require('./machine');
 const { loadIdentity } = require('./identity');
 const { LocalHubClient } = require('./hub/local-client');
 const { SupabaseHubClient } = require('./hub/supabase-client');
 const { loadGoogleClient, googleSignIn, fetchAvatar } = require('./google-auth');
 const { Tor } = require('./net/tor');
 const { Transport } = require('./net/transport');
+const { Relay } = require('./net/relay');
+const { PortMapper } = require('./net/portmap');
 const { powershell } = require('./winutil');
 const { toCredits, toMicro, readJson, writeJson, debounce, clamp, every } = require('./util');
 const { HostRole } = require('./roles/host');
@@ -26,7 +28,7 @@ const { APP_VERSION, compareVersions } = require('./version');
 const SYNC_MS = 15000;
 const MAX_ACCOUNTS = 8; // accounts kept on one PC for switching
 const AUTO_SIGN_IN_RETRY_MS = 60 * 1000;
-const HUB_NEEDED = 8; // the oldest hub (supabase/setup.sql version) this app works with
+const HUB_NEEDED = 14; // the oldest hub (supabase/setup.sql version) this app fully works with (older: "Updating")
 const HUB_CHECK_MS = 30 * 60 * 1000;
 
 // ---- unit conversions between the UI (credits, camelCase) and the hub (micro-credits, snake_case)
@@ -151,6 +153,8 @@ const INBOX_TEXT = {
     : 'A mini-PC moved to your PC because its main host went offline.'],
   rental_moved: (p) => ['info', p.reason === 'host_moved' ? 'A mini-PC moved to another PC, as you said. Thanks for the notice!'
     : 'A mini-PC moved away from your PC.'],
+  // hub v14: credits taken back for cheating (it also stays as a banner, see noteCheatWarning)
+  cheat_warning: (p) => ['error', String(p.text || 'We took back credits that were got by cheating.').slice(0, 300)],
 };
 
 // "Stop sharing" with notice: how many minutes people can get (the hub decides the Trust Score: 45+ minutes cost nothing).
@@ -199,7 +203,9 @@ class Engine extends EventEmitter {
     this.machine = await detectMachine({ dataDir: this.profile.dir });
     this.profile.loadSettings(this.machine);
     if (this.profile.oldParts?.length) this.log(`"Share a part" was removed: turned off ${this.profile.oldParts.join(', ')}`);
+    if (this.profile.switchedToFast) this.log('Private mode is now off (the new default since V0.0.2.0: faster response time)');
     await this.profile.unlockSecrets(this.bridge.protector);
+    if (this.profile.lostKey) this.log(`the saved sign-in could not be opened (${this.profile.lostKey}): starting fresh, please sign in again`);
     this.vendorDir = this.config.vendorDir || path.join(this.profile.root, 'vendor');
     this.transportMode = this.config.transport || (this.profile.settings.privateMode ? 'tor' : 'tcp');
 
@@ -208,6 +214,13 @@ class Engine extends EventEmitter {
     this.hostRole.on('changed', () => this.emitState());
     this.hostRole.on('ready-changed', () => this.publishOffers().catch((e) => this.log(`publish: ${e.message}`)));
     this.renterRole.on('changed', () => this.emitState());
+    // The private relay (net/relay.js): tunnels from renters that come through it go to the host role like any other.
+    // With Private mode off it also makes and answers the direct lines ("faster response time"), and in the app it asks
+    // the home router to open their ports (net/portmap.js).
+    const portmap = typeof this.bridge?.relayStart === 'function' ? new PortMapper({ log: (l) => this.log(`router: ${l}`) }) : null;
+    this.relay = new Relay({ engine: this, portmap });
+    this.relay.setFast(this.fastMode());
+    this.relay.on('stream', (stream) => this.hostRole.accept(stream));
 
     this.hub = this.createHub();
     this.hub.on('status', (up) => {
@@ -232,7 +245,10 @@ class Engine extends EventEmitter {
       this.keepSession(s);
       if (!this.user && this.hub.userId) this.autoSignIn().catch(() => {});
     });
-    this.hub.on('notify', () => this.syncNow());
+    this.hub.on('notify', (m) => {
+      if (m?.kind === 'relay') this.relay.poll();
+      else this.syncNow();
+    });
     this.hub.on('session-expired', () => {
       this.profile.deleteSecret('session');
       if (this.user) {
@@ -338,6 +354,44 @@ class Engine extends EventEmitter {
     }];
   }
 
+  // Hub v14: the signed-in profile, with this PC's scrambled code (the free 200 credits come once per PC). A hub before
+  // v14 has no p_pc_code: then it is asked without it (only while the hub is being updated).
+  async ensureProfile() {
+    if (!this.pcCodeValue) {
+      const local = this.hub?.mode === 'local';
+      this.pcCodeValue = await pcCode({ root: this.profile.root, extra: local ? `local:${this.profile.name}` : '' });
+    }
+    try {
+      return await this.hub.rpc('ensure_profile', { p_pc_code: this.pcCodeValue });
+    } catch (e) {
+      if (!e.hubOld) throw e;
+      return this.hub.rpc('ensure_profile');
+    }
+  }
+
+  // Hub v14: "we took back credits because of cheating" stays as a banner until closed (also after a restart).
+  loadCheatNotices() {
+    this.cheatWarnings = this.user ? readJson(this.profile.path(`warnings-${this.user.id}.json`), []) : [];
+    if (!Array.isArray(this.cheatWarnings)) this.cheatWarnings = [];
+  }
+
+  noteCheatWarning(item) {
+    if (!this.user || !item) return;
+    const list = Array.isArray(this.cheatWarnings) ? this.cheatWarnings : [];
+    const id = `cheat-${this.user.id}-${item.id}`;
+    if (list.some((w) => w.id === id)) return;
+    const text = String(item.payload?.text || 'We took back credits that were got by cheating. This is your only warning: '
+      + 'if it happens again, your account will be banned from FastCompute.').slice(0, 400);
+    this.cheatWarnings = [...list, { id, text }].slice(-5);
+    writeJson(this.profile.path(`warnings-${this.user.id}.json`), this.cheatWarnings);
+  }
+
+  cheatNotices() {
+    return (Array.isArray(this.cheatWarnings) ? this.cheatWarnings : [])
+      .filter((w) => !this.updater?.isDismissed(w.id))
+      .map((w) => ({ id: w.id, level: 'warn', text: w.text }));
+  }
+
   // Asks the hub which app versions it serves. An app older than its minimum is out of support (update popup).
   checkHub() {
     if (this.checkingHub) return this.checkingHub;
@@ -346,6 +400,14 @@ class Engine extends EventEmitter {
         const info = await this.hub.info();
         this.hubInfo = info && typeof info === 'object' ? info : null;
         this.hubOld = !this.hubInfo || Number(this.hubInfo.hub) < HUB_NEEDED;
+        if (this.hubInfo) this.relay?.setEnabled(this.hubInfo.relay === true);
+        // The direct line needs a hub that passes its setup messages: tell the hub (again) how to reach this PC when
+        // that changes (the address gets or loses p2p: 1).
+        const links = this.hubHasLinks();
+        if (links !== this.hubLinks) {
+          this.hubLinks = links;
+          if (this.user) this.syncNow();
+        }
         if (this.hubInfo?.min && compareVersions(APP_VERSION, this.hubInfo.min) < 0) {
           this.outOfSupport = {
             message: `This version of FastCompute (V${APP_VERSION}) is out of support. Please update to the newest version `
@@ -370,7 +432,12 @@ class Engine extends EventEmitter {
     if (!e) return;
     let changed = false;
     if (e.hubOld && !this.hubOld) [this.hubOld, changed] = [true, true];
-    if (e.outOfSupport) [this.outOfSupport, changed] = [{ message: e.message }, true];
+    if (e.outOfSupport) {
+      // The app's own sentence wins (hub_info may have given it already); the hub's words end with the download
+      // link, which the update popup shows as its button instead.
+      const message = this.outOfSupport?.message || String(e.message || '').replace(/:\s*https?:\/\/\S+\s*$/, '.');
+      if (this.outOfSupport?.message !== message) [this.outOfSupport, changed] = [{ message }, true];
+    }
     if (e.blocked) [this.blocked, changed] = [{ kind: e.blocked, message: e.message }, true];
     if (changed) this.emitState();
   }
@@ -394,6 +461,7 @@ class Engine extends EventEmitter {
     this.updater?.stop();
     this.hotfix?.stop();
     this.cart?.stop();
+    this.relay?.stop();
     await this.hostRole?.stop().catch(() => {});
     await this.renterRole?.stop().catch(() => {});
     this.tor?.stop();
@@ -704,7 +772,7 @@ class Engine extends EventEmitter {
       if (this.stopping) await this.stopping; // the previous account's mini-PCs and tunnels are fully closed first
       let p;
       try {
-        p = await this.hub.rpc('ensure_profile');
+        p = await this.ensureProfile();
       } catch (e) {
         this.noteHubError(e);
         throw e;
@@ -738,6 +806,14 @@ class Engine extends EventEmitter {
       this.hostRole.start();
       this.renterRole.start();
       if (firstTime) this.toast('success', 'Welcome! You got 200 free credits.');
+      // v14: the free 200 credits come once per PC (and once per Google account)
+      else if (!!terms && !agreedBefore && p.gift && !p.gift.given && p.gift.note !== 'needs_update') {
+        this.toast('info', p.gift.note === 'rejoined'
+          ? 'Welcome back! This Google account already got its free 200 credits before, so it starts with 0.'
+          : 'Welcome! This PC already gave its free 200 credits to another account, so this one starts with 0. '
+            + 'Share your PC to earn credits.');
+      }
+      this.loadCheatNotices();
       this.emitState();
     })().finally(() => {
       this.signingIn = null;
@@ -783,9 +859,11 @@ class Engine extends EventEmitter {
   signedOut() {
     if (this.stopSync) this.stopSync();
     this.stopSync = null;
+    this.relay?.reset();
     const stops = [this.hostRole.stop(), this.renterRole.stop()];
     this.stopping = Promise.all(stops.map((s) => s.catch((e) => this.log(`stop: ${e.message}`))));
     this.user = null;
+    this.cheatWarnings = [];
     this.avatar = null;
     this.identity = null;
     this.sync = null;
@@ -823,34 +901,41 @@ class Engine extends EventEmitter {
 
   // ------------------------------------------------------------------ network (Tor / direct)
 
-  startNetwork() {
-    if (this.transportMode === 'tor' && !this.tor) {
-      this.tor = new Tor({ vendorDir: this.vendorDir, dataDir: this.profile.folder('tor') });
-      this.tor.on('status', (s) => {
-        this.torStatus = s;
-        this.emitState();
-      });
-    }
-    if (!this.transport) this.transport = new Transport({ mode: this.transportMode, tor: this.tor, profile: this.profile });
-    if (this.tor) {
-      this.tor.start().catch((e) => {
-        this.log(`tor: ${e.message}`);
-        this.toast('error', `Private mode could not start: ${e.message}`);
-      });
-    }
+  // Tor runs in both modes in the real app: with Private mode on it is the only way in and out; with it off it is the
+  // backup way when a router blocks the direct line (and the way in for renters with Private mode on). Tests that pick
+  // a transport (FASTCOMPUTE_TRANSPORT) get only that one.
+  torBackup() {
+    return !this.config.transport;
   }
 
-  // Tor is also used to reach onion hosts when this computer itself is in direct mode.
-  async torForConnecting() {
+  // Makes the Tor process object once and always hands it to the transport (V0.0.2.0 bug: turning Private mode on
+  // while the app ran made a Tor the transport never got, so sharing failed with "reading 'publish'").
+  ensureTor() {
     if (!this.tor) {
       this.tor = new Tor({ vendorDir: this.vendorDir, dataDir: this.profile.folder('tor') });
       this.tor.on('status', (s) => {
         this.torStatus = s;
         this.emitState();
       });
-      this.transport.tor = this.tor;
     }
-    await this.tor.start();
+    if (this.transport) this.transport.tor = this.tor;
+    return this.tor;
+  }
+
+  startNetwork() {
+    if (this.transportMode === 'tor' || this.torBackup()) this.ensureTor();
+    if (!this.transport) this.transport = new Transport({ mode: this.transportMode, tor: this.tor, profile: this.profile });
+    if (this.tor) {
+      this.tor.start().catch((e) => {
+        this.log(`tor: ${e.message}`);
+        if (this.profile.settings.privateMode) this.toast('error', `Private mode could not start: ${e.message}`);
+      });
+    }
+  }
+
+  // Tor is also used to reach onion hosts when this computer itself is in direct mode.
+  async torForConnecting() {
+    await this.ensureTor().start();
   }
 
   // ------------------------------------------------------------------ hub sync
@@ -881,7 +966,7 @@ class Engine extends EventEmitter {
     try {
       const s = await this.hub.rpc('device_sync', {
         p_device: this.identity.deviceId,
-        p_address: this.hostRole.address || null,
+        p_address: this.publishedAddress(),
         p_info: this.deviceInfo(),
         p_inbox_after: this.inboxAfter ?? 0,
       });
@@ -892,6 +977,7 @@ class Engine extends EventEmitter {
       this.handleInbox(s.inbox || []);
       this.hostRole.onSync(s);
       this.renterRole.onSync(s);
+      this.relay.onSync(s);
       this.finishNotices();
       this.retireOldParts().catch((e) => this.log(`old parts: ${e.message}`));
       this.emitState();
@@ -906,6 +992,46 @@ class Engine extends EventEmitter {
     this.syncTimer = setTimeout(() => this.doSync(), 200);
   }
 
+  // How renters reach this PC, as published in the hub:
+  //   * its onion address (Tor): with Private mode on the only way in; with it off the backup way, added once Tor is
+  //     ready (renters fall back to it when a router blocks the direct line, and Private-mode renters use it);
+  //   * relay: 1 when this app can answer through the private relay;
+  //   * Private mode off: p2p: 1, the direct line (net/relay.js).
+  // The 127.0.0.1 address the listener has stays out of it, except in tests on one PC (FASTCOMPUTE_TRANSPORT=tcp).
+  // Older apps ignore the keys they don't know.
+  publishedAddress() {
+    const a = this.hostRole.address;
+    if (!a) return null;
+    const out = { ...a };
+    if (out.tcp && this.config.transport !== 'tcp') delete out.tcp;
+    if (this.relay?.canAnswer()) out.relay = 1;
+    if (this.relay?.p2pOn()) out.p2p = 1;
+    return out;
+  }
+
+  // Private mode off: direct lines to and from other PCs (Tor stays as the backup way). FASTCOMPUTE_TRANSPORT=tor: Tor only.
+  fastMode() {
+    return !this.profile.settings.privateMode && this.config.transport !== 'tor';
+  }
+
+  // The direct line and the private relay pass their setup messages through the hub (relay_send / relay_inbox, hub
+  // v14). An older hub can't: then this PC neither offers nor tries direct lines and Tor carries the tunnels (V0.0.2.0
+  // bug: against the v13 hub every direct line failed and renters saw "a router blocks direct connections").
+  hubHasLinks() {
+    return Number(this.hubInfo?.hub) >= 14;
+  }
+
+  // Can this PC reach a host from the hub's list (hub v14 list_offers "reach": tor, direct, relay)? With Private mode on
+  // only hosts that take Tor (or the relay, when it is on) can be reached without showing this PC's IP. Older hubs don't
+  // say, and a host with none of the three (offline, or plain TCP in tests) is shown as before.
+  canReach(o) {
+    const r = o?.reach;
+    if (!r || typeof r !== 'object') return true;
+    if (r.tor || !(r.direct || r.relay)) return true;
+    if (r.relay && this.relay?.canAnswer()) return true;
+    return !!r.direct && !!this.relay?.p2pOn();
+  }
+
   handleInbox(items) {
     if (!items.length) {
       if (this.inboxAfter === null) this.inboxAfter = 0;
@@ -914,6 +1040,10 @@ class Engine extends EventEmitter {
     const firstLoad = this.inboxAfter === null;
     this.inboxAfter = Math.max(this.inboxAfter || 0, ...items.map((i) => Number(i.id)));
     writeJson(this.profile.path(`inbox-${this.user.id}.json`), { after: this.inboxAfter });
+    // A cheating warning is kept even when it came while the app was closed (hub messages last 7 days).
+    const warned = items.filter((i) => i.kind === 'cheat_warning');
+    for (const item of warned) this.noteCheatWarning(item);
+    if (warned.length) this.emitState();
     if (firstLoad) return; // don't replay old news on start
     for (const item of items) {
       const t = INBOX_TEXT[item.kind]?.(item.payload || {});
@@ -1216,14 +1346,17 @@ class Engine extends EventEmitter {
     const lists = await Promise.all(kinds.map((k) => this.hub.rpc('list_offers', {
       p_kind: k, p_need: kind === 'all' ? null : this.needToDb(k, need), p_limit: max,
     }).then((list) => list.map((o) => ({ ...o, kind: o.kind || k })))));
-    // Hubs from before v4 can still list Cash-only offers (no prices): those can't be rented with credits.
-    return lists.flat().filter((o) => o.prices).map((o) => ({
+    // Hubs from before v4 can still list Cash-only offers (no prices): those can't be rented with credits. With Private
+    // mode on, hosts that can only be reached on the direct line are left out (canReach).
+    return lists.flat().filter((o) => o.prices && this.canReach(o)).map((o) => ({
       offerId: o.offer_id,
       kind: o.kind,
       host: `Host #${o.host}`,
       hostName: o.host_name || null, // the host's username (hub v10+), shown instead of "Host #..." when set
       online: o.online,
       fast: o.fast,
+      // hub v14: that host has Private mode on, so this PC reaches it through Tor (slower)
+      viaTor: !!(o.reach && o.reach.tor && !o.reach.direct),
       cap: specFromDb(o.available),
       prices: pricesFromMicro(o.kind, o.prices),
       acceptCashHours: o.kind !== 'storage' && !!o.accept_cash_hours,
@@ -1277,7 +1410,7 @@ class Engine extends EventEmitter {
     const spec = this.needToDb('minipc', { cores, ramGb, diskGb });
     let offer = offerId;
     if (!offer) {
-      const list = await this.hub.rpc('list_offers', { p_kind: 'minipc', p_need: spec, p_limit: 20 });
+      const list = (await this.hub.rpc('list_offers', { p_kind: 'minipc', p_need: spec, p_limit: 20 })).filter((o) => this.canReach(o));
       const fits = (o) => o.prices && (pay !== 'cash_hours' || o.accept_cash_hours);
       // A desktop: a PC that has it ready first, else one that is getting it ready right now.
       const ok = !desktop ? list.find(fits)
@@ -1310,7 +1443,7 @@ class Engine extends EventEmitter {
     if (payWithOf(payWith) !== 'platform') throw new Error('Storage is paid with credits only.');
     const need = this.needToDb('storage', { gb });
     const rules = legal.checkRules(agreeRules);
-    const list = (await this.hub.rpc('list_offers', { p_kind: 'storage', p_need: need, p_limit: 20 })).filter((o) => o.prices);
+    const list = (await this.hub.rpc('list_offers', { p_kind: 'storage', p_need: need, p_limit: 20 })).filter((o) => o.prices && this.canReach(o));
     if (!list.length) throw new Error('No one is sharing that much storage right now. Try fewer GB.');
     const picks = list.slice(0, 2);
     const rentalIds = [];
@@ -1332,7 +1465,7 @@ class Engine extends EventEmitter {
     let offer = offerId;
     if (!offer) {
       const list = await this.hub.rpc('list_offers', { p_kind: 'gpu', p_need: null, p_limit: 20 });
-      const ok = list.find((o) => o.prices && (pay !== 'cash_hours' || o.accept_cash_hours));
+      const ok = list.find((o) => o.prices && this.canReach(o) && (pay !== 'cash_hours' || o.accept_cash_hours));
       if (!ok) throw new Error(pay === 'cash_hours' ? 'No one who takes Bonus hours is sharing a GPU right now.' : 'No one is sharing a GPU right now.');
       offer = ok.offer_id;
     }
@@ -1399,6 +1532,9 @@ class Engine extends EventEmitter {
         amount: l.currency === 'cash_hours' ? Number(l.delta_micro) / 1000 : toCredits(l.delta_micro),
         unit: l.currency === 'cash_hours' ? 'cash_hours' : 'credits',
         reason: l.reason, at: l.at,
+        // hub v14: 'held' (counts at holdUntil), 'released', 'taken_back' (cheating), or null
+        hold: ['held', 'released', 'taken_back'].includes(l.hold_state) ? l.hold_state : null,
+        holdUntil: l.hold_state === 'held' ? l.hold_until || null : null,
       })),
       trust: trust.map((t) => ({ kind: t.kind, delta: Number(t.delta), reason: t.reason, at: t.at })),
     };
@@ -1416,16 +1552,18 @@ class Engine extends EventEmitter {
     // (allowGuestInternet is gone: a rented mini-PC always uses the renter's own internet, never the host's)
     if (p.privateMode !== undefined && !!p.privateMode !== s.privateMode) {
       this.profile.updateSettings({ privateMode: !!p.privateMode });
+      this.relay?.setFast(this.fastMode()); // Private mode on: direct lines close (they show this PC's IP)
       if (!this.config.transport) {
         this.transportMode = p.privateMode ? 'tor' : 'tcp';
         if (this.transport) {
           await this.hostRole.closeListener();
           this.transport.mode = this.transportMode;
-          if (p.privateMode) this.startNetwork();
+          this.startNetwork(); // Tor for the transport in both modes (Private mode: the only way; direct mode: the backup)
           this.hostRole.reopenListener();
         }
       }
-      if (!p.privateMode) this.toast('warn', 'Direct mode: other computers can see your IP address while connected.');
+      if (this.user) this.syncNow(); // tell the hub the new way to reach this PC
+      if (!p.privateMode) this.toast('info', 'Private mode is off: faster response time. The other PC can see your IP address.');
     }
     this.emitState();
     return this.state().settings;
@@ -1552,6 +1690,13 @@ class Engine extends EventEmitter {
       trustByKind: this.user.trust_by_kind || { renter: 0, minipc: 0, gpu: 0, storage: 0 },
       fee: Number(this.user.fees?.platform ?? 0.5),
       nextAdAt: this.user.next_ad_at || null,
+      // hub v14: earnings of new accounts wait 24 hours ("on hold"); the free 200 credits come once per PC
+      heldCredits: toCredits(this.user.held_micro),
+      heldNextAt: this.user.held_next_at || null,
+      heldUntil: this.user.held_until || null,
+      newAccount: this.user.new_account === true,
+      gift: this.user.gift && typeof this.user.gift === 'object'
+        ? { given: !!this.user.gift.given, note: this.user.gift.note || null } : null,
     } : null;
     const usedMini = offer('minipc')?.used || {};
     const live = (h, kind, shareAs) => h.kind === kind && h.role === 'main' && shareOfRental(h, offers) === shareAs
@@ -1591,7 +1736,7 @@ class Engine extends EventEmitter {
       },
       whatsNew: this.updater ? this.updater.whatsNew() : null,
       hotfixNotice: this.hotfix ? this.hotfix.notice() : null,
-      notices: [...(this.updater ? this.updater.notices() : []), ...this.hotfixNotices()],
+      notices: [...(this.updater ? this.updater.notices() : []), ...this.hotfixNotices(), ...this.cheatNotices()],
       user,
       legal: this.legalState(),
       accounts: this.accountsState(),

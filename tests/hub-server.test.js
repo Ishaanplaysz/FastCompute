@@ -115,8 +115,10 @@ test('dev sign-in over HTTP gives a Supabase-style session for 30 days; the same
   const again = await devLogin('  hana ');
   assert.equal(again.user.id, s.user.id);
   assert.notEqual(again.access_token, s.access_token, 'every sign-in is its own session');
+  // hub v14: the free 200 credits come with the PC's scrambled code (once per PC)
+  const pc = { p_pc_code: crypto.createHash('sha256').update('hub-server-test-pc:hana').digest('hex') };
   for (const token of [s.access_token, again.access_token]) {
-    const p = await post('/rest/v1/rpc/ensure_profile', {}, bearer(token));
+    const p = await post('/rest/v1/rpc/ensure_profile', pc, bearer(token));
     assert.equal(p.status, 200, p.text);
     assert.equal(p.json.id, s.user.id);
     assert.equal(p.json.credits_micro, 200_000_000);
@@ -239,7 +241,7 @@ test('signed-in functions need a live session, and a wrong token is never treate
 
 test('unknown functions, internal helpers, admin tools and unknown argument names are a 404 PGRST202, like PostgREST', async () => {
   const s = await devLogin('Pat');
-  await post('/rest/v1/rpc/ensure_profile', {}, bearer(s.access_token));
+  await post('/rest/v1/rpc/ensure_profile', { p_pc_code: crypto.createHash('sha256').update('hub-server-test-pc:pat').digest('hex') }, bearer(s.access_token));
   for (const fn of ['no_such_function', '_me', '_pay', 'admin_ban_account', 'admin_unban_ip']) {
     const r = await post(`/rest/v1/rpc/${fn}`, {}, bearer(s.access_token));
     assert.equal(r.status, 404, fn);
@@ -362,7 +364,7 @@ test('a ticket records the app version the app says it is', async () => {
   await post('/rest/v1/rpc/ensure_profile', {}, bearer(s.access_token));
   const send = (version) => post('/rest/v1/rpc/submit_ticket', { p_kind: 'problem', p_text: 'The app froze.', p_platform: 'phone' },
     { ...bearer(s.access_token), 'x-fastcompute-version': version });
-  const a = await send('V0.0.1.7');
+  const a = await send('V0.0.2.0');
   assert.equal(a.status, 200, a.text);
   assert.match(a.json.ticket, /^FC-\d{6}$/);
   // An app that says nonsense counts as 0.0.1.3: the hub serves it here (min 0.0.1.3) to see what its ticket records.
@@ -370,7 +372,7 @@ test('a ticket records the app version the app says it is', async () => {
   assert.equal(b.status, 200, b.text);
   const { rows } = await hub.db.query('select code, app_version, platform, kind, text from support_tickets where user_id = $1 order by id', [s.user.id]);
   assert.deepEqual(rows.map((r) => [r.code, r.app_version, r.platform, r.kind, r.text]), [
-    [a.json.ticket, '0.0.1.7', 'phone', 'problem', 'The app froze.'],
+    [a.json.ticket, '0.0.2.0', 'phone', 'problem', 'The app froze.'],
     [b.json.ticket, null, 'phone', 'problem', 'The app froze.'],
   ]);
 });

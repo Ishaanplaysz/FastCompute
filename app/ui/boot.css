@@ -1,29 +1,63 @@
-/* "Starting your computer" window (boot.html, js/boot.js): progress, time left, the mini-PC's screen while it starts */
-body.boot-page { overflow: hidden; }
-.boot { display: flex; flex-direction: column; gap: 14px; height: 100%; box-sizing: border-box; padding: 20px 24px; }
-.boot-head { display: flex; align-items: center; gap: 14px; }
-.boot-icon { display: flex; align-items: center; justify-content: center; flex: none; width: 44px; height: 44px; border-radius: var(--radius-md); background: var(--accent-subtle); color: var(--accent); }
-.boot-icon svg { width: 24px; height: 24px; }
+/* "Starting your computer" window (boot.html, js/boot.js): progress, time left, the mini-PC's screen while it starts.
+   One calm column: the title, a card that shows how far it is, the notes, the screen and the buttons. The soft glow at
+   the top and the big icon turn green when it is ready (red when it stopped). Short windows get tighter spacing, and the
+   page scrolls instead of cutting anything off. */
+body.boot-page { overflow: hidden; background: radial-gradient(120% 60% at 50% -12%, rgba(56, 139, 253, 0.12), rgba(56, 139, 253, 0) 62%) var(--canvas); }
+body.boot-page:has(.boot-progress.is-done) { background: radial-gradient(120% 60% at 50% -12%, rgba(46, 160, 67, 0.14), rgba(46, 160, 67, 0) 62%) var(--canvas); }
+body.boot-page:has(.boot-progress.is-failed) { background: radial-gradient(120% 60% at 50% -12%, rgba(248, 81, 73, 0.1), rgba(248, 81, 73, 0) 62%) var(--canvas); }
+.boot { display: flex; flex-direction: column; gap: 14px; width: 100%; max-width: 1040px; height: 100%; margin: 0 auto; overflow-y: auto; box-sizing: border-box; padding: 22px 28px 20px; }
+
+/* Title */
+.boot-head { display: flex; align-items: center; gap: 16px; }
+.boot-icon { display: flex; align-items: center; justify-content: center; flex: none; width: 52px; height: 52px; border-radius: 14px; background: linear-gradient(145deg, rgba(68, 147, 248, 0.3), rgba(31, 111, 235, 0.1)); color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent-muted), 0 6px 18px rgba(31, 111, 235, 0.16); transition: color .2s, box-shadow .2s; }
+.boot-icon svg { width: 28px; height: 28px; }
+.boot:has(.boot-progress.is-done) .boot-icon { background: linear-gradient(145deg, rgba(63, 185, 80, 0.3), rgba(46, 160, 67, 0.1)); color: var(--success); box-shadow: inset 0 0 0 1px var(--success-muted), 0 6px 18px rgba(46, 160, 67, 0.16); }
+.boot:has(.boot-progress.is-failed) .boot-icon { background: linear-gradient(145deg, rgba(248, 81, 73, 0.26), rgba(248, 81, 73, 0.08)); color: var(--danger); box-shadow: inset 0 0 0 1px var(--danger-muted); }
 .boot-titles { min-width: 0; }
-.boot-title { margin: 0; font: 600 var(--text-2xl)/1.25 var(--font-display); color: var(--fg); }
-.boot-sub { margin: 2px 0 0; color: var(--muted); font-size: 15px; }
+.boot-title { margin: 0; font: 600 var(--text-2xl)/1.25 var(--font-display); letter-spacing: -.01em; color: var(--fg); overflow-wrap: anywhere; }
+.boot-sub { margin: 3px 0 0; color: var(--muted); font-size: 15px; overflow-wrap: anywhere; }
 .boot-sub:empty { display: none; }
-.boot-status { display: flex; flex-direction: column; gap: 8px; }
+
+/* How far it is: one card with the step, a big percent, the bar, the time left and the two ways out */
+.boot-status { display: flex; flex-direction: column; gap: 10px; padding: 16px 18px; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); box-shadow: var(--shadow-sm); }
 .boot-step-row { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; font-size: var(--text-lg); }
-.boot-step { font-weight: 600; }
-.boot-pct { font-weight: 600; color: var(--fg); }
-.boot-progress { height: 10px; border-radius: 5px; }
-.boot-progress.is-done .progress-fill { background: var(--success); }
-.boot-progress.is-failed .progress-fill { background: var(--danger); }
+.boot-step { min-width: 0; font-weight: 600; overflow-wrap: anywhere; }
+.boot-pct { flex: none; font-family: var(--font-display); font-size: var(--text-xl); font-weight: 600; line-height: 1.2; font-variant-numeric: tabular-nums; color: var(--fg); }
+.boot-progress { height: 12px; border-radius: 6px; background: var(--border-muted); box-shadow: inset 0 1px 2px rgba(1, 4, 9, 0.45); }
+.boot-progress .progress-fill { background: linear-gradient(90deg, var(--accent-emphasis), var(--accent)); box-shadow: 0 0 10px rgba(68, 147, 248, 0.35); }
+.boot-progress.is-done .progress-fill { background: var(--success); box-shadow: 0 0 10px rgba(63, 185, 80, 0.35); }
+.boot-progress.is-failed .progress-fill { background: var(--danger); box-shadow: none; }
 .boot-eta { margin: 0; min-height: 22px; font-size: 15px; color: var(--fg); }
-.boot-detail { margin: 0; font-size: 15px; color: var(--muted); }
-.boot-choices { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 2px; }
-.boot-free { margin: 0; padding: 10px 14px; border: 1px solid var(--success-muted); border-radius: var(--radius-md); background: var(--success-subtle); color: var(--fg); font-size: 15px; }
-.boot-problem { padding: 10px 14px; border: 1px solid var(--danger-muted); border-radius: var(--radius-md); background: var(--danger-subtle); color: var(--fg); font-size: 15px; }
-.boot-screen { flex: 1 1 auto; min-height: 120px; overflow: auto; box-sizing: border-box; padding: 12px 14px; border: 1px solid var(--border); border-radius: var(--radius-md); background: #000; }
+.boot-detail { margin: 0; font-size: 15px; color: var(--muted); overflow-wrap: anywhere; }
+.boot-choices { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 2px; padding-top: 12px; border-top: 1px solid var(--border-muted); }
+
+/* Notes: free until ready (green), a problem (red), the login when it is ready */
+.boot-free { margin: 0; padding: 10px 14px 10px 16px; border: 1px solid var(--success-muted); border-radius: var(--radius-md); background: var(--success-subtle); box-shadow: inset 3px 0 0 var(--success); color: var(--fg); font-size: 15px; }
+.boot-problem { padding: 10px 14px 10px 16px; border: 1px solid var(--danger-muted); border-radius: var(--radius-md); background: var(--danger-subtle); box-shadow: inset 3px 0 0 var(--danger); color: var(--fg); font-size: 15px; overflow-wrap: anywhere; }
+.boot-login { padding: 10px 14px; border-color: var(--border); border-radius: var(--radius-md); background: var(--surface); }
+
+/* The computer's screen (text only). The waiting message sits in the middle. */
+.boot-screen { flex: 1 1 auto; min-height: 120px; overflow: auto; box-sizing: border-box; padding: 14px 16px; border: 1px solid var(--border-muted); border-radius: var(--radius-lg); background: #010409; box-shadow: inset 0 1px 0 rgba(240, 246, 252, 0.03), var(--shadow-sm); }
 .boot-screen:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.boot-screen:has(> .boot-screen-wait:not([hidden])) { display: flex; align-items: center; justify-content: center; text-align: center; }
 .boot-screen-text { margin: 0; font: 14px/1.45 var(--mono); color: #d0d7de; white-space: pre-wrap; overflow-wrap: anywhere; }
-.boot-screen-wait { margin: 0; font: 15px/1.5 var(--mono); color: #b1bac4; }
-.boot-foot { display: flex; align-items: center; gap: 16px; }
-.boot-note { flex: 1; margin: 0; font-size: 15px; color: var(--muted); }
+.boot-screen-wait { margin: 0; max-width: 520px; font: 15px/1.5 var(--mono); color: #b1bac4; }
+
+/* Bottom: the note and the buttons */
+.boot-foot { display: flex; align-items: center; gap: 16px; padding-top: 14px; border-top: 1px solid var(--border-muted); }
+.boot-note { flex: 1; min-width: 0; margin: 0; font-size: 15px; color: var(--muted); }
 .boot-actions { display: flex; flex: none; gap: 8px; }
+.boot-actions .btn { height: 36px; padding: 0 16px; }
+
+/* Small windows (the window can be 620 x 480) */
+@media (max-width: 700px) {
+  .boot { padding-left: 20px; padding-right: 20px; }
+}
+@media (max-height: 600px) {
+  .boot { gap: 10px; padding-top: 14px; padding-bottom: 14px; }
+  .boot-icon { width: 44px; height: 44px; border-radius: 12px; }
+  .boot-icon svg { width: 24px; height: 24px; }
+  .boot-status { gap: 8px; padding: 12px 14px; }
+  .boot-foot { padding-top: 10px; }
+  .boot-screen { min-height: 96px; }
+}

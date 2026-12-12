@@ -1,5 +1,5 @@
 FastCompute Help
-Version 5
+Version 7
 
 Q: What is FastCompute?
 A: FastCompute lets people share their computer's power. You can rent parts from other people (a PC, a graphics card or space for files), put them in your cart and build your own computer. You pay with credits. You can also share your own PC and earn credits.
@@ -16,6 +16,9 @@ A: Open My cart and press Assemble. Your cart needs a PC first. If your computer
 Q: Which system should I pick?
 A: Terminal is the fastest: just a text window where you type commands. Alpine Linux is the same small Linux, and it comes with Python, Git, nano, htop, ffmpeg and zip ready. Ubuntu Linux is a full desktop with windows and Firefox, and there are three. Ubuntu 24.04 is the older one and starts the fastest. Ubuntu 26.04 LTS is the newest Ubuntu with long support: it has a new dark look and gets updates until 2031. Ubuntu 26.10 is the very newest and gets updates until about July 2027. Every Ubuntu needs at least 2 GB of memory. Every PC gets the Ubuntus ready by itself, one time, when FastCompute opens (about 3 GB of downloads). You can pick an Ubuntu on PCs that have it ready, and on PCs that are getting it ready right now: then you watch it get ready (free), or press "Use Alpine instead" or "Cancel".
 
+Q: Can my computer use the graphics card I rented?
+A: Yes, for GPU programs. Your rented computer has no graphics card of its own, but it can send jobs to the one you rented. In your computer's terminal, type curl gpu.fastcompute.internal to see which graphics card it can use and how. For a speed test, type curl gpu.fastcompute.internal/speedtest. For your own programs, type curl -O gpu.fastcompute.internal/fcgpu.py and then python3 fcgpu.py --help. The programs are written in WGSL (the language WebGPU uses for GPU programs). A job can use up to 32 MB of data and run for up to 60 seconds. Games, Blender, CUDA, PyTorch and other normal apps can't use this graphics card. You only pay for the GPU-seconds your jobs use, at the host's price per GPU minute. Rent the graphics card first: add it to your cart with the PC and press Assemble, or rent one on the Rent page.
+
 Q: What does "Keep my files" do?
 A: It is on at first. Your storage keeps your files on other people's PCs, so they are still there when your computer is off. If no storage host is online, your files wait safely on your own PC until one is.
 
@@ -26,16 +29,16 @@ Q: Can people see my name?
 A: No. Other people see an ID like Host #30BB or Renter #9C2B, not your name. If you like, you can show a username instead: turn on "Show a username instead of my ID" (in Settings on the PC, or Me on the phone) and type one. Do not use your real name. Rude names get removed. Turn it off and your ID shows again.
 
 Q: How do I get credits?
-A: You get 200 free credits when you sign up. You earn more when people use what you share. In the phone app you can also watch an ad for 50 credits (one every 5 minutes, up to 35 in 3 hours).
+A: You get 200 free credits when you sign up (once per PC or phone, and once per Google account). You earn more when people use what you share: you get half of the credits they pay. New accounts get what they earn 24 hours later. In the phone app you can also watch an ad for 50 credits (one every 5 minutes).
 
 Q: Why can't I watch more ads right now?
-A: There are two limits: one ad every 5 minutes, and up to 35 ads in 3 hours. The app shows a timer. When it ends, you can watch ads again.
+A: You can watch one ad every 5 minutes. The app shows a timer. When it ends, you can watch the next one. After 3 hours of ads, the app asks "Still here?": tap Keep going to watch more.
 
 Q: Why are my ads paused?
-A: If ads are watched like a robot would (a bot or auto-clicker), ads and ad rewards pause for 6 hours. If it happens again, the account is blocked for 90 days, and after that for good. Watching lots of ads without ever using FastCompute can look like that too, so use FastCompute as well. Credits you already got are not taken back.
+A: If ads are watched like a robot would (a bot or auto-clicker), ads and ad rewards pause for 6 hours. If it happens again, the account is blocked for 90 days, and after that for good. Credits you already got are not taken back.
 
 Q: What are Bonus hours?
-A: Free rental hours you earn by sharing: 1 hour for every 500 credits you earn, and 0.25 hours for every full hour your PC waits as a backup. The host says yes first.
+A: Free rental hours you earn by sharing: 1 hour for every 500 credits you earn, and 0.25 hours for every full hour your PC waits as someone's backup (a backup also gets credits). The Wallet shows how close you are to the next hour. You can pay with Bonus hours on hosts that take them. The host says yes or no first, and gets Trust Score instead of credits.
 
 Q: Is it safe to share my PC?
 A: We made it as safe as we could. People get a locked box (a mini-PC) on your PC. They can't see your files and you can't see theirs. They are the boss of their mini-PC only: it can't reach your PC, your home network or your internet. Only share a PC that is yours and stays cool.
@@ -43,11 +46,17 @@ A: We made it as safe as we could. People get a locked box (a mini-PC) on your P
 Q: Can the host see what I do on my mini-PC?
 A: No. Your mini-PC is locked and its connection is encrypted. The host can't look inside it, and you never learn who the host is. The host never sees your password either: it is made on your PC and goes to your mini-PC through the private connection.
 
+Q: Can the host see my IP address?
+A: Yes, while Private mode is off. It is off at the start, because then your PC and the host's PC talk straight to each other, and that is much faster. Each PC can then see the other's IP address. It can show your city or area, but not your home. To hide it, turn on "Hide my IP" in Settings. Then your PC talks to other PCs only through Tor, which hides both addresses, but it is slower: a key press takes about 1-2 seconds. Either way, everything is locked on your PC before it leaves, so nobody on the way can read it.
+
+Q: Why does it say "Can't reach this PC right now"?
+A: Your PC and the host's PC first try to talk straight to each other (the fast direct line). If a router (yours or the host's) blocks that, FastCompute asks the router to open a way in, like torrent apps do. If the router can't, FastCompute goes through Tor instead, all by itself: it works through any router, just a little slower. You only see this message when the host's Tor way is still starting, for example right after the host turned sharing on. Try again in a minute, or rent another PC. The Rent list marks PCs that only work through Tor with "Private: slower". Tip: if your router's settings have "UPnP", turning it on helps the fast direct line.
+
 Q: Can FastCompute promise that I am 100% safe?
 A: No, and no app can. We built in as much safety as we could: locked mini-PCs, encrypted connections and rules against cheating. But FastCompute can't guarantee that nothing bad will ever happen. Only share what you are okay with sharing, and never keep important or secret files on a rented PC.
 
 Q: What is the Trust Score?
-A: It shows how reliable someone is. Hosts get points when they stay online. Going offline while someone uses your PC costs 5 points. Stopping with 60 minutes of notice costs nothing. For storage, going offline costs nothing.
+A: It shows how reliable someone is. Hosts get points when they finish jobs properly and stay online, and hosts with higher scores are shown first. Going offline while someone uses your PC costs 5 points. Stopping with 60 minutes of notice costs nothing. For storage, going offline costs nothing. The Wallet shows your score; press Details there to see it for each kind of sharing.
 
 Q: My mini-PC stopped. What happened?
 A: Its host may have gone offline. If you picked a backup, it moves to another PC by itself. You stop paying when it stops.

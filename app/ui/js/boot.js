@@ -67,7 +67,7 @@
     r.cancel.hidden = true;
     r.choices = h('div', { class: 'boot-choices', id: 'boot-choices', hidden: true }, r.alpine, r.cancel);
     r.close = ui.button('Close', { kind: 'soft', id: 'boot-close', onClick: closeWindow });
-    r.open = ui.button('Open my computer', { kind: 'primary', id: 'boot-open', icon: 'play', onClick: openComputer });
+    r.open = ui.button('Open my computer', { kind: 'primary', id: 'boot-open', icon: 'play', onClick: () => openComputer(false) });
     r.open.hidden = true;
     root.append(
       h('header', { class: 'boot-head' }, r.icon, h('div', { class: 'boot-titles' }, r.title, r.sub)),
@@ -298,7 +298,7 @@
     autoPending = true;
     autoTimer = setTimeout(() => {
       autoPending = false;
-      openComputer();
+      openComputer(true);
     }, ms);
   }
   function stopAuto() {
@@ -336,13 +336,13 @@
     show(refs.choices, false);
   }
 
-  async function openComputer() {
+  async function openComputer(auto) {
     stopAuto();
     if (opening) return;
     opening = true;
     let opened = false;
     try {
-      opened = await FC.appWindow('openComputer', { rentalId });
+      opened = await FC.appWindow('openComputer', { rentalId, auto: auto === true });
     } catch (_) {
       opened = false;
     }

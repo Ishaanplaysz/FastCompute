@@ -120,6 +120,11 @@ class HubDb {
   async onInbox(callback) {
     return this.db.listen('fc_inbox', callback);
   }
+
+  // v14: a relay connection setup message for one of this user's PCs (relay_send).
+  async onRelay(callback) {
+    return this.db.listen('fc_relay', callback);
+  }
 }
 
 module.exports = { HubDb };

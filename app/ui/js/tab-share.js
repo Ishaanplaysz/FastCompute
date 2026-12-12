@@ -180,7 +180,8 @@
         .then(() => FC.toast('success', 'Sharing keeps going.'))
         .catch(() => {});
     });
-    const el = h('div', { class: 'flash flash-warn stop-notice', id: `share-${tg.id}-notice`, hidden: true }, text, keep);
+    const el = h('div', { class: 'flash flash-warn stop-notice', id: `share-${tg.id}-notice`, hidden: true },
+      FC.hasIcon('clock') ? FC.icon('clock') : null, text, keep);
     return {
       el,
       set(at) {
@@ -220,7 +221,6 @@
     let saving = false;
     const box = ui.checkbox({
       label: 'Let people pay with Bonus hours', id: `share-${tg.id}-cash-hours`,
-      sub: 'You say yes or no first. You get Trust Score instead of credits.',
       onChange: async (v) => {
         saving = true;
         try {
@@ -257,6 +257,12 @@
         if (path.title !== (folder || '')) path.title = folder || '';
       },
     };
+  }
+
+  // A small picture in front of a row's label (decoration only, hidden from screen readers).
+  function rowIcon(row, name) {
+    if (FC.hasIcon(name)) row.prepend(h('span', { class: 'share-row-icon', aria: { hidden: 'true' } }, FC.icon(name)));
+    return row;
   }
 
   // "Your graphics card   NVIDIA ..."
@@ -367,31 +373,32 @@
 
   function mount(panel) {
     PC = { minipc: target({ kind: 'minipc' }), storage: target({ kind: 'storage' }), gpu: target({ kind: 'gpu' }) };
-    t.lead = h('p', { class: 'page-sub', id: 'share-pc-lead', text: 'People rent your whole mini-PC from the Rent tab.' });
-    t.earned = h('p', { class: 'earned-line', id: 'share-earned' });
 
     // CPU and RAM: the whole mini-PC (cores + RAM + disk) in a private, locked space on this PC
-    t.mp = section(PC.minipc, 'server', 'CPU and RAM', 'Others use your spare cores and memory in a private, locked space.');
+    t.mp = section(PC.minipc, 'server', 'CPU and RAM');
     t.mpNote = h('div', { class: 'flash flash-warn', id: 'share-minipc-note', hidden: true });
-    t.mpCores = ui.selectField({ id: 'share-cores', label: 'CPU cores', sub: 'How many cores others can use', onCommit: (v) => PC.minipc.update({ cores: num(v) }) });
-    t.mpRam = ui.selectField({ id: 'share-ram', label: 'Memory', sub: 'How much RAM others can use', onCommit: (v) => PC.minipc.update({ ramGb: num(v) }) });
-    t.mpDisk = ui.selectField({ id: 'share-disk', label: 'Disk space', sub: 'Space for the mini-PCs you host', onCommit: (v) => PC.minipc.update({ diskGb: num(v) }) });
+    t.mpCores = ui.selectField({ id: 'share-cores', label: 'CPU cores', onCommit: (v) => PC.minipc.update({ cores: num(v) }) });
+    t.mpRam = ui.selectField({ id: 'share-ram', label: 'Memory', onCommit: (v) => PC.minipc.update({ ramGb: num(v) }) });
+    t.mpDisk = ui.selectField({ id: 'share-disk', label: 'Disk space', onCommit: (v) => PC.minipc.update({ diskGb: num(v) }) });
     // "People at the same time": the cores, memory and disk are split equally between them (hub v11 places).
-    t.mpPeople = ui.selectField({ id: 'share-people', label: 'People at the same time', sub: 'How many people can rent your PC at once', onCommit: (v) => PC.minipc.update({ slots: num(v) }) });
+    t.mpPeople = ui.selectField({ id: 'share-people', label: 'People at the same time', onCommit: (v) => PC.minipc.update({ slots: num(v) }) });
     t.mpEach = h('p', { class: 'card-note', id: 'share-minipc-each' });
     for (const f of [t.mpPeople, t.mpCores, t.mpRam, t.mpDisk]) f.select.addEventListener('change', paintEach);
     t.mpPriceCore = priceField(PC.minipc, 'cpuCoreHour', 'share-price-core');
     t.mpPriceRam = priceField(PC.minipc, 'ramGbHour', 'share-price-ram');
     t.mpPriceDisk = priceField(PC.minipc, 'diskGbDay', 'share-price-disk');
-    t.mpNet = h('p', { class: 'card-note', id: 'share-minipc-net', text: 'Renters use their own internet. Your internet is never used.' });
+    t.mpNet = h('p', { class: 'card-note share-safe-note', id: 'share-minipc-net' },
+      FC.hasIcon('shield') ? FC.icon('shield') : null, h('span', { text: 'Renters use their own internet. Your internet is never used.' }));
     // The Ubuntu desktops renters can pick (24.04, 26.04 and 26.10): made once on this PC, one at a time, with a live
     // bar under the one getting ready. One line each ("Ubuntu 26.04: ready").
     t.mpDesktop = h('div', { class: 'share-desk-list', id: 'share-minipc-desktop' });
     t.mpDesktopBox = h('div', { class: 'share-desk', id: 'share-minipc-desktop-box', hidden: true }, t.mpDesktop);
     t.mpUsing = h('div', { class: 'stat-line', id: 'share-minipc-using' });
-    t.mpPrices = h('div', { class: 'field-group', id: 'share-minipc-prices' }, h('div', { class: 'field-group-title', text: 'Your prices' }),
+    t.mpPrices = h('div', { class: 'field-group', id: 'share-minipc-prices' },
+      h('div', { class: 'field-group-title' }, FC.hasIcon('coin') ? FC.icon('coin') : null, h('span', { text: 'Your prices' })),
       h('div', { class: 'price-grid' }, t.mpPriceCore.el, t.mpPriceRam.el, t.mpPriceDisk.el));
     t.mpHours = cashHoursBox(PC.minipc);
+    for (const [f, icon] of [[t.mpCores, 'cpu'], [t.mpRam, 'ram'], [t.mpDisk, 'storage'], [t.mpPeople, 'user']]) rowIcon(f.el, icon);
     t.mp.card.body.append(t.mpNote, t.mpCores.el, t.mpRam.el, t.mpDisk.el, t.mpPeople.el, t.mpEach, t.mpPrices, t.mpHours.el, t.mpNet, t.mpDesktopBox, t.mpUsing);
 
     // Storage
@@ -401,6 +408,8 @@
     t.stPrice = priceField(PC.storage, 'storageGb', 'share-price-storage');
     t.stPriceNote = h('p', { class: 'card-note', id: 'share-storage-price-note', text: 'People pay this once for every GB they keep with you.' });
     t.stUsed = ui.meter({ label: 'Used by others' });
+    rowIcon(t.stFolder.el, 'folder');
+    rowIcon(t.stGb.el, 'storage');
     t.st.card.body.append(t.stFolder.el, t.stGb.el, h('div', { class: 'price-grid price-grid-1' }, t.stPrice.el), t.stPriceNote, t.stUsed.el);
 
     // GPU
@@ -410,9 +419,10 @@
     t.gpPrice = priceField(PC.gpu, 'gpuMinute', 'share-price-gpu');
     t.gpBusy = h('div', { class: 'stat-line', id: 'share-gpu-busy' });
     t.gpHours = cashHoursBox(PC.gpu);
+    rowIcon(t.gpName.el, 'gpu');
     t.gp.card.body.append(t.gpName.el, t.gpUnsupported, h('div', { class: 'price-grid price-grid-1' }, t.gpPrice.el), t.gpHours.el, t.gpBusy);
 
-    panel.append(t.lead, t.earned, t.mp.card.el, t.st.card.el, t.gp.card.el);
+    panel.append(t.mp.card.el, t.st.card.el, t.gp.card.el);
   }
 
   function update(s) {
@@ -420,7 +430,6 @@
     const sh = s.sharing;
     const mx = sh.max;
     const known = has(m.cores);
-    setText(t.earned, s.user ? `Earned today: ${fmt.credits(sh.earnedToday)} credits · All time: ${fmt.credits(sh.earnedTotal)} credits` : 'Sign in to share and earn credits.');
 
     // CPU and RAM. Limits come from state.sharing.max, or from this PC alone when the engine does not send max.
     const mp = sh.minipc;

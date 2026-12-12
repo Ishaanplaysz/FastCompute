@@ -2,9 +2,11 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
+const fs = require('node:fs');
 const net = require('node:net');
+const { spawn } = require('node:child_process');
 const { once } = require('node:events');
-const { secureConnect, secureAccept, sendStatus, readStatus } = require('../engine/net/secure-channel');
+const { secureConnect, secureAccept, sendStatus, readStatus, kemAvailable } = require('../engine/net/secure-channel');
 const { newDeviceKey } = require('../engine/identity');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -127,7 +129,8 @@ test('tampered traffic is detected', async () => {
     hostStream = await secureAccept(socket, { identity: host, authorize: async () => true });
     sendStatus(hostStream, { ok: true });
   });
-  // a man in the middle that flips one bit of the first post-handshake frame from the renter
+  // a man in the middle that flips one bit of the first post-handshake frame from the renter (the handshake is about
+  // 2 KB with the quantum-safe lock's ML-KEM key, so the flip waits for 4,000 bytes)
   let flipped = false;
   let renterBytes = 0;
   const mitm = await listen((client) => {
@@ -136,7 +139,7 @@ test('tampered traffic is detected', async () => {
     upstream.on('data', (d) => client.write(d));
     client.on('data', (d) => {
       renterBytes += d.length;
-      if (!flipped && renterBytes > 2000) {
+      if (!flipped && renterBytes > 4000) {
         const copy = Buffer.from(d);
         copy[copy.length - 1] ^= 1;
         flipped = true;
@@ -160,7 +163,7 @@ test('tampered traffic is detected', async () => {
       };
       check();
     });
-    stream.write(crypto.randomBytes(5000));
+    stream.write(crypto.randomBytes(10000));
     const err = await hostError;
     assert.match(String(err.message), /authenticate|Unsupported state|bad/i);
     stream.destroy();
@@ -259,4 +262,135 @@ test('a renter hanging up while the host is still authorizing does not crash the
   } finally {
     server.close();
   }
+});
+
+// ---------------------------------------------------------------- the quantum-safe lock (X25519 + ML-KEM-768)
+
+// A computer in the middle that changes the first handshake message one way ('hello' from the renter, 'welcome'
+// from the host) and passes everything else on unchanged.
+function middleman(targetPort, way, change) {
+  return new Promise((resolve) => {
+    const server = net.createServer((client) => {
+      track(client);
+      const upstream = track(net.connect(targetPort, '127.0.0.1'));
+      const [from, to] = way === 'hello' ? [client, upstream] : [upstream, client];
+      const [other, otherTo] = way === 'hello' ? [upstream, client] : [client, upstream];
+      other.on('data', (d) => otherTo.write(d));
+      let buf = Buffer.alloc(0);
+      let done = false;
+      from.on('data', (d) => {
+        if (done) {
+          to.write(d);
+          return;
+        }
+        buf = Buffer.concat([buf, d]);
+        if (buf.length < 4 || buf.length < 4 + buf.readUInt32BE(0)) return;
+        const len = buf.readUInt32BE(0);
+        const body = Buffer.from(JSON.stringify(change(JSON.parse(buf.subarray(4, 4 + len).toString('utf8')))));
+        const head = Buffer.alloc(4);
+        head.writeUInt32BE(body.length);
+        to.write(Buffer.concat([head, body, buf.subarray(4 + len)]));
+        done = true;
+      });
+      for (const s of [client, upstream]) {
+        s.on('error', () => {});
+        s.on('close', () => { client.destroy(); upstream.destroy(); });
+      }
+    });
+    server.listen(0, '127.0.0.1', () => resolve(server));
+  });
+}
+
+// One renter -> host connection (old apps: pq false); 100 KB goes there and back. -> { renter, host } (lock on?)
+async function lockCheck({ renterPq = true, hostPq = true, middle = null, wait = true } = {}) {
+  const host = identity();
+  const renter = identity();
+  let hostSide = null;
+  const server = await listen((socket) => {
+    hostSide = secureAccept(socket, { identity: host, authorize: async () => true, pq: hostPq });
+    hostSide.then((s) => {
+      s.on('error', () => {});
+      sendStatus(s, { ok: true });
+      s.pipe(s);
+    }, () => {});
+  });
+  const relay = middle ? await middleman(server.address().port, middle.way, middle.change) : null;
+  try {
+    const socket = await dial((relay || server).address().port);
+    const stream = await secureConnect(socket, { identity: renter, expectedPeer: host.publicKey, purpose: {}, pq: renterPq });
+    stream.on('error', () => {});
+    assert.deepEqual(await readStatus(stream, 5000), { ok: true });
+    const data = crypto.randomBytes(100 * 1024);
+    const got = readAll(stream, data.length);
+    stream.write(data);
+    assert.ok((await got).equals(data));
+    const hostStream = await hostSide;
+    stream.destroy();
+    return { renter: stream.pq, host: hostStream.pq };
+  } catch (e) {
+    if (wait && hostSide) e.hostError = await hostSide.then(() => null, (err) => err.message);
+    throw e;
+  } finally {
+    server.close();
+    if (relay) relay.close();
+  }
+}
+
+async function quantumLockChecks() {
+  assert.deepEqual(await lockCheck(), { renter: true, host: true }, 'two new apps: the lock is on');
+  assert.deepEqual(await lockCheck({ hostPq: false }), { renter: false, host: false }, 'a host with an older app still works');
+  assert.deepEqual(await lockCheck({ renterPq: false }), { renter: false, host: false }, 'a renter with an older app still works');
+
+  // Somebody in the middle tries to take the lock off (to read the traffic later with a quantum computer): the
+  // signed handshake no longer matches, so the connection fails instead of quietly going on without it.
+  const seen = [];
+  const strip = (field) => (m) => {
+    seen.push(typeof m[field]);
+    const out = { ...m };
+    delete out[field];
+    return out;
+  };
+  await assert.rejects(lockCheck({ middle: { way: 'hello', change: strip('kem') } }), /host failed the identity check/);
+  await assert.rejects(lockCheck({ middle: { way: 'welcome', change: strip('kct') } }), /host failed the identity check/);
+  assert.deepEqual(seen, ['string', 'string'], 'the ML-KEM key and its answer were really sent (and taken out)');
+  const other = crypto.encapsulate(crypto.generateKeyPairSync('ml-kem-768').publicKey).ciphertext.toString('base64');
+  await assert.rejects(lockCheck({ middle: { way: 'welcome', change: (m) => ({ ...m, kct: other }) } }), /host failed the identity check/);
+  // Not an ML-KEM key (an X25519 one) or not text: the host refuses it.
+  const x25519 = crypto.generateKeyPairSync('x25519').publicKey.export({ format: 'der', type: 'spki' }).toString('base64');
+  for (const kem of [x25519, 'not a key', 42]) {
+    const err = await lockCheck({ middle: { way: 'hello', change: (m) => ({ ...m, kem }) } }).then(() => null, (e) => e);
+    assert.ok(err, `kem ${String(kem).slice(0, 12)} was refused`);
+    assert.equal(err.hostError, 'bad hello');
+  }
+}
+
+// ML-KEM needs Node 24.7+: in FastCompute's Electron it is there. `npm test` may run on an older Node: then this
+// whole file runs again inside Electron's own Node, where every handshake in it uses the lock.
+test('quantum-safe lock (X25519 + ML-KEM-768): on between new apps, older apps still connect, nobody in the middle can take it off', async (t) => {
+  if (kemAvailable()) {
+    await quantumLockChecks();
+    return;
+  }
+  let electron = null;
+  try {
+    electron = require('electron');
+  } catch {
+    // not installed
+  }
+  if (typeof electron !== 'string' || !fs.existsSync(electron)) {
+    t.skip('this Node has no ML-KEM and Electron is not installed here');
+    return;
+  }
+  // (without NODE_TEST_CONTEXT, which would make it answer in the test runner's own format instead of TAP)
+  const env = { ...process.env, ELECTRON_RUN_AS_NODE: '1' };
+  delete env.NODE_TEST_CONTEXT;
+  const child = spawn(electron, [__filename], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  let out = '';
+  child.stdout.on('data', (d) => { out += d; });
+  child.stderr.on('data', (d) => { out += d; });
+  const [code] = await once(child, 'exit');
+  assert.equal(code, 0, out);
+  // (TAP or the "spec" format, depending on the Node version)
+  assert.match(out, /^(?:ok \d+ - |✔ )quantum-safe lock/m, out);
+  assert.match(out, /^(?:# |ℹ )fail 0$/m, out);
 });

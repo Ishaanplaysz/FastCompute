@@ -1,0 +1,63 @@
+/* Terminal, desktop and files windows inside the app (js/terminal.js, js/desktop.js, js/files.js).
+   The terminal and the desktop share one window frame: a title bar (icon, name, a short hint, a coloured status pill
+   and the buttons) over the screen. The terminal's screen sits in a rounded frame with the "Instant typing" bar below. */
+
+/* Window frame (terminal and desktop) */
+.terminal-layer { background: var(--canvas); }
+.term-bar { flex: none; height: auto; min-height: 60px; gap: 12px; padding: 10px 12px 10px 16px; border-bottom: 1px solid var(--border-muted); background: var(--surface); }
+.term-icon { flex: none; display: grid; place-items: center; width: 36px; height: 36px; border-radius: var(--radius-md); background: var(--accent-subtle); color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent-muted); }
+.term-icon:empty { display: none; }
+.term-icon svg { width: 20px; height: 20px; }
+.term-titles { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 1px; }
+.term-title { max-width: 100%; font-family: var(--font-display); font-size: 15px; font-weight: 600; line-height: 1.35; color: var(--fg); overflow-wrap: anywhere; }
+.term-hint { max-width: 100%; color: var(--muted); font-size: 12px; line-height: 1.4; }
+.term-bar > .btn { flex: none; }
+
+/* Status pill: a dot and a word (never colour only) */
+.term-status { flex: none; display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 10px; border: 1px solid var(--border); border-radius: 2em; background: rgba(110, 118, 129, 0.1); color: var(--muted); font-size: 12px; font-weight: 600; line-height: 1; white-space: nowrap; transition: color .15s, background-color .15s, border-color .15s; }
+.term-status::before { content: ""; flex: none; width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+.term-status:empty { display: none; }
+.term-status[data-mode="ok"] { color: var(--success); border-color: var(--success-muted); background: var(--success-subtle); }
+.term-status[data-mode="busy"] { color: var(--accent); border-color: var(--accent-muted); background: var(--accent-subtle); }
+.term-status[data-mode="error"] { color: var(--danger); border-color: var(--danger-muted); background: var(--danger-subtle); }
+.term-status[data-mode="off"] { color: var(--muted); }
+
+/* Terminal screen: a rounded frame in the terminal's own colour. The space around the text is padding on xterm's own
+   element (the fit add-on counts that, but not padding on the box around it), so the last line never hides. */
+.term-screen { flex: 1; min-height: 0; display: flex; flex-direction: column; margin: 12px 16px 0; overflow: hidden; border: 1px solid var(--border-muted); border-radius: var(--radius-md); background: #0b0f14; box-shadow: var(--shadow-sm); }
+.term-host { flex: 1; min-height: 0; padding: 0; background: #0b0f14; }
+.term-host .xterm { padding: 10px 14px; }
+
+/* Instant typing bar */
+.term-cmd { flex: none; gap: 10px; padding: 12px 16px 14px; border-top: 0; background: transparent; }
+.term-cmd-label { color: var(--muted); font-size: 12px; font-weight: 600; white-space: nowrap; }
+.term-cmd-input { height: 36px; border-radius: var(--radius-md); background: var(--inset); font-family: var(--mono); }
+.term-cmd .btn { flex: none; height: 36px; padding: 0 14px; font-size: 13px; }
+
+/* Desktop: the screen fills the window. While it connects (or can't), a calm message with a big icon covers it:
+   blue while busy, red with Reconnect, grey when the PC stopped. */
+.desktop-stage { background: #0b0f14; }
+.desktop-cover { gap: 16px; background: radial-gradient(ellipse at 50% 42%, rgba(22, 27, 34, 0.97), rgba(1, 4, 9, 0.97)); }
+.desktop-cover-icon { flex: none; display: grid; place-items: center; width: 64px; height: 64px; border-radius: 50%; background: var(--accent-subtle); color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent-muted); }
+.desktop-cover-icon:empty { display: none; }
+.desktop-cover-icon svg { width: 30px; height: 30px; }
+.desktop-cover:has(> .desktop-cover-bar[hidden]) .desktop-cover-icon { background: rgba(110, 118, 129, 0.12); color: var(--muted); box-shadow: inset 0 0 0 1px var(--border); }
+.desktop-cover:has(> #desktop-reconnect:not([hidden])) .desktop-cover-icon { background: var(--danger-subtle); color: var(--danger); box-shadow: inset 0 0 0 1px var(--danger-muted); }
+.desktop-cover-text { max-width: 480px; font-size: 17px; font-weight: 600; line-height: 1.45; color: var(--fg); overflow-wrap: anywhere; }
+.desktop-cover-bar { width: 260px; max-width: 100%; height: 8px; border-radius: 4px; }
+.desktop-cover .btn { height: 36px; padding: 0 18px; }
+/* Demo engine only (no real PC): a picture of an Ubuntu desktop; the words sit on a dark glass card so they stay easy to read */
+.desktop-demo { background: linear-gradient(135deg, #2c001e, #5e2750 50%, #a33a2a); }
+.desktop-demo-panel { height: 32px; background: rgba(0, 0, 0, 0.72); font-weight: 600; }
+.desktop-demo-body > div { max-width: calc(100% - 48px); padding: 18px 26px; border-radius: var(--radius-lg); background: rgba(1, 4, 9, 0.55); box-shadow: var(--shadow-md); }
+
+/* My safe files and Try a GPU (js/files.js, shown in My stuff) */
+.dropzone { flex-wrap: wrap; row-gap: 8px; padding: 14px 16px; border: 2px dashed var(--border-strong); background: var(--canvas); }
+.dropzone.is-over { border-color: var(--accent); background: var(--accent-subtle); }
+.file .list-row-icon { color: var(--accent); background: var(--accent-subtle); border-color: var(--accent-muted); }
+.file-actions { flex: none; align-items: center; gap: 6px; }
+.gpu-actions { flex-wrap: wrap; }
+.gpu-result { background: radial-gradient(ellipse at 50% 35%, rgba(56, 139, 253, 0.08), rgba(56, 139, 253, 0) 70%) var(--inset); }
+.gpu-result[data-mode="error"] { border-color: var(--danger-muted); }
+.gpu-result[data-mode="error"] .gpu-placeholder { color: var(--fg); }
+.gpu-text { font-family: var(--font-display); font-size: 18px; line-height: 1.4; }

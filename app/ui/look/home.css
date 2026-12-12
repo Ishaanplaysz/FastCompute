@@ -1,0 +1,96 @@
+/* Home page (js/tab-home.js) and the loading screen. */
+
+/* Loading screen (markup in index.html). The logo pieces/glow animation stays as styles.css draws it; this only adds
+   a soft blue light behind it, a slightly bigger logo and title, and a smoother bar. Long messages wrap, centred. */
+.loading {
+  background:
+    radial-gradient(560px 380px at 50% 46%, rgba(56, 139, 253, 0.12), transparent 70%),
+    var(--canvas);
+}
+.loading-inner { gap: 10px; max-width: calc(100vw - 48px); padding: 24px; text-align: center; }
+.loading-logo { width: 72px; height: 72px; margin-bottom: 10px; }
+.loading-title { font-size: var(--text-2xl); line-height: 1.25; letter-spacing: -.015em; }
+.loading-text { max-width: 420px; overflow-wrap: anywhere; }
+.loading-bar { width: 220px; height: 6px; margin-top: 12px; border-radius: 3px; box-shadow: inset 0 0 0 1px rgba(240, 246, 252, 0.04); }
+.loading-bar span { background: linear-gradient(90deg, var(--accent-emphasis), var(--accent)); }
+
+/* Signed out: the welcome hero. Blue light from the top, a hint of green at the bottom (the free credits). */
+#home-welcome {
+  gap: 10px;
+  padding: 48px 32px 40px;
+  border-radius: var(--radius-lg);
+  background:
+    radial-gradient(90% 65% at 50% 0%, rgba(56, 139, 253, 0.16), transparent 65%),
+    radial-gradient(70% 45% at 50% 100%, rgba(46, 160, 67, 0.08), transparent 70%),
+    var(--surface);
+  box-shadow: inset 0 1px 0 rgba(240, 246, 252, 0.05), var(--shadow-md);
+}
+#home-welcome .welcome-title { font-size: 28px; line-height: 1.25; letter-spacing: -.015em; text-wrap: balance; }
+#home-welcome .welcome-text { max-width: 500px; font-size: var(--text-lg); line-height: 1.55; text-wrap: pretty; }
+#home-welcome .welcome-actions { width: min(360px, 100%); gap: 12px; margin-top: 20px; }
+/* The big sign-in button */
+#home-google { height: 44px; gap: 10px; border-radius: var(--radius-md); font-size: 15px; }
+#home-google .btn-icon .icon { width: 18px; height: 18px; }
+/* "Continue as <name>": roomy rows, the arrow turns blue and nudges right on hover */
+#home-saved-accounts .saved-account-row { min-height: 56px; padding: 10px 14px; }
+#home-saved-accounts .saved-account-row .avatar-img { width: 36px; height: 36px; }
+#home-saved-accounts .saved-account-go .icon { transition: transform .15s var(--ease); }
+#home-saved-accounts .saved-account-row:hover:not(:disabled) .saved-account-go { color: var(--accent); }
+#home-saved-accounts .saved-account-row:hover:not(:disabled) .saved-account-go .icon { transform: translateX(2px); }
+/* "New accounts get 200 free credits." as a small green gift pill */
+#home-welcome .welcome-note {
+  display: inline-flex; align-items: center; gap: 6px;
+  margin-top: 6px; padding: 3px 12px 3px 10px;
+  border: 1px solid var(--success-muted); border-radius: 2em;
+  background: var(--success-subtle); color: var(--success);
+  font-size: var(--text-sm); font-weight: 500;
+}
+#home-test-login { margin-top: 2px; font-size: var(--text-sm); }
+/* Small windows: keep the sign-in buttons on screen (styles.css also makes the logo smaller here) */
+@media (max-height: 820px) {
+  #home-welcome { gap: 8px; padding: 28px 32px 28px; }
+  #home-welcome .welcome-title { font-size: var(--text-2xl); }
+  #home-welcome .welcome-actions { margin-top: 14px; }
+  #home-google { height: 40px; }
+  #home-saved-accounts .saved-account-row { min-height: 48px; padding: 8px 12px; }
+  #home-saved-accounts .saved-account-row .avatar-img { width: 32px; height: 32px; }
+}
+
+/* Signed in: two big action buttons side by side (stacked when narrow), icons in a round bubble */
+#home-signed-in .quick-actions { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr)); gap: 12px; }
+#home-signed-in .quick-actions .btn { justify-content: flex-start; height: 60px; padding: 0 20px 0 12px; gap: 12px; border-radius: var(--radius-md); font-size: var(--text-lg); font-weight: 600; }
+#home-signed-in .quick-actions .btn-icon { display: grid; place-items: center; width: 36px; height: 36px; border-radius: 50%; background: rgba(240, 246, 252, 0.14); }
+#home-signed-in .quick-actions .btn-icon .icon { width: 18px; height: 18px; }
+#home-signed-in .quick-actions .btn-soft .btn-icon { background: var(--accent-subtle); color: var(--accent); }
+#home-signed-in .quick-actions .btn-soft:hover:not(:disabled) { border-color: var(--accent-muted); }
+
+/* Bonus-hours requests: a blue edge so they stand out */
+#home-requests-card { border-color: var(--accent-muted); }
+#home-requests-card .card-head { background: linear-gradient(90deg, var(--accent-subtle), transparent 70%), var(--surface-2); }
+
+/* Your credits: big numbers; the credits tile gets a soft green glow */
+#home-signed-in .stat-tiles { grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr)); }
+#home-signed-in .stat-tile { gap: 4px; padding: 14px 16px; }
+#home-signed-in .stat-tile-label { font-size: var(--text-sm); }
+#home-signed-in .stat-tile-label .icon { width: 16px; height: 16px; }
+#home-signed-in .stat-tile:not(.stat-tile-main) .stat-tile-label .icon { color: var(--accent); }
+#home-signed-in .stat-tile-value { font-size: 26px; line-height: 1.25; }
+#home-signed-in .stat-tile-main {
+  border-color: var(--success-muted);
+  background: linear-gradient(135deg, rgba(46, 160, 67, 0.16), rgba(46, 160, 67, 0.03) 70%), var(--canvas);
+}
+
+/* What you share: bigger icons that turn green / amber / red with the row's badge (the badge keeps the word) */
+#home-signed-in .card-list .list-row { gap: 14px; padding: 14px 16px; }
+#home-signed-in .list-row-icon { width: 40px; height: 40px; border-radius: var(--radius-md); transition: color .15s, background-color .15s, border-color .15s; }
+#home-signed-in .list-row-icon .icon { width: 20px; height: 20px; }
+#home-signed-in .list-row-title { font-size: 15px; }
+/* A long status or problem message wraps onto a second line instead of being cut off with "…" */
+#home-signed-in .list-row-detail { font-size: var(--text-sm); white-space: normal; overflow-wrap: anywhere; }
+#home-signed-in .list-row-detail:empty { display: none; }
+#home-signed-in .list-row:has(.badge[data-tone="green"]) .list-row-icon { color: var(--success); background: var(--success-subtle); border-color: var(--success-muted); }
+#home-signed-in .list-row:has(.badge[data-tone="amber"]) .list-row-icon { color: var(--warning); background: var(--warning-subtle); border-color: var(--warning-muted); }
+#home-signed-in .list-row:has(.badge[data-tone="red"]) .list-row-icon { color: var(--danger); background: var(--danger-subtle); border-color: var(--danger-muted); }
+
+/* What you rent: the summary is the main message of the card, so it reads in full white */
+#home-rent-summary { color: var(--fg); font-size: 15px; }

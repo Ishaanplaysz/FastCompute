@@ -274,12 +274,15 @@ class HostRole extends EventEmitter {
     this.listening = (async () => {
       const engine = this.engine;
       try {
-        if (engine.transportMode === 'tor') await engine.tor.start();
-        this.address = await engine.transport.listen((socket) => this.accept(socket));
+        if (engine.transportMode === 'tor') await engine.torForConnecting();
+        const address = await engine.transport.listen((socket) => this.accept(socket));
+        if (!address) throw new Error('no address yet');
+        this.address = address;
         this.listenState = { state: 'ready', message: '' };
         this.log(`listening at ${JSON.stringify(this.address)}`);
         engine.syncNow();
         this.emit('ready-changed');
+        if (engine.transportMode !== 'tor' && engine.torBackup()) this.addBackupOnion();
       } catch (e) {
         this.listenState = { state: 'error', message: e.message };
         this.log(`cannot listen: ${e.message}`);
@@ -293,6 +296,28 @@ class HostRole extends EventEmitter {
       return this.address;
     })();
     return this.listening;
+  }
+
+  // Direct mode: this PC is shared at once on the direct line; when Tor is ready the same listener also gets an onion
+  // address. Renters use it when a router blocks the direct line, and renters with Private mode on always use it.
+  addBackupOnion() {
+    const engine = this.engine;
+    engine.torForConnecting()
+      .then(() => engine.transport.addOnion())
+      .then((address) => {
+        if (!address || !this.address || this.address.onion || engine.transportMode === 'tor') return;
+        this.address = address;
+        this.log(`also reachable through Tor (the backup when a router blocks the direct line): ${address.onion}`);
+        engine.syncNow();
+        this.emit('ready-changed');
+      })
+      .catch((e) => {
+        this.log(`backup Tor address: ${e.message}`);
+        // try again later while this PC still shares on the direct line only
+        setTimeout(() => {
+          if (this.started && this.address && !this.address.onion && engine.transportMode !== 'tor') this.addBackupOnion();
+        }, 60000);
+      });
   }
 
   async closeListener() {

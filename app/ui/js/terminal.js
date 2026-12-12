@@ -44,11 +44,11 @@
       h('span', { class: 'term-cmd-label', text: 'Instant typing' }), cmd, send, ctrlc);
     layer.append(
       h('div', { class: 'term-bar' },
-        h('span', { class: 'term-icon', text: '', aria: { hidden: 'true' } }),
+        h('span', { class: 'term-icon', aria: { hidden: 'true' } }, FC.icon('terminal', 20)),
         h('div', { class: 'term-titles' }, title, hint),
         status,
         close),
-      host,
+      h('div', { class: 'term-screen' }, host),
       cmdBar,
     );
     refs = { title, status, host, cmd, send, ctrlc };
@@ -111,6 +111,7 @@
   FC.openTerminal = async function (rental) {
     if (!rental) return;
     if (!FC.requireAccount()) return;
+    if (FC.noteComputerOpened) FC.noteComputerOpened(rental.id);
     if (session) FC.closeTerminal();
     if (FC.closeDesktop) FC.closeDesktop();
     if (!layer) buildLayer();

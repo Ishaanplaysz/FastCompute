@@ -381,6 +381,7 @@ object Describe {
         }
         "earn" -> "Earned from sharing"
         "earn_backup" -> "Earned as a backup computer"
+        "taken_back" -> "Taken back (cheating)"
         else -> when {
             entry.isHours -> if (entry.deltaMicro >= 0) "Bonus hours added" else "Bonus hours used"
             entry.deltaMicro >= 0 -> "Credits added"

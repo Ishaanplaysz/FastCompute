@@ -69,12 +69,16 @@ class HubApi {
     return json;
   }
 
-  /** Signs in a test user (creates it with ensure_profile on first use, and agrees to the Terms). */
+  /**
+   * Signs in a test user (creates it with ensure_profile on first use, and agrees to the Terms). Hub v14: each test
+   * person is on their own made-up PC (a code), so each gets the free 200 credits.
+   */
   async user(name) {
     if (!this.users.has(name)) {
       const s = await this.post('/auth/v1/dev-login', { name });
       this.users.set(name, { token: s.access_token, uid: s.user.id });
-      await this.rpc(name, 'ensure_profile');
+      const code = crypto.createHash('sha256').update(`android-seed-pc:${name}`).digest('hex');
+      await this.rpcCompat(name, 'ensure_profile', {}, { p_pc_code: code });
       if (this.agreeToTerms) await this.acceptTerms(name);
     }
     return this.users.get(name);
@@ -205,6 +209,9 @@ async function seed({ hubUrl, db = null, appUser = 'Alice Test', secondUser = 'B
     from (values ($1::uuid, 12, 4, 6, 2), ($2::uuid, 3, 0, 9, 1), ($3::uuid, 0, 7, 0, 0), ($4::uuid, 5, 0, 0, 3),
                  ($5::uuid, 0, 0, 0, 4), ($6::uuid, 0, 0, 0, 2), ($7::uuid, 0, 0, 0, 1)) as v(id, m, g, s, r)
     where p.id = v.id`, [bobUid, carolUid, erinUid, appUid, frankUid, daveUid, ginaUid]);
+  // Hub v14: these people used FastCompute on 7 days already, so what they earn counts at once (not held 24 hours).
+  await sql('used on 7 days', 'update profiles set use_days = 7 where id = any($1::uuid[])',
+    [[bobUid, carolUid, erinUid, appUid, daveUid, frankUid, ginaUid, secondUid].filter(Boolean)]);
   // Test-only Cash hours (earned by sharing: 1 per 500 credits) and progress toward the next one.
   await sql('cash hours', `
     update profiles p set cash_hours_milli = v.h, cash_progress_micro = v.pr

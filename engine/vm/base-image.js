@@ -13,6 +13,7 @@ const paths = require('./paths');
 const qemu = require('./qemu');
 const { buildFatImage } = require('./fat');
 const { BuildMeter } = require('./build-meter');
+const lowrights = require('./lowrights');
 
 const fsp = fs.promises;
 // Bump the version whenever the guest changes: existing VMs' root disks are
@@ -148,8 +149,14 @@ async function verifySource(log) {
  * steps: the "FCB:<percent>" values provision.sh prints, in order. With them, progress also moves INSIDE a step every
  * second (from what apt prints, see build-meter.js): progress(pct, text, { raw, detail }), raw = the FCB percent with
  * the part of the step that is done (0..100). Without them: only at each step, as before.
+ * QEMU runs with low rights: it may only write in the build's own folder (engine/vm/lowrights.js).
  */
-function runBuilder({ accel, root, cidata, serialLog, log, progress, memMb = 1536, timeoutMs = BUILD_TIMEOUT_MS, what = 'base-image',
+async function runBuilder(opts) {
+  await lowrights.prepare({ exe: paths.qemuSystemExe(), dirs: [path.dirname(opts.root)], log: opts.log || (() => {}) });
+  return runBuilderNow(opts);
+}
+
+function runBuilderNow({ accel, root, cidata, serialLog, log, progress, memMb = 1536, timeoutMs = BUILD_TIMEOUT_MS, what = 'base-image',
   stallMs = 12 * 60_000, steps = null }) {
   return new Promise((resolve, reject) => {
     // With steps (the Ubuntu build): a second serial port where the guest says how many bytes it has downloaded, once a
@@ -383,7 +390,10 @@ async function build(log, onProgress) {
   }
 
   progress(85, 'compressing the image');
-  const out = path.join(work, `${VERSION}.qcow2`);
+  // Packed straight into the images folder (normal rights): a file moved out of the low-rights build folder would keep
+  // its low label, and then a low-rights QEMU could change the base image every mini-PC starts from.
+  const out = path.join(dir, `${VERSION}.qcow2.tmp`);
+  await fsp.rm(out, { force: true });
   try {
     await qemu.qemuImg(['convert', '-c', '-m', '8', '-W', '-O', 'qcow2', root, out], { timeoutMs: 30 * 60_000 });
   } catch (err) {

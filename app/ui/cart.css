@@ -12,71 +12,121 @@
 .market-rent-now:hover { color: var(--accent); }
 .btn.is-added { color: var(--success); border-color: var(--success-muted); }
 
-/* My cart page */
-.cart-layout { display: grid; grid-template-columns: minmax(0, 1fr) 280px; gap: var(--space-4); align-items: start; }
-.cart-main { display: flex; flex-direction: column; gap: var(--space-3); min-width: 0; }
-.cart-list { display: flex; flex-direction: column; gap: var(--space-3); }
-.cart-item { display: grid; grid-template-columns: 40px minmax(0, 1fr) auto; gap: var(--space-3); align-items: start; padding: var(--space-4); }
-.cart-item-icon { width: 40px; height: 40px; border-radius: var(--radius-md); display: flex; align-items: center; justify-content: center; background: var(--accent-subtle); color: var(--accent); }
-.cart-item-icon svg { width: 22px; height: 22px; }
-.cart-item[data-kind="gpu"] .cart-item-icon { background: var(--success-subtle); color: var(--success); }
-.cart-item[data-kind="storage"] .cart-item-icon { background: var(--warning-subtle); color: var(--warning); }
-.cart-item-title { margin: 0; font-size: var(--text-lg); font-weight: 600; }
-.cart-item-spec { margin: 2px 0 0; color: var(--muted); font-size: var(--text-md); overflow-wrap: anywhere; }
-.cart-amounts { display: flex; flex-wrap: wrap; gap: var(--space-3); margin-top: var(--space-3); }
-.cart-amount { display: flex; flex-direction: column; gap: 4px; min-width: 110px; }
-.cart-amount-label { font-size: var(--text-sm); color: var(--muted); font-weight: 600; }
-.cart-item-side { display: flex; flex-direction: column; align-items: flex-end; gap: var(--space-2); }
-.cart-item-price { font-size: var(--text-md); font-weight: 600; white-space: nowrap; }
+/* My cart page. Scoped to the page (#panel-cart) and the dialog layer, so the look/*.css files that load after this
+   one can't undo it. Every part is a card with its own colour (PC blue, graphics card green, storage amber): a big
+   icon, its name, where it comes from, and a tray with the numbers you pick. The total sits on the right. */
+#panel-cart .cart-layout { display: grid; grid-template-columns: minmax(0, 1fr) 280px; gap: var(--space-4); align-items: start; }
+#panel-cart .cart-main { display: flex; flex-direction: column; gap: var(--space-3); min-width: 0; }
+#panel-cart .cart-list { display: flex; flex-direction: column; gap: var(--space-3); }
 
-.cart-notes { display: flex; flex-direction: column; gap: 6px; }
-.cart-note { display: flex; align-items: flex-start; gap: 8px; padding: 8px 12px; border-radius: var(--radius); font-size: var(--text-md); }
-.cart-note-icon { flex: none; display: inline-flex; margin-top: 2px; }
-.cart-note-icon svg { width: 16px; height: 16px; }
-.cart-note-warn { background: var(--warning-subtle); border: 1px solid var(--warning-muted); color: var(--fg); }
-.cart-note-warn .cart-note-icon { color: var(--warning); }
-.cart-note-info { color: var(--muted); }
+/* One part. The middle column is "display: contents", so the number tray can use the whole width of the card under
+   the icon, name and Remove (the page order stays the same for screen readers). */
+#panel-cart .cart-item {
+  --kind: var(--accent); --kind-bg: var(--accent-subtle); --kind-ring: var(--accent-muted);
+  display: grid; grid-template-columns: 44px minmax(0, 1fr) auto;
+  grid-template-areas: "icon title side" "icon spec spec" "amounts amounts amounts";
+  column-gap: var(--space-3); row-gap: 0; align-items: start;
+  padding: var(--space-4) var(--space-4) var(--space-4) calc(var(--space-4) + 3px);
+  box-shadow: inset 3px 0 0 var(--kind), var(--shadow-sm);
+  transition: border-color .15s;
+}
+#panel-cart .cart-item[data-kind="gpu"] { --kind: var(--success); --kind-bg: var(--success-subtle); --kind-ring: var(--success-muted); }
+#panel-cart .cart-item[data-kind="storage"] { --kind: var(--warning); --kind-bg: var(--warning-subtle); --kind-ring: var(--warning-muted); }
+#panel-cart .cart-item:focus-within { border-color: var(--kind-ring); }
+#panel-cart .cart-item-main { display: contents; }
+#panel-cart .cart-item-icon { grid-area: icon; width: 44px; height: 44px; border-radius: var(--radius-md); display: flex; align-items: center; justify-content: center; background: var(--kind-bg); color: var(--kind); box-shadow: inset 0 0 0 1px var(--kind-ring); }
+#panel-cart .cart-item-icon svg { width: 24px; height: 24px; }
+#panel-cart .cart-item-title { grid-area: title; align-self: center; min-width: 0; margin: 0; font: 600 var(--text-lg)/1.4 var(--font-display); overflow-wrap: anywhere; }
+#panel-cart .cart-item-spec { grid-area: spec; min-width: 0; margin: 2px 0 0; color: var(--muted); font-size: var(--text-md); overflow-wrap: anywhere; }
+#panel-cart .cart-item-side { grid-area: side; display: flex; flex-direction: column; align-items: flex-end; gap: var(--space-2); }
+/* Remove: calm until you point at it, then red. */
+#panel-cart .cart-item-side .btn:hover:not(:disabled) { color: var(--danger); border-color: var(--danger-muted); background: var(--danger-subtle); }
+#panel-cart .cart-item-side .btn:hover:not(:disabled) .btn-icon { color: var(--danger); }
+/* While it is being removed the part fades a little (the button keeps its spinner and busy label). */
+#panel-cart .cart-item:has(.is-busy) :is(.cart-item-icon, .cart-item-title, .cart-item-spec, .cart-amounts) { opacity: .5; transition: opacity .15s; }
 
-.cart-summary { position: sticky; top: 0; display: flex; flex-direction: column; gap: var(--space-3); padding: var(--space-4); }
-.cart-summary-title { margin: 0; font-size: var(--text-lg); font-weight: 600; }
-.cart-total { display: flex; flex-direction: column; gap: 2px; }
-.cart-total[hidden] { display: none; }
-.cart-total-label { font-size: var(--text-sm); color: var(--muted); font-weight: 600; }
-.cart-total-num { font-size: var(--text-xl); font-weight: 700; }
-.cart-balance { margin: 0; color: var(--muted); font-size: var(--text-sm); }
-.cart-assemble-btn { height: 48px; font-size: var(--text-lg); font-weight: 700; justify-content: center; }
-.cart-summary .btn { width: 100%; justify-content: center; }
+/* The numbers you pick: labels on top, big dropdowns in one row (they wrap on a small window). */
+#panel-cart .cart-amounts { grid-area: amounts; display: grid; grid-template-columns: repeat(auto-fit, minmax(104px, 1fr)); gap: var(--space-3); margin-top: var(--space-3); padding: var(--space-3); border: 1px solid var(--border-muted); border-radius: var(--radius-md); background: var(--surface-2); }
+#panel-cart .cart-amount { display: flex; flex-direction: column; justify-content: space-between; gap: 6px; min-width: 0; max-width: 240px; }
+#panel-cart .cart-amount-label { font-size: var(--text-sm); color: var(--muted); font-weight: 600; overflow-wrap: anywhere; }
+#panel-cart .cart-amount .select-wrap { flex: none; width: 100%; }
+#panel-cart .cart-amount .select { height: 36px; font-weight: 600; font-variant-numeric: tabular-nums; cursor: pointer; }
+
+/* Notes under the parts: yellow when something is small, a quiet grey box when it is just good to know. */
+#panel-cart .cart-notes { display: flex; flex-direction: column; gap: var(--space-2); }
+#panel-cart .cart-note { display: flex; align-items: flex-start; gap: 10px; padding: 10px 12px; border: 1px solid var(--border-muted); border-radius: var(--radius-md); background: var(--surface); color: var(--muted); font-size: var(--text-md); }
+#panel-cart .cart-note-icon { flex: none; display: inline-flex; margin-top: 2px; color: var(--accent); }
+#panel-cart .cart-note-icon svg { width: 16px; height: 16px; }
+#panel-cart .cart-note-text { min-width: 0; overflow-wrap: anywhere; }
+#panel-cart .cart-note-warn { border-color: var(--warning-muted); background: var(--warning-subtle); color: var(--fg); }
+#panel-cart .cart-note-warn .cart-note-icon { color: var(--warning); }
+
+/* The total: a soft blue box for "Every hour", then the button that builds it. */
+#panel-cart .cart-summary { position: sticky; top: var(--space-3); display: flex; flex-direction: column; gap: var(--space-3); padding: var(--space-4); background: linear-gradient(180deg, rgba(56, 139, 253, 0.07), transparent 140px), var(--surface); }
+#panel-cart .cart-summary-head { display: flex; align-items: center; gap: 10px; min-width: 0; }
+#panel-cart .cart-summary-icon { flex: none; display: grid; place-items: center; width: 32px; height: 32px; border-radius: var(--radius); background: var(--accent-subtle); color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent-muted); }
+#panel-cart .cart-summary-icon svg { width: 18px; height: 18px; }
+#panel-cart .cart-summary-title { min-width: 0; margin: 0; font: 600 var(--text-lg)/1.4 var(--font-display); overflow-wrap: anywhere; }
+#panel-cart .cart-total { display: flex; flex-direction: column; gap: 2px; min-width: 0; padding: 10px 12px; border: 1px solid var(--border-muted); border-radius: var(--radius-md); background: var(--canvas); }
+#panel-cart .cart-total[hidden] { display: none; }
+#panel-cart .cart-summary-head + .cart-total { border-color: var(--accent-muted); background: var(--accent-subtle); }
+#panel-cart .cart-total-label { font-size: var(--text-sm); color: var(--muted); font-weight: 600; }
+#panel-cart .cart-total-num { color: var(--fg); font: 700 var(--text-xl)/1.3 var(--font-display); overflow-wrap: anywhere; }
+/* Details: what each part costs, one line each. */
+#panel-cart .cart-costs { display: flex; flex-direction: column; }
+#panel-cart .cart-cost { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; column-gap: var(--space-2); padding: 6px 0; border-top: 1px dashed var(--border-muted); font-size: var(--text-sm); }
+#panel-cart .cart-cost:first-child { border-top: 0; padding-top: 0; }
+#panel-cart .cart-cost-name { min-width: 0; color: var(--muted); overflow-wrap: anywhere; }
+#panel-cart .cart-cost-num { margin-left: auto; white-space: nowrap; font-weight: 600; }
+#panel-cart .cart-balance-row { display: flex; align-items: center; gap: 6px; min-width: 0; padding-top: var(--space-3); border-top: 1px solid var(--border-muted); }
+#panel-cart .cart-balance-icon { flex: none; display: inline-flex; color: var(--success); }
+#panel-cart .cart-balance { min-width: 0; margin: 0; color: var(--muted); font-size: var(--text-sm); overflow-wrap: anywhere; }
+#panel-cart .cart-summary .btn { width: 100%; justify-content: center; }
+#panel-cart .cart-summary .cart-assemble-btn { height: 48px; gap: 10px; font-size: var(--text-lg); font-weight: 700; box-shadow: 0 1px 0 rgba(1, 4, 9, 0.3), 0 4px 14px rgba(35, 134, 54, 0.25); }
+#panel-cart .cart-summary .cart-assemble-btn .btn-icon svg { width: 18px; height: 18px; }
+#panel-cart .cart-summary .cart-assemble-btn:disabled { box-shadow: none; }
 
 @media (max-width: 860px) {
-  .cart-layout { grid-template-columns: 1fr; }
-  .cart-summary { position: static; }
+  #panel-cart .cart-layout { grid-template-columns: 1fr; }
+  #panel-cart .cart-summary { position: static; }
 }
 
-/* "Your computer is a bit small" */
-.cart-small-list { margin: 8px 0 0; padding-left: 20px; display: flex; flex-direction: column; gap: 6px; font-size: var(--text-md); }
-.cart-small-info { margin-top: 12px; }
+/* "Your computer is a bit small": each problem in its own yellow row with a dot. */
+#dialog-layer .cart-small-list { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-direction: column; gap: 6px; font-size: var(--text-md); }
+#dialog-layer .cart-small-list li { position: relative; padding: 8px 12px 8px 30px; border: 1px solid var(--warning-muted); border-radius: var(--radius); background: var(--warning-subtle); color: var(--fg); overflow-wrap: anywhere; }
+#dialog-layer .cart-small-list li::before { content: ""; position: absolute; left: 12px; top: 14.5px; width: 8px; height: 8px; border-radius: 50%; background: var(--warning); }
+#dialog-layer .cart-small-info { margin-top: 12px; }
 
-/* Pick a system */
-.dialog-cart-system { width: min(640px, 100%); }
-.sys-pick { display: flex; flex-direction: column; gap: var(--space-3); }
-.sys-cards { display: grid; grid-template-columns: repeat(6, 1fr); gap: var(--space-3); }
+/* Pick a system: big cards, a blue check on the picked one, a speech-bubble box that tells about it. */
+#dialog-layer .dialog-cart-system { width: min(640px, 100%); }
+#dialog-layer .sys-pick { display: flex; flex-direction: column; gap: var(--space-3); }
+#dialog-layer .sys-cards { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: var(--space-3); }
 /* Row 1: the two small ones (Terminal, Alpine). Row 2: the three Ubuntu desktops. */
-.sys-card-small { grid-column: span 3; }
-.sys-card-desk { grid-column: span 2; }
-.sys-card { display: flex; flex-direction: column; align-items: center; gap: 6px; min-height: 112px; padding: var(--space-3); border: 2px solid var(--border); border-radius: var(--radius-md); background: var(--canvas); color: var(--fg); cursor: pointer; text-align: center; font: inherit; transition: border-color .12s, background-color .12s; }
-.sys-card:hover { border-color: var(--border-strong); background: var(--surface-2); }
-.sys-card:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
-.sys-card[aria-checked="true"] { border-color: var(--accent-emphasis); background: rgba(56, 139, 253, 0.12); }
-.sys-card.is-off { opacity: .55; cursor: not-allowed; }
-.sys-icon { width: 44px; height: 44px; border-radius: 50%; display: flex; align-items: center; justify-content: center; background: var(--accent-subtle); color: var(--accent); }
-.sys-icon svg { width: 24px; height: 24px; }
-.sys-name { font-size: var(--text-lg); font-weight: 700; }
-.sys-short { font-size: var(--text-sm); color: var(--muted); }
-.sys-info { min-height: 104px; padding: var(--space-3) var(--space-4); border: 1px solid var(--border); border-left: 4px solid var(--accent-emphasis); border-radius: var(--radius-md); background: var(--surface-2); }
-.sys-info-name { font-weight: 700; font-size: var(--text-md); margin-bottom: 4px; }
-.sys-info-line { margin: 2px 0 0; font-size: var(--text-md); color: var(--fg); }
-.sys-info-line[hidden] { display: none; }
-.sys-info-no { color: var(--warning); }
+#dialog-layer .sys-card-small { grid-column: span 3; }
+#dialog-layer .sys-card-desk { grid-column: span 2; }
+#dialog-layer .sys-card { position: relative; display: flex; flex-direction: column; align-items: center; gap: 6px; min-width: 0; min-height: 112px; padding: var(--space-3) var(--space-2); border: 2px solid var(--border); border-radius: var(--radius-md); background: var(--canvas); color: var(--fg); cursor: pointer; text-align: center; font: inherit; transition: border-color .12s, background-color .12s; }
+#dialog-layer .sys-card:hover { border-color: var(--border-strong); background: var(--surface-2); }
+#dialog-layer .sys-card:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+#dialog-layer .sys-card[aria-checked="true"] { border-color: var(--accent-emphasis); background: rgba(56, 139, 253, 0.12); }
+#dialog-layer .sys-card[aria-checked="true"]::before { content: ""; position: absolute; top: 7px; right: 7px; width: 18px; height: 18px; border-radius: 50%; background: var(--accent-emphasis); }
+#dialog-layer .sys-card[aria-checked="true"]::after { content: ""; position: absolute; top: 13px; right: 12px; width: 8px; height: 4px; border-left: 2px solid #fff; border-bottom: 2px solid #fff; transform: rotate(-45deg); }
+/* Can't be picked: dashed and grey, but the reason stays easy to read. */
+#dialog-layer .sys-card.is-off { cursor: not-allowed; border-style: dashed; background: transparent; }
+#dialog-layer .sys-card.is-off:hover { background: transparent; }
+#dialog-layer .sys-icon { width: 44px; height: 44px; border-radius: 50%; display: flex; align-items: center; justify-content: center; background: var(--accent-subtle); color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent-muted); transition: background-color .12s, color .12s; }
+#dialog-layer .sys-icon svg { width: 24px; height: 24px; }
+#dialog-layer .sys-card[aria-checked="true"] .sys-icon { background: var(--accent-emphasis); color: #fff; box-shadow: none; }
+#dialog-layer .sys-card.is-off .sys-icon { background: rgba(110, 118, 129, 0.12); color: var(--muted); box-shadow: inset 0 0 0 1px var(--border); }
+#dialog-layer .sys-name { max-width: 100%; font: 700 var(--text-lg)/1.3 var(--font-display); overflow-wrap: anywhere; }
+#dialog-layer .sys-short { max-width: 100%; font-size: var(--text-sm); color: var(--muted); overflow-wrap: anywhere; }
+#dialog-layer .sys-card.is-off .sys-name { color: var(--muted); }
+#dialog-layer .sys-card.is-off .sys-short { color: var(--warning); }
+#dialog-layer .sys-info { min-height: 104px; padding: var(--space-3) var(--space-4); border: 1px solid var(--accent-muted); border-left: 4px solid var(--accent-emphasis); border-radius: var(--radius-md); background: var(--accent-subtle); transition: border-color .12s; }
+#dialog-layer .sys-info:has(.sys-info-no:not([hidden])) { border-color: var(--warning-muted); border-left-color: var(--warning); background: var(--warning-subtle); }
+#dialog-layer .sys-info-name { margin-bottom: 4px; font: 700 var(--text-md)/1.4 var(--font-display); }
+#dialog-layer .sys-info-line { margin: 2px 0 0; font-size: var(--text-md); color: var(--fg); overflow-wrap: anywhere; }
+#dialog-layer .sys-info-line[hidden] { display: none; }
+#dialog-layer .sys-info-no { color: var(--warning); font-weight: 600; }
 
 /* My stuff: an assembled computer */
 .computer-start { display: flex; flex-direction: column; gap: 6px; margin: 4px 0 8px; }

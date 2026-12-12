@@ -75,7 +75,7 @@
       hotfixNotice: null,
       notices: [],
       user: null,
-      privacy: { privateMode: true, tor: { state: 'starting', progress: 0, message: 'Connecting to Tor…' } },
+      privacy: { privateMode: false, tor: { state: 'off', progress: 0, message: '' } }, // V0.0.2.0: Private mode off at the start
       machine: { cpuModel: 'AMD Ryzen 7 7840HS', cores: 8, ramGb: 16, gpuName: 'NVIDIA GeForce RTX 4060 Laptop GPU', gpuSupported: true, accel: 'tcg', diskFreeGb: 412 },
       sharing: {
         minipc: { enabled: false, cores: 3, ramGb: 6, diskGb: 40, slots: 1, acceptCashHours: false, prices: { cpuCoreHour: 1.2, ramGbHour: 0.3, diskGbDay: 0.05 }, used: { cores: 0, ramGb: 0, diskGb: 0 }, guests: 0, status: null,
@@ -89,7 +89,7 @@
       rentals: [],
       hosting: [],
       storage: { files: [], usedGb: 0, quotaGb: 0 },
-      settings: { startWithWindows: true, privateMode: true, publicName: null },
+      settings: { startWithWindows: true, privateMode: false, publicName: null },
       legal: { termsVersion: '0.1.2', rulesVersion: '2', hostVersion: '1', termsNeeded: false, hostNeeded: false },
       blocked: null,
     };
@@ -288,7 +288,7 @@
 
   function offerFor(kind, h) {
     // internet: true for every host on this version (a rented mini-PC uses the renter's own internet).
-    const base = { offerId: `${kind}-${h.alias}`, kind, host: `Host #${h.alias}`, online: h.online, fast: h.fast, reliability: h.rel, internet: true, gpuName: h.gpu ? `NVIDIA GeForce ${h.gpu}`.replace('NVIDIA GeForce RX', 'AMD Radeon RX') : null, cpuModel: CPU_MODEL[h.alias] || null, trust: TRUST[h.alias] || 0, trustAll: (TRUST[h.alias] || 0) + 3, acceptCashHours: kind !== 'storage' && !!CASH_HOURS[h.alias] };
+    const base = { offerId: `${kind}-${h.alias}`, kind, host: `Host #${h.alias}`, online: h.online, fast: h.fast, reliability: h.rel, internet: true, gpuName: h.gpu ? `NVIDIA GeForce ${h.gpu}`.replace('NVIDIA GeForce RX', 'AMD Radeon RX') : null, cpuModel: CPU_MODEL[h.alias] || null, trust: TRUST[h.alias] || 0, trustAll: (TRUST[h.alias] || 0) + 3, acceptCashHours: kind !== 'storage' && !!CASH_HOURS[h.alias], viaTor: h.alias === 'C4B8' }; // (C4B8: Private mode on)
     if (kind === 'minipc') {
       const places = PLACES[h.alias];
       const building = DESKTOP_BUILDING[h.alias];

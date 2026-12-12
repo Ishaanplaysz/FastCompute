@@ -134,7 +134,7 @@
     if (els.privacy.dataset.mode !== mode) els.privacy.dataset.mode = mode;
     setText(els.privacyState, label);
     const titles = {
-      off: 'Private mode is off',
+      off: 'Private mode is off: faster response time',
       ready: 'Private mode is on. Your IP address is hidden.',
       starting: 'Turning on private mode…',
       error: 'Private mode has a problem',

@@ -1,5 +1,10 @@
-/* FastCompute website: the scroll walkthrough and the download links. Plain JavaScript, no libraries.
-   The only network request is one GitHub API call for the newest release. If it fails, the page still works. */
+/* FastCompute website: the scroll walkthrough, the download links and the small animations. Plain JavaScript, no
+   libraries. The only network request is one GitHub API call for the newest release. If it fails, the page still works.
+   The animations: text slides in when it scrolls into view, the 200 free credits count up, cards light up under the
+   mouse and the network of PCs at the top moves a little with it, the header gets a shadow once the page scrolls, and
+   the tour screen shines when it changes. Endless animations in site.css run only while their section is on screen
+   (.is-live). This script changes the look only with classes and CSS custom properties set through
+   element.style.setProperty, which the Content-Security-Policy allows. With prefers-reduced-motion nothing moves. */
 (function () {
   'use strict';
 
@@ -69,6 +74,10 @@
       shots.forEach(function (img) {
         img.classList.toggle('is-active', img.getAttribute('data-shot') === shot);
       });
+      // A light sweeps over the screen when it changes (restart the CSS animation).
+      stage.classList.remove('is-switching');
+      void stage.offsetWidth;
+      stage.classList.add('is-switching');
       steps.forEach(function (s, i) {
         s.classList.toggle('is-active', i === index);
       });
@@ -331,10 +340,138 @@
     }
   }
 
+  // Endless decorations run only while their section is on screen (site.css pauses the others).
+  function setupLive() {
+    var sections = toArray(document.querySelectorAll('main > section'));
+    if (!sections.length) return;
+    if (!('IntersectionObserver' in window)) {
+      sections.forEach(function (s) { s.classList.add('is-live'); });
+      return;
+    }
+    var io = new IntersectionObserver(function (entries) {
+      entries.forEach(function (entry) {
+        entry.target.classList.toggle('is-live', entry.isIntersecting);
+      });
+    }, { rootMargin: '80px 0px' });
+    sections.forEach(function (s) { io.observe(s); });
+  }
+
+  // A mouse (not a finger or pen) that hovers and points precisely.
+  function finePointer() {
+    var fine = media('(hover: hover) and (pointer: fine)');
+    return !!(fine && fine.matches) && !(lessMotion && lessMotion.matches);
+  }
+
+  // Cards light up where the mouse is: site.css draws the light at --mx / --my.
+  var GLOW_CARDS = '.power-card, .start-card, .dl-card, .whatsnew, .tips';
+  function setupGlow() {
+    if (!finePointer() || !window.requestAnimationFrame) return;
+    var card = null;
+    var x = 0;
+    var y = 0;
+    var queued = false;
+    function paint() {
+      queued = false;
+      if (!card) return;
+      var r = card.getBoundingClientRect();
+      card.style.setProperty('--mx', Math.round(x - r.left) + 'px');
+      card.style.setProperty('--my', Math.round(y - r.top) + 'px');
+    }
+    document.addEventListener('pointermove', function (e) {
+      if (e.pointerType && e.pointerType !== 'mouse') return;
+      var t = e.target;
+      card = t && t.closest ? t.closest(GLOW_CARDS) : null;
+      if (!card) return;
+      x = e.clientX;
+      y = e.clientY;
+      if (!queued) {
+        queued = true;
+        window.requestAnimationFrame(paint);
+      }
+    }, { passive: true });
+  }
+
+  // The network of PCs behind the top part moves a little with the mouse.
+  function setupParallax() {
+    var hero = document.querySelector('.hero');
+    if (!hero || !finePointer() || !window.requestAnimationFrame) return;
+    var x = 0;
+    var y = 0;
+    var queued = false;
+    function paint() {
+      queued = false;
+      hero.style.setProperty('--hx', x.toFixed(3));
+      hero.style.setProperty('--hy', y.toFixed(3));
+    }
+    function later() {
+      if (queued) return;
+      queued = true;
+      window.requestAnimationFrame(paint);
+    }
+    hero.addEventListener('pointermove', function (e) {
+      if (e.pointerType && e.pointerType !== 'mouse') return;
+      var r = hero.getBoundingClientRect();
+      if (!r.width || !r.height) return;
+      x = Math.max(-1, Math.min(1, ((e.clientX - r.left) / r.width) * 2 - 1));
+      y = Math.max(-1, Math.min(1, ((e.clientY - r.top) / r.height) * 2 - 1));
+      later();
+    }, { passive: true });
+    hero.addEventListener('pointerleave', function () {
+      x = 0;
+      y = 0;
+      later();
+    });
+  }
+
+  // Numbers that count up once when the page opens, like the 200 free credits at the top.
+  function setupCounters() {
+    var els = toArray(document.querySelectorAll('[data-count]'));
+    if (!els.length || (lessMotion && lessMotion.matches) || !window.requestAnimationFrame || !window.performance) return;
+    var DELAY = 600;
+    var DURATION = 1400;
+    els.forEach(function (el) {
+      var target = parseInt(el.getAttribute('data-count'), 10);
+      if (!(target > 0) || String(target) !== el.textContent.trim()) return;
+      var start = window.performance.now() + DELAY;
+      el.textContent = '0';
+      function show(now) {
+        var p = Math.min(1, Math.max(0, (now - start) / DURATION));
+        el.textContent = String(Math.round(target * (1 - Math.pow(1 - p, 3))));
+        if (p < 1) window.requestAnimationFrame(show);
+      }
+      window.requestAnimationFrame(show);
+      // A tab in the background draws no frames: still end on the right number.
+      setTimeout(function () { el.textContent = String(target); }, DELAY + DURATION + 400);
+    });
+  }
+
+  // The header gets a shadow once the page is scrolled (it stays on top on wide screens).
+  function setupHeader() {
+    var header = document.querySelector('.site-header');
+    if (!header) return;
+    var queued = false;
+    function update() {
+      queued = false;
+      header.classList.toggle('is-scrolled', (window.pageYOffset || document.documentElement.scrollTop || 0) > 8);
+    }
+    window.addEventListener('scroll', function () {
+      if (queued) return;
+      queued = true;
+      if (window.requestAnimationFrame) window.requestAnimationFrame(update);
+      else update();
+    }, { passive: true });
+    update();
+  }
+
   function start() {
+    setupLive();
     setupReveal();
     setupTour();
     setupDownloads();
+    setupGlow();
+    setupParallax();
+    setupCounters();
+    setupHeader();
   }
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start);

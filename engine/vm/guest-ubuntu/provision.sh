@@ -38,14 +38,29 @@ step() { STEP_PCT=$1; STEP_TEXT=$2; echo "FCB:$1:$2"; }
 # that the package lists already named ("404 Not Found" for libheif1 and libcups2t64, for over an hour), and apt stops
 # at the first missing file: two image builds failed. So a failed apt step tries again (4 tries in all): first it
 # asks every machine of that name for the files apt still needs and uses one that has them all, then it gets fresh
-# package lists and runs the step again.
+# package lists and runs the step again. Packages that don't fit together (10 Dec 2026: fonts-ubuntu and
+# fonts-ubuntu-classic "Conflicts") are no server problem: trying again can't help, so it stops at once and says so.
 APT_TRIES=4
+# Runs apt "$@" with its output still going to the console as it comes (the host counts the parts it sets up), and a
+# copy in /tmp/fc-apt.log; returns apt's own exit code (sh has no pipefail).
+apt_run() {
+	{ "$@" 2>&1 && echo 0 >/tmp/fc-apt.rc || echo $? >/tmp/fc-apt.rc; } | tee /tmp/fc-apt.log
+	return "$(cat /tmp/fc-apt.rc)"
+}
 apt_try() {
 	try=1
 	while :; do
-		if "$@"; then return 0; else rc=$?; fi
+		if apt_run "$@"; then return 0; else rc=$?; fi
+		if grep -Eq 'held broken packages|Conflicts: |Breaks: ' /tmp/fc-apt.log; then
+			WHY="two of the packages it installs do not fit together: $(grep -m1 -E 'Conflicts: |Breaks: ' /tmp/fc-apt.log | sed 's/^ *//' | tr -s ' ' | cut -c1-140)"
+			return "$rc"
+		fi
 		if [ "$try" -ge "$APT_TRIES" ]; then
-			WHY="Ubuntu's download servers did not send every file it needs (tried $APT_TRIES times)"
+			if grep -Eq 'Unable to locate package|has no installation candidate' /tmp/fc-apt.log; then
+				WHY="Ubuntu's package lists do not have a package it needs: $(grep -m1 -E 'Unable to locate package|has no installation candidate' /tmp/fc-apt.log | cut -c1-140)"
+			else
+				WHY="Ubuntu's download servers did not send every file it needs (tried $APT_TRIES times)"
+			fi
 			return "$rc"
 		fi
 		try=$((try + 1))

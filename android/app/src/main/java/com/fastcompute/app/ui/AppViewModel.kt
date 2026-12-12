@@ -32,6 +32,7 @@ import com.fastcompute.app.data.AppLog
 import com.fastcompute.app.data.AppVersion
 import com.fastcompute.app.data.BlockedException
 import com.fastcompute.app.data.ConnectionCheck
+import com.fastcompute.app.data.DeviceCode
 import com.fastcompute.app.data.HelpDoc
 import com.fastcompute.app.data.HubInfo
 import com.fastcompute.app.data.HubStatus
@@ -325,7 +326,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun showOutOfSupport(message: String?) {
         if (outOfSupport == null) debug("this app version is out of support")
-        outOfSupport = message?.takeIf { it.isNotBlank() } ?: outOfSupportText(hubInfo?.latest)
+        // Shown once, the sentence stays (hub_info and a refused call can both say it, in either order). The hub's words
+        // end with the download link: the screen has its own Update button, so the link is left out.
+        outOfSupport = outOfSupport
+            ?: message?.replace(Regex(""":\s*https?://\S+\s*$"""), ".")?.takeIf { it.isNotBlank() }
+            ?: outOfSupportText(hubInfo?.latest)
     }
 
     /** "Updating" stays for 30 seconds after the hub last said a function is missing (other answers may still work). */
@@ -733,11 +738,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 added = acct
                 val created = ensureProfile(acct)
                 // They agreed on the Terms screen before Google opened: tell the hub now (if that fails, the app asks again).
-                val profile = agreedAgeGroup?.let { acceptTermsFor(acct, it) } ?: created
+                val agreed = agreedAgeGroup?.let { acceptTermsFor(acct, it) }
+                val profile = agreed ?: created
                 // The browser has been waiting: now it can show the real result, with a hello.
                 cb.finish(SignInPage.render(SignInPage.Kind.OK, SignInPage.firstName(claims.str("given_name"), profile?.name ?: claims.str("name"))))
                 callback = null
-                completeSignIn(acct, profile)
+                completeSignIn(acct, profile, firstTime = agreed != null && created?.termsVersion == null)
                 done = true
                 viewModelScope.launch {
                     delay(2_500)
@@ -873,19 +879,38 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** Creates the profile (with the welcome credits) on the first sign-in; safe to call every time. */
+    /**
+     * Creates the profile on the first sign-in (with the free 200 credits: hub v14 gives them once per PC or phone, so
+     * this phone's scrambled code goes with it); safe to call every time. A hub before v14 is asked without the code.
+     */
     private suspend fun ensureProfile(acct: Account): Profile? {
-        val profile = (hub.rpc("ensure_profile", account = acct) as? JSONObject)?.let { Profile.parse(it) }
+        val profile = profileWithCode(acct)
         if (profile != null) store.updateProfile(acct.key, profile.name, profile.email, profile.avatarUrl)
         return profile
     }
 
-    private fun completeSignIn(acct: Account, profile: Profile?) {
+    private suspend fun profileWithCode(acct: Account): Profile? {
+        val code = withContext(Dispatchers.IO) { DeviceCode.get(getApplication()) }
+        val answer = try {
+            hub.rpc("ensure_profile", JSONObject().put("p_pc_code", code), acct)
+        } catch (e: HubNeedsUpdateException) {
+            hub.rpc("ensure_profile", account = acct)
+        }
+        return (answer as? JSONObject)?.let { Profile.parse(it) }
+    }
+
+    private fun completeSignIn(acct: Account, profile: Profile?, firstTime: Boolean = false) {
         val hadOthers = accounts.any { it.key != acct.key }
         store.setCurrent(hubConfig.url, acct.key)
         onAccountChanged()
         if (profile != null) account = account.copy(profile = profile)
-        if (hadOthers) say("Now using ${current?.displayName ?: "the new account"}")
+        // Hub v14: a new account that did not get the free 200 credits is told why (once, when it agreed to the Terms).
+        val noGift = if (firstTime) profile?.giftNote?.takeIf { profile?.giftGiven == false } else null
+        when (noGift) {
+            Profile.GIFT_PC_USED -> say("This phone already gave its free 200 credits to another account, so this one starts with 0.")
+            Profile.GIFT_REJOINED -> say("Welcome back! This Google account already got its free 200 credits before, so it starts with 0.")
+            else -> if (hadOthers) say("Now using ${current?.displayName ?: "the new account"}")
+        }
     }
 
     // ------------------------------------------------------------------ developer (debug builds)
@@ -1026,7 +1051,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val state = if (overview != null) {
                 AccountState(profile = overview.profile ?: account.profile, overview = overview, trustEvents = trustEvents, updatedAt = receivedAt)
             } else {
-                val profile = (hub.rpc("ensure_profile", account = acct) as? JSONObject)?.let { Profile.parse(it) }
+                val profile = profileWithCode(acct)
                 AccountState(profile = profile ?: account.profile, overviewNeedsUpdate = true, trustEvents = trustEvents, updatedAt = receivedAt)
             }
             if (gen != generation) return
@@ -1230,6 +1255,28 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (adStatusOnHub == false || adAskJob?.isActive == true) return
         val gen = generation
         adAskJob = viewModelScope.launch { askAdStatus(acct, gen) }
+    }
+
+    /**
+     * Hub v14: "Still here?" answered with Keep going. The question is asked of the hub first (ad_status), so the hub
+     * knows when it was shown; then ads go on for another 3 hours.
+     */
+    fun keepGoing() {
+        val acct = current ?: return
+        if (adAskJob?.isActive == true || actions.claiming) return
+        val gen = generation
+        adAskJob = viewModelScope.launch {
+            try {
+                val r = hub.rpc("ad_keep_going", account = acct) as? JSONObject ?: throw HubException("The hub sent an empty answer.")
+                AdState.parse(r)?.let { takeAdAnswer(acct, it, gen) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: SignedOutException) {
+                if (gen == generation) handleSignedOut(e)
+            } catch (e: Exception) {
+                if (gen == generation) say(friendly(e))
+            }
+        }
     }
 
     /** ad_status for [acct]: its answer, or null (an older hub, offline, or the hub said no). */

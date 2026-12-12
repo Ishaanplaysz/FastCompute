@@ -70,6 +70,22 @@ class AdSafetyTest {
     }
 
     @Test
+    fun hubV14HasNoAdLimitButAsksStillHereAfterThreeHours() {
+        // This app (V0.0.2.0+): no window_limit; after 3 hours without a break the hub says still_here (no timer).
+        val s = state(
+            """{"status":"still_here","ok":false,"reward_micro":0,"next_ad_at":null,"retry_after_seconds":null,
+                "notice":"You have been watching ads for 3 hours. Still here? Tap Keep going to watch more.",
+                "ads_in_window":36,"window_limit":null,"window_hours":3,"cooldown_seconds":300,"strikes":0,"ssv":false}""",
+        )
+        assertTrue(s.stillHere)
+        assertFalse(s.allowed || s.waits || s.blocksAccount)
+        assertNull(s.windowLimit)
+        assertNull(s.retryAfterSeconds)
+        assertEquals("You have been watching ads for 3 hours. Still here? Tap Keep going to watch more.", s.notice)
+        assertFalse(state("""{"status":"allowed","window_limit":null}""").stillHere)
+    }
+
+    @Test
     fun aPaidClaimBecomesTheFiveMinuteWait() {
         val paid = state("""{"status":"allowed","ok":true,"reward_micro":50000000,"retry_after_seconds":300}""").afterClaim()
         assertEquals(AdState.COOLDOWN, paid.status)

@@ -1,0 +1,123 @@
+/* Status light, update popup and progress, What's new, Help, notices and banners (js/system.js). */
+/* Refines the matching rules in styles.css. Colours come from :root, motion stays short, and the
+   prefers-reduced-motion rule in styles.css covers every transition here. */
+
+/* ---------------------------------------------------------------- top bar: status light, Update, Help */
+.titlebar-tools { gap: var(--space-2); }
+/* One height (28px) for the three top-bar pieces so they line up. */
+.status-light {
+  height: 28px;
+  padding: 0 12px 0 10px;
+  gap: var(--space-2);
+  font-weight: 600;
+  cursor: default;
+  transition: background-color .15s ease, border-color .15s ease;
+}
+.status-light .status-dot { flex: none; transition: background-color .15s ease, box-shadow .15s ease; }
+.update-pill { height: 28px; padding: 0 12px; gap: 6px; font-weight: 600; animation: fade-in .15s ease; }
+/* "Update 40%" keeps its width while the number counts up. */
+.update-pill .btn-label { font-variant-numeric: tabular-nums; }
+/* A failed update stays red on hover (it turned blue before). */
+.update-pill.is-error:hover:not(:disabled) { background: rgba(248, 81, 73, 0.16); border-color: var(--danger-muted); }
+.update-pill.is-error:hover:not(:disabled) .btn-icon { color: var(--danger); }
+.titlebar-help { flex: none; width: 28px; height: 28px; }
+
+/* ---------------------------------------------------------------- known-problem banners under the top bar */
+/* Same language as the toasts: a coloured stripe on the left, plain readable text. */
+.notices { gap: var(--space-2); }
+.notice-bar {
+  min-height: 38px;
+  padding: 4px 5px 4px 10px;
+  border-left: 3px solid var(--accent);
+  color: var(--fg);
+  box-shadow: var(--shadow-sm);
+}
+.notice-bar[data-level="warn"] { border-left-color: var(--warning); }
+.notice-bar .notice-icon { flex: none; }
+.notice-bar .notice-text { color: var(--fg); line-height: 1.45; }
+.notice-x { width: 28px; height: 28px; color: var(--muted); transition: background-color .12s ease, color .12s ease; }
+.notice-x:hover { color: var(--fg); }
+
+/* ---------------------------------------------------------------- update popup and its progress */
+/* Wide enough for "Later", "Update now" and "Update when they're done" on one row; they wrap if not. */
+.dialog.dialog-update { width: min(460px, 100%); }
+.dialog-update .dialog-actions { flex-wrap: wrap; }
+.update-body { gap: var(--space-3); }
+.update-body > .field-label + .notes-text { margin-top: -6px; }
+.update-progress { gap: 10px; padding: 2px 0; }
+.update-progress-text { font-weight: 600; }
+/* A clear groove shows how much is left to download. */
+.update-progress .progress { height: 10px; border-radius: 5px; background: var(--inset); box-shadow: inset 0 0 0 1px var(--border); }
+.update-wait { gap: var(--space-3); padding: 4px 0; }
+.update-wait > p { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.update-busy { line-height: 1.45; }
+
+/* Update notes, What's new and the hotfix notes: an easy-to-read inset box. */
+.notes-text { padding: 12px 14px; color: var(--fg); line-height: 1.6; }
+/* What's new can be long: a little more room to read it. */
+.dialog.dialog-whats-new { width: min(480px, 100%); }
+.dialog-whats-new .notes-text { max-height: min(52vh, 420px); }
+.hotfix-notice-what + .notes-text { margin-top: -4px; }
+
+/* ---------------------------------------------------------------- Help */
+.help-body { gap: var(--space-3); }
+.faq { background: var(--canvas); }
+.faq-item { transition: background-color .15s ease; }
+.faq-q { min-height: 44px; padding: 11px 14px; gap: 10px; background: transparent; line-height: 1.4; transition: background-color .12s ease; }
+.faq-q:hover { background: var(--nav-hover); }
+.faq-q-text { overflow-wrap: anywhere; }
+.faq-chev { flex: none; transition: transform .15s var(--ease), color .15s ease; }
+/* The open question and its answer sit on one lighter block. */
+.faq-item:has(> .faq-q[aria-expanded="true"]) { background: var(--surface-2); }
+.faq-q[aria-expanded="true"] .faq-chev { color: var(--accent); }
+.faq-a { padding: 0 14px 14px; background: transparent; color: var(--fg); line-height: 1.6; }
+.faq > .muted { padding: 12px 14px; }
+/* "Still need help?" as one small card: its buttons and the email address together. */
+.help-contact { gap: 10px; padding: 14px 16px; border: 1px solid var(--border-muted); border-radius: var(--radius-md); background: var(--surface); }
+#help-email { overflow-wrap: anywhere; }
+.help-body > .field-label + .text-area { margin-top: -6px; }
+/* Ticket numbers stand out and are easy to copy. */
+.ticket {
+  padding: 1px 6px;
+  border: 1px solid var(--accent-muted);
+  border-radius: var(--radius);
+  background: var(--accent-subtle);
+  color: var(--fg);
+  font-family: var(--mono);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+}
+
+/* ---------------------------------------------------------------- Report a host or a renter */
+.report-body { gap: var(--space-3); }
+.report-reasons { gap: var(--space-2); }
+.report-reasons > legend { margin-bottom: var(--space-2); }
+.report-choice { gap: 10px; min-height: 40px; padding: 9px 12px; }
+.report-choice .os-input { width: 16px; height: 16px; }
+.report-choice-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.report-body > .field-label + .text-area { margin-top: -6px; }
+/* "Report" on rental rows: quiet until pointed at. */
+.report-link { color: var(--muted); transition: color .12s ease; }
+.report-link:hover { color: var(--danger); }
+
+/* ---------------------------------------------------------------- notices over the whole window */
+/* A soft glow behind the card: blue for "please update", red for "blocked". */
+.block-layer { background: radial-gradient(ellipse 70% 55% at 50% 42%, rgba(56, 139, 253, 0.08), transparent 70%), rgba(1, 4, 9, 0.97); }
+.block-layer[data-kind="blocked"] { background: radial-gradient(ellipse 70% 55% at 50% 42%, rgba(248, 81, 73, 0.07), transparent 70%), rgba(1, 4, 9, 0.97); }
+.block-card { width: min(480px, 100%); gap: 14px; padding: 28px; }
+.block-head { gap: 14px; }
+.block-icon { width: 44px; height: 44px; box-shadow: 0 0 0 4px rgba(248, 81, 73, 0.08); }
+.block-icon-info { box-shadow: 0 0 0 4px rgba(56, 139, 253, 0.08); }
+.block-title { min-width: 0; font-size: var(--text-xl); line-height: 1.3; overflow-wrap: anywhere; }
+.block-text { line-height: 1.6; }
+.block-actions { flex-wrap: wrap; margin-top: 2px; padding-top: 16px; }
+.blocked-switch-title { font-weight: 600; }
+.blocked-account-row { min-height: 52px; padding: 9px 12px; }
+.blocked-account-row .saved-account-go { transition: transform .15s var(--ease), color .15s ease; }
+.blocked-account-row:hover:not(:disabled) .saved-account-go { color: var(--accent); transform: translateX(2px); }
+
+@media (prefers-reduced-motion: reduce) {
+  .blocked-account-row:hover:not(:disabled) .saved-account-go { transform: none; }
+}

@@ -156,6 +156,29 @@ test(`a hotfix that does not let FastCompute start is taken back out at the ${MA
   assert.equal(fs.existsSync(path.join(f.dataDir, 'staged', '2')), false);
 });
 
+test('closing FastCompute normally while a hotfix is on trial does not count against it (only crashes do)', (t) => {
+  const f = bootFixture(t);
+  f.stage(1, { 'engine/engine.js': 'fix 1 engine' });
+  const first = f.boot();
+  assert.equal(first.atStart().trial.number, 1);
+  assert.equal(first.cleanExit(), true); // Quit within the trial: this start does not count
+  for (let i = 0; i < MAX_BOOTS + 1; i++) {
+    const b = f.boot();
+    assert.equal(b.atStart().trial?.number, 1, `still on trial after ${i + 1} normal closes`);
+    b.cleanExit();
+  }
+  assert.equal(f.read('engine/engine.js'), 'fix 1 engine');
+  assert.deepEqual(f.state().failed, []);
+  // Crashes still count: MAX_BOOTS starts that never close normally take it back out.
+  for (let i = 1; i < MAX_BOOTS; i++) assert.equal(f.boot().atStart().trial?.number, 1);
+  assert.equal(f.boot().atStart().trial, null);
+  assert.deepEqual(f.state().failed, [1]);
+  // Nothing on trial: a normal close changes nothing.
+  const after = f.boot();
+  assert.equal(after.atStart().trial, null);
+  assert.equal(after.cleanExit(), false);
+});
+
 test('main.js can take a hotfix on trial back out (engine crashes), and a broken or changed download is never put in', (t) => {
   const f = bootFixture(t);
   f.stage(1, { 'engine/engine.js': 'new engine' });
@@ -347,25 +370,33 @@ test('a hotfix that is not signed right, not critical or has a changed file is n
 });
 
 test('the restart waits while people use this PC, at most 1 hour (here: a short test limit)', async (t) => {
+  // Waits for what should happen instead of fixed sleeps (the full test run keeps the CPU busy).
+  const until = async (fn, ms) => {
+    const end = Date.now() + ms;
+    while (!fn() && Date.now() < end) await sleep(10);
+    return fn();
+  };
   const site = await releaseSite(t);
   let busy = 2;
-  const e = engineFixture(t, site, { busy: () => busy, maxWaitMs: 400 });
+  const e = engineFixture(t, site, { busy: () => busy });
   site.publish(1, { 'engine/engine.js': 'x' });
   await e.hf.check();
   assert.equal(e.hf.status().phase, 'waiting');
   await sleep(150);
   assert.deepEqual(e.restarts, [], 'still busy');
   busy = 0;
-  await sleep(60);
-  assert.deepEqual(e.restarts, [{ number: 1 }], 'goes as soon as nobody uses this PC');
+  assert.ok(await until(() => e.restarts.length > 0, 3000), 'goes as soon as nobody uses this PC');
+  assert.deepEqual(e.restarts, [{ number: 1 }]);
+  assert.ok(!e.logs.some((l) => /restarting anyway/.test(l)));
 
   const site2 = await releaseSite(t);
-  const e2 = engineFixture(t, site2, { busy: () => 1, maxWaitMs: 200 });
+  const e2 = engineFixture(t, site2, { busy: () => 1, maxWaitMs: 300 });
   site2.publish(1, { 'engine/engine.js': 'x' });
+  const started = Date.now();
   await e2.hf.check();
-  await sleep(80);
   assert.deepEqual(e2.restarts, []);
-  await sleep(250);
-  assert.deepEqual(e2.restarts, [{ number: 1 }], 'after the time limit it restarts anyway');
+  assert.ok(await until(() => e2.restarts.length > 0, 5000), 'after the time limit it restarts anyway');
+  assert.ok(Date.now() - started >= 300, 'not before the time limit');
+  assert.deepEqual(e2.restarts, [{ number: 1 }]);
   assert.ok(e2.logs.some((l) => /restarting anyway/.test(l)));
 });

@@ -5,7 +5,7 @@
 
   FC.filesBox = function () {
     const t = {};
-    const card = ui.card({ icon: 'lock', title: 'My safe files', sub: 'Each file is kept on 2 other computers.' });
+    const card = ui.card({ icon: 'lock', title: 'My safe files' });
     t.quota = ui.meter({ label: 'Space used' });
     t.upload = ui.button('Upload files', { kind: 'primary', icon: 'upload', id: 'files-upload' });
     t.upload.addEventListener('click', () => upload());
@@ -105,12 +105,13 @@
   // GPU demo box: run a tiny job on a rented/available GPU and show the result.
   FC.gpuDemoBox = function () {
     const SAFE_IMAGE = /^data:image\/(?:png|jpe?g|gif|webp);base64,[a-z0-9+/=\s]+$/i;
-    const card = ui.card({ icon: 'sparkle', title: 'Try a GPU', sub: 'Run a short demo on a graphics card from another PC.' });
+    const card = ui.card({ icon: 'gpu', title: 'Try a GPU', sub: 'Run a short demo on a graphics card from another PC.' });
     const fractal = ui.button('Draw a fractal', { kind: 'soft', id: 'gpu-demo-fractal' });
     const speed = ui.button('Run a speed test', { kind: 'soft', id: 'gpu-demo-speed' });
     const result = h('div', { class: 'gpu-result', id: 'gpu-result', data: { mode: 'idle' } }, h('div', { class: 'gpu-placeholder', text: 'Results show up here.' }));
     const cost = h('div', { class: 'gpu-cost', id: 'gpu-cost', hidden: true });
-    card.body.append(h('div', { class: 'gpu-actions' }, fractal, speed), result, cost);
+    const inside = h('p', { class: 'card-note', text: 'Use a rented graphics card inside your computer too: type curl gpu.fastcompute.internal in its terminal.' });
+    card.body.append(h('div', { class: 'gpu-actions' }, fractal, speed), result, cost, inside);
     let working = false;
     let runId = 0;
     function reset() {

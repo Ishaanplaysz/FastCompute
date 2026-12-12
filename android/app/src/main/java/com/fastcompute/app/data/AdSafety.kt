@@ -5,6 +5,8 @@ import org.json.JSONObject
 /**
  * Where this person stands with rewarded ads (hub v9: `ad_status()`, `claim_ad_reward()` and `profile.ad`).
  * [notice] is the hub's own simple words, shown as they are. [retryAfterSeconds] counts from when the answer came.
+ * Hub v14 (this app): no limit on how many ads ([windowLimit] null), but after 3 hours without a break the hub says
+ * [STILL_HERE] until the person taps Keep going (`ad_keep_going()`).
  */
 data class AdState(
     val status: String,
@@ -33,6 +35,9 @@ data class AdState(
     /** A wait with a timer: the button stays off until the hub says "allowed" again. */
     val waits: Boolean get() = status == COOLDOWN || status == LIMIT || status == WARNING || status == BANNED_6H
 
+    /** Hub v14: 3 hours of ads without a break: "Still here?" first; the person taps Keep going (ad_keep_going). */
+    val stillHere: Boolean get() = status == STILL_HERE
+
     /** A paid claim answers "allowed" with the next ad's time: show it as the 5-minute wait it starts. */
     fun afterClaim(): AdState = if (ok && status == ALLOWED && retryAfterSeconds != null) copy(status = COOLDOWN) else this
 
@@ -45,6 +50,7 @@ data class AdState(
         const val BANNED_90D = "banned_90d"
         const val BANNED_PERMANENT = "banned_permanent"
         const val PENDING = "pending"
+        const val STILL_HERE = "still_here"
 
         /** Null when there is no answer about ads (hubs before v9 send no status). */
         fun parse(o: JSONObject?): AdState? {

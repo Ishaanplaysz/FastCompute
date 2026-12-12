@@ -7,10 +7,10 @@
   FC.state = null;
 
   const TABS = [
-    { id: 'home', icon: 'home', label: 'Home', title: 'Home', sub: 'Your credits, and everything you share and rent.' },
-    { id: 'rent', icon: 'globe', label: 'Rent & Share', title: 'Rent & Share', sub: 'Rent from others, or share your PC.' },
-    { id: 'cart', icon: 'cart', label: 'My cart', title: 'My cart', sub: 'The parts of your new computer. Press Assemble to build it.' },
-    { id: 'mystuff', icon: 'box', label: 'My stuff', title: 'My stuff', sub: 'What you rent, your files, and what you host.' },
+    { id: 'home', icon: 'home', label: 'Home', title: 'Home' },
+    { id: 'rent', icon: 'globe', label: 'Rent & Share', title: 'Rent & Share' },
+    { id: 'cart', icon: 'cart', label: 'My cart', title: 'My cart', sub: 'Press Assemble to build your computer.' },
+    { id: 'mystuff', icon: 'box', label: 'My stuff', title: 'My stuff' },
   ];
   // Pages that now live inside another page: FC.goTab('share') opens Rent & Share -> Share your PC.
   const MOVED = { share: { tab: 'rent', view: 'share-pc' } };
@@ -84,9 +84,17 @@
 
   // ---- The "Starting your computer" window (opened by app/main/main.js; the window itself is boot.html + js/boot.js)
 
+  // Computers opened here (Open terminal / Open desktop) since their "Starting" window last opened: that window's
+  // automatic open must not pop them up again after the user closed them. Its own Open button still works.
+  const openedHere = new Set();
+  FC.noteComputerOpened = (id) => {
+    if (id) openedHere.add(String(id));
+  };
+
   // FC.openBoot(rental): opens (or brings to the front) the window that shows a mini-PC while it starts.
   FC.openBoot = function (rental, opts) {
     if (!rental || !rental.id) return;
+    openedHere.delete(String(rental.id));
     FC.appWindow('openBoot', { rentalId: String(rental.id) }).then((ok) => {
       if (!ok && !(opts && opts.auto)) FC.toast('info', 'Your computer is starting. You can watch it here in My stuff.');
     }, () => {});
@@ -122,6 +130,10 @@
   let openWanted = null;
   function openWantedComputer() {
     if (!openWanted || !FC.state || !FC.state.ready) return;
+    if (openWanted.auto && openedHere.has(openWanted.id)) {
+      openWanted = null;
+      return;
+    }
     const r = FC.state.rentals.find((x) => x.id === openWanted.id);
     if (!r || r.state !== 'active' || r.start) {
       if (Date.now() - openWanted.at > 60000 || (r && ['ended', 'out_of_credit', 'denied', 'error'].includes(r.state))) openWanted = null;
@@ -218,7 +230,7 @@
       });
       panel.appendChild(h('header', { class: 'page-head' },
         h('h1', { class: 'page-title', text: tab.title }),
-        h('p', { class: 'page-sub', text: tab.sub })));
+        tab.sub ? h('p', { class: 'page-sub', text: tab.sub }) : null));
       main.appendChild(panel);
       panels.set(tab.id, panel);
       FC.tabs[tab.id].mount(panel);
@@ -255,7 +267,7 @@
     });
     FC.on('app.openComputer', (m) => {
       if (!m || typeof m.rentalId !== 'string') return;
-      openWanted = { id: m.rentalId, at: Date.now() };
+      openWanted = { id: m.rentalId, at: Date.now(), auto: m.auto === true };
       openWantedComputer();
     });
     FC.goTab('home');

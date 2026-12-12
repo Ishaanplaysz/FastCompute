@@ -10,9 +10,10 @@
 //
 // Staging happens in %LOCALAPPDATA%\FastCompute\installer (outside OneDrive). The Google sign-in client file named
 // in %LOCALAPPDATA%\FastCompute\config.json goes into the build (never into git).
-// Updates: setup first deletes the old program code ({app}\resources, locales, vendor) but keeps {app}\images, because
-// existing mini-PC disks point at those base images. The app's updater runs setup with /VERYSILENT ... /UPDATE=1, and
-// setup then opens FastCompute again.
+// Updates: setup copies the new program code over the old one and only then removes the old files the new version does
+// not have (fc-files.txt), so a setup stopped half way never leaves FastCompute without its code. It keeps
+// {app}\images, because existing mini-PC disks point at those base images. The app's updater runs setup with
+// /VERYSILENT ... /UPDATE=1, and setup then opens FastCompute again.
 // Icons: assets\logos (fastcompute.ico, wizard-*.bmp) when they exist. Code signing: scripts\sign-windows.js when a
 // certificate is set up (see RELEASING.md).
 const fs = require('node:fs');
@@ -52,6 +53,29 @@ const ISCC = [
 const step = (m) => console.log(`\n== ${m}`);
 const mb = (b) => `${Math.round(b / 1048576)} MB`;
 const JUNK = /([\\/](\.git|node_modules|__pycache__)|\.log)$/i;
+// Setup removes old program files only when fc-files.txt lists at least this many new ones (a real build has thousands)
+// and names SURE_FILE (every build has it; written the same way as the list: lower case, backslashes).
+const MIN_KEEP = 100;
+const SURE_FILE = 'resources\\app\\package.json';
+const STALE_DIRS = ['resources', 'locales', 'vendor'];
+
+// fc-files.txt: every program file under resources, locales and vendor (lower case, as setup compares them), so setup
+// can remove the old files the new version does not have after copying.
+function writeFileList(appDir) {
+  const list = [];
+  const walk = (rel) => {
+    for (const e of fs.readdirSync(path.join(appDir, rel), { withFileTypes: true })) {
+      const r = `${rel}\\${e.name}`;
+      if (e.isDirectory()) walk(r);
+      else list.push(r.toLowerCase());
+    }
+  };
+  for (const d of STALE_DIRS) if (fs.existsSync(path.join(appDir, d))) walk(d);
+  if (list.length < MIN_KEEP) throw new Error(`only ${list.length} program files to list in fc-files.txt`);
+  if (!list.includes(SURE_FILE)) throw new Error(`fc-files.txt would not list ${SURE_FILE}`);
+  fs.writeFileSync(path.join(appDir, 'fc-files.txt'), `${list.sort().join('\r\n')}\r\n`, 'utf8');
+  return list.length;
+}
 
 function copyDir(src, dest, keep = () => true) {
   fs.cpSync(src, dest, { recursive: true, preserveTimestamps: true, filter: (s) => keep(s) });
@@ -155,12 +179,9 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "Put FastCompute on my Desktop"
 
-; Before installing: remove the old program code so nothing stale stays. Never {app}\\images (mini-PC disks use it).
-[InstallDelete]
-Type: filesandordirs; Name: "{app}\\resources"
-Type: filesandordirs; Name: "{app}\\locales"
-Type: filesandordirs; Name: "{app}\\vendor"
-
+; Old program code is NOT deleted before copying (a setup stopped half way would leave FastCompute broken, Problem_85):
+; the new files are copied over the old ones, then [Code] removes the old files the new version does not have
+; (fc-files.txt lists the new ones). Never {app}\\images (mini-PC disks use it).
 ; Base images are only added, never replaced: existing mini-PC disks are built on the exact bytes already there.
 [Files]
 Source: "${APP}\\*"; Excludes: "\\images\\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -182,6 +203,63 @@ Type: filesandordirs; Name: "{app}\\images"
 function IsUpdate: Boolean;
 begin
   Result := ExpandConstant('{param:UPDATE|0}') = '1';
+end;
+
+var
+  Keep: TStringList;
+
+// Removes the files under {app}\\<Rel> that the new version does not have (and folders left empty).
+procedure RemoveStale(const Rel: String);
+var
+  F: TFindRec;
+  Sub, Full: String;
+begin
+  if FindFirst(ExpandConstant('{app}\\') + Rel + '\\*', F) then
+  begin
+    try
+      repeat
+        if (F.Name <> '.') and (F.Name <> '..') then
+        begin
+          Sub := Rel + '\\' + F.Name;
+          Full := ExpandConstant('{app}\\') + Sub;
+          if (F.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0 then
+          begin
+            RemoveStale(Sub);
+            RemoveDir(Full);
+          end
+          else if Keep.IndexOf(Lowercase(Sub)) < 0 then
+            DeleteFile(Full);
+        end;
+      until not FindNext(F);
+    finally
+      FindClose(F);
+    end;
+  end;
+end;
+
+// After every new file is in: the old program code that is not part of this version goes.
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  List: String;
+begin
+  if CurStep <> ssPostInstall then Exit;
+  List := ExpandConstant('{app}\\fc-files.txt');
+  if not FileExists(List) then Exit;
+  Keep := TStringList.Create;
+  try
+    Keep.LoadFromFile(List);
+    Keep.Sorted := True;
+    // A list that is too short, or does not name a file every build has (its format would be wrong), can't be right:
+    // then nothing is removed (an old file left over is harmless; removing new ones would break FastCompute).
+    if (Keep.Count >= ${MIN_KEEP}) and (Keep.IndexOf('${SURE_FILE}') >= 0) then
+    begin
+      RemoveStale('resources');
+      RemoveStale('locales');
+      RemoveStale('vendor');
+    end;
+  finally
+    Keep.Free;
+  end;
 end;
 `;
 }
@@ -282,6 +360,9 @@ function main() {
     console.log('  signed FastCompute.exe (Inno Setup signs Setup and the uninstaller)');
   } else console.log('  not code-signed: no certificate set up (see RELEASING.md)');
 
+  step('list of program files (setup removes old ones that are not in it)');
+  console.log(`  ${writeFileList(APP)} files in fc-files.txt`);
+
   step(`compressing ${mb(sizeOf(STAGE))} with Inno Setup (a few minutes)`);
   fs.mkdirSync(OUT, { recursive: true });
   writeIss(brand, sign);
@@ -291,7 +372,7 @@ function main() {
   console.log(`\nDONE: ${exe} (${mb(fs.statSync(exe).size)})`);
 }
 
-module.exports = { branding, innoScript };
+module.exports = { branding, innoScript, writeFileList, MIN_KEEP };
 
 if (require.main === module) {
   try {

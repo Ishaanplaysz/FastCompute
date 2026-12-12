@@ -338,6 +338,30 @@ test('renter: a host too old to switch says so in plain words', async () => {
   assert.equal(role.osOf(role.renting[0]), 'ubuntu');
 });
 
+test('renter: in private mode it says "Reaching the host through private mode" until the host answers', async () => {
+  const { role, row, opened, setAnswer } = fakeRole();
+  row.host.address = { onion: 'abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqrstuvwx.onion' };
+  role.engine.identity.renterSsh = { public: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAItest renter' };
+  role.started = true;
+  setAnswer(new Error('Tor could not reach the host yet'));
+  role.onSync({ renting: [row] });
+  const s = role.sessions.get('rent-1');
+  const waitFor = async (fn) => {
+    for (let i = 0; i < 100 && !fn(); i++) await new Promise((r) => setTimeout(r, 50));
+    return fn();
+  };
+  try {
+    assert.ok(await waitFor(() => opened.length >= 1), 'it tried to reach the host');
+    assert.equal(s.message, 'Reaching the host through private mode (this can take a few minutes)…');
+    assert.equal(role.rentalsState(role.renting)[0].message, s.message, 'My stuff shows it too');
+    // The host answers (it is still making the mini-PC): its own words from then on.
+    setAnswer(Object.assign(new Error('Starting the mini-PC… (still starting)'), { retry: true }));
+    assert.ok(await waitFor(() => s.message === 'Starting the mini-PC… (still starting)'), s.message);
+  } finally {
+    s.close();
+  }
+});
+
 test('renter: a new password for every rental, easy to read, kept on this PC, set over SSH; old hosts have none', async () => {
   const { newPassword } = require('../engine/roles/renter');
   const seen = new Set();
@@ -389,4 +413,14 @@ test('renter: a new password for every rental, easy to read, kept on this PC, se
   role.dropConsole('rent-1');
   assert.equal(role.loginOf({ ...row, kind: 'storage' }), null);
   await assert.rejects(async () => role.login('nope'), /not in your list/);
+});
+
+test('renter use check: the busy CPU seconds in the mini-PC\'s own /proc/stat (idle and waiting for the disk do not count)', () => {
+  const { busySeconds } = require('../engine/roles/renter');
+  // user nice system idle iowait irq softirq steal guest guest_nice, in 1/100 seconds
+  const stat = 'cpu  1000 50 300 90000 700 20 30 5 400 0\ncpu0 500 25 150 45000 350 10 15 2 200 0\nintr 123\n';
+  assert.equal(busySeconds(stat), (1000 + 50 + 300 + 20 + 30 + 5) / 100);
+  assert.equal(busySeconds('cpu  1 2 3'), null, 'too few numbers');
+  assert.equal(busySeconds('nothing here'), null);
+  assert.equal(busySeconds(''), null);
 });

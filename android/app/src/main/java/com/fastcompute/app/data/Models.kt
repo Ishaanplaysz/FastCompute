@@ -126,8 +126,20 @@ data class Profile(
     val publicName: String? = null,
     /** False on hubs before v10 (no usernames there). */
     val hasPublicName: Boolean = false,
+    /** Hub v14: credits earned by sharing that are on hold (new accounts get them 24 hours later), and when they count. */
+    val heldMicro: Long? = null,
+    val heldNextAt: Long? = null,
+    val heldUntil: Long? = null,
+    /** Hub v14: whether the free 200 credits came, and if not why ([GIFT_PC_USED], [GIFT_REJOINED] or "needs_update"). */
+    val giftGiven: Boolean? = null,
+    val giftNote: String? = null,
+    /** Hub v14: when credits were taken back for cheating (the one warning before a ban), or null. */
+    val cheatWarnedAt: Long? = null,
 ) {
     companion object {
+        const val GIFT_PC_USED = "pc_used"
+        const val GIFT_REJOINED = "rejoined"
+
         fun parse(o: JSONObject): Profile {
             val trustByKind = LinkedHashMap<String, Long>()
             o.obj("trust_by_kind")?.let { t -> for (k in Kinds.ALL + Kinds.RENTER) t.long(k)?.let { trustByKind[k] = it } }
@@ -156,6 +168,12 @@ data class Profile(
                 ad = AdState.parse(o.obj("ad")),
                 publicName = o.str("public_name")?.takeIf { it.isNotBlank() },
                 hasPublicName = o.has("public_name"),
+                heldMicro = o.long("held_micro"),
+                heldNextAt = Times.parse(o.str("held_next_at")),
+                heldUntil = Times.parse(o.str("held_until")),
+                giftGiven = o.obj("gift")?.bool("given"),
+                giftNote = o.obj("gift")?.str("note"),
+                cheatWarnedAt = Times.parse(o.str("cheat_warned_at")),
             )
         }
     }
@@ -267,31 +285,44 @@ data class LedgerEntry(
     val rentalId: String?,
     val at: Long?,
     val currency: String = Pay.CREDITS,
+    /** Hub v14: [HELD] (earned by a new account, counts at [holdUntil]), "released" (counted), [TAKEN_BACK] or null. */
+    val hold: String? = null,
+    val holdUntil: Long? = null,
 ) {
     val isHours: Boolean get() = currency == Pay.CASH_HOURS
 
     companion object {
+        const val HELD = "held"
+        const val TAKEN_BACK = "taken_back"
+
         /** Credits and Bonus hours. Hubs before v4 also had Cash credits ("cash"): those rows are skipped. */
         fun parseList(value: Any?): List<LedgerEntry> = (value as? JSONArray)?.objects()?.mapNotNull { o ->
             val currency = o.str("currency") ?: Pay.CREDITS
             if (currency != Pay.CREDITS && currency != Pay.CASH_HOURS) return@mapNotNull null
             val delta = o.long("delta_micro") ?: return@mapNotNull null
-            LedgerEntry(delta, o.str("reason"), o.str("rental_id"), Times.parse(o.str("at")), currency)
+            LedgerEntry(
+                delta, o.str("reason"), o.str("rental_id"), Times.parse(o.str("at")), currency,
+                hold = o.str("hold_state"), holdUntil = Times.parse(o.str("hold_until")),
+            )
         } ?: emptyList()
 
         /**
          * A rental is charged (and its host paid) about once a minute: one line per rental, reason and currency reads
-         * better. Newest first; the time of a group is its newest change.
+         * better (credits on hold get their own line). Newest first; the time of a group is its newest change.
          */
         fun group(entries: List<LedgerEntry>): List<LedgerEntry> {
             val groups = LinkedHashMap<String, LedgerEntry>()
             entries.forEachIndexed { i, e ->
-                val key = if (e.rentalId != null) "${e.reason}|${e.rentalId}|${e.currency}" else "row$i"
+                val key = if (e.rentalId != null) "${e.reason}|${e.rentalId}|${e.currency}|${e.hold}" else "row$i"
                 val old = groups[key]
                 groups[key] = if (old == null) {
                     e
                 } else {
-                    old.copy(deltaMicro = old.deltaMicro + e.deltaMicro, at = maxOf(old.at ?: 0L, e.at ?: 0L).takeIf { it > 0 })
+                    old.copy(
+                        deltaMicro = old.deltaMicro + e.deltaMicro,
+                        at = maxOf(old.at ?: 0L, e.at ?: 0L).takeIf { it > 0 },
+                        holdUntil = listOfNotNull(old.holdUntil, e.holdUntil).maxOrNull(),
+                    )
                 }
             }
             return groups.values.sortedByDescending { it.at ?: Long.MIN_VALUE }

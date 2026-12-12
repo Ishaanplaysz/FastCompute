@@ -249,7 +249,7 @@ create table if not exists public.ad_strikes (
   user_id uuid not null references public.profiles(id) on delete cascade,
   kind text not null check (kind in ('strike', 'warning')),
   level int not null default 0,                -- 1 = ads paused 6 hours, 2 = blocked 90 days, 3 = blocked for good (0: warning)
-  reason text not null,                        -- volume (35 ads in 3 hours, no real use) | timing (too-perfect timing)
+  reason text not null,                        -- volume (35 ads in 3 hours, no real use) | timing (too-perfect timing) | tap (v14: "Keep going" too fast)
   ads_in_window int,
   ip inet,
   ends_at timestamptz,                         -- when the pause or block ends (null: for good)
@@ -315,6 +315,120 @@ alter table public.offers drop constraint if exists offers_slots_check;
 alter table public.offers add constraint offers_slots_check
   check (slots is null or (slots between 1 and 4 and kind = 'minipc' and share_as = 'pc'));
 
+-- v14: credit safety.
+--   * The free 200 credits come once per PC or phone. The apps (V0.0.2.0+) send a scrambled code of the computer or
+--     phone they run on (SHA-256 of Windows' MachineGuid or Android's ANDROID_ID with a FastCompute salt: the hub never
+--     sees the real ID). The first account with a new code gets the 200; more accounts on that code get nothing.
+--     Older apps send no code: their new accounts get the 200 once they update (and only if the code is still new).
+--   * Accounts that ever used the same PC or phone are "linked": they can't rent from each other (like renting from
+--     yourself), don't see each other's shares and are never each other's backup host.
+--   * Deleting an account keeps a scrambled code of its Google account (SHA-256 of the e-mail), so joining again does
+--     not give a new 200.
+--   * New accounts (fewer than 7 different days of using FastCompute) get what they earn by sharing 24 hours later
+--     ("on hold"), so cheated credits can be taken back before they are spent.
+--   * Hosts can't charge for internet any more (since V0.0.1.4 a rented mini-PC only uses the renter's own internet).
+--   * The renter's app also measures how much CPU its mini-PC really used (report_renter_usage); a host whose reports
+--     are far higher goes on the cheat list. admin_take_back takes cheated credits back: a warning, then a ban.
+--   * Ads (apps V0.0.2.0+): no limit on how many, still 5 minutes apart; after 3 hours of ads without a real break the
+--     app asks "Still here?" and ads go on after "Keep going" (old apps keep the 35-in-3-hours rule).
+alter table public.profiles add column if not exists gift_at timestamptz;              -- when the free 200 credits came (null: not yet)
+alter table public.profiles add column if not exists gift_note text;                   -- why they did not: pc_used | rejoined
+alter table public.profiles add column if not exists use_days int not null default 0;  -- different days FastCompute was used (counted up to 7)
+alter table public.profiles add column if not exists last_use_day date;
+alter table public.profiles add column if not exists held_micro bigint not null default 0; -- credits earned by sharing that are on hold
+alter table public.profiles add column if not exists cheat_warned_at timestamptz;       -- the one warning for cheating with credits
+alter table public.profiles add column if not exists ad_app text;                       -- the phone app's version at its last ad call
+alter table public.profiles add column if not exists ad_still_asked_at timestamptz;     -- when "Still here?" was asked
+alter table public.profiles add column if not exists ad_keep_going_at timestamptz;      -- when "Keep going" was tapped
+alter table public.ledger add column if not exists hold_state text;                     -- null (counted at once) | held | released | taken_back
+alter table public.ledger add column if not exists hold_until timestamptz;               -- held: when it counts
+
+-- Scrambled PC and phone codes: who got the free 200 on each, and every account that used it.
+create table if not exists public.pc_codes (
+  code_hash text primary key,
+  gift_user uuid references public.profiles(id) on delete set null,
+  gift_at timestamptz,                         -- the free 200 of this PC or phone is used (even if that account is gone)
+  created_at timestamptz not null default now()
+);
+
+create table if not exists public.pc_code_users (
+  code_hash text not null references public.pc_codes(code_hash) on delete cascade,
+  user_id uuid not null references public.profiles(id) on delete cascade,
+  first_at timestamptz not null default now(),
+  last_at timestamptz not null default now(),
+  primary key (code_hash, user_id)
+);
+
+-- Scrambled codes of deleted Google accounts (no e-mail, no name): joining again gives no new free 200.
+create table if not exists public.deleted_accounts (
+  id_hash text primary key,
+  deleted_at timestamptz not null default now()
+);
+
+-- The renter's own measurement of its mini-PC's CPU use (the use check). Kept 7 days.
+create table if not exists public.renter_reports (
+  id bigserial primary key,
+  rental_id uuid not null references public.rentals(id) on delete cascade,
+  period_s numeric not null,
+  cpu_s numeric not null,
+  created_at timestamptz not null default now()
+);
+
+-- The credit cheat list (read it with admin_credit_cheat_report()).
+create table if not exists public.cheat_flags (
+  id bigserial primary key,
+  user_id uuid references public.profiles(id) on delete cascade,
+  kind text not null,                          -- use_mismatch: a host reported far more CPU use than the renter measured
+  rental_id uuid references public.rentals(id) on delete set null,
+  details jsonb not null default '{}'::jsonb,
+  status text not null default 'open' check (status in ('open', 'taken_back', 'cleared')),
+  created_at timestamptz not null default now()
+);
+
+-- v14: the private relay (Cloudflare Realtime TURN). When a renter's PC connects to its host, both meet at the relay:
+-- each one only sees the relay's address, never the other one's IP, and it is much faster than Tor. Off until an
+-- admin saves a TURN key with admin_set_relay (SQL Editor); apps use Tor when it is off or does not work.
+create table if not exists public.relay_config (
+  id int primary key default 1 check (id = 1),
+  provider text not null default 'off' check (provider in ('off', 'cloudflare', 'static')),
+  key_id text,                                 -- cloudflare: the TURN key id
+  key_secret text,                             -- cloudflare: the TURN key secret (never leaves the hub)
+  static_servers jsonb,                        -- static: ice servers handed out as they are (the local test hub)
+  ttl_s int not null default 43200,            -- how long one relay pass works (12 hours; apps renew it)
+  month_gb_limit int,                          -- stop handing out passes after this many GB in a month (null: no limit)
+  updated_at timestamptz not null default now()
+);
+
+-- Relay passes handed out (to limit how many, and to cancel Cloudflare's early when a rental ends).
+create table if not exists public.relay_tickets (
+  id bigserial primary key,
+  rental_id uuid references public.rentals(id) on delete cascade,
+  device_id uuid references public.devices(id) on delete cascade,
+  username text,                               -- cloudflare's name for the pass (to cancel it)
+  expires_at timestamptz not null,
+  revoked_at timestamptz,
+  created_at timestamptz not null default now()
+);
+
+-- Connection setup messages between the two PCs of a running rental (WebRTC offer/answer). The hub only passes them
+-- on; they hold the relay's addresses, never the PCs' own. Gone when read, after 10 minutes, or when the rental ends.
+create table if not exists public.relay_signals (
+  id bigserial primary key,
+  rental_id uuid not null references public.rentals(id) on delete cascade,
+  from_device uuid not null references public.devices(id) on delete cascade,
+  to_device uuid not null references public.devices(id) on delete cascade,
+  to_owner uuid not null references public.profiles(id) on delete cascade,  -- (realtime: the app hears new ones at once)
+  link text not null,                          -- which connection (the caller picks a random id)
+  payload jsonb not null,                      -- { t: 'offer' | 'answer' | 'bye', sdp? }
+  created_at timestamptz not null default now()
+);
+
+-- GB that went through the relay each month (the apps say how much), for month_gb_limit.
+create table if not exists public.relay_usage (
+  month date primary key,
+  bytes bigint not null default 0
+);
+
 create index if not exists devices_owner_idx on public.devices (owner);
 create index if not exists offers_kind_idx on public.offers (kind) where active;
 create index if not exists rentals_host_idx on public.rentals (host_device);
@@ -336,6 +450,16 @@ create index if not exists ad_strikes_user_idx on public.ad_strikes (user_id, cr
 create index if not exists trust_events_user_idx on public.trust_events (user_id, created_at desc);
 create index if not exists package_log_rental_idx on public.package_log (rental_id, created_at desc);
 create index if not exists public_name_log_user_idx on public.public_name_log (user_id, created_at desc);
+create index if not exists pc_code_users_user_idx on public.pc_code_users (user_id);
+create index if not exists renter_reports_rental_idx on public.renter_reports (rental_id, created_at desc);
+create index if not exists cheat_flags_user_idx on public.cheat_flags (user_id, created_at desc);
+create unique index if not exists cheat_flags_rental_kind_key on public.cheat_flags (rental_id, kind) where rental_id is not null;
+create index if not exists ledger_held_idx on public.ledger (user_id, hold_until) where hold_state = 'held';
+create index if not exists relay_tickets_device_idx on public.relay_tickets (device_id, created_at desc);
+create index if not exists relay_tickets_open_idx on public.relay_tickets (rental_id) where revoked_at is null and username is not null;
+create index if not exists relay_signals_to_idx on public.relay_signals (to_device, id);
+create index if not exists relay_signals_from_idx on public.relay_signals (from_device, created_at desc);
+create index if not exists relay_signals_rental_idx on public.relay_signals (rental_id);
 
 -- ===========================================================================
 -- Access control: clients may only read their own profile, ledger and inbox rows.
@@ -358,6 +482,15 @@ alter table public.support_tickets enable row level security;
 alter table public.ad_strikes enable row level security;
 alter table public.ad_ssv_rewards enable row level security;
 alter table public.public_name_log enable row level security;
+alter table public.pc_codes enable row level security;
+alter table public.pc_code_users enable row level security;
+alter table public.deleted_accounts enable row level security;
+alter table public.renter_reports enable row level security;
+alter table public.cheat_flags enable row level security;
+alter table public.relay_config enable row level security;
+alter table public.relay_tickets enable row level security;
+alter table public.relay_signals enable row level security;
+alter table public.relay_usage enable row level security;
 
 drop policy if exists profiles_self on public.profiles;
 create policy profiles_self on public.profiles for select to authenticated using (id = auth.uid());
@@ -365,10 +498,12 @@ drop policy if exists ledger_self on public.ledger;
 create policy ledger_self on public.ledger for select to authenticated using (user_id = auth.uid());
 drop policy if exists inbox_self on public.inbox;
 create policy inbox_self on public.inbox for select to authenticated using (user_id = auth.uid());
+drop policy if exists relay_signals_self on public.relay_signals;
+create policy relay_signals_self on public.relay_signals for select to authenticated using (to_owner = auth.uid());
 
 revoke all on all tables in schema public from anon, authenticated;
 revoke all on all sequences in schema public from anon, authenticated;
-grant select on public.profiles, public.ledger, public.inbox to authenticated;
+grant select on public.profiles, public.ledger, public.inbox, public.relay_signals to authenticated;
 
 -- ===========================================================================
 -- Helpers (internal; not callable by clients)
@@ -829,6 +964,50 @@ begin
   return hi <= 900 and hi - lo < 3;
 end $$;
 
+-- v14: apps V0.0.2.0 and newer have the new ad rules (no limit on how many; "Still here?" after 3 hours without a real
+-- break). Older apps keep the v9 rules (35 in 3 hours). AdMob's verified callbacks use the version the app said last.
+create or replace function public._ad_new_rules(p_user uuid) returns boolean
+language sql stable set search_path = public, pg_temp as $$
+  select _ver(coalesce(_client_version(), (select ad_app from profiles where id = p_user), '0')) >= _ver('0.0.2.0')
+$$;
+
+-- v14: since when someone has been watching ads without a real break (20 minutes or more between two ads); null when
+-- the last ad was 20 or more minutes ago.
+create or replace function public._ad_streak_start(p_user uuid) returns timestamptz
+language plpgsql stable set search_path = public, pg_temp as $$
+declare
+  t timestamptz;
+  prev timestamptz := now();
+  c record;
+begin
+  for c in select created_at from ad_claims
+            where user_id = p_user and created_at > now() - interval '24 hours'
+            order by created_at desc loop
+    exit when prev - c.created_at >= interval '20 minutes';
+    t := c.created_at;
+    prev := c.created_at;
+  end loop;
+  return t;
+end $$;
+
+-- v14: 3 hours of ads without a real break since they last tapped "Keep going": ask "Still here?" before the next ad.
+create or replace function public._ad_still_due(p_user uuid) returns boolean
+language plpgsql stable set search_path = public, pg_temp as $$
+declare
+  s timestamptz := _ad_streak_start(p_user);
+  k timestamptz;
+begin
+  if s is null then
+    return false;
+  end if;
+  select ad_keep_going_at into k from profiles where id = p_user;
+  return now() - greatest(s, coalesce(k, s)) >= interval '3 hours';
+end $$;
+
+create or replace function public._ad_still_text() returns text language sql immutable as $$
+  select 'You have been watching ads for 3 hours. Still here? Tap Keep going to watch more.'::text
+$$;
+
 -- The answer about ads: { status, retry_after_seconds, ban_expires_at, notice, ... }. status is one of allowed,
 -- cooldown_active, limit_reached, warning, banned_6h, banned_90d, banned_permanent (pending: SSV mode, see claim_ad_reward).
 -- Older apps read ok, reward_micro, credits_micro and next_ad_at (kept, so they keep working).
@@ -851,7 +1030,7 @@ begin
     'ban_expires_at', case when p_status in ('banned_6h', 'banned_90d') then p_until end,
     'notice', p_notice,
     'ads_in_window', n,
-    'window_limit', _ad_window_limit(),
+    'window_limit', case when _ad_new_rules(p_user) then null else _ad_window_limit() end,  -- v14: no limit (new apps)
     'window_hours', extract(epoch from _ad_window())::int / 3600,
     'cooldown_seconds', extract(epoch from _ad_cooldown())::int,
     'strikes', p.ad_strikes,
@@ -902,6 +1081,13 @@ begin
   select * into p from profiles where id = p_user;
   if p.next_ad_at > now() then
     return _ad_answer(p_user, 'cooldown_active', p.next_ad_at, 'Please wait 5 minutes between ads.');
+  end if;
+  -- v14: apps V0.0.2.0+: no limit on how many ads; "Still here?" after 3 hours without a real break
+  if _ad_new_rules(p_user) then
+    if _ad_still_due(p_user) then
+      return _ad_answer(p_user, 'still_here', null, _ad_still_text());
+    end if;
+    return _ad_answer(p_user, 'allowed', null, null);
   end if;
   select count(*) into n from ad_claims where user_id = p_user and created_at > now() - _ad_window();
   if n >= _ad_window_limit() then
@@ -1028,6 +1214,7 @@ declare
   v jsonb;
   n int;
   real_use boolean;
+  newr boolean := _ad_new_rules(p_user);
 begin
   select * into p from profiles where id = p_user for update;
   if not found then
@@ -1043,14 +1230,23 @@ begin
   if p.next_ad_at > now() then
     return _ad_answer(p_user, 'cooldown_active', p.next_ad_at, 'Please wait 5 minutes between ads.');
   end if;
-  select count(*) into n from ad_claims where user_id = p_user and created_at > now() - _ad_window();
-  real_use := _ad_real_use(p_user);
-  if n + 1 >= _ad_window_limit() and not real_use then
-    return _ad_violation(p_user, 'volume', p_ip);
-  end if;
-  if n >= _ad_window_limit() then
-    return _ad_answer(p_user, 'limit_reached', _ad_window_free_at(p_user),
-      'You watched 35 ads in 3 hours. That is the most for now. You can watch more when the timer ends.');
+  if newr then
+    -- v14: no limit on how many ads; after 3 hours without a real break, "Still here?" first (see ad_keep_going)
+    if _ad_still_due(p_user) then
+      update profiles set ad_still_asked_at = now()
+       where id = p_user and (ad_still_asked_at is null or ad_still_asked_at <= coalesce(ad_keep_going_at, '-infinity'::timestamptz));
+      return _ad_answer(p_user, 'still_here', null, _ad_still_text());
+    end if;
+  else
+    select count(*) into n from ad_claims where user_id = p_user and created_at > now() - _ad_window();
+    real_use := _ad_real_use(p_user);
+    if n + 1 >= _ad_window_limit() and not real_use then
+      return _ad_violation(p_user, 'volume', p_ip);
+    end if;
+    if n >= _ad_window_limit() then
+      return _ad_answer(p_user, 'limit_reached', _ad_window_free_at(p_user),
+        'You watched 35 ads in 3 hours. That is the most for now. You can watch more when the timer ends.');
+    end if;
   end if;
   if _ad_timing_bot(p_user, greatest(p.ad_last_strike_at, p.ad_forgiven_at)) then
     return _ad_violation(p_user, 'timing', p_ip);
@@ -1063,7 +1259,7 @@ begin
     delete from ad_claims where created_at < now() - interval '90 days';
   end if;
   return _ad_answer(p_user, 'allowed', p.next_ad_at,
-    case when n + 1 >= _ad_window_limit() - 5 and not real_use
+    case when not newr and n + 1 >= _ad_window_limit() - 5 and not real_use
          then 'You watched a lot of ads without using FastCompute. Please take a break, or ads may be paused.' end,
     _ad_reward_micro());
 end $$;
@@ -1104,6 +1300,8 @@ begin
 end $$;
 
 -- Pays a host the credits they earned by sharing. Every 500 credits earned also gives 1 Cash hour.
+-- v14: new accounts (fewer than 7 different days of use) get it 24 hours later: it waits "on hold" (held_micro and a
+-- held ledger row) and counts when _release_holds finds it due, so cheated credits can be taken back before then.
 drop function if exists public._pay(uuid, bigint, text, text, uuid);
 create or replace function public._pay(p_user uuid, p_amount bigint, p_reason text, p_rental uuid) returns void
 language plpgsql volatile set search_path = public, pg_temp as $$
@@ -1111,12 +1309,114 @@ begin
   if p_user is null or p_amount <= 0 then
     return;
   end if;
+  update profiles set earned_micro = earned_micro + p_amount where id = p_user;
+  if _is_new_account(p_user) then
+    update profiles set held_micro = held_micro + p_amount where id = p_user;
+    insert into ledger (user_id, delta_micro, reason, rental_id, hold_state, hold_until)
+    values (p_user, p_amount, p_reason, p_rental, 'held', now() + interval '24 hours');
+    return;
+  end if;
+  perform _credit_earnings(p_user, p_amount);
+  insert into ledger (user_id, delta_micro, reason, rental_id) values (p_user, p_amount, p_reason, p_rental);
+end $$;
+
+-- v14: earned credits count: the credits, and every 500 credits earned also gives 1 Cash hour.
+create or replace function public._credit_earnings(p_user uuid, p_amount bigint) returns void
+language sql volatile set search_path = public, pg_temp as $$
   update profiles
-     set credits_micro = credits_micro + p_amount, earned_micro = earned_micro + p_amount,
+     set credits_micro = credits_micro + p_amount,
          cash_hours_milli = cash_hours_milli + ((cash_progress_micro + p_amount) / _cash_hour_micro()) * 1000,
          cash_progress_micro = (cash_progress_micro + p_amount) % _cash_hour_micro()
-   where id = p_user;
-  insert into ledger (user_id, delta_micro, reason, rental_id) values (p_user, p_amount, p_reason, p_rental);
+   where id = p_user
+$$;
+
+-- v14: an account is "new" until it used FastCompute on 7 different days.
+create or replace function public._is_new_account(p_user uuid) returns boolean
+language sql stable set search_path = public, pg_temp as $$
+  select coalesce((select use_days < 7 from profiles where id = p_user), true)
+$$;
+
+-- v14: today counts as a day of using FastCompute (once a day; after 7 days the account is not new any more).
+create or replace function public._note_use_day(p_user uuid) returns void
+language sql volatile set search_path = public, pg_temp as $$
+  update profiles set use_days = least(use_days + 1, 7), last_use_day = current_date
+   where id = p_user and (last_use_day is null or last_use_day < current_date)
+$$;
+
+-- v14: credits on hold that are due now (24 hours after they were earned) count.
+create or replace function public._release_holds(p_user uuid) returns void
+language plpgsql volatile set search_path = public, pg_temp as $$
+declare
+  total bigint;
+begin
+  with due as (
+    update ledger set hold_state = 'released'
+     where user_id = p_user and hold_state = 'held' and hold_until <= now()
+    returning delta_micro)
+  select coalesce(sum(delta_micro), 0) into total from due;
+  if total > 0 then
+    update profiles set held_micro = greatest(held_micro - total, 0) where id = p_user;
+    perform _credit_earnings(p_user, total);
+  end if;
+end $$;
+
+-- v14: a PC or phone code from the apps (SHA-256 in hex: 64 characters 0-9 a-f), or null.
+create or replace function public._pc_code(p_code text) returns text
+language sql immutable as $$
+  select case when lower(trim(coalesce(p_code, ''))) ~ '^[0-9a-f]{64}$' then lower(trim(p_code)) end
+$$;
+
+-- v14: a scrambled code of an account's Google sign-in (SHA-256 of its e-mail), kept when the account is deleted.
+create or replace function public._account_hash(p_user uuid) returns text
+language sql stable set search_path = public, pg_temp as $$
+  select encode(sha256(convert_to('fastcompute-account-v1:' || lower(trim(p.email)), 'UTF8')), 'hex')
+  from profiles p where p.id = p_user and coalesce(trim(p.email), '') <> ''
+$$;
+
+-- v14: two different accounts that ever used the same PC or phone.
+create or replace function public._linked(p_a uuid, p_b uuid) returns boolean
+language sql stable set search_path = public, pg_temp as $$
+  select p_a is not null and p_b is not null and p_a <> p_b and exists (
+    select 1 from pc_code_users x join pc_code_users y on y.code_hash = x.code_hash
+     where x.user_id = p_a and y.user_id = p_b)
+$$;
+
+-- v14: the app said which PC or phone it runs on (p_code, scrambled). Links the account to it, and gives the free 200
+-- credits when the account never got them and this PC or phone never gave them (see v14 at the tables).
+create or replace function public._note_pc(p_user uuid, p_code text) returns void
+language plpgsql volatile set search_path = public, pg_temp as $$
+declare
+  code text := _pc_code(p_code);
+  p profiles;
+  h text;
+begin
+  if code is null or p_user is null then
+    return;
+  end if;
+  insert into pc_codes (code_hash) values (code) on conflict (code_hash) do nothing;
+  insert into pc_code_users (code_hash, user_id) values (code, p_user)
+  on conflict (code_hash, user_id) do update set last_at = now();
+  select * into p from profiles where id = p_user for update;
+  if not found then
+    return;
+  end if;
+  if p.gift_at is not null then
+    -- They already got it (before v14, or on another PC or phone): this one's free 200 counts as used too.
+    update pc_codes set gift_user = p_user, gift_at = p.gift_at where code_hash = code and gift_at is null;
+    return;
+  end if;
+  h := _account_hash(p_user);
+  if h is not null and exists (select 1 from deleted_accounts where id_hash = h) then
+    update profiles set gift_note = 'rejoined' where id = p_user;
+    return;
+  end if;
+  update pc_codes set gift_user = p_user, gift_at = now() where code_hash = code and gift_at is null;
+  if found then
+    update profiles set gift_at = now(), gift_note = null, credits_micro = credits_micro + 200000000 where id = p_user;
+    insert into ledger (user_id, delta_micro, reason) values (p_user, 200000000, 'signup_bonus');
+  else
+    update profiles set gift_note = 'pc_used' where id = p_user;
+  end if;
 end $$;
 
 create or replace function public._profile_json(p public.profiles) returns jsonb
@@ -1139,7 +1439,17 @@ language sql stable set search_path = public, pg_temp as $$
     'ad_reward_micro', _ad_reward_micro(),
     'fees', jsonb_build_object('platform', _fee()),
     'terms_version', p.terms_version, 'terms_accepted_at', p.terms_accepted_at, 'age_group', p.age_group,
-    'public_name', p.public_name)
+    'public_name', p.public_name,
+    -- v14: credits earned by sharing that are on hold (new accounts get them 24 hours later): how many, when the first
+    -- and the last of them count; whether the free 200 credits came (note: pc_used | rejoined | needs_update); new account.
+    'held_micro', p.held_micro,
+    'held_next_at', (select min(l.hold_until) from ledger l where l.user_id = p.id and l.hold_state = 'held'),
+    'held_until', (select max(l.hold_until) from ledger l where l.user_id = p.id and l.hold_state = 'held'),
+    'gift', jsonb_build_object('given', p.gift_at is not null, 'at', p.gift_at,
+                               'note', case when p.gift_at is null then coalesce(p.gift_note, 'needs_update') end),
+    'new_account', p.use_days < 7, 'use_days', p.use_days,
+    -- v14: when credits were taken back for cheating (the one warning; the phone app shows it from here)
+    'cheat_warned_at', p.cheat_warned_at)
   from (select _ad_state(p.id) as ad) a
 $$;
 
@@ -1168,7 +1478,9 @@ language sql stable set search_path = public, pg_temp as $$
     'hours_used', round(r.hours_used_milli / 1000.0, 3),
     'host_trust', _host_trust((select owner from devices where id = r.host_device), r.kind),
     'host', _device_contact(r.host_device),
-    'host_name', _public_name((select owner from devices where id = r.host_device)))
+    'host_name', _public_name((select owner from devices where id = r.host_device)),
+    -- the rented graphics card's name (V0.0.2.0: gpu.fastcompute.internal inside the renter's computer shows it)
+    'gpu_name', case when r.kind = 'gpu' then (select d.info ->> 'gpu_name' from devices d where d.id = r.host_device) end)
 $$;
 
 create or replace function public._hosting_json(r public.rentals, p_device uuid) returns jsonb
@@ -1233,9 +1545,13 @@ declare
   r rentals;
   o offers;
   host_owner uuid;
+  host_private boolean;
 begin
   select * into r from rentals where id = p_rental for update;
   host_owner := _device_owner(r.host_device);
+  -- V0.0.2.0: a backup host that is reached the same way as the main host (Private mode on: Tor; off: the direct line)
+  -- comes first, so the main host can send it backups and the renter can reach it the same way.
+  host_private := coalesce((select d0.address ? 'onion' from devices d0 where d0.id = r.host_device), false);
   select o2.* into o
   from offers o2 join devices d on d.id = o2.device_id
   where o2.kind = r.kind and o2.share_as = 'pc' and o2.active
@@ -1243,6 +1559,7 @@ begin
     and o2.device_id is distinct from r.standby_device
     and o2.device_id is distinct from p_exclude
     and d.owner <> r.renter and d.owner <> host_owner
+    and not _linked(d.owner, r.renter)  -- v14: nor an account that used the same PC or phone as the renter
     and d.last_seen > now() - interval '90 seconds'
     and _fits(o2.cap, o2.used, r.spec)
     -- v11: a PC split into places needs a free place, and the mini-PC must fit in one place (backups don't take one,
@@ -1253,7 +1570,8 @@ begin
     -- a rental paid with Bonus hours only moves to hosts that take Bonus hours
     and (r.pay_with <> 'cash_hours' or o2.accept_cash_hours)
   -- PCs that already have the Ubuntu desktop ready come first, so a moved desktop starts quickly
-  order by (coalesce(d.info ->> 'ubuntu_ready', '') = 'true') desc, _est_price(o2.kind, o2.prices, r.spec), random()
+  order by (coalesce(d.address ? 'onion', false) = host_private) desc,
+           (coalesce(d.info ->> 'ubuntu_ready', '') = 'true') desc, _est_price(o2.kind, o2.prices, r.spec), random()
   limit 1
   for update of o2 skip locked;
   if not found then
@@ -1352,6 +1670,7 @@ begin
     update offers set used = _spec_add(used, r.spec, -1) where id = r.standby_offer;
   end if;
   update rentals set state = p_state, ended_at = now(), end_reason = p_reason where id = r.id;
+  delete from relay_signals where rental_id = r.id;  -- v14: no more connection setup for it
   perform _notify(r.renter, 'rental_ended', jsonb_build_object('rental_id', r.id, 'reason', p_reason));
   perform _notify(_device_owner(r.host_device), 'rental_ended', jsonb_build_object('rental_id', r.id, 'reason', p_reason));
   if r.standby_device is not null then
@@ -1411,6 +1730,9 @@ begin
   delete from public_name_log where created_at < now() - interval '90 days';
   delete from inbox where created_at < now() - interval '7 days';
   delete from package_log where created_at < now() - interval '30 days';
+  delete from renter_reports where created_at < now() - interval '7 days';  -- v14
+  delete from relay_signals where created_at < now() - interval '10 minutes';  -- v14
+  delete from relay_tickets where expires_at < now() - interval '2 days';  -- v14
 end $$;
 
 -- Moves a rental to its standby host. Returns false if there is no online standby.
@@ -1501,8 +1823,12 @@ create trigger inbox_notify after insert on public.inbox
 -- Client API (callable by signed-in users)
 -- ===========================================================================
 
--- Creates the profile on first sign-in (with the 200 credit welcome bonus) and refreshes name/picture.
-create or replace function public.ensure_profile() returns jsonb
+-- Creates the profile on first sign-in and refreshes name/picture.
+-- v14: the free 200 credits come with the first account on a PC or phone: p_pc_code is the app's scrambled code of it
+-- (see v14 at the tables; apps before V0.0.2.0 send none, so their new accounts get the 200 after updating). Every call
+-- also counts today as a day of use and lets credits on hold count when they are due.
+drop function if exists public.ensure_profile();
+create or replace function public.ensure_profile(p_pc_code text default null) returns jsonb
 language plpgsql volatile security definer set search_path = public, pg_temp as $$
 declare
   uid uuid := _me();
@@ -1517,15 +1843,15 @@ begin
   v_avatar := left(coalesce(v_meta ->> 'avatar_url', v_meta ->> 'picture'), 500);
 
   insert into profiles (id, display_name, email, avatar_url, alias, credits_micro)
-  values (uid, v_name, v_email, v_avatar, _new_alias('profiles'), 200000000)
-  on conflict (id) do nothing
-  returning * into p;
-  if found then
-    insert into ledger (user_id, delta_micro, reason) values (uid, 200000000, 'signup_bonus');
-  else
-    update profiles set display_name = v_name, email = v_email, avatar_url = v_avatar
-     where id = uid returning * into p;
+  values (uid, v_name, v_email, v_avatar, _new_alias('profiles'), 0)
+  on conflict (id) do nothing;
+  if not found then
+    update profiles set display_name = v_name, email = v_email, avatar_url = v_avatar where id = uid;
   end if;
+  perform _note_use_day(uid);
+  perform _note_pc(uid, p_pc_code);
+  perform _release_holds(uid);
+  select * into p from profiles where id = uid;
   return _profile_json(p);
 end $$;
 
@@ -1661,6 +1987,8 @@ begin
       raise exception 'unknown device';
     end if;
   end if;
+  perform _note_use_day(uid);    -- v14
+  perform _release_holds(uid);   -- v14
   if random() < 0.02 then
     perform _delete_old_records();
   end if;
@@ -1688,7 +2016,11 @@ begin
         and (r.state not in ('ended', 'out_of_credit', 'denied') or r.ended_at > now() - interval '1 day')), '[]'::jsonb),
     'inbox', coalesce((
       select jsonb_agg(jsonb_build_object('id', i.id, 'kind', i.kind, 'payload', i.payload, 'at', i.created_at) order by i.id)
-      from inbox i where i.user_id = uid and i.id > coalesce(p_inbox_after, 0)), '[]'::jsonb));
+      from inbox i where i.user_id = uid and i.id > coalesce(p_inbox_after, 0)), '[]'::jsonb),
+    -- v14: is the private relay on, and how many connection setup messages wait for this PC (relay_inbox reads them)
+    'relay', jsonb_build_object(
+      'on', coalesce((select c.provider <> 'off' from relay_config c where c.id = 1), false),
+      'waiting', case when p_device is null then 0 else (select count(*) from relay_signals s where s.to_device = p_device) end));
 end $$;
 
 -- Shares (or stops sharing) one kind of resource from a device, paid in credits. p_accept_cash_hours: people may also
@@ -1788,6 +2120,11 @@ begin
         'offer_id', o.id, 'kind', o.kind, 'share_as', o.share_as, 'host', d.alias, 'online', true,
         'host_name', _public_name(d.owner),
         'fast', coalesce(d.info ->> 'accel', '') = 'whpx',
+        -- How that PC can be reached (V0.0.2.0): tor = it has Private mode on (an onion address), direct = Private mode
+        -- off (the direct line), relay = through the private relay. A renter with Private mode on only rents tor/relay.
+        'reach', jsonb_build_object('tor', coalesce(d.address ? 'onion', false),
+                                    'direct', coalesce(d.address ->> 'p2p', '') = '1',
+                                    'relay', coalesce(d.address ->> 'relay', '') = '1'),
         'available', _spec_min(_spec_min(_spec_add(o.cap, o.used, -1), _slot_cap(o.cap, o.slots)),
                                case when o.kind = 'minipc' and _host_max_cores(d.info) is not null
                                     then jsonb_build_object('cores', _host_max_cores(d.info)) end),
@@ -1811,6 +2148,7 @@ begin
         'trust_all', (select trust_renter + trust_minipc + trust_gpu + trust_storage from profiles where id = d.owner)) as x
       from offers o join devices d on d.id = o.device_id
       where o.kind = p_kind and o.share_as = share and o.active and d.owner <> uid
+        and not _linked(d.owner, uid)  -- v14: nor of accounts that used the same PC or phone
         and d.last_seen > now() - interval '90 seconds'
         and _fits(o.cap, o.used, need)
         and (o.slots is null or (_slots_used(o.id) < o.slots and _fits(_slot_cap(o.cap, o.slots), '{}'::jsonb, need)))
@@ -1855,6 +2193,7 @@ begin
     raise exception 'bad payment type';
   end if;
   perform _require_terms(uid);
+  perform _release_holds(uid);  -- v14: credits on hold that are due count before paying
   select * into me from profiles where id = uid;
 
   select * into o from offers where id = p_offer for update;
@@ -1867,6 +2206,10 @@ begin
   select * into d from devices where id = o.device_id;
   if d.owner = uid then
     raise exception 'you cannot rent from yourself';
+  end if;
+  -- v14: accounts that used the same PC or phone count as the same person
+  if _linked(d.owner, uid) then
+    raise exception 'You cannot rent from an account that uses the same computer or phone as you.';
   end if;
   if d.last_seen is null or d.last_seen < now() - interval '90 seconds' then
     raise exception 'that host is offline';
@@ -2043,7 +2386,9 @@ begin
   v_cpu := least(greatest(coalesce((u ->> 'cpu_core_s')::numeric, 0), 0), coalesce((r.spec ->> 'cores')::numeric, 0) * period * 1.05);
   v_ram := least(greatest(coalesce((u ->> 'ram_gb_s')::numeric, 0), 0), coalesce((r.spec ->> 'ram_gb')::numeric, 0) * period * 1.05);
   v_disk := least(greatest(coalesce((u ->> 'disk_gb_s')::numeric, 0), 0), (coalesce((r.spec ->> 'disk_gb')::numeric, 0) + 8) * period * 1.05);
-  v_net := least(greatest(coalesce((u ->> 'net_gb')::numeric, 0), 0), period * 0.125);
+  -- v14: never charged: hosts don't give internet (since V0.0.1.4 a mini-PC only uses the renter's own internet), so a
+  -- changed host app can't charge for it either.
+  v_net := 0;
   v_store := least(greatest(coalesce((u ->> 'stored_gb_s')::numeric, 0), 0), coalesce((r.spec ->> 'gb')::numeric, 0) * period * 1.05);
   v_gpu := least(greatest(coalesce((u ->> 'gpu_s')::numeric, 0), 0), period * 1.05);
   if r.purpose = 'ram' then
@@ -2130,6 +2475,57 @@ begin
   select * into r from rentals where id = p_rental;
   return jsonb_build_object('state', r.state, 'epoch', r.epoch, 'earned_micro', host_part, 'currency', r.pay_with,
                             'standby', _device_contact(r.standby_device));
+end $$;
+
+-- v14: the use check. The renter's app (V0.0.2.0+) measures inside its own mini-PC how much CPU it really used
+-- (p_usage: { period_s: seconds since its last report, cpu_s: CPU seconds used in them }) about every 5 minutes. Over the
+-- last 30 minutes, a host that reported far more CPU use than that (more than twice it, plus a quarter of the cores and
+-- at least half a core for the host's own work) goes on the cheat list once per rental. It changes no credits by itself
+-- (a changed renter app could then pay nothing); a person decides (admin_credit_cheat_report, admin_take_back).
+create or replace function public.report_renter_usage(p_rental uuid, p_usage jsonb) returns jsonb
+language plpgsql volatile security definer set search_path = public, pg_temp as $$
+declare
+  uid uuid := _me();
+  r rentals;
+  u jsonb := coalesce(p_usage, '{}'::jsonb);
+  cores numeric;
+  period numeric;
+  cpu numeric;
+  m_period numeric;
+  m_cpu numeric;
+  h_period numeric;
+  h_cpu numeric;
+begin
+  select * into r from rentals where id = p_rental;
+  if not found or r.renter <> uid then
+    raise exception 'not your rental';
+  end if;
+  if jsonb_typeof(u) <> 'object' then
+    raise exception 'bad usage';
+  end if;
+  if r.kind <> 'minipc' or r.state not in ('starting', 'active', 'failover') then
+    return jsonb_build_object('ok', true);
+  end if;
+  cores := coalesce((r.spec ->> 'cores')::numeric, 0);
+  period := least(greatest(coalesce((u ->> 'period_s')::numeric, 0), 0), 3600);
+  cpu := least(greatest(coalesce((u ->> 'cpu_s')::numeric, 0), 0), cores * period * 1.05);
+  if period < 1 then
+    return jsonb_build_object('ok', true);
+  end if;
+  insert into renter_reports (rental_id, period_s, cpu_s) values (r.id, period, cpu);
+  select coalesce(sum(period_s), 0), coalesce(sum(cpu_s), 0) into m_period, m_cpu
+    from renter_reports where rental_id = r.id and created_at > now() - interval '30 minutes';
+  select coalesce(sum(period_s), 0), coalesce(sum((usage ->> 'cpu_core_s')::numeric), 0) into h_period, h_cpu
+    from usage_reports where rental_id = r.id and device_id = r.host_device and created_at > now() - interval '30 minutes';
+  if m_period >= 1200 and h_period >= 1200
+     and h_cpu / h_period > 2 * (m_cpu / m_period) + greatest(0.5, cores * 0.25) then
+    insert into cheat_flags (user_id, kind, rental_id, details)
+    values (_device_owner(r.host_device), 'use_mismatch', r.id, jsonb_build_object(
+      'host_cores_busy', round(h_cpu / h_period, 2), 'renter_cores_busy', round(m_cpu / m_period, 2), 'cores', cores,
+      'renter', r.renter, 'charged_micro', r.charged_micro))
+    on conflict (rental_id, kind) where rental_id is not null do nothing;
+  end if;
+  return jsonb_build_object('ok', true);
 end $$;
 
 -- Renter stops a rental, or a host gives it up (then it moves to the standby host if there is one).
@@ -2259,7 +2655,9 @@ end $$;
 create or replace function public.list_ledger(p_limit int) returns jsonb
 language sql stable security definer set search_path = public, pg_temp as $$
   select coalesce(jsonb_agg(jsonb_build_object('delta_micro', l.delta_micro, 'reason', l.reason, 'rental_id', l.rental_id,
-                                               'currency', l.currency, 'at', l.created_at) order by l.id desc), '[]'::jsonb)
+                                               'currency', l.currency, 'at', l.created_at,
+                                               -- v14: held (on hold until hold_until) | released | taken_back | null
+                                               'hold_state', l.hold_state, 'hold_until', l.hold_until) order by l.id desc), '[]'::jsonb)
   from (select * from ledger where user_id = _me() order by id desc limit least(greatest(coalesce(p_limit, 50), 1), 500)) l
 $$;
 
@@ -2289,6 +2687,7 @@ begin
     raise exception 'call ensure_profile first';
   end if;
   perform _require_terms(uid);
+  update profiles set ad_app = coalesce(_client_version(), ad_app) where id = uid;  -- v14: for AdMob's callbacks
   if coalesce((select m.ads_ssv from hub_meta m where m.id = 1), false) then
     update profiles set ad_last_ip = coalesce(_client_ip(), ad_last_ip) where id = uid;
     v := _ad_state(uid);
@@ -2321,7 +2720,46 @@ begin
   if not found then
     raise exception 'call ensure_profile first';
   end if;
-  update profiles set ad_last_ip = coalesce(_client_ip(), ad_last_ip) where id = uid;
+  update profiles set ad_last_ip = coalesce(_client_ip(), ad_last_ip), ad_app = coalesce(_client_version(), ad_app)
+   where id = uid;
+  v := _ad_state(uid);
+  if v ->> 'status' = 'still_here' then
+    -- v14: remember when "Still here?" was first asked (ad_keep_going checks how fast the answer came)
+    update profiles set ad_still_asked_at = now()
+     where id = uid and (ad_still_asked_at is null or ad_still_asked_at <= coalesce(ad_keep_going_at, '-infinity'::timestamptz));
+  end if;
+  return v;
+end $$;
+
+-- v14: the person tapped "Keep going" after "Still here?" (apps V0.0.2.0+): ads go on for another 3 hours. An answer
+-- faster than anyone can read the question and tap (0.7 seconds after the hub first asked) looks like a bot: a strike,
+-- like the other bot checks. Returns the ad answer (same shape as ad_status).
+create or replace function public.ad_keep_going() returns jsonb
+language plpgsql volatile security definer set search_path = public, pg_temp as $$
+declare
+  uid uuid := auth.uid();
+  p profiles;
+  v jsonb;
+begin
+  if uid is null then
+    raise exception 'not signed in' using errcode = '28000';
+  end if;
+  perform _check_app_version();
+  v := _ad_ban_answer(uid);
+  if v is not null and v ->> 'status' <> 'banned_6h' then
+    return v;
+  end if;
+  perform _me();
+  select * into p from profiles where id = uid for update;
+  if not found then
+    raise exception 'call ensure_profile first';
+  end if;
+  perform _require_terms(uid);
+  if p.ad_still_asked_at is not null and p.ad_still_asked_at > coalesce(p.ad_keep_going_at, '-infinity'::timestamptz)
+     and now() - p.ad_still_asked_at < interval '700 milliseconds' then
+    return _ad_violation(uid, 'tap', _client_ip());
+  end if;
+  update profiles set ad_keep_going_at = now(), ad_app = coalesce(_client_version(), ad_app) where id = uid;
   return _ad_state(uid);
 end $$;
 
@@ -2394,6 +2832,8 @@ language plpgsql volatile security definer set search_path = public, pg_temp as 
 declare
   uid uuid := _me();
 begin
+  perform _note_use_day(uid);    -- v14
+  perform _release_holds(uid);   -- v14
   if random() < 0.02 then
     perform _delete_old_records();
   end if;
@@ -2523,8 +2963,276 @@ end $$;
 create or replace function public.hub_info() returns jsonb
 language sql stable security definer set search_path = public, pg_temp as $$
   select jsonb_build_object('hub', m.hub_version, 'latest', m.latest_app, 'min', m.min_app, 'download', m.download_url,
-                            'support', _support_contact(), 'now', now())
+                            'support', _support_contact(), 'now', now(),
+                            'relay', coalesce((select c.provider <> 'off' from relay_config c where c.id = 1), false))
   from hub_meta m where m.id = 1
+$$;
+
+-- ===========================================================================
+-- v14: the private relay (see relay_config). A renter's app gets a relay pass (relay_ticket), the two apps pass their
+-- connection setup through the hub (relay_send, relay_inbox), then everything goes PC -> relay -> PC, still inside
+-- FastCompute's own end-to-end lock (the relay can't read it). Only the PCs of a running rental get passes and
+-- messages for it, and when the rental ends its passes are cancelled.
+-- ===========================================================================
+
+-- Is this device one of the PCs of this rental (the renter's, the main host's or the backup host's)?
+-- (coalesce: without a backup host, "in (.., null)" is null, not false.)
+create or replace function public._relay_party(r public.rentals, p_device uuid) returns boolean
+language sql stable as $$
+  select p_device is not null and coalesce(p_device in (r.renter_device, r.host_device, r.standby_device), false)
+$$;
+
+-- One HTTP call to Cloudflare (Supabase's http extension). The tests put a fake one in its place.
+create or replace function public._relay_http(p_method text, p_url text, p_token text, p_body text, p_timeout_ms int,
+                                              out status int, out content text)
+language plpgsql volatile set search_path = public, pg_temp as $$
+begin
+  begin
+    perform extensions.http_set_curlopt('CURLOPT_TIMEOUT_MS', p_timeout_ms::text);
+  exception when others then
+    null;  -- an older http extension: its own timeout
+  end;
+  select h.status, h.content into status, content
+    from extensions.http((p_method, p_url, array[extensions.http_header('Authorization', 'Bearer ' || p_token)],
+                          'application/json', p_body)::extensions.http_request) h;
+exception when undefined_function or undefined_object or invalid_schema_name or undefined_table then
+  raise exception 'the relay needs the http extension (Supabase: Database > Extensions > http)';
+end $$;
+
+-- A new relay pass from Cloudflare: its TURN servers (with a username and password that stop working after p_ttl s).
+create or replace function public._relay_cloudflare(c public.relay_config, p_ttl int) returns jsonb
+language plpgsql volatile set search_path = public, pg_temp as $$
+declare
+  res record;
+  list jsonb;
+  servers jsonb;
+begin
+  select * into res from _relay_http('POST',
+    format('https://rtc.live.cloudflare.com/v1/turn/keys/%s/credentials/generate-ice-servers', c.key_id),
+    c.key_secret, jsonb_build_object('ttl', p_ttl)::text, 5000);
+  if res.status is null or res.status not in (200, 201) then
+    raise exception 'the relay said no (%)', coalesce(res.status::text, 'no answer');
+  end if;
+  list := res.content::jsonb -> 'iceServers';
+  if jsonb_typeof(list) = 'object' then
+    list := jsonb_build_array(list);  -- (Cloudflare's older answer)
+  end if;
+  select coalesce(jsonb_agg(s), '[]'::jsonb) into servers
+    from jsonb_array_elements(coalesce(list, '[]'::jsonb)) s where s ? 'username' and s ? 'credential';
+  if jsonb_array_length(servers) = 0 then
+    raise exception 'the relay sent no servers';
+  end if;
+  return servers;
+end $$;
+
+-- Cancels Cloudflare relay passes of rentals that ended (a few at a time; the rest stop working by themselves).
+create or replace function public._relay_revoke_ended(p_max int) returns void
+language plpgsql volatile set search_path = public, pg_temp as $$
+declare
+  c relay_config;
+  t record;
+begin
+  select * into c from relay_config where id = 1;
+  if not found or c.provider <> 'cloudflare' then
+    return;
+  end if;
+  for t in select rt.id, rt.username from relay_tickets rt join rentals r on r.id = rt.rental_id
+            where rt.revoked_at is null and rt.username is not null and rt.expires_at > now()
+              and r.state in ('ended', 'out_of_credit', 'denied')
+            order by rt.id limit p_max loop
+    update relay_tickets set revoked_at = now() where id = t.id;
+    if t.username ~ '^[A-Za-z0-9_-]{8,200}$' then
+      begin
+        perform _relay_http('POST', format('https://rtc.live.cloudflare.com/v1/turn/keys/%s/credentials/%s/revoke',
+                                           c.key_id, t.username), c.key_secret, null, 2000);
+      exception when others then
+        null;  -- it stops working by itself (ttl_s)
+      end;
+    end if;
+  end loop;
+end $$;
+
+-- A relay pass for one of my PCs in a running rental: { relay: true, ice_servers, expires_at }, or { relay: false }
+-- when the relay is off or this month's limit is used up (the app uses Tor then). Up to 30 passes per PC per hour.
+create or replace function public.relay_ticket(p_rental uuid, p_device uuid) returns jsonb
+language plpgsql volatile security definer set search_path = public, pg_temp as $$
+declare
+  uid uuid := _me();
+  c relay_config;
+  r rentals;
+  servers jsonb;
+  pass_name text;
+  until timestamptz;
+begin
+  perform 1 from devices where id = p_device and owner = uid;
+  if not found then
+    raise exception 'unknown device';
+  end if;
+  select * into c from relay_config where id = 1;
+  if not found or c.provider = 'off' then
+    return jsonb_build_object('relay', false);
+  end if;
+  select * into r from rentals where id = p_rental;
+  if not found or not _relay_party(r, p_device) then
+    raise exception 'not your rental';
+  end if;
+  if r.state not in ('starting', 'active', 'failover') then
+    raise exception 'this rental has ended';
+  end if;
+  if (select count(*) from relay_tickets where device_id = p_device and created_at > now() - interval '1 hour') >= 30 then
+    raise exception 'Too many relay passes. Please wait a little.';
+  end if;
+  if c.month_gb_limit is not null
+     and coalesce((select bytes from relay_usage where month = date_trunc('month', now())::date), 0)
+         >= c.month_gb_limit::bigint * 1000000000 then
+    return jsonb_build_object('relay', false, 'reason', 'month_limit');
+  end if;
+  perform _relay_revoke_ended(2);
+  until := now() + make_interval(secs => c.ttl_s);
+  if c.provider = 'static' then
+    servers := c.static_servers;
+  else
+    servers := _relay_cloudflare(c, c.ttl_s);
+    pass_name := servers -> 0 ->> 'username';
+  end if;
+  insert into relay_tickets (rental_id, device_id, username, expires_at) values (r.id, p_device, pass_name, until);
+  return jsonb_build_object('relay', true, 'ice_servers', servers, 'expires_at', until);
+end $$;
+
+-- Passes a connection setup message to the other PC of a running rental (p_to: its public key).
+-- p_link: the caller's random id for the connection. Up to 60 messages per PC per minute.
+create or replace function public.relay_send(p_rental uuid, p_device uuid, p_to text, p_link text, p_payload jsonb) returns jsonb
+language plpgsql volatile security definer set search_path = public, pg_temp as $$
+declare
+  uid uuid := _me();
+  r rentals;
+  target devices;
+  new_id bigint;
+begin
+  perform 1 from devices where id = p_device and owner = uid;
+  if not found then
+    raise exception 'unknown device';
+  end if;
+  if p_link is null or p_link !~ '^[0-9a-f]{8,32}$' then
+    raise exception 'bad link';
+  end if;
+  if p_payload is null or jsonb_typeof(p_payload) <> 'object' or length(p_payload::text) > 20000 then
+    raise exception 'bad relay message';
+  end if;
+  select * into r from rentals where id = p_rental;
+  if not found or not _relay_party(r, p_device) then
+    raise exception 'not your rental';
+  end if;
+  if r.state not in ('starting', 'active', 'failover') then
+    raise exception 'this rental has ended';
+  end if;
+  select * into target from devices where pubkey = p_to;
+  if not found or target.id = p_device or not _relay_party(r, target.id) then
+    raise exception 'that PC is not part of this rental';
+  end if;
+  if (select count(*) from relay_signals where from_device = p_device and created_at > now() - interval '1 minute') >= 60 then
+    raise exception 'Too many relay messages. Please wait a little.';
+  end if;
+  insert into relay_signals (rental_id, from_device, to_device, to_owner, link, payload)
+  values (r.id, p_device, target.id, target.owner, p_link, p_payload)
+  returning id into new_id;
+  perform pg_notify('fc_relay', target.owner::text);  -- (the local test hub; Supabase uses realtime)
+  return jsonb_build_object('id', new_id);
+end $$;
+
+-- The connection setup messages waiting for my PC: [{ id, rental_id, from (public key), link, payload, at }].
+-- p_after: the last id the app has read; those (and anything older than 5 minutes) are deleted.
+create or replace function public.relay_inbox(p_device uuid, p_after bigint default 0) returns jsonb
+language plpgsql volatile security definer set search_path = public, pg_temp as $$
+declare
+  uid uuid := _me();
+begin
+  perform 1 from devices where id = p_device and owner = uid;
+  if not found then
+    raise exception 'unknown device';
+  end if;
+  delete from relay_signals
+   where to_device = p_device and (id <= coalesce(p_after, 0) or created_at < now() - interval '5 minutes');
+  return coalesce((
+    select jsonb_agg(jsonb_build_object('id', s.id, 'rental_id', s.rental_id, 'from', d.pubkey, 'link', s.link,
+                                        'payload', s.payload, 'at', s.created_at) order by s.id)
+    from relay_signals s
+    join devices d on d.id = s.from_device
+    join rentals r on r.id = s.rental_id
+    where s.to_device = p_device and r.state in ('starting', 'active', 'failover')), '[]'::jsonb);
+end $$;
+
+-- How many bytes came to my PC through the relay since the last report (for month_gb_limit; at most 50 GB a time).
+create or replace function public.relay_report(p_device uuid, p_bytes bigint) returns void
+language plpgsql volatile security definer set search_path = public, pg_temp as $$
+declare
+  uid uuid := _me();
+begin
+  perform 1 from devices where id = p_device and owner = uid;
+  if not found then
+    raise exception 'unknown device';
+  end if;
+  if coalesce(p_bytes, 0) <= 0 then
+    return;
+  end if;
+  insert into relay_usage (month, bytes) values (date_trunc('month', now())::date, least(p_bytes, 50000000000))
+  on conflict (month) do update set bytes = relay_usage.bytes + excluded.bytes;
+end $$;
+
+-- SQL Editor only. Turns the relay on with a Cloudflare TURN key (Cloudflare dashboard: Realtime > TURN Server >
+-- Create), tests it and says if it works:
+--   select admin_set_relay('cloudflare', '<TURN key id>', '<TURN key secret>');
+-- p_month_gb_limit: no more passes after this many GB in a month (Cloudflare's free part is 1,000 GB; null: no limit).
+-- Off again: select admin_set_relay('off');   Local test hub: select admin_set_relay('static', null, null, '[...]');
+create or replace function public.admin_set_relay(p_provider text, p_key_id text default null, p_key_secret text default null,
+                                                  p_static_servers jsonb default null, p_month_gb_limit int default 900)
+returns jsonb
+language plpgsql volatile set search_path = public, pg_temp as $$
+declare
+  c relay_config;
+  kind text := lower(trim(coalesce(p_provider, '')));
+  key_id text := nullif(trim(coalesce(p_key_id, '')), '');
+  secret text := nullif(trim(coalesce(p_key_secret, '')), '');
+begin
+  if kind not in ('off', 'cloudflare', 'static') then
+    raise exception 'pick off, cloudflare or static';
+  end if;
+  if kind = 'cloudflare' and (key_id is null or key_id !~ '^[0-9a-fA-F]{16,64}$' or secret is null or length(secret) < 20) then
+    raise exception 'Paste the TURN key id and its secret from Cloudflare (Realtime > TURN Server).';
+  end if;
+  if kind = 'static' and (p_static_servers is null or jsonb_typeof(p_static_servers) <> 'array'
+                          or jsonb_array_length(p_static_servers) = 0) then
+    raise exception 'static needs a list of ice servers';
+  end if;
+  if p_month_gb_limit is not null and p_month_gb_limit < 1 then
+    raise exception 'the monthly limit must be at least 1 GB (or null for no limit)';
+  end if;
+  insert into relay_config (id, provider, key_id, key_secret, static_servers, month_gb_limit, updated_at)
+  values (1, kind, case when kind = 'cloudflare' then key_id end, case when kind = 'cloudflare' then secret end,
+          case when kind = 'static' then p_static_servers end, p_month_gb_limit, now())
+  on conflict (id) do update
+    set provider = excluded.provider, key_id = excluded.key_id, key_secret = excluded.key_secret,
+        static_servers = excluded.static_servers, month_gb_limit = excluded.month_gb_limit, updated_at = now()
+  returning * into c;
+  if kind = 'cloudflare' then
+    begin
+      perform _relay_cloudflare(c, 60);
+    exception when others then
+      update relay_config set provider = 'off', updated_at = now() where id = 1;
+      return jsonb_build_object('relay', 'off', 'problem', sqlerrm);
+    end;
+  end if;
+  return jsonb_build_object('relay', kind, 'works', kind <> 'off', 'month_gb_limit', p_month_gb_limit);
+end $$;
+
+-- SQL Editor only: is the relay on, and how much of this month's limit is used.
+create or replace function public.admin_relay_status() returns jsonb
+language sql stable set search_path = public, pg_temp as $$
+  select jsonb_build_object(
+    'relay', coalesce((select provider from relay_config where id = 1), 'off'),
+    'month_gb_limit', (select month_gb_limit from relay_config where id = 1),
+    'gb_this_month', round(coalesce((select bytes from relay_usage where month = date_trunc('month', now())::date), 0) / 1e9, 2),
+    'passes_today', (select count(*) from relay_tickets where created_at > now() - interval '1 day'))
 $$;
 
 -- Help: "Report a problem" (kind 'problem') or "Report a user" (kind 'report', about the other side of p_rental: the
@@ -2596,6 +3304,8 @@ end $$;
 --   update hub_meta set ads_ssv = true;                   -- v9: only AdMob's verified callbacks pay (after AdMob setup)
 --   select admin_delete_account('someone@gmail.com');     -- deletes an account and its data when the person asks
 --                                                            (docs/delete-account.html); answer them when it is done
+--   select * from admin_credit_cheat_report(7);           -- v14: credit cheats (use check, linked PCs, new accounts)
+--   select admin_take_back('someone@gmail.com', 120);     -- v14: take 120 credits back: a warning, the 2nd time a ban
 -- An ad-farming ban also counts an offence for every IP the account claimed ads from (last 90 days). The 2nd banned
 -- account on an IP blocks that IP from FastCompute for 90 days; any later one blocks it for good.
 -- ===========================================================================
@@ -2697,6 +3407,10 @@ begin
     perform _end_rental(r.id, 'ended', 'account_deleted');
     ended := ended + 1;
   end loop;
+  -- v14: a scrambled code of the Google account (no e-mail, no name) stays, so joining again gives no new free 200.
+  if _account_hash(uid) is not null then
+    insert into deleted_accounts (id_hash) values (_account_hash(uid)) on conflict (id_hash) do nothing;
+  end if;
   -- (A rental that only keeps its backup copy on this account's PC goes on without a backup: the database clears
   -- standby_device and standby_offer when the device is deleted.)
   begin
@@ -2745,6 +3459,101 @@ language sql stable security definer set search_path = public, pg_temp as $$
   group by a.ip
   order by count(distinct a.user_id) desc, count(*) desc
 $$;
+
+-- v14: the credit cheat list of the last p_days days, newest first:
+--   use_mismatch           a host reported far more CPU use than the renter's app measured (report_renter_usage)
+--   linked_rental          a rental between two accounts that used the same PC or phone (started before they were linked)
+--   new_account_one_host   a new account (under 7 days of use) that paid 50+ credits, all to one host
+-- Take credits back with admin_take_back; clear a use_mismatch with: update cheat_flags set status = 'cleared' where id = ...
+create or replace function public.admin_credit_cheat_report(p_days int default 7)
+returns table (at timestamptz, kind text, account text, other_account text, rental_id uuid, details jsonb, status text)
+language sql stable security definer set search_path = public, pg_temp as $$
+  with since as (select now() - make_interval(days => greatest(coalesce(p_days, 7), 1)) as t),
+  spend as (
+    select r.renter, hd.owner, count(*) as rentals, sum(r.charged_micro) as charged, max(r.created_at) as last_at
+      from rentals r join devices hd on hd.id = r.host_device, since
+     where r.created_at > since.t and r.charged_micro > 0
+     group by r.renter, hd.owner)
+  select f.created_at, f.kind, coalesce(p.email, f.user_id::text), coalesce(rp.email, (f.details ->> 'renter')),
+         f.rental_id, f.details, f.status
+    from cheat_flags f left join profiles p on p.id = f.user_id
+    left join profiles rp on rp.id::text = f.details ->> 'renter', since
+   where f.created_at > since.t
+  union all
+  select r.created_at, 'linked_rental', coalesce(rp.email, r.renter::text), coalesce(hp.email, hp.id::text), r.id,
+         jsonb_build_object('charged_micro', r.charged_micro, 'state', r.state), 'open'
+    from rentals r join devices hd on hd.id = r.host_device
+    join profiles rp on rp.id = r.renter join profiles hp on hp.id = hd.owner, since
+   where r.created_at > since.t and _linked(r.renter, hd.owner)
+  union all
+  select s.last_at, 'new_account_one_host', coalesce(rp.email, s.renter::text), coalesce(hp.email, s.owner::text), null::uuid,
+         jsonb_build_object('rentals', s.rentals, 'charged_micro', s.charged), 'open'
+    from spend s join profiles rp on rp.id = s.renter join profiles hp on hp.id = s.owner
+   where rp.use_days < 7 and s.charged >= 50000000
+     and not exists (select 1 from spend s2 where s2.renter = s.renter and s2.owner <> s.owner)
+  order by 1 desc
+$$;
+
+-- v14: takes p_credits credits back from someone who cheated with credits: first from their credits still on hold
+-- (whole amounts, newest first), the rest from their credits (never below 0). Their open cheat-list entries are marked
+-- taken back. The first time they get a warning in the app (a hub message); the next time their account is banned.
+create or replace function public.admin_take_back(p_who text, p_credits numeric, p_reason text default 'cheating with credits')
+returns jsonb
+language plpgsql volatile security definer set search_path = public, pg_temp as $$
+declare
+  uid uuid := _admin_find_user(p_who);
+  why text := coalesce(nullif(trim(p_reason), ''), 'cheating with credits');
+  want bigint := round(coalesce(p_credits, 0) * 1000000);
+  from_hold bigint := 0;
+  from_credits bigint := 0;
+  l record;
+  p profiles;
+begin
+  if uid is null then
+    raise exception 'no account %', p_who;
+  end if;
+  if want <= 0 then
+    raise exception 'say how many credits to take back';
+  end if;
+  select * into p from profiles where id = uid for update;
+  for l in select id, delta_micro, reason, rental_id from ledger
+            where user_id = uid and hold_state = 'held' order by id desc for update loop
+    exit when from_hold >= want;
+    if l.delta_micro <= want - from_hold then
+      update ledger set hold_state = 'taken_back' where id = l.id;
+      from_hold := from_hold + l.delta_micro;
+    else
+      -- only part of this one: the rest stays on hold, the part taken back gets its own row
+      update ledger set delta_micro = delta_micro - (want - from_hold) where id = l.id;
+      insert into ledger (user_id, delta_micro, reason, rental_id, hold_state)
+      values (uid, want - from_hold, l.reason, l.rental_id, 'taken_back');
+      from_hold := want;
+    end if;
+  end loop;
+  if from_hold > 0 then
+    update profiles set held_micro = greatest(held_micro - from_hold, 0), earned_micro = greatest(earned_micro - from_hold, 0)
+     where id = uid;
+  end if;
+  select credits_micro into p.credits_micro from profiles where id = uid;
+  from_credits := least(want - from_hold, p.credits_micro);
+  if from_credits > 0 then
+    update profiles set credits_micro = credits_micro - from_credits where id = uid;
+    insert into ledger (user_id, delta_micro, reason) values (uid, -from_credits, 'taken_back');
+  end if;
+  update cheat_flags set status = 'taken_back' where user_id = uid and status = 'open';
+  if p.cheat_warned_at is null then
+    update profiles set cheat_warned_at = now() where id = uid;
+    perform _notify(uid, 'cheat_warning', jsonb_build_object(
+      'credits', round((from_hold + from_credits) / 1000000.0, 2), 'reason', why,
+      'text', format('We took back %s credits because of %s. This is your only warning: if it happens again, your '
+                     || 'account will be banned from FastCompute.', round((from_hold + from_credits) / 1000000.0, 2), why)));
+    return jsonb_build_object('account', uid, 'taken_back_micro', from_hold + from_credits, 'from_hold_micro', from_hold,
+                              'warned', true, 'banned', false);
+  end if;
+  perform admin_ban_account(uid::text, why);
+  return jsonb_build_object('account', uid, 'taken_back_micro', from_hold + from_credits, 'from_hold_micro', from_hold,
+                            'warned', false, 'banned', true);
+end $$;
 
 -- ===========================================================================
 -- v4: Cash credits removed. Cash hours stay (earned by sharing, asked from the host).
@@ -2827,13 +3636,29 @@ update public.rentals r
                where jsonb_typeof(e.value) = 'number' and (e.value #>> '{}')::numeric > public._price_cap(e.key));
 
 -- ===========================================================================
+-- v14: credit safety. Accounts from before v14 already got their free 200 credits, and they are not "new" (their
+-- earnings never wait). Only rows that still need it change, so running this file again changes nothing.
+-- ===========================================================================
+update public.profiles p
+   set gift_at = coalesce((select min(l.created_at) from public.ledger l where l.user_id = p.id and l.reason = 'signup_bonus'),
+                          p.created_at)
+ where p.gift_at is null and p.gift_note is null
+   and exists (select 1 from public.ledger l where l.user_id = p.id and l.reason = 'signup_bonus');
+
+update public.profiles p
+   set use_days = 7
+ where p.use_days < 7 and p.last_use_day is null;  -- (since v14 every profile gets last_use_day when it is made)
+
+-- ===========================================================================
 -- Release: the versions this hub serves. scripts/release.js checks latest_app matches the app being released.
 -- Rules for every hub change (so the app before the newest keeps working while people update):
 --   never remove or rename a function, a parameter or a returned field the previous app uses;
---   new parameters always get a default; only add things; min_app = the release before latest_app.
+--   new parameters always get a default; only add things; min_app = the first version of the current big Alpha series
+--   (RELEASING.md "Version numbers"). V0.0.2.0 starts a series: V0.0.1.9 can't reach PCs on the direct line (Private
+--   mode off, no Tor address), so it must update.
 -- ===========================================================================
 insert into public.hub_meta (id, hub_version, latest_app, min_app, download_url)
-values (1, 13, '0.0.1.9', '0.0.1.7', 'https://github.com/Ishaanplaysz/FastCompute/releases/latest')
+values (1, 14, '0.0.2.0', '0.0.2.0', 'https://github.com/Ishaanplaysz/FastCompute/releases/latest')
 on conflict (id) do update
   set hub_version = excluded.hub_version, latest_app = excluded.latest_app, min_app = excluded.min_app,
       download_url = excluded.download_url, updated_at = now();
@@ -2847,7 +3672,7 @@ do $$
 begin
   execute 'revoke execute on all functions in schema public from anon, authenticated';
 end $$;
-grant execute on function public.ensure_profile() to authenticated;
+grant execute on function public.ensure_profile(text) to authenticated;
 grant execute on function public.accept_terms(text, text, text) to authenticated;
 grant execute on function public.set_public_name(text) to authenticated;
 grant execute on function public.register_device(text, text, jsonb) to authenticated;
@@ -2864,12 +3689,18 @@ grant execute on function public.check_failover(uuid) to authenticated;
 grant execute on function public.list_ledger(int) to authenticated;
 grant execute on function public.claim_ad_reward() to authenticated;
 grant execute on function public.ad_status() to authenticated;
+grant execute on function public.ad_keep_going() to authenticated;
+grant execute on function public.report_renter_usage(uuid, jsonb) to authenticated;
 grant execute on function public.log_package(uuid, text, text, text, bigint, numeric) to authenticated;
 grant execute on function public.list_trust_events(int) to authenticated;
 grant execute on function public.account_overview() to authenticated;
 grant execute on function public.market_stats() to authenticated;
 grant execute on function public.market_activity(int, boolean) to authenticated;
 grant execute on function public.submit_ticket(text, text, text, uuid, text, text) to authenticated;
+grant execute on function public.relay_ticket(uuid, uuid) to authenticated;
+grant execute on function public.relay_send(uuid, uuid, text, text, jsonb) to authenticated;
+grant execute on function public.relay_inbox(uuid, bigint) to authenticated;
+grant execute on function public.relay_report(uuid, bigint) to authenticated;
 grant execute on function public.hub_info() to anon, authenticated;
 
 -- AdMob's verified callbacks (the admob-ssv Edge Function uses the service role; the apps can't call this).
@@ -2884,6 +3715,22 @@ end $$;
 do $$
 begin
   alter publication supabase_realtime add table public.inbox;
+exception when others then
+  null;
+end $$;
+
+-- v14: the same for the relay's connection setup messages (a PC answers a renter in about a second).
+do $$
+begin
+  alter publication supabase_realtime add table public.relay_signals;
+exception when others then
+  null;
+end $$;
+
+-- v14: the relay asks Cloudflare for relay passes from the hub (Supabase's http extension; not on the local test hub).
+do $$
+begin
+  create extension if not exists http with schema extensions;
 exception when others then
   null;
 end $$;

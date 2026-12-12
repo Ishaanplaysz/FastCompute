@@ -18,11 +18,12 @@ test.after(() => fs.rmSync(ROOT, { recursive: true, force: true, maxRetries: 10,
 
 const readJson = (file) => JSON.parse(fs.readFileSync(file, 'utf8'));
 
-// Stands in for Windows' DPAPI (Electron safeStorage): a reversible wrapping only this "user" can undo.
+// Stands in for Windows' DPAPI (Electron safeStorage): a reversible wrapping only this "user" can undo. Like the app's
+// 'unprotect' (app/main/main.js), a blob Windows can't open fails with "unreadable: ...".
 const protector = (user = 'me') => ({
   protect: async (text) => `${user}:${Buffer.from(text).toString('hex')}`,
   unprotect: async (blob) => {
-    if (!blob.startsWith(`${user}:`)) throw new Error('not this Windows user');
+    if (!blob.startsWith(`${user}:`)) throw new Error('unreadable: not this Windows user');
     return Buffer.from(blob.slice(user.length + 1), 'hex').toString();
   },
 });
@@ -69,6 +70,20 @@ test('settings saved by an older version are upgraded once, keeping what the per
   fs.writeFileSync(pricey.path('settings.json'), JSON.stringify({ sharing: { storage: { prices: { storageGbDay: 40 } } } }));
   assert.deepEqual(pricey.loadSettings(MACHINE).sharing.storage.prices, { storageGb: 100 });
   assert.deepEqual(new Profile({ name: 'fresh', root: ROOT }).loadSettings(MACHINE).sharing.storage.prices, { storageGb: 2 });
+});
+
+test('V0.0.2.0: Private mode that was on before is switched off once (faster response time); a later choice stays', () => {
+  const p = new Profile({ name: 'private', root: ROOT });
+  fs.writeFileSync(p.path('settings.json'), JSON.stringify({ privateMode: true }));
+  const s = p.loadSettings(MACHINE);
+  assert.equal(s.privateMode, false);
+  assert.equal(p.switchedToFast, true, 'the engine tells the person once');
+  assert.equal(readJson(p.path('settings.json')).privateMode, false, 'saved');
+  p.updateSettings({ privateMode: true });
+  const again = new Profile({ name: 'private', root: ROOT });
+  assert.equal(again.loadSettings(MACHINE).privateMode, true, 'turned on again: it stays on');
+  assert.ok(!again.switchedToFast);
+  assert.equal(new Profile({ name: 'fresh-private', root: ROOT }).loadSettings(MACHINE).privateMode, false, 'off for new profiles');
 });
 
 test('changing one setting keeps the others', () => {
@@ -135,6 +150,23 @@ test('the secret key is protected by Windows in the app, and a key from before t
   await next.unlockSecrets(protector());
   assert.deepEqual(next.readSecret('accounts'), { list: [{ id: 'a' }] });
 
-  // Another Windows user can't unprotect the key: the app does not start with someone else's secrets.
-  await assert.rejects(new Profile({ name: 'dpapi', root: ROOT }).unlockSecrets(protector('someone-else')), /not this Windows user/);
+  // The app too busy to answer is not a lost key: the start stops and nothing changes, so the next start opens it.
+  const keyBefore = fs.readFileSync(next.path('master.key'), 'utf8');
+  const busy = { unprotect: async () => { throw new Error('unprotect timed out'); }, protect: protector().protect };
+  await assert.rejects(new Profile({ name: 'dpapi', root: ROOT }).unlockSecrets(busy), /timed out/);
+  assert.equal(fs.readFileSync(next.path('master.key'), 'utf8'), keyBefore);
+
+  // Windows can't open the key (another Windows user, or its part of the lock was lost when the PC went off right
+  // after the first start): those secrets are never used. FastCompute starts with a new key (sign in again) instead of
+  // not starting at all, and keeps the old key file beside it.
+  const lost = new Profile({ name: 'dpapi', root: ROOT });
+  await lost.unlockSecrets(protector('someone-else'));
+  assert.match(lost.lostKey, /unreadable/);
+  assert.equal(lost.readSecret('accounts', null), null, "someone else's secrets are not opened");
+  assert.ok(fs.readdirSync(path.dirname(lost.path('master.key'))).some((f) => f.startsWith('master.key.unreadable-')), 'the old key file is kept');
+  lost.writeSecret('accounts', { list: [{ id: 'b' }] });
+  const after = new Profile({ name: 'dpapi', root: ROOT });
+  await after.unlockSecrets(protector('someone-else'));
+  assert.equal(after.lostKey, null);
+  assert.deepEqual(after.readSecret('accounts'), { list: [{ id: 'b' }] }, 'the new key works at the next start');
 });

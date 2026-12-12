@@ -1,0 +1,73 @@
+FastCompute V0.0.2.0 (Alpha)
+
+This is an Alpha: an early test version, so some things may not work yet.
+Please tell us when something goes wrong: in the app press Help, then
+Report a problem.
+
+What is new:
+
+- Faster response time: Private mode is now off at the start, so your PC
+  and the other PC talk straight to each other. A key press shows up right
+  away, instead of after about 1-2 seconds through Tor. If a router blocks
+  that, the app asks it to open a way in (like torrent apps do) or goes
+  through Tor by itself. The other PC can see your IP address (it can show
+  your city or area, but not your home). To hide it, turn on Private mode
+  ("Hide my IP") in Settings: it uses Tor, which is slower. Updating turns
+  Private mode off once, so turn it back on if you want it.
+- Use a rented graphics card from inside your computer: type
+  curl gpu.fastcompute.internal in its terminal to see how. It runs GPU
+  programs written in WGSL, not games or normal apps. You only pay for
+  the GPU-seconds your programs use.
+- Fair free credits: the free 200 credits come once per PC or phone (to
+  the first account that signs in on it), and once per Google account.
+  More accounts on the same PC or phone start with 0 credits.
+- New accounts get the credits they earn by sharing 24 hours later. Your
+  Wallet shows them as "on hold" until then. Once you have used
+  FastCompute on 7 different days, they come right away.
+- Accounts on the same PC or phone can't rent from each other.
+- No cheating: your app now checks how busy your rented PC really is, so a
+  host can only charge for real use. Credits got by cheating are taken
+  back. The first time you get a warning, the second time the account is
+  banned.
+- Internet is never charged: your rented PC always uses your own internet.
+- Phone ads: no limit on how many any more. Still one ad every 5 minutes.
+  After 3 hours of ads, the app asks "Still here?": tap Keep going.
+- Quantum-safe lock: the private connection between two PCs now also uses
+  ML-KEM-768, a new kind of lock that even future quantum computers can't
+  open. It is on when both PCs have V0.0.2.0 or newer.
+- Safer for hosts: mini-PCs now run with low rights on the host's PC. Even
+  if someone broke out of a mini-PC, they could not change the host's
+  files, settings or programs.
+- In Private mode, a host that just started sharing can take a few minutes
+  to reach. The app now says so instead of "Starting your mini-PC".
+- The FastCompute logo comes together when the app opens (on the phone
+  too). With "reduce motion" on in Windows, it just shows.
+- Cleaner screens: fewer words and numbers. Extra numbers are under a
+  "Details" link, the Rent filters under a "Filters" button, and the
+  longer explanations are in Help.
+- New Terms (version 0.1.3) with these rules: the app asks you to agree
+  when you sign in.
+
+Fixed:
+
+- Closing FastCompute twice right after an important fix went in could
+  take that fix out for good. Now only real crashes count.
+- An update that stopped half way (for example a power cut) could leave
+  FastCompute broken. Now the old files go only after the new ones are in.
+- The "please update" message sometimes ended with a web link instead of
+  its last words.
+- Getting Ubuntu ready now says when two parts don't fit together, instead
+  of blaming Ubuntu's download servers.
+- After you closed your rented PC's terminal or desktop, the "Starting
+  your computer" window could open it again by itself.
+
+Please update: V0.0.1.9 and older stop working with this version.
+
+A safety note:
+
+We built in as much safety as we could: locked mini-PCs, encrypted
+connections and rules against cheating. But no app can promise to be 100%
+safe, and FastCompute can not guarantee it either. Only share what you are
+okay with sharing, and never keep important or secret files on a rented PC.
+
+Your sign-in, settings and mini-PCs stay safe when you update.

@@ -88,15 +88,22 @@
     t.perHour = h('div', { class: 'cart-total-num num', id: 'cart-per-hour' });
     t.oneTime = h('div', { class: 'cart-total-num num', id: 'cart-one-time' });
     t.oneTimeRow = h('div', { class: 'cart-total' }, h('span', { class: 'cart-total-label', text: 'Paid once' }), t.oneTime);
+    // What each part costs, under Details (the totals above stay).
+    t.costList = h('div', { class: 'cart-costs', id: 'cart-costs' });
+    const costs = ui.details({ id: 'cart-costs-details' });
+    costs.body.append(t.costList);
     t.balance = h('p', { class: 'cart-balance', id: 'cart-balance' });
-    t.assemble = ui.button('Assemble', { kind: 'primary', id: 'cart-assemble', onClick: () => assemble(t.assemble) });
+    t.assemble = ui.button('Assemble', { kind: 'primary', id: 'cart-assemble', icon: 'box', onClick: () => assemble(t.assemble) });
     t.assemble.classList.add('cart-assemble-btn');
     t.more = ui.button('Add more parts', { kind: 'soft', id: 'cart-more', icon: 'plus', onClick: () => FC.goRent('all') });
     t.summary = h('section', { class: 'card cart-summary', id: 'cart-summary', aria: { label: 'Total' } },
-      h('h2', { class: 'cart-summary-title', text: 'Your new computer' }),
+      h('div', { class: 'cart-summary-head' },
+        h('span', { class: 'cart-summary-icon', aria: { hidden: 'true' } }, FC.icon('desktop')),
+        h('h2', { class: 'cart-summary-title', text: 'Your new computer' })),
       h('div', { class: 'cart-total' }, h('span', { class: 'cart-total-label', text: 'Every hour' }), t.perHour),
       t.oneTimeRow,
-      t.balance,
+      costs.el,
+      h('div', { class: 'cart-balance-row' }, h('span', { class: 'cart-balance-icon', aria: { hidden: 'true' } }, FC.icon('coin')), t.balance),
       t.assemble,
       t.more);
     t.body = h('div', { class: 'cart-layout' }, h('div', { class: 'cart-main' }, t.list, t.notes), t.summary);
@@ -119,7 +126,6 @@
     const icon = h('div', { class: 'cart-item-icon', aria: { hidden: 'true' } });
     const title = h('h3', { class: 'cart-item-title' });
     const spec = h('p', { class: 'cart-item-spec' });
-    const price = h('div', { class: 'cart-item-price num' });
     const amounts = h('div', { class: 'cart-amounts' });
     const fields = {};
     if (it.kind === 'pc') {
@@ -137,8 +143,8 @@
     const el = h('article', { class: 'card cart-item', data: { kind: it.kind } },
       icon,
       h('div', { class: 'cart-item-main' }, title, spec, amounts),
-      h('div', { class: 'cart-item-side' }, price, remove));
-    el.fcRefs = { icon, title, spec, price, fields, remove };
+      h('div', { class: 'cart-item-side' }, remove));
+    el.fcRefs = { icon, title, spec, fields, remove };
     return el;
   }
 
@@ -152,7 +158,6 @@
     }
     setText(x.title, words.title);
     setText(x.spec, words.spec);
-    setText(x.price, priceText(it));
     x.remove.title = `Remove ${words.title.toLowerCase()} from your cart`;
     const o = offerOf(it);
     const cap = obj(o && o.cap);
@@ -213,6 +218,13 @@
     setText(t.perHour, `${fmt.credits(cart.perHour)} credits per hour`);
     setText(t.oneTime, `${fmt.credits(cart.oneTime)} credits once`);
     show(t.oneTimeRow, cart.oneTime > 0);
+    const costs = cart.items.map((it) => [FC.cartItemText(it).title, priceText(it)]);
+    const costKey = JSON.stringify(costs);
+    if (t.costList.dataset.key !== costKey) {
+      t.costList.dataset.key = costKey;
+      t.costList.replaceChildren(...costs.map(([name, price]) => h('div', { class: 'cart-cost' },
+        h('span', { class: 'cart-cost-name', text: name }), h('span', { class: 'cart-cost-num num', text: price }))));
+    }
     setText(t.balance, `You have ${fmt.credits(s.user.credits)} credits.`);
   }
 

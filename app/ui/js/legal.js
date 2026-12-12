@@ -36,6 +36,12 @@
   }
   const legalState = () => (FC.state && FC.state.legal && typeof FC.state.legal === 'object' ? FC.state.legal : {});
 
+  // A bullet. "Label: text" bullets (e.g. "Hosts: Users who ...") show the label in bold; the words stay the same.
+  function bulletItem(text) {
+    const m = /^([A-Z][^:.!?]{0,38}[^\s:.!?]:)(\s+\S[\s\S]*)$/.exec(text);
+    return m ? h('li', null, h('strong', { class: 'legal-term', text: m[1] }), m[2]) : h('li', { text });
+  }
+
   // Plain text to paragraphs, headings ("1. ..."), short sub-headings and bullet lists ("  - ...", deeper = nested).
   function textBox(text, id, label) {
     const box = h('div', { class: 'legal-text', id, tabIndex: 0, role: 'document', aria: { label } });
@@ -50,14 +56,14 @@
             sub = h('ul', { class: 'legal-list legal-sublist' });
             item.appendChild(sub);
           }
-          sub.appendChild(h('li', { text: bullet[2] }));
+          sub.appendChild(bulletItem(bullet[2]));
           continue;
         }
         if (!list) {
           list = h('ul', { class: 'legal-list' });
           box.appendChild(list);
         }
-        item = h('li', { text: bullet[2] });
+        item = bulletItem(bullet[2]);
         list.appendChild(item);
         sub = null;
         continue;
@@ -275,13 +281,15 @@
   FC.showLicenses = async function () {
     const search = h('input', { class: 'text-input', type: 'search', id: 'licenses-search', placeholder: 'Search', autocomplete: 'off', aria: { label: 'Search the list' } });
     search.spellcheck = false;
+    const searchBox = h('div', { class: 'licenses-search' },
+      h('span', { class: 'licenses-search-icon', aria: { hidden: 'true' } }, FC.icon('search')), search);
     const count = h('p', { class: 'licenses-count', id: 'licenses-count', aria: { live: 'polite' } });
     const list = h('div', { class: 'licenses-list', id: 'licenses-list', aria: { label: 'Open-source programs' } },
       ui.skeleton(6, { avatar: false }));
     const detail = h('div', { class: 'license-detail', id: 'license-detail' });
     const body = h('div', { class: 'licenses' },
       h('p', { class: 'dialog-text', text: 'FastCompute is built with these open-source programs. Thank you!' }),
-      h('div', { class: 'licenses-panes' }, h('div', { class: 'licenses-left' }, search, count, list), detail));
+      h('div', { class: 'licenses-panes' }, h('div', { class: 'licenses-left' }, searchBox, count, list), detail));
     const d = FC.dialog({
       title: 'Open-source licenses',
       body,

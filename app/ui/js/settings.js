@@ -8,8 +8,13 @@
   // A username: 3-20 letters, numbers or _ (the engine and the hub check it too, and that it is free).
   const NAME_RULE = /^[A-Za-z0-9_]{3,20}$/;
 
-  function section(title, ...children) {
-    return h('section', { class: 'settings-section' }, h('h3', { class: 'settings-title', text: title }), children);
+  // A card: its heading (with a small icon), then the controls.
+  function section(title, icon, ...children) {
+    return h('section', { class: 'settings-section' },
+      h('h3', { class: 'settings-title' },
+        h('span', { class: 'settings-title-icon', aria: { hidden: 'true' } }, FC.icon(icon)),
+        h('span', { class: 'settings-title-text', text: title })),
+      children);
   }
 
   async function updateSettings(patch) {
@@ -25,7 +30,7 @@
     const privacy = ui.toggle({
       label: 'Hide my IP',
       icon: '',
-      sub: 'Private mode, uses Tor',
+      sub: 'Private mode: uses Tor, slower',
       id: 'set-private',
       onChange: (v) => updateSettings({ privateMode: v }),
     });
@@ -55,7 +60,9 @@
         refresh(FC.state);
       }, 'Asking Windows…').catch(() => {});
     });
-    const speedBox = h('div', { class: 'speed-box', id: 'set-speed' }, h('div', { class: 'speed-texts' }, speedTitle, speedNote), speedBtn);
+    const speedBox = h('div', { class: 'speed-box', id: 'set-speed' },
+      h('span', { class: 'speed-icon', aria: { hidden: 'true' } }, FC.icon('sparkle')),
+      h('div', { class: 'speed-texts' }, speedTitle, speedNote), speedBtn);
 
     const folderPath = h('div', { class: 'folder-path', id: 'set-folder-path' });
     const folderBtn = ui.button('Change', { kind: 'ghost', size: 'sm', icon: '', id: 'btn-settings-folder' });
@@ -63,7 +70,7 @@
     const folderRow = h(
       'div',
       { class: 'folder-row' },
-      h('span', { class: 'folder-icon', text: '', aria: { hidden: 'true' } }),
+      h('span', { class: 'folder-icon', aria: { hidden: 'true' } }, FC.icon('folder')),
       h('div', { class: 'folder-texts' }, h('span', { class: 'folder-label', text: 'Storage folder' }), folderPath),
       folderBtn,
     );
@@ -98,7 +105,7 @@
     const nameSwitch = ui.toggle({
       label: 'Show a username instead of my ID',
       id: 'set-public-name',
-      sub: 'People see your ID by default. Turn this on to show a name instead.',
+      sub: 'Others see your ID.',
       onChange: async (on) => {
         setNameError('');
         if (on) {
@@ -143,7 +150,7 @@
       if (e.key === 'Enter') submitName();
     });
     nameInput.addEventListener('input', () => setNameError(''));
-    const nameSection = section('Username', nameSwitch.el, nameBox);
+    const nameSection = section('Username', 'globe', nameSwitch.el, nameBox);
     nameSection.id = 'set-name-section';
 
     function paintName(s) {
@@ -164,7 +171,8 @@
         nameInput.value = saved;
       }
       const on = nameOn || !!saved;
-      nameSwitch.set(on, { sub: `People see Host #${u.alias || '????'} by default. Turn this on to show a name instead.` });
+      // With a saved username, the line under the box says "People see you as ...".
+      nameSwitch.set(on, { sub: saved ? '' : `Others see Host #${u.alias || '????'}.` });
       show(nameBox, on);
       setText(nameSaved, saved ? `People see you as ${saved}.` : '');
       show(nameSaved, !!saved);
@@ -193,8 +201,7 @@
       aboutVersion,
       h('div', { class: 'settings-account-actions' }, checkBtn),
       checkText,
-      h('p', { class: 'settings-note', text: 'What you agreed to, and the rules for every PC you rent or share:' }),
-      h('div', { class: 'settings-account-actions' }, termsBtn, rulesBtn, hostBtn, licensesBtn),
+      h('div', { class: 'settings-account-actions settings-links' }, termsBtn, rulesBtn, hostBtn, licensesBtn),
       h('p', { class: 'settings-note' }, 'Questions? Write to ', emailBtn),
       h('div', { class: 'settings-account-actions' }, helpBtn));
 
@@ -202,12 +209,12 @@
       'div',
       { class: 'settings-grid' },
       h('div', { class: 'settings-col' },
-        section('Privacy', privacy.el, privacyStatus, torProgress),
-        section('Account', account),
+        section('Privacy', 'shield', privacy.el, privacyStatus, torProgress),
+        section('Account', 'user', account),
         nameSection),
       h('div', { class: 'settings-col' },
-        section('This PC', autostart.el, speedBox, folderRow),
-        section('About', aboutRow)),
+        section('This PC', 'desktop', autostart.el, speedBox, folderRow),
+        section('About', 'info', aboutRow)),
     );
 
     function paintAccount(s) {
@@ -259,10 +266,10 @@
       let status;
       let mode;
       if (!privateOn || tor.state === 'off') {
-        status = 'Off — websites and hosts can see your IP';
+        status = 'Off — faster response time. The other PC can see your IP.';
         mode = 'off';
       } else if (tor.state === 'ready') {
-        status = 'On — your IP is hidden';
+        status = 'On — your IP is hidden (slower)';
         mode = 'ready';
       } else if (tor.state === 'error') {
         status = `Problem: ${tor.message || 'private mode could not start'}`;

@@ -1,6 +1,7 @@
 package com.fastcompute.app
 
 import com.fastcompute.app.data.Describe
+import com.fastcompute.app.data.DeviceCode
 import com.fastcompute.app.data.Format
 import com.fastcompute.app.data.Kinds
 import com.fastcompute.app.data.LedgerEntry
@@ -18,6 +19,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -238,6 +240,52 @@ class HubDataTest {
         assertEquals("Watched an ad", Describe.ledgerTitle(list[1], null))
         assertEquals("Welcome gift", Describe.ledgerTitle(list[2], null))
         assertEquals(false, list[2].isHours)
+    }
+
+    @Test
+    fun hubV14CreditsOnHoldTakenBackAndTheGift() {
+        // A new account's earnings wait 24 hours: their own line (not mixed with what already counts), the latest time.
+        val rows = JSONArray(
+            """[
+            {"delta_micro":300000,"reason":"earn","rental_id":"r1","at":"2026-12-11T10:02:00+00:00","hold_state":"held","hold_until":"2026-12-12T10:02:00+00:00"},
+            {"delta_micro":200000,"reason":"earn","rental_id":"r1","at":"2026-12-11T10:01:00+00:00","hold_state":"held","hold_until":"2026-12-12T10:01:00+00:00"},
+            {"delta_micro":100000,"reason":"earn","rental_id":"r1","at":"2026-12-10T09:00:00+00:00","hold_state":"released","hold_until":"2026-12-11T09:00:00+00:00"},
+            {"delta_micro":-4000000,"reason":"taken_back","at":"2026-12-11T11:00:00+00:00","hold_state":null}
+            ]""",
+        )
+        val grouped = LedgerEntry.group(LedgerEntry.parseList(rows))
+        assertEquals(listOf("taken_back", "earn", "earn"), grouped.map { it.reason })
+        assertEquals("Taken back (cheating)", Describe.ledgerTitle(grouped[0], null))
+        assertNull(grouped[0].hold)
+        val held = grouped[1]
+        assertEquals(LedgerEntry.HELD, held.hold)
+        assertEquals(500_000L, held.deltaMicro)
+        assertEquals(Times.parse("2026-12-12T10:02:00+00:00"), held.holdUntil)
+        assertEquals("released", grouped[2].hold)
+
+        val p = Profile.parse(
+            JSONObject(
+                """{"id":"u1","held_micro":500000,"held_next_at":"2026-12-12T10:01:00+00:00","held_until":"2026-12-12T10:02:00+00:00",
+                    "gift":{"given":false,"at":null,"note":"pc_used"},"new_account":true,"cheat_warned_at":"2026-12-11T11:00:00+00:00"}""",
+            ),
+        )
+        assertEquals(500_000L, p.heldMicro)
+        assertEquals(Times.parse("2026-12-12T10:02:00+00:00"), p.heldUntil)
+        assertEquals(false, p.giftGiven)
+        assertEquals(Profile.GIFT_PC_USED, p.giftNote)
+        assertEquals(Times.parse("2026-12-11T11:00:00+00:00"), p.cheatWarnedAt)
+        // Hubs before v14 send none of it.
+        val old = Profile.parse(JSONObject("""{"id":"u1"}"""))
+        assertNull(old.heldMicro)
+        assertNull(old.giftGiven)
+        assertNull(old.cheatWarnedAt)
+    }
+
+    @Test
+    fun thePhoneCodeIsTheSameScrambledFormAsThePcs() {
+        // SHA-256 of "fastcompute-pc-v1:" + the ID, like engine/machine.js (worked out with Node).
+        assertEquals("78b8efc403ba1d9fa262d7fae52f64ff2196a4e7e8da86c8b40dc8c4775f056c", DeviceCode.hash("android:3f2a9c1b7d4e5f60"))
+        assertNotEquals(DeviceCode.hash("android:3f2a9c1b7d4e5f60"), DeviceCode.hash("android:3f2a9c1b7d4e5f61"))
     }
 
     @Test

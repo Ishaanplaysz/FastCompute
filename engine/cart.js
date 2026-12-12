@@ -16,6 +16,9 @@ const isDesktop = (os) => ['ubuntu', 'ubuntu2604', 'ubuntu2610'].includes(os);
 const UBUNTU_NOT_READY = 'This PC can not get Ubuntu ready right now. Pick Alpine, or another PC.';
 const WAIT_RETRY_MS = 3 * 60 * 1000;
 const WAIT_TEXT = 'Waiting for a storage host. Your files stay on this PC.';
+// A rented computer sends GPU programs to its rented graphics card through gpu.fastcompute.internal (engine/vm/gpu-api.js).
+const GPU_NOTE = 'Your computer can send GPU programs to the graphics card: type curl gpu.fastcompute.internal in its terminal. '
+  + "Games and normal apps can't use it.";
 const round2 = (n) => Math.round(Number(n || 0) * 100) / 100;
 const sentence = (msg) => {
   const t = String(msg || 'Something went wrong').trim();
@@ -34,6 +37,7 @@ function warningsOf(items) {
     if (pc.diskGb < 10) out.push({ part: 'disk', level: 'warn', text: 'Your disk is small. Ubuntu needs at least 10 GB.' });
   }
   if (!items.some((i) => i.kind === 'gpu')) out.push({ part: 'gpu', level: 'info', text: 'No graphics card. That is fine for most things.' });
+  else out.push({ part: 'gpu', level: 'info', text: GPU_NOTE });
   if (!items.some((i) => i.kind === 'storage')) {
     out.push({ part: 'storage', level: 'info', text: 'No extra storage. Your files live on the PC disk only.' });
   }
@@ -298,7 +302,7 @@ class Cart {
 
   async noStorageHost() {
     const list = await this.engine.hub.rpc('list_offers', { p_kind: 'storage', p_need: null, p_limit: 5 }).catch(() => null);
-    return Array.isArray(list) && !list.some((o) => o.prices);
+    return Array.isArray(list) && !list.some((o) => o.prices && this.engine.canReach(o));
   }
 
   // ------------------------------------------------------------------ computers and waiting storage
