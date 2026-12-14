@@ -50,7 +50,17 @@ jobs:
             echo "::error::The SUPABASE_DB_URL secret is not set. Add it in Settings > Secrets and variables > Actions (see RELEASING.md)."
             exit 1
           fi
-          psql "$DB_URL" -v ON_ERROR_STOP=1 -q -f supabase/setup.sql
+          # setup.sql is one transaction, so a try that fails (a dropped connection, or apps keeping the tables busy)
+          # changes nothing and can simply be tried again.
+          for try in 1 2 3; do
+            if psql "$DB_URL" -v ON_ERROR_STOP=1 -q -f supabase/setup.sql; then
+              exit 0
+            fi
+            echo "::warning::Try $try of 3 failed (nothing was changed)."
+            if [ "$try" -lt 3 ]; then sleep 20; fi
+          done
+          echo "::error::The hub update failed 3 times (nothing was changed). See the errors above."
+          exit 1
 
       - name: Check the live hub
         run: |

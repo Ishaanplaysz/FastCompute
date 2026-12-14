@@ -57,7 +57,10 @@ completely safe workspace (see `SECURITY.md` and `legal/terms.txt`).
    `untagged-...` placeholder, and publishing then makes that the public tag and fails the hub check in step 9. When
    publishing through the API, send `tag_name` and `target_commitish` in the same PATCH as `draft: false`.
 9. Publishing the release starts the **Update the hub** workflow (Actions tab). It runs `supabase/setup.sql` on the
-   live hub and checks that `hub_info()` now says the new version. Then the apps see the update.
+   live hub and checks that `hub_info()` now says the new version. Then the apps see the update. While it runs (about
+   a minute), app calls wait for it. It first waits until none of the hub's tables is in use and takes them all at
+   once (an update that took them one by one died with "deadlock detected" on 12 Dec 2026), and it tries up to 3
+   times. Every try either fully happens or changes nothing, so if it still fails, press **Re-run jobs** on that run.
 
 ### When the installer upload is too slow
 

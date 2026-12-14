@@ -9,10 +9,60 @@
 --    (SECURITY DEFINER), which check auth.uid() and keep credits consistent.
 --  * Hosts and renters never learn each other's account. They only see device aliases
 --    (e.g. "Host #A7F3"), per-rental renter aliases and device public keys.
---  * The whole file is one transaction: an update either fully happens or changes nothing, and the hub keeps
---    serving apps while it runs (a few seconds).
+--  * The whole file is one transaction: an update either fully happens or changes nothing. App calls that come while
+--    it runs wait for it (about 50 s on Supabase from GitHub, see the lock right after "begin").
 
 begin;
+
+-- Updating a hub that apps are using (V0.0.2.0, 12 Dec 2026: the live update died with "deadlock detected").
+-- Changing a table needs it to itself for a moment. Every app call reads hub_meta first and then profiles, devices,
+-- ...; the update used to take the tables one after another in its own order, and an app call holding hub_meta while
+-- waiting for profiles, with the update holding profiles while waiting for hub_meta, waited for each other forever
+-- (Postgres then stopped the update). So the update first takes ALL tables in one go, and only when none of them is in
+-- use at that moment (nowait): if one is busy, it lets go of everything it got, waits a moment and tries again, so it
+-- never holds a table while waiting for another, and no app call can end up waiting for it in a circle. After 90 s of
+-- busy tables it waits in line normally (lock_timeout: 60 s more, then it stops without changing anything and can just
+-- be run again). App calls that come during the update wait for it (seconds). A brand-new hub has no tables yet.
+set local lock_timeout = '60s';
+set local statement_timeout = '5min';
+do $$
+declare
+  t text;
+  wanted text[] := array['hub_meta', 'profiles', 'ip_bans', 'devices', 'offers', 'rentals', 'usage_reports', 'ledger',
+    'inbox', 'consents', 'ad_claims', 'ad_strikes', 'ad_ssv_rewards', 'support_tickets', 'trust_events', 'package_log',
+    'public_name_log', 'pc_codes', 'pc_code_users', 'deleted_accounts', 'renter_reports', 'cheat_flags', 'relay_config',
+    'relay_tickets', 'relay_signals', 'relay_usage'];
+  have text[] := '{}';
+  stmt text;
+  tries int := 0;
+  give_up timestamptz := clock_timestamp() + interval '90 seconds';
+begin
+  foreach t in array wanted loop
+    if to_regclass('public.' || t) is not null then
+      have := have || format('public.%I', t);
+    end if;
+  end loop;
+  if cardinality(have) = 0 then
+    return;
+  end if;
+  stmt := 'lock table ' || array_to_string(have, ', ') || ' in access exclusive mode';
+  loop
+    tries := tries + 1;
+    begin
+      execute stmt || ' nowait';
+      exit;
+    exception when lock_not_available then
+      -- (Leaving this block let go of every table it got.)
+      if clock_timestamp() > give_up then
+        raise notice 'the hub''s tables stayed busy for 90 s (% tries): waiting in line for them', tries;
+        execute stmt;
+        exit;
+      end if;
+      perform pg_sleep(0.05 + random() * 0.2);
+    end;
+  end loop;
+  raise notice 'update: got all % tables (try %)', cardinality(have), tries;
+end $$;
 
 -- ===========================================================================
 -- Tables
