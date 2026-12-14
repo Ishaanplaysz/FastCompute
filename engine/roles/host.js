@@ -220,7 +220,9 @@ class HostRole extends EventEmitter {
     return false;
   }
 
-  // App quit or sign-out: stop mini-PCs but keep their disks (rentals continue after a restart).
+  // App quit or sign-out: stop mini-PCs but keep their disks (rentals continue after a restart). No new tunnels first:
+  // a renter whose mini-PC stops reconnects at once, and that must not start the mini-PC again (it then ran on after
+  // FastCompute closed, and the closing listener waited for that renter's tunnel for good).
   async stop() {
     this.started = false;
     if (this.prepTimer) clearTimeout(this.prepTimer);
@@ -229,10 +231,10 @@ class HostRole extends EventEmitter {
     if (this.stopBackups) this.stopBackups();
     this.stopReports = null;
     this.stopBackups = null;
+    await this.closeListener();
     const entries = [...this.vms.values()];
     this.vms.clear();
     await Promise.all(entries.map((e) => (e.retired ? e.retiring : this.stopVm(e))));
-    await this.closeListener();
     try {
       this.store?.close?.();
     } catch {
@@ -338,8 +340,8 @@ class HostRole extends EventEmitter {
   accept(socket) {
     socket.on('error', () => {});
     const identity = this.engine.identity;
-    if (!identity) {
-      socket.destroy();
+    if (!identity || !this.started) {
+      socket.destroy(); // (signed out, or FastCompute is closing: no new tunnels)
       return;
     }
     let rental = null;
@@ -393,6 +395,11 @@ class HostRole extends EventEmitter {
       sendStatus(stream, { ok: false, retry, message });
       stream.end();
     };
+    if (!this.started) {
+      // FastCompute closed (or signed out) while this tunnel was being set up: start nothing.
+      refuse('This PC is closing FastCompute. Try again in a moment.', true);
+      return;
+    }
     if (purpose.kind === 'ping') {
       sendStatus(stream, { ok: true });
       stream.end();

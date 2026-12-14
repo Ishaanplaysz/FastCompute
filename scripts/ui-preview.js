@@ -10,6 +10,8 @@
 // Default out folder: %LOCALAPPDATA%\FastCompute\dev\ui-shots. Quits by itself; hard timeout 7 minutes (--timeout ms).
 // --only step1,step2 runs some steps only. Always include signed-out (it opens the page) and, for the signed-in
 // steps, sign-in: without them the run just waits for the hard timeout.
+// --width/--height set the window size in CSS pixels (default 1100x760); --scale 2 saves sharper 2x screenshots;
+// --boxes also writes <name>.json per screenshot (visible buttons, inputs, headings, cards, labels and their boxes).
 const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -34,9 +36,13 @@ const WIDTH = Number(opt('width', 1100));
 const HEIGHT = Number(opt('height', 760));
 const HARD_TIMEOUT_MS = Number(opt('timeout', 420000));
 const ONLY = opt('only', '') ? new Set(opt('only', '').split(',')) : null;
+// --scale 2: sharper screenshots (WIDTH x HEIGHT CSS pixels at 2x, e.g. --width 1280 --height 800 gives 2560x1600)
+const SCALE = Math.min(4, Math.max(1, Number(opt('scale', 1)) || 1));
+// --boxes: also <name>.json per screenshot: the visible buttons, inputs, headings, cards and labels with their boxes.
+const BOXES = argv.includes('--boxes');
 
-// The real display is ~200%: force 1x so screenshots are exactly WIDTH x HEIGHT CSS pixels.
-app.commandLine.appendSwitch('force-device-scale-factor', '1');
+// The real display is ~200%: force a fixed scale so screenshots are exactly WIDTH x HEIGHT CSS pixels (times SCALE).
+app.commandLine.appendSwitch('force-device-scale-factor', String(SCALE));
 // Keep painting even when other windows cover the preview window.
 app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
 app.commandLine.appendSwitch('disable-renderer-backgrounding');
@@ -49,6 +55,20 @@ let win = null;
 let finished = false;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Makes the window's page area exactly w x h CSS pixels. Windows keeps a new window inside the screen's work area, and
+// at --scale 2 rounding can leave it 1 pixel off: resize again, nudged by the difference, until it fits.
+function fitContent(w, h) {
+  let [tw, th] = [w, h];
+  for (let i = 0; i < 4; i++) {
+    win.setContentSize(tw, th);
+    const [cw, ch] = win.getContentSize();
+    if (cw === w && ch === h) return;
+    tw += w - cw;
+    th += h - ch;
+  }
+  log(`(the page area is ${win.getContentSize().join('x')}, not ${w}x${h})`);
+}
 // If the console that started the preview goes away, writing to it fails (EPIPE). Without these, Electron shows an
 // error box that blocks everything, even the hard timeout.
 process.stdout.on('error', () => {});
@@ -269,6 +289,71 @@ function pageAudit() {
   return res;
 }
 
+// --boxes (runs in the page): the visible buttons, inputs, headings, cards and labels, each with its text and its box
+// in screenshot pixels (CSS pixels x devicePixelRatio), clipped to what can be seen (scrolling areas, the window).
+// Things behind a dialog or scrolled away are left out. For aiming zoom-ins in a video at the right button.
+function pageBoxes() {
+  const dpr = window.devicePixelRatio || 1;
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const KINDS = [
+    ['button', 'button, a[href], [role="button"], [role="tab"], [data-act], .nav-item, .segmented-item'],
+    ['input', 'input, select, textarea, [role="switch"], [role="checkbox"]'],
+    ['heading', 'h1, h2, h3, h4'],
+    ['card', '.offer, .rental, .share-card, .rec-card, .sys-card, .stat-tile, .cart-item, .wallet-hero, .wallet-earn-item, .faq-item, .account-switch-item, .block-card, .login-item, .dialog, .toast'],
+    ['label', 'label, .badge, .pill, .chip'],
+  ];
+  const kindOf = (el) => (KINDS.find(([, sel]) => el.matches(sel)) || [])[0];
+  const visible = (el) => {
+    if (!el.getClientRects().length || el.closest('.sr-only, .xterm-helpers, .xterm-accessibility, [hidden]')) return false;
+    for (let e = el; e && e !== document.documentElement; e = e.parentElement) {
+      const cs = getComputedStyle(e);
+      if (cs.visibility === 'hidden' || cs.display === 'none' || Number(cs.opacity) < 0.05) return false;
+    }
+    return true;
+  };
+  const clipped = (el) => {
+    const b = el.getBoundingClientRect();
+    let [l, t, r, btm] = [b.left, b.top, b.right, b.bottom];
+    for (let e = el.parentElement; e && e !== document.documentElement; e = e.parentElement) {
+      const cs = getComputedStyle(e);
+      if (/(auto|scroll|hidden|clip)/.test(`${cs.overflowX} ${cs.overflowY}`)) {
+        const p = e.getBoundingClientRect();
+        [l, t, r, btm] = [Math.max(l, p.left), Math.max(t, p.top), Math.min(r, p.right), Math.min(btm, p.bottom)];
+      }
+    }
+    [l, t, r, btm] = [Math.max(l, 0), Math.max(t, 0), Math.min(r, vw), Math.min(btm, vh)];
+    return r - l >= 2 && btm - t >= 2 ? { l, t, r, b: btm } : null;
+  };
+  const onTop = (el, c) => [[0.5, 0.5], [0.2, 0.5], [0.8, 0.5], [0.5, 0.25], [0.5, 0.75]].some(([fx, fy]) => {
+    const hit = document.elementFromPoint(Math.min(vw - 1, c.l + (c.r - c.l) * fx), Math.min(vh - 1, c.t + (c.b - c.t) * fy));
+    return !!hit && (hit === el || el.contains(hit) || hit.contains(el) || (hit.tagName === 'LABEL' && hit.htmlFor === el.id));
+  });
+  const textOf = (el) => {
+    if (el.matches('input[type="checkbox"], input[type="radio"]')) {
+      const l = el.id ? document.querySelector(`label[for="${CSS.escape(el.id)}"]`) : null;
+      return `${(l && l.innerText) || el.getAttribute('aria-label') || ''} (${el.checked ? 'on' : 'off'})`;
+    }
+    if (el.matches('input, textarea')) return el.value || el.placeholder || el.getAttribute('aria-label') || '';
+    if (el.matches('select')) return (el.selectedOptions[0] && el.selectedOptions[0].textContent) || el.getAttribute('aria-label') || '';
+    return el.innerText || el.getAttribute('aria-label') || el.title || '';
+  };
+  const out = [];
+  for (const el of document.querySelectorAll(KINDS.map(([, sel]) => sel).join(', '))) {
+    if (!visible(el)) continue;
+    const c = clipped(el);
+    if (!c || !onTop(el, c)) continue;
+    const text = textOf(el).replace(/\s+/g, ' ').trim();
+    if (!text) continue;
+    const item = { text: text.length > 160 ? `${text.slice(0, 157)}...` : text, kind: kindOf(el) };
+    if (el.id) item.id = el.id;
+    if (el.disabled) item.disabled = true;
+    Object.assign(item, { x: Math.round(c.l * dpr), y: Math.round(c.t * dpr), w: Math.round((c.r - c.l) * dpr), h: Math.round((c.b - c.t) * dpr) });
+    out.push(item);
+  }
+  return out;
+}
+
 function pixelStats(img) {
   const { width, height } = img.getSize();
   const buf = img.toBitmap();
@@ -310,6 +395,14 @@ async function shot(name, note) {
   }
   const contentPct = pixelStats(img);
   report.shots.push({ name, file, width, height, note: note || '', contentPct, audit });
+  if (BOXES) {
+    try {
+      const items = await js(`(${pageBoxes.toString()})()`);
+      fs.writeFileSync(path.join(OUT, `${name}.json`), JSON.stringify({ image: `${name}.png`, width, height, scale: SCALE, items }, null, 1));
+    } catch (e) {
+      problem(`${name}: boxes failed: ${e.message}`);
+    }
+  }
   const flags = [];
   if (audit && !audit.error) {
     if (audit.cut.length) flags.push(`cut: ${audit.cut.join(' | ')}`);
@@ -1194,7 +1287,7 @@ async function tour() {
     report.checks.updateInstalling = await js(`document.getElementById('update-installing').textContent`);
     await waitShown('.dialog-whats-new #btn-whats-new-ok', 15000);
     report.checks.whatsNew = await js(`({ title: document.querySelector('.dialog-whats-new .dialog-title').textContent, notes: document.getElementById('whats-new-notes').textContent, version: FC.state.app.version })`);
-    await shot('94-whats-new', "after the update: What's new in V0.0.1.5");
+    await shot('94-whats-new', "after the update: What's new in V0.0.2.0");
     await click('#btn-whats-new-ok');
     await waitGone('.dialog-whats-new');
     await waitFor(`FC.state.whatsNew === null`, 'whatsNew.seen');
@@ -1361,7 +1454,7 @@ async function tour() {
   // The "Starting your computer" window (boot.html, demo add-on js/boot-mock.js) at its own size: before the screen
   // shows anything, Alpine starting, Ubuntu's one-time setup, a host too old to show its screen, a failed start, ready.
   await step('boot', async () => {
-    win.setContentSize(900, 640);
+    fitContent(900, 640);
     const bootPage = async (id, at) => {
       await win.loadURL(`fc://app/boot.html?mock=1&id=${id}&at=${at}`);
       await waitFor(`(document.getElementById('boot-pct') && document.getElementById('boot-pct').textContent !== '0%')
@@ -1410,7 +1503,7 @@ async function tour() {
       report.checks.bootLogin = await js(`document.getElementById('boot-login').innerText.replace(/\\s+/g, ' ')`);
       await shot('97-boot-ready-login', 'ready: the login (Username fc, Password shown, Copy) + Open my computer');
     } finally {
-      win.setContentSize(WIDTH, HEIGHT);
+      fitContent(WIDTH, HEIGHT);
     }
   });
 }
@@ -1425,6 +1518,8 @@ app.whenReady().then(async () => {
     height: HEIGHT,
     useContentSize: true,
     resizable: false,
+    // At --scale 2 a 1280x800 window is as big as this PC's screen: Windows shrinks a window with a title bar to fit.
+    frame: SCALE <= 1,
     show: false,
     skipTaskbar: true,
     autoHideMenuBar: true,
@@ -1433,6 +1528,7 @@ app.whenReady().then(async () => {
     webPreferences: { contextIsolation: true, sandbox: true, nodeIntegration: false, backgroundThrottling: false },
   });
   win.setMenu(null);
+  fitContent(WIDTH, HEIGHT);
   const wc = win.webContents;
   wc.on('console-message', (...args) => {
     const e = args[0];

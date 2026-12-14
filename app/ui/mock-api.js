@@ -50,7 +50,9 @@
 
   // Updates (update.*): the demo's newer version, and how the download goes.
   const noUpdate = () => ({ state: 'none', version: null, notes: null, sizeMb: null, progress: 0, message: null, later: false, busyHosting: 0 });
-  const NEXT = { version: '0.0.1.8', sizeMb: 92, notes: 'Rented PCs start faster.\nThe Rent page shows more hosts at once.\nFixed: the wallet sometimes showed 0 credits for a moment.' };
+  // The demo's update screens walk the real step to the public version: V0.0.1.9 -> V0.0.2.0 with its own notes.
+  const NEXT = { version: '0.0.2.0', sizeMb: 386, notes: 'Faster response time: Private mode is now off at the start, so your PC and the other PC talk straight to each other. To hide your IP, turn on Private mode ("Hide my IP") in Settings.\nUse a rented graphics card from inside your computer: type curl gpu.fastcompute.internal in its terminal.\nFair free credits: the free 200 credits come once per PC or phone, and once per Google account.\nQuantum-safe lock: the connection between two PCs also uses ML-KEM-768.\nSafer for hosts: mini-PCs now run with low rights on the host\'s PC.' };
+  const BEFORE_NEXT = '0.0.1.9';
   let newer = null; // the version update.check finds (null = this is the newest)
   let updateWhen = 'now';
   let downloadStep = 20; // percent per second (0 = stays where it is, for screenshots)
@@ -67,9 +69,9 @@
   function baseState() {
     return {
       ready: false,
-      app: { version: '0.0.1.7', hotfix: null },
-      hub: { mode: 'local', connected: true, status: 'ok', version: 10 },
-      support: { state: 'ok', latest: '0.0.1.7', min: '0.0.1.4', message: null },
+      app: { version: '0.0.2.0', hotfix: null },
+      hub: { mode: 'local', connected: true, status: 'ok', version: 14 },
+      support: { state: 'ok', latest: '0.0.2.0', min: '0.0.2.0', message: null },
       update: noUpdate(),
       whatsNew: null,
       hotfixNotice: null,
@@ -90,7 +92,7 @@
       hosting: [],
       storage: { files: [], usedGb: 0, quotaGb: 0 },
       settings: { startWithWindows: true, privateMode: false, publicName: null },
-      legal: { termsVersion: '0.1.2', rulesVersion: '2', hostVersion: '1', termsNeeded: false, hostNeeded: false },
+      legal: { termsVersion: '0.1.3', rulesVersion: '2', hostVersion: '1', termsNeeded: false, hostNeeded: false },
       blocked: null,
     };
   }
@@ -107,9 +109,9 @@
   const PRICE_MAX = 100;
   // Terms and Privacy, the rules and the host rules (like the engine: no sign-in without the Terms, no PC start
   // without the rules, no share turned on without the host rules).
-  const LEGAL = { termsVersion: '0.1.2', rulesVersion: '2', hostVersion: '1' };
+  const LEGAL = { termsVersion: '0.1.3', rulesVersion: '2', hostVersion: '1' };
   const DEMO_LEGAL = {
-    termsText: 'FastCompute - Terms and Privacy (demo copy)\nVersion 0.1.2\n\n1. What FastCompute is\nPeople share spare computer power and rent it with credits.\n  - Credits and Bonus hours have no money value.\n  - Be kind and follow the rules.\n\n2. Privacy\nWe keep only what the app needs to work.',
+    termsText: 'FastCompute - Terms and Privacy (demo copy)\nVersion 0.1.3\n\n1. What FastCompute is\nPeople share spare computer power and rent it with credits.\n  - Credits and Bonus hours have no money value.\n  - Be kind and follow the rules.\n\n2. Privacy\nWe keep only what the app needs to work.',
     rulesTitle: 'Before you start: the FastCompute rules',
     rulesText: 'By clicking "Agree", I agree that I will not use FastCompute to run, store or share:\n  - anything illegal,\n  - harmful AI deepfakes (fake photos, videos or voices of real people), or\n  - crypto-mining apps or tools.',
     hostTitle: 'Before you share this PC',
@@ -718,6 +720,8 @@
       signIn('Sam Rivera', 'sam.rivera@gmail.com');
       torReady();
       newer = NEXT;
+      state.app.version = BEFORE_NEXT;
+      state.support = { state: 'ok', latest: NEXT.version, min: '0.0.1.9', message: null };
       state.update = Object.assign(noUpdate(), NEXT, { state: 'available' });
     },
     // The same, while 2 people use this PC: updating now stops their PCs.
@@ -741,9 +745,9 @@
       signIn('Sam Rivera', 'sam.rivera@gmail.com');
       torReady();
       newer = NEXT;
-      state.app.version = '0.0.1.2';
-      state.support = { state: 'out_of_support', latest: NEXT.version, min: '0.0.1.4',
-        message: `This version of FastCompute (V0.0.1.2) is out of support and can't be used any more. Please update to V${NEXT.version}.` };
+      state.app.version = '0.0.1.8';
+      state.support = { state: 'out_of_support', latest: NEXT.version, min: '0.0.2.0',
+        message: `This version of FastCompute (V0.0.1.8) is out of support and can't be used any more. Please update to V${NEXT.version}.` };
       state.update = Object.assign(noUpdate(), NEXT, { state: 'available' });
     },
     // Known problems from GitHub: one banner each.
@@ -759,7 +763,7 @@
     whatsnew() {
       signIn('Sam Rivera', 'sam.rivera@gmail.com');
       torReady();
-      state.whatsNew = { version: '0.0.1.7', notes: 'New: a cart. Add a PC, a graphics card and storage, then press Assemble to build your own computer.\nPick a system for it: Terminal, Ubuntu Linux or Alpine Linux.\nStorage is now paid once per GB, not every day.\nPrices have a top limit: the most is 100 credits.\nYou can show a username instead of your ID (Settings).' };
+      state.whatsNew = { version: NEXT.version, notes: NEXT.notes };
     },
     // An important fix (hotfix 1) went in by itself: the "Important notice" once, and Settings shows the hotfix.
     hotfix() {

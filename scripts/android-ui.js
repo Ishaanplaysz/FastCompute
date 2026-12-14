@@ -36,7 +36,8 @@ function parse(xml) {
   const nodes = [];
   for (const m of xml.matchAll(/<node\s([^>]*?)\/?>/g)) {
     const a = {};
-    for (const kv of m[1].matchAll(/([\w-]+)="([^"]*)"/g)) a[kv[1]] = decode(kv[2]);
+    // Newer Android writes a value that contains " in single quotes (text='What does "Keep my files" do?').
+    for (const kv of m[1].matchAll(/([\w-]+)=(?:"([^"]*)"|'([^']*)')/g)) a[kv[1]] = decode(kv[2] ?? kv[3]);
     const b = /\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]/.exec(a.bounds || '');
     if (b) {
       const [x1, y1, x2, y2] = b.slice(1).map(Number);

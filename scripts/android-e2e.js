@@ -60,12 +60,15 @@ const shot = (file, { audit = true } = {}) => {
   if (!audit) return;
   // The brief: no emojis anywhere in the app, no Cash credits (hub v4), and Cash hours are called Bonus hours.
   try {
-    for (const n of ui.dump()) {
+    const nodes = ui.dump();
+    for (const n of nodes) {
       if (n.package && n.package !== PKG) continue;
       const text = `${n.text || ''} ${n['content-desc'] || ''}`;
       if (/\p{Extended_Pictographic}/u.test(text)) emojiSeen.push(`${file}: ${text.trim()}`);
       if (/\bcash\b/i.test(text)) cashSeen.push(`${file}: ${text.trim()}`);
     }
+    // The screen's nodes next to the picture, like --tour (where each button and text is, in screenshot pixels).
+    fs.writeFileSync(path.join(OUT, file.replace(/\.png$/, '.json')), JSON.stringify({ screen: screenNow(), nodes: nodes.filter((n) => n.package === PKG) }));
   } catch {
     // ignore
   }
@@ -1954,6 +1957,43 @@ async function adSafetyChecks(hub) {
   await ui.waitFor((ns) => ui.find(ns, 'signin_google') || ui.find(ns, 'tab_market'), { timeout: 30_000 }).catch(() => null);
 }
 
+/**
+ * Me > "Delete my account" opens the website's page about it in the browser (app stores ask for this), and Help shows
+ * the questions bundled from support/help.txt (the newest has the graphics-card question).
+ */
+async function deleteAccountAndHelpChecks() {
+  let nodes;
+  tapNow('tab_me');
+  await ui.sleep(1500);
+  ({ nodes } = await scrollTo('open_delete_account'));
+  shot('39a-me-delete-account.png');
+  tapNow('open_delete_account');
+  // A fresh browser may ask its own first-run questions first: skip them.
+  const page = await waitUntil('the delete-account page opens in the browser', async () => {
+    const ns = ui.dump();
+    const skip = ns.find((n) => n.package !== PKG && /^(Accept & continue|Use without an account|No thanks|Got it)$/.test(n.text || ''));
+    if (skip) {
+      ui.tapAt(skip.x, skip.y);
+      return null;
+    }
+    return ns.some((n) => n.package !== PKG && /Delete your FastCompute account/.test(`${n.text || ''} ${n['content-desc'] || ''}`)) ? ns : null;
+  }, 45_000).catch(() => null);
+  await ui.sleep(1500);
+  shot('39b-delete-account-page.png', { audit: false });
+  check('Me > "Delete my account" opens the website\'s "Delete your FastCompute account" page', page, page ? '' : topActivity());
+  ui.key('KEYCODE_BACK');
+  await ui.waitFor('tab_me', { timeout: 20_000 });
+  ({ nodes } = await scrollTo('open_help'));
+  tapNow('open_help');
+  ({ nodes } = await ui.waitFor('help_question', { timeout: 15_000 }));
+  await ui.sleep(800);
+  nodes = ui.dump();
+  shot('39c-help.png');
+  check('Help shows the newest questions (the graphics-card question)', ui.find(nodes, /graphics card I rented/), texts(nodes, /\?$/).join(' | '));
+  tapNow('help_close');
+  await ui.waitFor('tab_me', { timeout: 15_000 });
+}
+
 /** Help > "Check my connection": five checks with a dot and simple words, "Check again", and "Email us" when one fails. */
 async function connectionCheckChecks() {
   let nodes;
@@ -2117,6 +2157,7 @@ async function adsRun(hub) {
   ({ nodes } = await openDeveloper(ui.find(ui.dump(), 'app_title') ? 'app_title' : 'screen_title'));
   await devLogin(APP_USER);
   await ui.waitFor('tab_market', { timeout: 40_000 });
+  await deleteAccountAndHelpChecks();
   await connectionCheckChecks();
   await resumeRetryChecks();
   if (!args.includes('--skip-google')) await signInStaysAwake();

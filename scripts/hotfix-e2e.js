@@ -7,7 +7,9 @@
 //     again and puts it in again;
 //  3. a broken hotfix 2 (the engine can not start with it): the app restarts, the engine fails, FastCompute takes the fix
 //     back out by itself and starts again on hotfix 1 (notice: taken back out). Hotfix 2 is never downloaded again.
-// Run: node scripts\dev.mjs node scripts\hotfix-e2e.js <FastCompute-Setup-V<version>.exe>
+// Run: node scripts\dev.mjs node scripts\hotfix-e2e.js <FastCompute-Setup-V<version>.exe> [--real <folder>]
+// --real <folder>: instead of 1-3, the real hotfix that make-hotfix.js made (its signed hotfix.json, the signature and
+// the files, exactly as they go on the release): it goes in, every file matches, its notes show, and it stays.
 // Needs %LOCALAPPDATA%\FastCompute\release-keys\update-signing-private.pem (the app only trusts hotfixes signed with it).
 // Installs a test copy in %TEMP%\fc-hotfix-test with its own data folder (its setup and uninstaller get it too), keeps the
 // real install's Windows registration (uninstall entry + Start menu shortcut) aside and restores it at the end (the
@@ -25,6 +27,8 @@ const { startHub } = require(path.join(ROOT, 'hub-local', 'server.js'));
 const SETUP = process.argv[2];
 if (!SETUP || !fs.existsSync(SETUP)) throw new Error('usage: hotfix-e2e.js <FastCompute-Setup-V<version>.exe>');
 const VERSION = /V([\d.]+)\.exe$/.exec(SETUP)[1];
+const realArg = process.argv.indexOf('--real');
+const REAL = realArg > 0 && process.argv[realArg + 1] ? path.resolve(process.argv[realArg + 1]) : null;
 // %TEMP% can be an 8.3 short path (C:\Users\DNANDA~1\...) while Windows names running programs by their long path
 // (C:\Users\dnandargi\...): the test folder is the long one, so the test copy's processes can be found.
 const TMP = os.tmpdir();
@@ -191,7 +195,17 @@ function releaseServer() {
     files.set(`/releases/download/V${VERSION}/hotfix.json`, json);
     files.set(`/releases/download/V${VERSION}/hotfix.json.sig`, Buffer.from(crypto.sign('sha256', json, key).toString('base64')));
   };
-  return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({ server, publish, hits, url: `http://127.0.0.1:${server.address().port}` })));
+  // --real: a folder made by make-hotfix.js, served as it is (its own signature, checked by the app's built-in key).
+  const publishDir = (dir) => {
+    const json = fs.readFileSync(path.join(dir, 'hotfix.json'));
+    const hf = JSON.parse(json.toString('utf8'));
+    if (hf.version !== VERSION) throw new Error(`${dir} is a hotfix for V${hf.version}, not V${VERSION}`);
+    for (const f of hf.files) files.set(`/releases/download/V${VERSION}/${f.asset}`, fs.readFileSync(path.join(dir, f.asset)));
+    files.set(`/releases/download/V${VERSION}/hotfix.json`, json);
+    files.set(`/releases/download/V${VERSION}/hotfix.json.sig`, fs.readFileSync(path.join(dir, 'hotfix.json.sig')));
+    return hf;
+  };
+  return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({ server, publish, publishDir, hits, url: `http://127.0.0.1:${server.address().port}` })));
 }
 
 const inApp = (p) => path.join(RES, ...p.split('/'));
@@ -209,6 +223,37 @@ const appLog = () => {
     return '';
   }
 };
+
+// --real: the real hotfix on the installed copy (signed in as hftest, no hotfix yet).
+async function realRun(rel) {
+  const hf = rel.publishDir(REAL);
+  const t1 = Date.now();
+  log(`published the real hotfix ${hf.number}: ${hf.files.map((f) => f.path).join(', ')}; waiting for the app to get it and restart by itself`);
+  const call = await control(t1, 4 * 60_000);
+  let s = await waitFor(`hotfix ${hf.number} in the state (signed in again)`, async () => {
+    const st = await call('app.getState');
+    return st.app.hotfix === hf.number && st.user ? st : null;
+  }, 60_000);
+  check(`the app restarted by itself with the real hotfix ${hf.number} in`, s.app.hotfix === hf.number && s.user && s.user.name === 'hftest',
+    `hotfix ${s.app.hotfix}, ${s.user && s.user.name}`);
+  const wrong = hf.files.filter((f) => {
+    const b = readApp(f.path);
+    return !b || sha(b) !== f.sha256;
+  }).map((f) => f.path);
+  check('every file of the hotfix is in the installed app, byte for byte', wrong.length === 0, wrong.join(', '));
+  check('"Important notice" with the hotfix\'s notes', s.hotfixNotice && s.hotfixNotice.kind === 'applied' && s.hotfixNotice.number === hf.number
+    && s.hotfixNotice.notes === hf.notes, JSON.stringify(s.hotfixNotice));
+  const kept = await waitFor(`hotfix ${hf.number} to stay (15 seconds of running fine)`, async () => {
+    const st = readJson(path.join(HOTFIX, 'state.json'));
+    return st && !st.trial && st.current && st.current.number === hf.number ? st : null;
+  }, 3 * 60_000, 2000);
+  check('after 15 seconds of running fine the hotfix stays (backup removed)', kept && !fs.existsSync(path.join(HOTFIX, 'backup', String(hf.number))));
+  await call('hotfix.noticeSeen');
+  s = await call('app.getState');
+  check('still signed in with the hotfix; the notice is gone after OK', s.user && s.app.hotfix === hf.number && s.hotfixNotice === null);
+  const text = appLog();
+  check('the app log tells the story', text.includes(`hotfix ${hf.number}: put in`) && text.includes(`hotfix ${hf.number}: FastCompute runs fine with it`));
+}
 
 async function main() {
   if ((await stopTestProcesses('left from an earlier run')).length) throw new Error(`a test copy still runs from ${BASE}`);
@@ -263,99 +308,102 @@ async function main() {
     check('the installed app runs, no hotfix yet', s.app.version === VERSION && s.app.hotfix === null && s.hotfixNotice === null,
       `V${s.app.version}, hotfix ${s.app.hotfix}, notice ${JSON.stringify(s.hotfixNotice)}`);
 
-    // ---- 1. a good hotfix
-    const help0 = readApp('support/help.txt').toString('utf8');
-    const help1 = `${help0.trimEnd()}\n\nQ: HOTFIX-E2E question\nA: HOTFIX-E2E-1 answer\n`;
-    const marker1 = "'use strict';\nmodule.exports = 'hotfix e2e 1';\n";
-    const notes1 = 'Fixed: a test problem (hotfix e2e 1).\nThis line is the second line of the notes.';
-    const t1 = Date.now();
-    rel.publish(1, { 'support/help.txt': help1, 'engine/hotfix-e2e-marker.js': marker1 }, notes1);
-    log('published hotfix 1; waiting for the app to get it and restart by itself');
-    call = await control(t1, 4 * 60_000);
-    s = await waitFor('hotfix 1 in the state (signed in again)', async () => {
-      const st = await call('app.getState');
-      return st.app.hotfix === 1 && st.user ? st : null;
-    }, 60_000);
-    check('the app restarted by itself with hotfix 1 in', s.app.hotfix === 1 && s.user && s.user.name === 'hftest', `hotfix ${s.app.hotfix}, ${s.user && s.user.name}`);
-    const help = await call('support.help');
-    check('the fixed file is in use (help text)', help.faq.some((q) => q.a === 'HOTFIX-E2E-1 answer'));
-    check('the added file is there', String(readApp('engine/hotfix-e2e-marker.js')) === marker1);
-    check('"Important notice" with what was fixed', s.hotfixNotice && s.hotfixNotice.kind === 'applied' && s.hotfixNotice.number === 1 && s.hotfixNotice.notes === notes1,
-      JSON.stringify(s.hotfixNotice));
-    const st1 = readJson(path.join(HOTFIX, 'state.json'));
-    check('hotfix 1 is on trial first, with a backup', st1 && st1.trial && st1.trial.number === 1 && fs.existsSync(path.join(HOTFIX, 'backup', '1', 'list.json')),
-      JSON.stringify(st1 && st1.trial));
-    const kept = await waitFor('hotfix 1 to stay (15 seconds of running fine)', async () => {
-      const st = readJson(path.join(HOTFIX, 'state.json'));
-      return st && !st.trial && st.current && st.current.number === 1 ? st : null;
-    }, 3 * 60_000, 2000);
-    check('after 15 seconds of running fine hotfix 1 stays (backup removed)', kept && !fs.existsSync(path.join(HOTFIX, 'backup', '1')));
-    await call('hotfix.noticeSeen');
-    s = await call('app.getState');
-    check('the notice is gone after OK', s.hotfixNotice === null);
+    if (REAL) await realRun(rel);
+    else {
+      // ---- 1. a good hotfix
+      const help0 = readApp('support/help.txt').toString('utf8');
+      const help1 = `${help0.trimEnd()}\n\nQ: HOTFIX-E2E question\nA: HOTFIX-E2E-1 answer\n`;
+      const marker1 = "'use strict';\nmodule.exports = 'hotfix e2e 1';\n";
+      const notes1 = 'Fixed: a test problem (hotfix e2e 1).\nThis line is the second line of the notes.';
+      const t1 = Date.now();
+      rel.publish(1, { 'support/help.txt': help1, 'engine/hotfix-e2e-marker.js': marker1 }, notes1);
+      log('published hotfix 1; waiting for the app to get it and restart by itself');
+      call = await control(t1, 4 * 60_000);
+      s = await waitFor('hotfix 1 in the state (signed in again)', async () => {
+        const st = await call('app.getState');
+        return st.app.hotfix === 1 && st.user ? st : null;
+      }, 60_000);
+      check('the app restarted by itself with hotfix 1 in', s.app.hotfix === 1 && s.user && s.user.name === 'hftest', `hotfix ${s.app.hotfix}, ${s.user && s.user.name}`);
+      const help = await call('support.help');
+      check('the fixed file is in use (help text)', help.faq.some((q) => q.a === 'HOTFIX-E2E-1 answer'));
+      check('the added file is there', String(readApp('engine/hotfix-e2e-marker.js')) === marker1);
+      check('"Important notice" with what was fixed', s.hotfixNotice && s.hotfixNotice.kind === 'applied' && s.hotfixNotice.number === 1 && s.hotfixNotice.notes === notes1,
+        JSON.stringify(s.hotfixNotice));
+      const st1 = readJson(path.join(HOTFIX, 'state.json'));
+      check('hotfix 1 is on trial first, with a backup', st1 && st1.trial && st1.trial.number === 1 && fs.existsSync(path.join(HOTFIX, 'backup', '1', 'list.json')),
+        JSON.stringify(st1 && st1.trial));
+      const kept = await waitFor('hotfix 1 to stay (15 seconds of running fine)', async () => {
+        const st = readJson(path.join(HOTFIX, 'state.json'));
+        return st && !st.trial && st.current && st.current.number === 1 ? st : null;
+      }, 3 * 60_000, 2000);
+      check('after 15 seconds of running fine hotfix 1 stays (backup removed)', kept && !fs.existsSync(path.join(HOTFIX, 'backup', '1')));
+      await call('hotfix.noticeSeen');
+      s = await call('app.getState');
+      check('the notice is gone after OK', s.hotfixNotice === null);
 
-    // ---- 2. the same version installed again: its setup puts its own files back
-    if ((await stopTestProcesses('before installing the same version again')).length) throw new Error('the app did not close');
-    log('installing the same setup again over it');
-    const re = spawnSync(SETUP, INSTALL_ARGS, { env, stdio: 'ignore' });
-    realShortcutBack();
-    check('the same version installed again: its own files are back', re.status === 0
-      && String(readApp('support/help.txt')) === help0 && readApp('engine/hotfix-e2e-marker.js') === null, `exit ${re.status}`);
-    const t3 = Date.now();
-    const stateFile = path.join(HOTFIX, 'state.json');
-    spawn(path.join(APP, 'FastCompute.exe'), ['--hidden'], { env, detached: true, stdio: 'ignore' }).unref();
-    const st3 = await waitFor('hotfix 1 to go in again', () => {
-      const st = readJson(stateFile);
-      return st && st.trial && st.trial.number === 1 && st.trial.copied && fs.statSync(stateFile).mtimeMs > t3 ? st : null;
-    }, 4 * 60_000);
-    check('the app noticed, got hotfix 1 again and put it in again (fresh, not on top of the lost one)',
-      st3.trial.prev === null && st3.current.number === 1, JSON.stringify({ trial: st3.trial, event: st3.event && st3.event.kind }));
-    call = await control(fs.statSync(stateFile).mtimeMs, 2 * 60_000);
-    s = await waitFor('hotfix 1 in the state again', async () => {
-      const st = await call('app.getState');
-      return st.app.hotfix === 1 ? st : null;
-    }, 60_000);
-    const helpAgain = await call('support.help');
-    check('hotfix 1 works again (help text and the added file)', helpAgain.faq.some((q) => q.a === 'HOTFIX-E2E-1 answer')
-      && String(readApp('engine/hotfix-e2e-marker.js')) === marker1);
-    check('the app log says why', /hotfix 1: its files are not in FastCompute any more/.test(appLog()));
-    await waitFor('hotfix 1 to stay again', () => {
-      const st = readJson(stateFile);
-      return st && !st.trial && st.current && st.current.number === 1 ? st : null;
-    }, 3 * 60_000, 2000);
-    await call('hotfix.noticeSeen');
+      // ---- 2. the same version installed again: its setup puts its own files back
+      if ((await stopTestProcesses('before installing the same version again')).length) throw new Error('the app did not close');
+      log('installing the same setup again over it');
+      const re = spawnSync(SETUP, INSTALL_ARGS, { env, stdio: 'ignore' });
+      realShortcutBack();
+      check('the same version installed again: its own files are back', re.status === 0
+        && String(readApp('support/help.txt')) === help0 && readApp('engine/hotfix-e2e-marker.js') === null, `exit ${re.status}`);
+      const t3 = Date.now();
+      const stateFile = path.join(HOTFIX, 'state.json');
+      spawn(path.join(APP, 'FastCompute.exe'), ['--hidden'], { env, detached: true, stdio: 'ignore' }).unref();
+      const st3 = await waitFor('hotfix 1 to go in again', () => {
+        const st = readJson(stateFile);
+        return st && st.trial && st.trial.number === 1 && st.trial.copied && fs.statSync(stateFile).mtimeMs > t3 ? st : null;
+      }, 4 * 60_000);
+      check('the app noticed, got hotfix 1 again and put it in again (fresh, not on top of the lost one)',
+        st3.trial.prev === null && st3.current.number === 1, JSON.stringify({ trial: st3.trial, event: st3.event && st3.event.kind }));
+      call = await control(fs.statSync(stateFile).mtimeMs, 2 * 60_000);
+      s = await waitFor('hotfix 1 in the state again', async () => {
+        const st = await call('app.getState');
+        return st.app.hotfix === 1 ? st : null;
+      }, 60_000);
+      const helpAgain = await call('support.help');
+      check('hotfix 1 works again (help text and the added file)', helpAgain.faq.some((q) => q.a === 'HOTFIX-E2E-1 answer')
+        && String(readApp('engine/hotfix-e2e-marker.js')) === marker1);
+      check('the app log says why', /hotfix 1: its files are not in FastCompute any more/.test(appLog()));
+      await waitFor('hotfix 1 to stay again', () => {
+        const st = readJson(stateFile);
+        return st && !st.trial && st.current && st.current.number === 1 ? st : null;
+      }, 3 * 60_000, 2000);
+      await call('hotfix.noticeSeen');
 
-    // ---- 3. a broken hotfix: the engine can not start with it
-    const versionJs = readApp('engine/version.js');
-    const t2 = Date.now();
-    rel.publish(2, {
-      'support/help.txt': `${help1}\nQ: HOTFIX-E2E two\nA: HOTFIX-E2E-2 answer\n`,
-      'engine/version.js': "'use strict';\nthrow new Error('hotfix e2e: broken on purpose');\n",
-      'engine/hotfix-e2e-marker2.js': "module.exports = 'hotfix e2e 2';\n",
-    }, 'Broken on purpose (hotfix e2e 2).');
-    log('published broken hotfix 2; waiting for: restart, engine fails, taken back out, start again');
-    call = await control(t2, 6 * 60_000);
-    // The notice is in the state at once; the saved account signs in again a moment later.
-    s = await waitFor('the app back on hotfix 1 (signed in again)', async () => {
-      const st = await call('app.getState');
-      return st.hotfixNotice && st.hotfixNotice.kind === 'rolled-back' && st.user ? st : null;
-    }, 60_000);
-    check('hotfix 2 was taken back out by itself; the app runs on hotfix 1 again', s.app.hotfix === 1 && s.user && s.user.name === 'hftest', `hotfix ${s.app.hotfix}, ${s.user && s.user.name}`);
-    check('"Important notice": taken back out', s.hotfixNotice && s.hotfixNotice.number === 2, JSON.stringify(s.hotfixNotice));
-    const v = readApp('engine/version.js');
-    check('the broken file is back as it was', v && sha(v) === sha(versionJs));
-    check('the file hotfix 2 added is gone', readApp('engine/hotfix-e2e-marker2.js') === null);
-    const help2 = await call('support.help');
-    check('hotfix 1 is still in, hotfix 2 is not', help2.faq.some((q) => q.a === 'HOTFIX-E2E-1 answer') && !help2.faq.some((q) => q.a === 'HOTFIX-E2E-2 answer'));
-    const st2 = readJson(path.join(HOTFIX, 'state.json'));
-    check('hotfix 2 is marked as failed', st2 && Array.isArray(st2.failed) && st2.failed.includes(2) && st2.current && st2.current.number === 1, JSON.stringify(st2 && { failed: st2.failed, reason: st2.event && st2.event.reason }));
-    const ctl = findControl();
-    const before = ctl ? fs.statSync(ctl).mtimeMs : 0;
-    await sleep(25_000); // three more checks
-    check('hotfix 2 is not downloaded or put in again', !fs.existsSync(path.join(HOTFIX, 'staged', '2')) && fs.statSync(findControl()).mtimeMs === before);
-    const text = appLog();
-    check('the app log tells the story', /hotfix 1: put in/.test(text) && /hotfix 1: FastCompute runs fine with it/.test(text) && /hotfix 2: taken back out/.test(text),
-      (text.match(/hotfix 2: taken back out[^\n]*/) || [''])[0].slice(0, 160));
+      // ---- 3. a broken hotfix: the engine can not start with it
+      const versionJs = readApp('engine/version.js');
+      const t2 = Date.now();
+      rel.publish(2, {
+        'support/help.txt': `${help1}\nQ: HOTFIX-E2E two\nA: HOTFIX-E2E-2 answer\n`,
+        'engine/version.js': "'use strict';\nthrow new Error('hotfix e2e: broken on purpose');\n",
+        'engine/hotfix-e2e-marker2.js': "module.exports = 'hotfix e2e 2';\n",
+      }, 'Broken on purpose (hotfix e2e 2).');
+      log('published broken hotfix 2; waiting for: restart, engine fails, taken back out, start again');
+      call = await control(t2, 6 * 60_000);
+      // The notice is in the state at once; the saved account signs in again a moment later.
+      s = await waitFor('the app back on hotfix 1 (signed in again)', async () => {
+        const st = await call('app.getState');
+        return st.hotfixNotice && st.hotfixNotice.kind === 'rolled-back' && st.user ? st : null;
+      }, 60_000);
+      check('hotfix 2 was taken back out by itself; the app runs on hotfix 1 again', s.app.hotfix === 1 && s.user && s.user.name === 'hftest', `hotfix ${s.app.hotfix}, ${s.user && s.user.name}`);
+      check('"Important notice": taken back out', s.hotfixNotice && s.hotfixNotice.number === 2, JSON.stringify(s.hotfixNotice));
+      const v = readApp('engine/version.js');
+      check('the broken file is back as it was', v && sha(v) === sha(versionJs));
+      check('the file hotfix 2 added is gone', readApp('engine/hotfix-e2e-marker2.js') === null);
+      const help2 = await call('support.help');
+      check('hotfix 1 is still in, hotfix 2 is not', help2.faq.some((q) => q.a === 'HOTFIX-E2E-1 answer') && !help2.faq.some((q) => q.a === 'HOTFIX-E2E-2 answer'));
+      const st2 = readJson(path.join(HOTFIX, 'state.json'));
+      check('hotfix 2 is marked as failed', st2 && Array.isArray(st2.failed) && st2.failed.includes(2) && st2.current && st2.current.number === 1, JSON.stringify(st2 && { failed: st2.failed, reason: st2.event && st2.event.reason }));
+      const ctl = findControl();
+      const before = ctl ? fs.statSync(ctl).mtimeMs : 0;
+      await sleep(25_000); // three more checks
+      check('hotfix 2 is not downloaded or put in again', !fs.existsSync(path.join(HOTFIX, 'staged', '2')) && fs.statSync(findControl()).mtimeMs === before);
+      const text = appLog();
+      check('the app log tells the story', /hotfix 1: put in/.test(text) && /hotfix 1: FastCompute runs fine with it/.test(text) && /hotfix 2: taken back out/.test(text),
+        (text.match(/hotfix 2: taken back out[^\n]*/) || [''])[0].slice(0, 160));
+    }
   } catch (e) {
     check(`test stopped: ${e.message}`, false);
     const text = appLog();

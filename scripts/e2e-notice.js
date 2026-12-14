@@ -69,8 +69,10 @@ async function main() {
     await alice.signInDev('alice', AGREE);
     await carol.signInDev('carol', AGREE);
     await bob.signInDev('bob', AGREE);
+    // (Room for 2 people at the same time: with bob on one place alice's share still has room, so the market shows it
+    // again after "Keep sharing". A share with 1 place is full while bob uses it and is not listed: hub v11+.)
     for (const e of [alice, carol]) {
-      await e.call('sharing.update', { kind: 'minipc', enabled: true, agreeHost: HOST, cores: 2, ramGb: 2, diskGb: 5 });
+      await e.call('sharing.update', { kind: 'minipc', enabled: true, agreeHost: HOST, cores: 2, ramGb: 2, diskGb: 5, slots: 2 });
     }
     await waitFor(() => alice.hostRole.ready('minipc') && carol.hostRole.ready('minipc'), REAL ? 20 * 60000 : 30000, 'both hosts ready');
     await alice.freshSync();

@@ -8,6 +8,9 @@
 const net = require('node:net');
 const { EventEmitter } = require('node:events');
 
+// The open connections of each listener (they end when it closes: see close()).
+const OPEN = new WeakMap();
+
 class Transport extends EventEmitter {
   constructor({ mode, tor, bindHost = '127.0.0.1', publicHost = '127.0.0.1', profile }) {
     super();
@@ -27,11 +30,15 @@ class Transport extends EventEmitter {
   async listen(onSocket) {
     if (this.server && this.address) return this.address;
     if (!this.server) {
+      const open = new Set();
       const server = net.createServer({ pauseOnConnect: true }, (socket) => {
+        open.add(socket);
+        socket.once('close', () => open.delete(socket));
         socket.setNoDelay(true);
         socket.setKeepAlive(true, 30000);
         onSocket(socket);
       });
+      OPEN.set(server, open);
       await new Promise((resolve, reject) => {
         server.once('error', reject);
         server.listen(0, this.bindHost, resolve);
@@ -105,6 +112,9 @@ class Transport extends EventEmitter {
     throw new Error('this host has no address yet (is it online?)');
   }
 
+  // Stops taking connections and ends the open ones: a tunnel that stays open would otherwise keep the listener from
+  // closing for as long as someone uses it (turning Private mode on or off, signing out and quitting waited for it).
+  // Renters' apps reconnect by themselves, to the new way in.
   async close() {
     this.gen++;
     const id = this.onionId;
@@ -113,7 +123,10 @@ class Transport extends EventEmitter {
     const server = this.server;
     this.server = null;
     this.address = null;
-    if (server) await new Promise((resolve) => server.close(() => resolve()));
+    if (!server) return;
+    const closed = new Promise((resolve) => server.close(() => resolve()));
+    for (const socket of OPEN.get(server) || []) socket.destroy();
+    await closed;
   }
 }
 

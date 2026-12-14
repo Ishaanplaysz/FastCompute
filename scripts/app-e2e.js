@@ -1,7 +1,7 @@
 'use strict';
 // Real-app check: two FastCompute windows on this PC ("test-alice" hosts, "test-bob" rents), driven by
 // clicking the actual UI like a person would. Saves screenshots of every step.
-//   node scripts/dev.mjs node scripts/app-e2e.js [--out <folder>] [--tor] [--relay <this PC's LAN IP>] [--router-blocks]
+//   node scripts/dev.mjs node scripts/app-e2e.js [--out <folder>] [--tor] [--relay <this PC's LAN IP>|auto] [--router-blocks]
 //     [--router-port] [--private-switch] [--no-gpu] [--gpu-curl]
 // --relay: Bob reaches Alice's mini-PC through the private relay (a local TURN server, node-turn, test-only: see
 // scripts/test-turn.js). The test starts the local hub itself and turns the relay on there (admin_set_relay).
@@ -248,8 +248,16 @@ async function startTestHub() {
   return hub;
 }
 
-// --relay: a local TURN server, and the relay turned on at the hub.
+// --relay: a local TURN server, and the relay turned on at the hub. The IP must be this PC's own (home network) address;
+// "auto" takes the default route's one. A wrong IP (DHCP gave the PC a new one) made a silent server that never answered.
 async function startRelayTest(ip, hub) {
+  if (ip === 'auto') {
+    const [route] = await readRoutes();
+    if (!route) throw new Error('--relay auto needs a network with a default route');
+    ip = route.iface;
+  }
+  const mine = Object.values(os.networkInterfaces()).flat().filter((n) => n && n.family === 'IPv4' && !n.internal).map((n) => n.address);
+  if (!mine.includes(ip)) throw new Error(`--relay ${ip} is not an address of this PC (it has ${mine.join(', ') || 'none'}); use --relay auto`);
   const { startTestTurn } = require('./test-turn');
   const turn = startTestTurn(ip);
   const servers = turn.servers;
@@ -661,7 +669,14 @@ async function gpuCurl(w, gpuName) {
   await shot(alice, '06-alice-hosting');
 
   console.log(`=== [${stamp()}] Bob opens the terminal and types`);
-  await click(bob, '#mystuff-rentals > .rental[data-state="active"] [data-act="terminal"]');
+  // The "Starting your computer" window opens the computer by itself a few seconds after it is ready. When a slow
+  // screenshot (15 s timeout) gave it that time, the terminal is already open and its layer covers the button.
+  const termOpen = () => bob.page.evaluate(() => !!document.querySelector('#terminal-layer:not([hidden])'));
+  for (const end = Date.now() + 30000; !(await termOpen());) {
+    if (Date.now() > end) throw new Error('the terminal did not open from My stuff');
+    await bob.page.locator('#mystuff-rentals > .rental[data-state="active"] [data-act="terminal"]').first().click({ timeout: 3000 }).catch(() => {});
+    await sleep(300);
+  }
   await waitFor(bob, () => !!document.querySelector('#term-host .xterm-helper-textarea'), null, 60000, 'the terminal');
   await waitFor(bob, () => /\$ ?$/m.test(window.FC.terminalText ? window.FC.terminalText() : ''), null, 60000, 'a prompt');
   // In private mode (Tor) a key takes 1-2 s each way: give the typing time, and if nothing came back, send the same

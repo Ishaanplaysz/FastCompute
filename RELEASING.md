@@ -117,7 +117,9 @@ count) take it back out on that PC by itself: it is never put in again there, an
 says the fix will come with the next update (so put the fix in the next version too). A new version always replaces
 the hotfixes of the old one. To test the whole hotfix path on an installed copy (about 3 minutes):
 `node scripts\dev.mjs node scripts\hotfix-e2e.js <FastCompute-Setup-V<version>.exe>` (a test hotfix goes in, shows the
-notice and stays; a broken one is taken back out).
+notice and stays; a broken one is taken back out). Before uploading a real hotfix, try it the same way:
+`... hotfix-e2e.js <FastCompute-Setup-V<version>.exe> --real <the hotfix-out folder>` (the signed hotfix from step 3
+goes in on a test copy, every file matches, its notes show and it stays).
 
 ## One-time setup: the hub secret
 

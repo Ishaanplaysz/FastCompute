@@ -162,13 +162,15 @@ async function main() {
     }
 
     step('billing: alice reports usage, credits move');
-    const before = { alice: Number(alice.user.credits_micro), bob: Number(bob.user.credits_micro) };
+    // (Since hub v14 what a new account earns by sharing is on hold for 24 hours: that counts as earned here.)
+    const earned = (u) => Number(u.credits_micro) + Number(u.held_micro || 0);
+    const before = { alice: earned(alice.user), bob: Number(bob.user.credits_micro) };
     await sleep(3000);
     await alice.hostRole.reportAll();
     await alice.freshSync();
     await bob.freshSync();
-    const after = { alice: Number(alice.user.credits_micro), bob: Number(bob.user.credits_micro) };
-    console.log(`  bob paid ${before.bob - after.bob} micro-credits, alice earned ${after.alice - before.alice}`);
+    const after = { alice: earned(alice.user), bob: Number(bob.user.credits_micro) };
+    console.log(`  bob paid ${before.bob - after.bob} micro-credits, alice earned ${after.alice - before.alice} (on hold for now: ${alice.user.held_micro || 0})`);
     if (!(after.bob < before.bob) || !(after.alice > before.alice)) throw new Error('credits did not move');
     console.log(`  alice hosting: ${JSON.stringify(alice.state().hosting)}`);
 
@@ -249,7 +251,8 @@ async function main() {
     const work = bob.user.id;
     const names = () => bob.state().accounts.map((a) => `${a.name}${a.current ? '*' : ''}`).join(', ');
     console.log(`  accounts: ${names()}; bob-work has ${bob.state().user.credits} credits`);
-    if (bob.state().accounts.length !== 2 || !bob.state().accounts[0].current || bob.state().user.credits !== 200) throw new Error(`bad accounts: ${names()}`);
+    // (hub v14: the free 200 credits come once per PC, so a second account on bob's PC starts with 0)
+    if (bob.state().accounts.length !== 2 || !bob.state().accounts[0].current || bob.state().user.credits !== 0) throw new Error(`bad accounts: ${names()}`);
     alice.syncNow();
     await waitFor(() => !alice.hostRole.vms.has(again.rentalId), 60000, "alice to delete the mini-PC of the account that left bob's PC");
     console.log('  bob\'s mini-PC stopped when he switched; alice deleted it');
@@ -358,6 +361,20 @@ async function main() {
     }, 30000, 'the old RAM part to be turned off');
     console.log('  the old RAM part offer is off at the hub');
     if (!alice.state().sharing.minipc.enabled) throw new Error('turning off the old part turned off the whole PC');
+
+    // 14 Dec 2026: a host closing FastCompute while a renter was connected stopped the mini-PC, the renter's app
+    // reconnected at once and the host started it again, and closing then waited for that tunnel for good.
+    step('alice closes FastCompute while bob uses his mini-PC: it closes at once, and nothing starts it again');
+    const final = await bob.call('rent.minipc', { agreeRules: RULES, offerId: offers[0].offerId, cores: 1, ramGb: 1, diskGb: 2, backup: false });
+    await waitFor(() => bob.state().rentals.find((r) => r.id === final.rentalId)?.state === 'active', REAL ? 6 * 60000 : 60000, 'the last mini-PC');
+    const closing = Date.now();
+    await alice.stop();
+    const took = Date.now() - closing;
+    console.log(`  alice's FastCompute closed in ${(took / 1000).toFixed(1)} s with bob connected`);
+    if (took > 30000) throw new Error(`closing took ${(took / 1000).toFixed(1)} s`);
+    await sleep(REAL ? 15000 : 4000); // (bob's app keeps trying to reconnect meanwhile)
+    if (alice.hostRole.vms.size) throw new Error('a mini-PC started again on alice\'s PC after FastCompute closed');
+    console.log('  no mini-PC started again on alice\'s PC');
 
     step(`ALL GOOD in ${stamp()}`);
   } finally {

@@ -7,7 +7,9 @@ const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
-const { EventEmitter } = require('node:events');
+const net = require('node:net');
+const { PassThrough } = require('node:stream');
+const { EventEmitter, once } = require('node:events');
 
 const MACHINE = { cpuModel: 'Test CPU', cores: 8, ramGb: 16, gpuName: null, gpuSupported: false, accel: 'tcg', diskFreeGb: 200 };
 const machineModule = require.resolve('../engine/machine');
@@ -189,4 +191,48 @@ test('an old hub (v13, no relay_send): no direct line is offered or tried, so tu
   } finally {
     hank.hubInfo = real;
   }
+});
+
+// A renter's tunnel to the share, as seen by the share's listener (it never finishes the handshake, like a renter that
+// keeps it open for hours).
+async function openTunnel(e) {
+  const socket = net.connect(e.transport.server.address().port, '127.0.0.1');
+  socket.on('error', () => {});
+  await once(socket, 'connect');
+  const ended = new Promise((resolve) => socket.once('close', resolve));
+  return { socket, ended };
+}
+
+const quick = async (what, fn) => {
+  const started = Date.now();
+  await fn();
+  const took = Date.now() - started;
+  assert.ok(took < 3000, `${what} took ${took} ms (it waited for the open tunnel)`);
+};
+
+test('turning Private mode on and off while a renter is connected does not wait for the renter: the tunnel ends', async () => {
+  assert.ok(hank, 'the first test made the host');
+  const first = await openTunnel(hank);
+  await quick('turning Private mode on', () => hank.updateSettings({ privateMode: true }));
+  await first.ended; // (the renter's app reconnects to the new way in by itself)
+  await waitFor(() => hank.hostRole.address, 5000, 'the listener in Private mode');
+  const second = await openTunnel(hank);
+  await quick('turning Private mode off', () => hank.updateSettings({ privateMode: false }));
+  await second.ended;
+  await waitFor(() => hank.hostRole.address?.onion, 5000, 'the share in direct mode again');
+});
+
+test('a PC that is closing FastCompute ends open tunnels and takes no new ones, so nothing starts a mini-PC again', async () => {
+  const quit = await mk('reach-quit');
+  await quit.signInDev('reach-quit', AGREE);
+  await quit.call('sharing.update', { kind: 'minipc', enabled: true, agreeHost: HOST, cores: 2, ramGb: 2, diskGb: 10 });
+  await waitFor(() => quit.hostRole.address, 5000, 'the listener');
+  const open = await openTunnel(quit);
+  await quick('closing', () => quit.hostRole.stop());
+  await open.ended;
+  // A tunnel that still arrives (the direct line hands them over too) is turned away at once.
+  const late = new PassThrough();
+  quit.hostRole.accept(late);
+  assert.ok(late.destroyed, 'the late tunnel was closed');
+  assert.equal(quit.hostRole.vms.size, 0, 'no mini-PC was started');
 });
