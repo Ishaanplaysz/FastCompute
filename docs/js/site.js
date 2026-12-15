@@ -1,10 +1,12 @@
-/* FastCompute website: the scroll walkthrough, the download links and the small animations. Plain JavaScript, no
-   libraries. The only network request is one GitHub API call for the newest release. If it fails, the page still works.
-   The animations: text slides in when it scrolls into view, the 200 free credits count up, cards light up under the
-   mouse and the network of PCs at the top moves a little with it, the header gets a shadow once the page scrolls, and
-   the tour screen shines when it changes. Endless animations in site.css run only while their section is on screen
-   (.is-live). This script changes the look only with classes and CSS custom properties set through
-   element.style.setProperty, which the Content-Security-Policy allows. With prefers-reduced-motion nothing moves. */
+/* FastCompute website: the moving sky, the scroll walkthrough, the download links and the small animations. Plain
+   JavaScript, no libraries. The only network request is one GitHub API call for the newest release. If it fails, the
+   page still works. The sky behind the page moves with the scroll (colour lights glide to the colours of each part
+   of the page, the stars rise slower than the page). Other animations: text slides in when it scrolls into view, the
+   200 free credits count up, cards light up under the mouse and the network of PCs at the top moves a little with it,
+   the header gets a shadow once the page scrolls, and the tour screen shines when it changes. Endless animations in
+   site.css run only while their section is on screen (.is-live). This script changes the look only with classes, CSS
+   custom properties and the transform and opacity of the sky, all set through element.style (CSSOM), which the
+   Content-Security-Policy allows. With prefers-reduced-motion nothing moves. */
 (function () {
   'use strict';
 
@@ -445,7 +447,8 @@
     });
   }
 
-  // The header gets a shadow once the page is scrolled (it stays on top on wide screens).
+  // The header gets a shadow once the page is scrolled (it stays on top on wide screens). The scroll position is read
+  // right after a frame, where reading it costs no extra style pass (see the sky).
   function setupHeader() {
     var header = document.querySelector('.site-header');
     if (!header) return;
@@ -457,13 +460,222 @@
     window.addEventListener('scroll', function () {
       if (queued) return;
       queued = true;
-      if (window.requestAnimationFrame) window.requestAnimationFrame(update);
-      else update();
+      setTimeout(update, 0);
     }, { passive: true });
     update();
   }
 
+  // The sky behind the page (drawn by site.css) moves with the scroll. Every part of the page has a "mood": where
+  // the 5 colour lights are (x and y in % of the screen), how big (1 = normal) and how strong (0 to 1). In this
+  // order: blue, violet, green, teal, orange. An element with data-mood="..." is where its mood is fully there;
+  // between two of them the lights glide from one mood to the next. "hero" must match the values in site.css.
+  var MOODS = {
+    hero: [[16, 20, 1.15, 0.9], [86, 28, 1.05, 0.75], [60, 115, 0.8, 0], [6, 86, 0.85, 0.35], [94, 104, 0.7, 0]],
+    power: [[10, 28, 0.95, 0.75], [90, 20, 0.9, 0.65], [14, 84, 0.9, 0.55], [52, 118, 0.7, 0.1], [88, 82, 0.85, 0.5]],
+    start: [[8, 62, 1, 0.6], [50, 6, 1.1, 0.65], [94, 70, 0.9, 0.55], [72, 112, 0.7, 0.15], [26, 112, 0.6, 0]],
+    tour: [[26, 46, 1.25, 0.75], [82, 24, 0.95, 0.5], [8, 98, 0.7, 0.15], [94, 82, 0.85, 0.4], [60, 120, 0.6, 0]],
+    build: [[20, 28, 1.1, 0.65], [88, 60, 1.1, 0.6], [42, 112, 0.7, 0.1], [8, 88, 0.85, 0.35], [90, 112, 0.6, 0]],
+    share: [[28, 72, 1, 0.5], [70, 18, 0.95, 0.45], [90, 66, 1.05, 0.55], [6, 22, 0.85, 0.35], [50, 120, 0.6, 0]],
+    wallet: [[14, 70, 0.95, 0.45], [86, 84, 0.85, 0.35], [40, 118, 0.7, 0.1], [8, 18, 0.8, 0.25], [82, 26, 1.1, 0.55]],
+    phone: [[14, 24, 0.95, 0.45], [88, 88, 0.85, 0.35], [30, 56, 1.3, 0.62], [86, 30, 0.95, 0.45], [70, 118, 0.6, 0]],
+    safety: [[30, 40, 1.2, 0.65], [78, 72, 1.05, 0.5], [12, 104, 0.6, 0.05], [92, 18, 0.95, 0.45], [96, 96, 0.7, 0.12]],
+    help: [[70, 30, 1, 0.5], [24, 56, 1.2, 0.65], [50, 118, 0.7, 0.1], [92, 86, 0.85, 0.3], [10, 112, 0.6, 0]],
+    download: [[10, 84, 0.95, 0.45], [92, 90, 0.85, 0.3], [50, 40, 1.4, 0.66], [88, 16, 0.95, 0.4], [28, 118, 0.6, 0]],
+    faq: [[84, 28, 1.05, 0.55], [16, 70, 1.05, 0.5], [50, 116, 0.8, 0.1], [50, -10, 0.85, 0.25], [92, 112, 0.6, 0]],
+    end: [[50, 92, 1.2, 0.55], [18, 80, 1, 0.4], [84, 88, 0.9, 0.3], [50, 120, 0.8, 0.1], [92, 120, 0.6, 0]]
+  };
+
+  // The sky follows the scroll softly: the colour lights glide to the mood of the part you are reading (with a slow
+  // wave on top, so they also move inside long parts), the far stars rise at 6% of the scroll and the near ones at
+  // 16% (they wrap around, see --tile in site.css), the stars stretch a little when you scroll fast, and the network
+  // of PCs at the top sinks slower than the page, grows a little and fades away. Each frame only writes the transform
+  // and opacity values that changed. The page layout is read only between frames, and the moods are measured again
+  // only when the window or the page changes size. With prefers-reduced-motion the sky stays as it is at the top.
+  function setupSky() {
+    var sky = document.querySelector('.sky');
+    if (!sky || !window.requestAnimationFrame) return;
+    function rec(el) { return { el: el, v: {} }; }
+    var orbs = toArray(sky.querySelectorAll('.orb')).map(rec);
+    var layers = toArray(sky.querySelectorAll('.stars')).map(function (el, i) {
+      var r = rec(el);
+      r.speed = i === 0 ? 0.06 : 0.16;
+      r.tile = 0;
+      return r;
+    });
+    var hero = document.querySelector('.hero');
+    var net = hero && hero.querySelector('.hero-net');
+    net = net ? rec(net) : null;
+    var all = orbs.concat(layers, net ? [net] : []);
+    var marks = toArray(document.querySelectorAll('[data-mood]'));
+    var anchors = [];
+    var mood = MOODS.hero.map(function (o) { return o.slice(); });
+    var heroH = 1;
+    var half = 400;
+    var on = false;
+    var queued = false;
+    var reading = false;
+    var target = 0;
+    var shown = 0;
+    var last = 0;
+    var speed = 0;
+    var lastTime = 0;
+    var timer = 0;
+
+    function scrollTop() {
+      return window.pageYOffset || document.documentElement.scrollTop || 0;
+    }
+
+    function put(r, name, value) {
+      if (r.v[name] === value) return;
+      r.v[name] = value;
+      r.el.style.setProperty(name, value);
+    }
+
+    // Where each mood is fully there: when the top of its part reaches the middle of the screen.
+    function measure() {
+      var vh = window.innerHeight || document.documentElement.clientHeight || 1;
+      var top = scrollTop();
+      var maxY = Math.max(0, document.documentElement.scrollHeight - vh);
+      target = top;
+      half = vh / 2;
+      heroH = hero ? Math.max(1, hero.offsetHeight) : vh;
+      anchors = [];
+      marks.forEach(function (el) {
+        var m = MOODS[el.getAttribute('data-mood')];
+        if (!m) return;
+        var y = Math.max(0, Math.min(maxY, Math.round(el.getBoundingClientRect().top + top - vh * 0.5)));
+        if (anchors.length && y < anchors[anchors.length - 1].y) y = anchors[anchors.length - 1].y;
+        anchors.push({ y: y, m: m });
+      });
+      layers.forEach(function (l) {
+        l.tile = parseFloat(window.getComputedStyle(l.el).getPropertyValue('--tile')) || 0;
+      });
+    }
+
+    function blend(y) {
+      var n = anchors.length;
+      if (!n) return;
+      var a = anchors[n - 1];
+      var b = a;
+      var t = 0;
+      for (var i = 0; i < n - 1; i++) {
+        if (y < anchors[i + 1].y) {
+          a = anchors[i];
+          b = anchors[i + 1];
+          t = Math.max(0, (y - a.y) / (b.y - a.y));
+          break;
+        }
+      }
+      // Straight from one mood to the next (no slow start), so even a small scroll moves the lights.
+      for (var o = 0; o < mood.length; o++) {
+        for (var k = 0; k < 4; k++) mood[o][k] = a.m[o][k] + (b.m[o][k] - a.m[o][k]) * t;
+      }
+    }
+
+    function paint() {
+      blend(shown);
+      var warp = Math.min(1, Math.abs(speed) / 3000);
+      orbs.forEach(function (r, i) {
+        var m = mood[i];
+        if (!m) return;
+        // The wave is 0 at the top of the page, so the first frame looks exactly like site.css.
+        var x = m[0] + 3.5 * (Math.sin(shown / 1300 + i * 1.7) - Math.sin(i * 1.7));
+        var y = m[1] + 3 * (Math.cos(shown / 1700 + i * 2.3) - Math.cos(i * 2.3));
+        put(r, 'transform', 'translate3d(' + x.toFixed(2) + 'vw, ' + y.toFixed(2) + 'vh, 0) scale(' + (m[2] * (1 + warp * 0.05)).toFixed(3) + ')');
+        put(r, 'opacity', m[3].toFixed(3));
+      });
+      // Each star layer moves up (wrapping every tile) and stretches around the middle of the screen.
+      var stretch = 1 + warp * 0.9;
+      layers.forEach(function (l) {
+        var up = shown * l.speed;
+        if (l.tile > 0) up %= l.tile;
+        var y = half - (half + up) * stretch;
+        put(l, 'transform', 'translate3d(0, ' + y.toFixed(1) + 'px, 0) scaleY(' + stretch.toFixed(3) + ')');
+      });
+      if (net) {
+        var p = Math.min(1, shown / heroH);
+        put(net, 'transform', 'translate3d(0, ' + (Math.min(shown, heroH) * 0.35).toFixed(1) + 'px, 0) scale(' + (1 + p * 0.12).toFixed(3) + ')');
+        put(net, 'opacity', (1 - p * 0.85).toFixed(3));
+      }
+    }
+
+    function frame(now) {
+      queued = false;
+      if (!on) return;
+      var dt = lastTime ? Math.min(0.1, Math.max(0.001, (now - lastTime) / 1000)) : 1 / 60;
+      lastTime = now;
+      speed += ((target - last) / dt - speed) * (1 - Math.exp(-dt / 0.12));
+      last = target;
+      shown += (target - shown) * (1 - Math.exp(-dt / 0.09));
+      if (Math.abs(target - shown) < 0.5) shown = target;
+      if (Math.abs(speed) < 4) speed = 0;
+      paint();
+      if (shown !== target || speed !== 0) ask();
+      else lastTime = 0;
+    }
+
+    function ask() {
+      if (queued || !on) return;
+      queued = true;
+      window.requestAnimationFrame(frame);
+    }
+
+    // Reading the scroll position makes the browser bring every style up to date first. Inside a frame the CSS
+    // animations of the page have just changed, so reading there would cost a whole extra style pass. Right after
+    // a frame it costs nothing: the scroll event asks for a read then, and the next frame uses it.
+    function read() {
+      reading = false;
+      if (!on) return;
+      target = scrollTop();
+      ask();
+    }
+
+    function onScroll() {
+      if (reading || !on) return;
+      reading = true;
+      setTimeout(read, 0);
+    }
+
+    function remeasure() {
+      clearTimeout(timer);
+      timer = setTimeout(function () {
+        if (!on) return;
+        measure();
+        ask();
+      }, 120);
+    }
+
+    function setOn(want) {
+      if (want === on) return;
+      on = want;
+      if (on) {
+        measure();
+        shown = last = target;
+        speed = 0;
+        lastTime = 0;
+        ask();
+        return;
+      }
+      // Less motion: back to the still sky from site.css.
+      all.forEach(function (r) {
+        for (var name in r.v) {
+          if (Object.prototype.hasOwnProperty.call(r.v, name)) r.el.style.removeProperty(name);
+        }
+        r.v = {};
+      });
+    }
+
+    window.addEventListener('scroll', onScroll, { passive: true });
+    window.addEventListener('resize', remeasure);
+    window.addEventListener('load', remeasure);
+    // The page gets taller when an answer opens or a picture loads: the moods move with their parts.
+    if ('ResizeObserver' in window) new window.ResizeObserver(remeasure).observe(document.body);
+    setOn(!(lessMotion && lessMotion.matches));
+    onMediaChange(lessMotion, function () { setOn(!lessMotion.matches); });
+  }
+
   function start() {
+    setupSky();
     setupLive();
     setupReveal();
     setupTour();

@@ -29,6 +29,19 @@
 <body>
 <a class="skip-link" href="#main">Skip to content</a>
 <div class="scroll-progress" aria-hidden="true"></div>
+<div class="sky" aria-hidden="true">
+  <div class="sky-glow">
+    <span class="orb orb-blue"></span>
+    <span class="orb orb-violet"></span>
+    <span class="orb orb-green"></span>
+    <span class="orb orb-teal"></span>
+    <span class="orb orb-orange"></span>
+  </div>
+  <div class="sky-stars">
+    <span class="stars stars-far"></span>
+    <span class="stars stars-near"></span>
+  </div>
+</div>
 
 <header class="site-header">
   <div class="wrap header-inner">
@@ -47,7 +60,7 @@
 
 <main id="main" tabindex="-1">
 
-  <section class="hero" aria-labelledby="hero-title">
+  <section class="hero" aria-labelledby="hero-title" data-mood="hero">
     <svg class="hero-net" viewBox="0 0 1200 560" preserveAspectRatio="xMidYMid slice" aria-hidden="true" focusable="false">
       <defs>
         <symbol id="net-pc" viewBox="0 0 24 24"><rect x="2.5" y="3.5" width="19" height="13" rx="2.2"/><path d="M8.5 20.5h7M12 16.5v4"/></symbol>
@@ -92,7 +105,7 @@
       </div>
       <p class="hero-note" id="hero-note">Free for Windows and Android.</p>
       <ul class="hero-facts">
-        <li><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" focusable="false"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" d="m12 3.5 2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8-4.3-4.1 5.9-.9Z"/></svg><span><strong><span class="count" data-count="200">200</span> free credits</strong> when you sign up</span></li>
+        <li><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" focusable="false"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" d="m12 3.5 2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8-4.3-4.1 5.9-.9Z"/></svg><span><strong><span class="count" data-count="200">200</span> free credits</strong> for your first account</span></li>
         <li><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" focusable="false"><rect x="5" y="10.5" width="14" height="10" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path fill="none" stroke="currentColor" stroke-width="1.8" d="M8 10.5V8a4 4 0 0 1 8 0v2.5"/></svg><span><strong>Locked and encrypted</strong> mini-PCs</span></li>
         <li><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" focusable="false"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" d="M4 7.5A1.5 1.5 0 0 1 5.5 6h13A1.5 1.5 0 0 1 20 7.5V10a2 2 0 0 0 0 4v2.5a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 16.5V14a2 2 0 0 0 0-4Z"/><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-dasharray="2 2.2" d="M14.5 6.5v11"/></svg><span><strong>No real money</strong>: you pay with credits</span></li>
       </ul>
@@ -100,7 +113,7 @@
     </div>
   </section>
 
-  <section class="power" id="power" aria-labelledby="power-title">
+  <section class="power" id="power" aria-labelledby="power-title" data-mood="power">
     <div class="wrap">
       <div class="section-head reveal">
         <p class="eyebrow">Share or rent</p>
@@ -132,7 +145,7 @@
     </div>
   </section>
 
-  <section class="start" id="start" aria-labelledby="start-title">
+  <section class="start" id="start" aria-labelledby="start-title" data-mood="start">
     <div class="wrap">
       <div class="section-head reveal">
         <p class="eyebrow">Get started</p>
@@ -143,7 +156,7 @@
         <li class="start-card reveal">
           <span class="start-num" aria-hidden="true">1</span>
           <h3>Sign in</h3>
-          <p>Use your Google account. You get 200 free credits.</p>
+          <p>Use your Google account. Your first account gets 200 free credits.</p>
         </li>
         <li class="start-card reveal">
           <span class="start-num" aria-hidden="true">2</span>
@@ -213,7 +226,7 @@
         </div>
 
         <ol class="steps">
-          <li class="step reveal is-active" id="what" data-step="1" data-device="pc">
+          <li class="step reveal is-active" id="what" data-step="1" data-device="pc" data-mood="tour">
             <p class="step-kicker">Step 1 of 10</p>
             <h3>What is FastCompute?</h3>
             <p>FastCompute is like a torrent, but for computer power.</p>
@@ -233,14 +246,15 @@
             </ul>
           </li>
 
-          <li class="step reveal" id="sign-in" data-step="2" data-device="pc">
+          <li class="step reveal" id="sign-in" data-step="2" data-device="pc" data-mood="tour">
             <p class="step-kicker">Step 2 of 10</p>
             <h3>Sign in and get 200 free credits</h3>
             <p>Sign in with your Google account. That is all you need.</p>
-            <p>New accounts get <strong>200 free credits</strong>. Use them to build your first computer.</p>
+            <p>The first account on a PC or phone gets <strong>200 free credits</strong>. Use them to build your first computer.</p>
+            <p>Each Google account gets them only once. More accounts on the same PC or phone start with 0 credits.</p>
           </li>
 
-          <li class="step reveal" id="rent" data-step="3" data-device="pc">
+          <li class="step reveal" id="rent" data-step="3" data-device="pc" data-mood="build">
             <p class="step-kicker">Step 3 of 10</p>
             <h3>Rent parts and fill your cart</h3>
             <p>Open <strong>Rent</strong> and see what people share. Press <strong>Add to cart</strong> on the parts you want:</p>
@@ -253,7 +267,7 @@
             <p>When you add a PC, the window starts at the most that PC shares. Pick less if you like. You get exactly what you pick.</p>
           </li>
 
-          <li class="step reveal" id="build" data-step="4" data-device="pc">
+          <li class="step reveal" id="build" data-step="4" data-device="pc" data-mood="build">
             <p class="step-kicker">Step 4 of 10</p>
             <h3>Build your computer</h3>
             <p>Open <strong>My cart</strong> and press <strong>Assemble</strong>. Then pick a system:</p>
@@ -268,13 +282,14 @@
             <p>A progress bar shows each step. When it is ready, you see your login: the username <strong>fc</strong> and a new password, just for this computer. Then press <strong>Open terminal</strong> or <strong>Open desktop</strong>.</p>
             <p>You are the boss of your computer, so you can install apps on it. Type <strong>sudo</strong> in front of the install command, then your password. The host never sees your password.</p>
             <p>Your computer is locked, and its disk has a secret key. Only you have the key. With <strong>Keep my files</strong>, your files stay in your storage even when your computer is off.</p>
+            <p>A <strong>backup host</strong> keeps you going. It is a second PC with a locked copy of your computer. If the host goes offline, the backup takes over by itself. It costs 25% more, and you can turn it off when you rent.</p>
           </li>
 
-          <li class="step reveal" id="share" data-step="5" data-device="pc">
+          <li class="step reveal" id="share" data-step="5" data-device="pc" data-mood="share">
             <p class="step-kicker">Step 5 of 10</p>
             <h3>Share your PC and earn</h3>
             <p>Turn on sharing. Pick how much others can use: cores, memory, disk, your graphics card and storage. Then set your prices. No price can be more than 100 credits.</p>
-            <p>When someone rents from you, you earn credits.</p>
+            <p>Up to 4 people can use your PC at the same time. When someone rents from you, you earn credits.</p>
             <p>Before you share, you make two promises:</p>
             <ul class="ticks">
               <li>This is your own PC.</li>
@@ -283,14 +298,14 @@
             <p>Renters use their own internet, not yours.</p>
           </li>
 
-          <li class="step reveal" id="wallet" data-step="6" data-device="pc">
+          <li class="step reveal" id="wallet" data-step="6" data-device="pc" data-mood="wallet">
             <p class="step-kicker">Step 6 of 10</p>
             <h3>Credits, Bonus hours and Trust Score</h3>
             <p>Your Wallet shows three things.</p>
             <dl class="terms">
               <div class="term">
                 <dt>Credits</dt>
-                <dd>The money of FastCompute. When you rent, the host gets half of what you pay. The other half is the platform fee.</dd>
+                <dd>The money of FastCompute. When you rent, the host gets half of what you pay. The other half is the platform fee. New accounts get what they earn 24 hours later.</dd>
               </div>
               <div class="term">
                 <dt>Bonus hours</dt>
@@ -303,26 +318,37 @@
             </dl>
           </li>
 
-          <li class="step reveal" id="phone" data-step="7" data-device="phone">
+          <li class="step reveal" id="phone" data-step="7" data-device="phone" data-mood="phone">
             <p class="step-kicker">Step 7 of 10</p>
             <h3>The phone app and ads</h3>
             <p>On your phone, see who is sharing and who is renting, right now.</p>
             <p>Watch a short ad and get <strong>50 credits</strong>.</p>
             <ul class="ticks">
-              <li>You can watch 1 ad every 5 minutes.</li>
-              <li>After 3 hours of ads, tap Keep going to watch more.</li>
+              <li>You can watch 1 ad every 5 minutes, as many as you like.</li>
+              <li>After 3 hours of ads, the app asks "Still here?". Tap <strong>Keep going</strong> to watch more.</li>
             </ul>
             <p>No bots, please. If a bot or an auto-clicker watches ads, the ads stop for a while. If it happens again, the account is blocked.</p>
           </li>
 
-          <li class="step reveal" id="safety" data-step="8" data-device="pc">
+          <li class="step reveal" id="safety" data-step="8" data-device="pc" data-mood="safety">
             <p class="step-kicker">Step 8 of 10</p>
             <h3>Safety and privacy</h3>
+            <p>Your PC and the other PC can talk in two ways:</p>
+            <div class="ways">
+              <div class="way">
+                <h4>Direct line <span class="way-tag">On at the start</span></h4>
+                <p>The fastest way. The two PCs talk straight to each other, so what you type shows up right away. The other PC can see your IP address.</p>
+              </div>
+              <div class="way way-tor">
+                <h4>Tor <span class="way-tag">Hide my IP</span></h4>
+                <p>Turn on <strong>Hide my IP</strong> in Settings. Tor hides both IP addresses. It is slower: a key press takes about 1 to 2 seconds.</p>
+              </div>
+            </div>
+            <p>An IP address is your computer's address on the internet. It can show your city, but not your home. If a router blocks the direct line, FastCompute asks it to open a way in (like torrent apps do), or it uses Tor by itself.</p>
             <p>We put many locks on FastCompute:</p>
             <ul class="ticks">
-              <li>Turn on <strong>Hide my IP</strong> in Settings and <strong>Tor</strong> hides IP addresses (it is slower, so it is off at the start). An IP address is like your computer's home address on the internet.</li>
-              <li>Everything travels through an <strong>encrypted tunnel</strong>. Encrypted means scrambled, so nobody else can read it. SSH adds one more lock inside.</li>
-              <li>The mini-PC can't see the host's files or home network.</li>
+              <li>Everything travels through an <strong>encrypted tunnel</strong>. Encrypted means scrambled, so nobody else can read it. Its lock is <strong>quantum-safe</strong>: even future quantum computers can't open it. SSH adds one more lock inside.</li>
+              <li>The mini-PC can't see the host's files or home network. It runs with <strong>low rights</strong>, so even someone who broke out of it could not change the host's files.</li>
               <li>The mini-PC uses the renter's own internet connection, not the host's.</li>
               <li>Other people see an ID like <strong>Host #30BB</strong>, not your name. You can show a username instead, but never your real name.</li>
             </ul>
@@ -336,7 +362,7 @@
             </aside>
           </li>
 
-          <li class="step reveal" id="help" data-step="9" data-device="pc">
+          <li class="step reveal" id="help" data-step="9" data-device="pc" data-mood="help">
             <p class="step-kicker">Step 9 of 10</p>
             <h3>Help and community</h3>
             <p>Stuck? Open <strong>Help</strong> in the app. There you can:</p>
@@ -350,7 +376,7 @@
             <p>Found a bug? Tell us in <a href="https://github.com/Ishaanplaysz/FastCompute/issues/new/choose">GitHub Issues</a>.</p>
           </li>
 
-          <li class="step reveal" id="get-it" data-step="10" data-device="pc">
+          <li class="step reveal" id="get-it" data-step="10" data-device="pc" data-mood="download">
             <p class="step-kicker">Step 10 of 10</p>
             <h3>Download</h3>
             <p>Ready? FastCompute is free for Windows and Android.</p>
@@ -362,7 +388,7 @@
     </div>
   </section>
 
-  <section class="download" id="download" aria-labelledby="download-title">
+  <section class="download" id="download" aria-labelledby="download-title" data-mood="download">
     <div class="wrap">
       <div class="section-head reveal">
         <p class="eyebrow">Download</p>
@@ -414,7 +440,7 @@
         <ul class="ticks">
           <li><strong>Faster response time.</strong> PCs now talk straight to each other, so what you type shows up right away. If a router blocks that, FastCompute asks it to open a way in (like torrent apps do) or goes through Tor by itself. The other PC can see your IP address. To hide it, turn on <strong>Hide my IP</strong> in Settings (it uses Tor, which is slower).</li>
           <li><strong>Use a rented graphics card from inside your computer.</strong> Type <strong>curl gpu.fastcompute.internal</strong> in your computer's terminal to see how. It runs GPU programs, not games or normal apps.</li>
-          <li><strong>Fair free credits.</strong> The free 200 credits come once per PC or phone, and once per Google account.</li>
+          <li><strong>Fair free credits.</strong> The free 200 credits come once per PC or phone (to its first account), and once per Google account. Accounts on the same PC or phone can't rent from each other.</li>
           <li><strong>No cheating.</strong> Your app checks how busy your rented PC really is, so hosts only charge for real use. Credits got by cheating are taken back.</li>
           <li><strong>Quantum-safe lock.</strong> The private connection between two PCs now also uses ML-KEM-768, a lock that even future quantum computers can't open.</li>
           <li><strong>Safer for hosts.</strong> Mini-PCs run with low rights: even someone who broke out of one could not change the host's files.</li>
@@ -445,7 +471,7 @@
     </div>
   </section>
 
-  <section class="faq" id="faq" aria-labelledby="faq-title">
+  <section class="faq" id="faq" aria-labelledby="faq-title" data-mood="faq">
     <div class="wrap">
       <div class="section-head reveal">
         <p class="eyebrow">Questions</p>
@@ -459,7 +485,7 @@
         </details>
         <details class="faq-item reveal">
           <summary><h3>How do I get credits?</h3></summary>
-          <p>You get 200 free credits when you sign up (once per PC or phone). You earn more when people use what you share. In the phone app you can also watch an ad for 50 credits, one every 5 minutes.</p>
+          <p>The first account on a PC or phone gets 200 free credits (each Google account only once). You earn more when people use what you share: you get half of what they pay. In the phone app you can also watch an ad for 50 credits, one every 5 minutes.</p>
         </details>
         <details class="faq-item reveal">
           <summary><h3>What can I do on my rented computer?</h3></summary>
@@ -468,6 +494,14 @@
         <details class="faq-item reveal">
           <summary><h3>Can the host see what I do?</h3></summary>
           <p>No. Your mini-PC is locked, its connection is encrypted, and you never learn who the host is. One honest limit: a very determined host could peek into the memory of a running mini-PC. So never keep secret or important files on a rented PC.</p>
+        </details>
+        <details class="faq-item reveal">
+          <summary><h3>Can the other PC see my IP address?</h3></summary>
+          <p>Yes, unless you turn on <strong>Hide my IP</strong> in Settings. At the start, the two PCs talk straight to each other (the direct line), because that is much faster. Your IP address can show your city, but not your home. With Hide my IP, your PC uses Tor instead. Tor hides both addresses, but it is slower. The app also has a private relay, but it is turned off for now.</p>
+        </details>
+        <details class="faq-item reveal">
+          <summary><h3>What is a backup host?</h3></summary>
+          <p>A second PC that keeps a locked copy of your rented computer. It gets a new copy every 10 minutes. If the host goes offline, the backup starts your computer from that copy, and your app connects to it by itself. It costs 25% more. You can turn it off when you rent.</p>
         </details>
         <details class="faq-item reveal">
           <summary><h3>Is it safe to share my PC?</h3></summary>
@@ -499,7 +533,7 @@
 
 </main>
 
-<footer class="site-footer">
+<footer class="site-footer" data-mood="end">
   <div class="wrap footer-inner">
     <p class="footer-brand">
       <img src="img/mark-64.png" width="28" height="28" alt="FastCompute logo">
