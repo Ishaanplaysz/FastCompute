@@ -1,0 +1,123 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 660 520" fill="none">
+  <defs>
+    <linearGradient id="face" x2=".75" y2="1">
+      <stop stop-color="#304961"/><stop offset=".5" stop-color="#112539"/><stop offset="1" stop-color="#172a49"/>
+    </linearGradient>
+    <linearGradient id="lid" x2=".8" y2="1">
+      <stop stop-color="#65ffe6"/><stop offset=".18" stop-color="#227b8e"/><stop offset=".47" stop-color="#144760"/>
+      <stop offset=".8" stop-color="#183250"/><stop offset="1" stop-color="#309eb0"/>
+    </linearGradient>
+    <linearGradient id="metal">
+      <stop stop-color="#274c65"/><stop offset=".07" stop-color="#18334a"/><stop offset=".44" stop-color="#0b192c"/>
+      <stop offset=".49" stop-color="#284057"/><stop offset=".51" stop-color="#0a1629"/><stop offset=".94" stop-color="#12233b"/>
+      <stop offset="1" stop-color="#1f3d5a"/>
+    </linearGradient>
+    <linearGradient id="glass" x2=".3" y2="1">
+      <stop stop-color="#287d92"/><stop offset=".52" stop-color="#0d334b"/><stop offset="1" stop-color="#0c1d36"/>
+    </linearGradient>
+    <linearGradient id="rim">
+      <stop stop-color="#58dbff"/><stop offset=".22" stop-color="#bdfefc"/><stop offset=".46" stop-color="#42ffd2"/>
+      <stop offset=".8" stop-color="#4abefc"/><stop offset="1" stop-color="#b2fff1"/>
+    </linearGradient>
+    <radialGradient id="halo">
+      <stop stop-color="#0067fb" stop-opacity=".48"/><stop offset=".64" stop-color="#115ee9" stop-opacity=".13"/><stop offset="1" stop-color="#115ee9" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="bloom" x="-.4" y="-1" width="1.8" height="3">
+      <feGaussianBlur stdDeviation="6"/>
+    </filter>
+    <path id="plate" d="M316 75Q330 68 344 75L506 156Q522 164 506 172L344 253Q330 260 316 253L154 172Q138 164 154 156Z"/>
+    <path id="front" d="M146 164Q146 168 154 172L316 253Q330 260 344 253L506 172Q514 168 514 164"/>
+    <path id="side" d="M146 164V192Q146 196 154 200L316 281Q330 288 344 281L506 200Q514 196 514 192V164"/>
+    <g id="vents" stroke-linecap="round">
+      <path d="M0 0h76m8 0h24" stroke="#020c18" stroke-width="11"/>
+      <path d="M0 0h76m8 0h26" stroke="#3b586d" stroke-width="6" stroke-dasharray="1 5"/>
+      <path d="M127 0h11m8 0h2" stroke="currentColor" stroke-width="4"/>
+    </g>
+    <g id="layer" stroke-linejoin="round">
+      <use href="#side" fill="url(#metal)" stroke="#3b5873"/>
+      <use href="#plate" fill="url(#face)" stroke="#6c8da6"/>
+      <use href="#plate" fill="currentColor" opacity=".18"/>
+      <use href="#plate" transform="translate(33 16.4) scale(.9)" fill="#061329" stroke="currentColor" stroke-opacity=".65"/>
+      <use href="#vents" transform="matrix(1 .5 0 1 166 192)"/>
+      <use href="#vents" transform="matrix(-1 .5 0 1 494 192)"/>
+      <use href="#front" y="25" stroke="#030e20" stroke-width="2"/>
+      <use href="#front" y="3" stroke="currentColor" stroke-width="10" filter="url(#bloom)"/>
+      <use href="#front" y="3" stroke="currentColor" stroke-width="4"/>
+      <use href="#front" y="2" stroke="#fff" stroke-opacity=".75"/>
+      <path d="M201 195l42 21m207-21-19 9.5" stroke="white" stroke-linecap="round" stroke-width="2"/>
+    </g>
+    <g id="board" stroke="#94fffa" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M175 164l45-22h16l21-11m-63 38 44-22h22l21-10m-80 36 35-17h36m-54 26 26-13h22l13 6m-52 11 22-11h9l16 8m-34 9 28-1 20 10m-27 0 16-1 20 10v7l15 7"/>
+      <circle cx="175" cy="164" r="2"/><circle cx="201" cy="173" r="2"/><circle cx="218" cy="182" r="2"/>
+      <circle cx="240" cy="192" r="2"/><circle cx="261" cy="201" r="2"/>
+    </g>
+    <g id="traces" stroke="#468fc1" stroke-linejoin="round">
+      <path d="M233 92l-54-27h-40L92 42m130 55-49-24h-12m52 29-38-19h-37m37 35-35-18H62L17 78m161 56-57-28H35M15 202h47l26-13h76M0 223h84l22-11h67M47 239h46l18-9m-93 28h68l47-23h44M16 277h80l39 19h63m-171 0h69l31 15h35m16 18h-39l-16-8H86m122 35h-93l-23-12H15m202 27h-81l-33-16H47m215 66-44 22h-42l-53 27m156-44-66 33h-27l-42 21m153-38-53 27h-9l-56 28"/>
+      <g fill="#468fc1">
+        <circle cx="92" cy="42" r="2"/><circle cx="161" cy="73" r="2"/><circle cx="138" cy="83" r="2"/>
+        <circle cx="62" cy="100" r="2"/><circle cx="106" cy="212" r="2"/><circle cx="47" cy="239" r="2"/>
+        <circle cx="95" cy="277" r="2"/><circle cx="86" cy="321" r="2"/><circle cx="47" cy="355" r="2"/>
+        <circle cx="123" cy="470" r="2"/><circle cx="185" cy="459" r="2"/>
+      </g>
+    </g>
+    <g id="light" fill="currentColor">
+      <circle r="8" opacity=".16"/><circle r="3.2"/><circle r="1.4" fill="#fff"/>
+    </g>
+  </defs>
+  <ellipse cx="330" cy="282" rx="315" ry="237" fill="url(#halo)"/>
+  <g opacity=".32">
+    <use href="#traces"/><use href="#traces" transform="matrix(-1 0 0 1 660 0)"/>
+    <path d="M330 27v467M76 283l508-254M76 29l508 254M77 340l253 127 253-127-253-126Z" stroke="#61acda" stroke-dasharray="2 7"/>
+  </g>
+  <g stroke-linecap="round" stroke-width="1.5">
+    <path d="M202 147h-24l-35 17H61" stroke="#53efdb"/>
+    <path d="M490 221h57l30-15h42" stroke="#49caff"/>
+    <path d="M200 296h-53l-52 26H37" stroke="#7396ff"/>
+    <path d="M475 368h40l48 24h61" stroke="#a391ff"/>
+  </g>
+  <use href="#light" x="61" y="164" color="#53efdb"/>
+  <use href="#light" x="619" y="206" color="#49caff"/>
+  <use href="#light" x="37" y="322" color="#7396ff"/>
+  <use href="#light" x="624" y="392" color="#a391ff"/>
+  <use href="#light" x="91" y="42" color="#407bb2"/>
+  <use href="#light" x="121" y="441" color="#407bb2"/>
+  <use href="#light" x="523" y="83" color="#407bb2"/>
+  <use href="#light" x="597" y="277" color="#407bb2"/>
+  <use href="#plate" y="210" fill="#060821" stroke="#4265cd" stroke-opacity=".7"/>
+  <use href="#plate" y="198" fill="#4933e2" filter="url(#bloom)" opacity=".6"/>
+  <use href="#layer" y="180" color="#9477ff"/>
+  <use href="#layer" y="120" color="#497cff"/>
+  <use href="#layer" y="60" color="#16bdfb"/>
+  <use href="#layer" color="#32eed9"/>
+  <use href="#plate" fill="url(#lid)" stroke="url(#rim)" stroke-width="2"/>
+  <use href="#plate" transform="translate(16.5 8.2) scale(.95)" stroke="#9cfff6" stroke-opacity=".55"/>
+  <g opacity=".47">
+    <use href="#board"/>
+    <use href="#board" transform="matrix(-1 0 0 1 660 0)"/>
+    <use href="#board" transform="matrix(1 0 0 -1 0 328)"/>
+    <use href="#board" transform="matrix(-1 0 0 -1 660 328)"/>
+  </g>
+  <use href="#plate" transform="translate(135.3 67.24) scale(.59)" stroke="#59f6e5" stroke-width="2.5" fill="#102d47"/>
+  <use href="#side" transform="translate(152 75) scale(.54 .53)" fill="#071b30" stroke="#61cdc8"/>
+  <use href="#plate" transform="translate(152 75) scale(.54 .53)" fill="url(#glass)" stroke="url(#rim)" stroke-width="3"/>
+  <path d="M186 154l64-32m-8 90 24 12m133-117 40 20" stroke="#d4fff7" stroke-width="2" stroke-linecap="round"/>
+  <g font-family="Segoe UI, system-ui, sans-serif" font-size="20" font-weight="600" fill="#dcf2ff">
+    <text x="84" y="146">CPU</text><text x="564" y="188">RAM</text>
+    <text x="61" y="353">GPU</text><text x="542" y="424">Storage</text>
+  </g>
+  <g stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8">
+    <g transform="translate(50 128)" stroke="#65efdb">
+      <rect x="3" y="3" width="17" height="17" rx="3"/><rect x="7" y="7" width="9" height="9" rx="1"/>
+      <path d="M8 0v3m7-3v3m-7 17v3m7-3v3M0 8h3m-3 7h3m17-7h3m-3 7h3"/>
+    </g>
+    <g transform="translate(528 171)" stroke="#65d8ff">
+      <rect x="0" y="3" width="26" height="14" rx="2"/><path d="M5 8v4m5-4v4m6-4v4m5-4v4m-17 5v3m6-3v3m6-3v3m6-3v3"/>
+    </g>
+    <g transform="translate(25 335)" stroke="#84a7ff">
+      <rect x="2" y="3" width="24" height="16" rx="2"/><circle cx="11" cy="11" r="4.5"/><path d="M19 9h3m-3 4h3M0 0h2v22m5 0h10"/>
+    </g>
+    <g transform="translate(510 405)" stroke="#b8a2ff">
+      <ellipse cx="11" cy="5" rx="10" ry="4"/><path d="M1 5v14c0 5 20 5 20 0V5M1 12c0 5 20 5 20 0"/>
+    </g>
+  </g>
+</svg>

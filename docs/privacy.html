@@ -6,7 +6,7 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <title>Privacy - FastCompute</title>
-<meta name="description" content="What FastCompute keeps about you, what it never sees, and how ads in the phone app work.">
+<meta name="description" content="What FastCompute keeps, what other users can see and how to control your privacy.">
 <meta name="color-scheme" content="dark">
 <meta name="theme-color" content="#0d1117">
 <link rel="canonical" href="https://ishaanplaysz.github.io/FastCompute/privacy.html">
@@ -17,19 +17,7 @@
 </head>
 <body>
 <a class="skip-link" href="#main">Skip to content</a>
-<div class="sky" aria-hidden="true">
-  <div class="sky-glow">
-    <span class="orb orb-blue"></span>
-    <span class="orb orb-violet"></span>
-    <span class="orb orb-green"></span>
-    <span class="orb orb-teal"></span>
-    <span class="orb orb-orange"></span>
-  </div>
-  <div class="sky-stars">
-    <span class="stars stars-far"></span>
-    <span class="stars stars-near"></span>
-  </div>
-</div>
+<div class="sky" aria-hidden="true"></div>
 
 <header class="site-header">
   <div class="wrap header-inner">
@@ -48,89 +36,74 @@
 <main id="main" class="doc" tabindex="-1">
   <div class="wrap">
     <h1>Privacy</h1>
-    <p class="doc-lead">What FastCompute keeps about you, and what it never sees.</p>
-    <p class="doc-updated">Last updated on 12 December 2026. This is a short version of the Privacy Notice in the FastCompute Terms (version 0.1.3, section 7). If the two ever say different things, the Terms win.</p>
+    <p class="doc-lead">What other people can see, what we keep and what you can control.</p>
+    <p class="doc-updated">Updated 19 December 2026. The public download (V0.0.2.0) uses Terms 0.1.3. Features marked “Preview” are for test or development versions only. The Terms you accept in the app apply.</p>
 
-    <h2>What the hub keeps</h2>
-    <p>The FastCompute hub runs on Supabase. It keeps:</p>
+    <h2>What other people can see</h2>
     <ul class="ticks">
-      <li>Your Google profile basics: your name, your email address and the web address of your picture. Other users never see them.</li>
-      <li>Your IDs, like Host #30BB or Renter #9C2B, and the keys of your devices.</li>
-      <li>Your username, but only if you turn on "Show a username instead of my ID". Turning it off deletes it.</li>
-      <li>Your credits, Bonus hours and Trust Score, and what you share.</li>
-      <li>Facts about shared PCs: the CPU model, the number of cores, the memory size, the graphics card name, and whether the Ubuntu desktop is ready. They help match renters with hosts.</li>
-      <li>How to reach a shared PC: if Private mode is on, a Tor onion address (only the other side of a rental gets it). If it is off (as it is at the start), only a mark that the PC connects directly.</li>
-      <li>Connection setup messages: when the two PCs of a rental connect directly, each one sends the other a short setup message through the hub. It holds that PC's IP addresses (the one on the internet and the ones in its home network). The hub deletes it within minutes: soon after it is read, and after about 10 minutes at the latest.</li>
-      <li>Rental records: what each rental used, when, and the credits or Bonus hours it cost.</li>
-      <li>Which version of the Terms and rules you agreed to and when, and whether you said you are 18 or older, or under 18 with a parent's or guardian's OK.</li>
-      <li>Ad safety records: the IP address used when you get credits for an ad, kept for 90 days. Banned accounts and IP addresses stay on the ban list while the ban lasts.</li>
-      <li>A scrambled code of each PC or phone you sign in on. It is made with SHA-256 on your device, so your device's real ID never leaves it. It makes sure the free 200 credits come once per PC or phone, and that accounts on one PC or phone can't rent from each other.</li>
-      <li>Use checks: while you rent a computer, your app tells the hub how busy that computer's processor was (processor seconds only, never what you run on it). This checks that hosts only charge for real use.</li>
+      <li><strong>Your ID or username.</strong> The app shows an ID like Host #30BB, not your Google profile. You can show a username instead in Settings on Windows or Me on Android. Turning it off removes it from your profile.</li>
+      <li><strong>Rental activity.</strong> Signed-in users can see offers, current requests and rentals, and rentals that ended in the last 7 days. The phone app can show both IDs or usernames, parts, payment type, times, status and why a rental ended.</li>
+      <li><strong>Work on a rented PC.</strong> The mini-PC runs separately. The connection and the private disk (<code>~/data</code>) are encrypted. Other folders do not have that disk protection. A host controls the hardware and could inspect running memory. A GPU host processes your code, input and results. Don't send secrets.</li>
+      <li><strong>Clipboard (Preview).</strong> The viewer can preview text copied in Ubuntu. It doesn't read your Windows clipboard in the background. You choose what to send or copy. Disconnecting clears the preview, not the text already copied on either PC.</li>
+      <li><strong>Desktop files (Preview).</strong> Files lists eligible files in Ubuntu's <code>~/data</code> folder. You choose one file to send or save. This doesn't share your Windows folders or make a storage backup. Save your work before stopping the rental.</li>
+      <li><strong>Rented storage.</strong> Your PC splits and encrypts files before sending them. Storage hosts keep encrypted pieces. Back up important files yourself: losing a host, your keys or the rental can mean losing your files.</li>
     </ul>
 
-    <h2>Why we keep it</h2>
+    <h2>Private mode and your IP address</h2>
     <ul class="ticks">
-      <li>To sign you in and keep your account, credits and Bonus hours.</li>
-      <li>To run FastCompute: show what people share, match renters with hosts, connect them, and count what each rental uses and costs.</li>
-      <li>To keep FastCompute fair and safe: the Trust Score, the rules, reports, bans, and the checks against ad farming, bots and cheating for credits.</li>
-      <li>To answer your Help reports and emails.</li>
+      <li><strong>Off by default.</strong> When both PCs allow it, the app tries to connect directly. Setup can reveal public and local IP addresses to the other PC, even if the attempt fails. The app may ask your router to open a temporary port. Tor can run as a backup without turning on Private mode.</li>
+      <li><strong>To hide your IP from the other PC,</strong> turn on Hide my IP in Settings before renting or sharing. This disables direct connections and uses Tor or an available private relay. It can be slower and cannot undo earlier disclosures.</li>
+      <li><strong>Mini-PC internet</strong> goes through the renter's PC. With Private mode off, websites can see the renter's IP even if the link to the host used Tor. With it on, new mini-PC internet connections use Tor.</li>
     </ul>
 
-    <h2>What FastCompute never sees</h2>
+    <h2>What the hub keeps and why</h2>
     <ul class="ticks">
-      <li>What you do inside a mini-PC: its files, what you type, and its internet traffic.</li>
-      <li>What is inside your stored files. They are cut into pieces and encrypted on your own PC before they leave it, and the 2 hosts that keep them only see scrambled data.</li>
+      <li><strong>Sign-in and consent:</strong> your Google name, email and picture link, account and device IDs, age group, app type, and which agreements you accepted and when.</li>
+      <li><strong>Matching and connecting PCs:</strong> device names, public keys, hardware and Windows details, available systems, app versions, offers and connection options. These can include a Tor onion address. The hub passes setup messages between participants, including addresses and ports for direct connections.</li>
+      <li><strong>Billing and support:</strong> rentals, stop times, usage, prices, credits, Bonus hours, spending settings, Trust Score, CPU and GPU time checks, reports, any app notes you include, and records of rule violations. The hub does not need your screen, keystrokes, files or GPU job contents to run a rental.</li>
+      <li><strong>Product feedback (Preview):</strong> you can skip "Why are you renting this?" We count answers to improve FastCompute. We do not show them to the host or in public rental activity.</li>
+      <li><strong>Favorites (Preview):</strong> saved host IDs stay on your PC for your account. We don't send your favorites list to hosts or the hub.</li>
     </ul>
 
-    <h2>Ads in the phone app</h2>
+    <h2 id="credit-checks">Free credits and shared connections</h2>
     <ul class="ticks">
-      <li>The Android app can show a short video ad from Google AdMob when you press Watch an ad. Ads are optional, and each one gives 50 credits.</li>
-      <li>FastCompute asks Google for non-personalized ads only. For accounts under 18, it also asks for family-friendly ads (rated G) and tells Google that the user is under the age of consent.</li>
-      <li>Even non-personalized ads use some information: Google may use your phone's advertising ID or cookies, and details like your IP address, to limit how often an ad shows, count ads and stop fraud. Read <a href="https://policies.google.com/technologies/partner-sites">how Google uses information from apps that use its services</a>.</li>
-      <li>FastCompute does not sell your data, build advertising profiles, or give data to data brokers.</li>
+      <li>Eligible accounts get 200 credits after accepting the Terms. That's once per Google account and once per PC or phone. Signing in with an account that already got the gift also uses that device's gift. We use a hashed device code to check this.</li>
+      <li>Accounts that used the same device can't rent from or back up each other.</li>
+      <li><strong>Preview:</strong> the proposed gift check records the public IP (IPv6: the /64 network) for 30 days and limits gifts to 3 per address or network in 24 hours. Two accounts that got gifts on the same IPv6 /64 in that period can't rent from or back up each other. A shared IPv4 gift address alone affects Trust Score, not who can rent.</li>
     </ul>
 
-    <h2>Who else gets some of your data</h2>
+    <h2>Optional ads on Android</h2>
     <ul class="ticks">
-      <li>Supabase runs the FastCompute hub, so it stores the data above for us, on servers in Australia.</li>
-      <li>Google: "Sign in with Google" tells FastCompute your name, email address and picture. Google AdMob shows the ads in the Android app (see above).</li>
-      <li>GitHub hosts this website and the app downloads. When you open the website, download FastCompute, or the apps check for updates, GitHub sees your IP address.</li>
-      <li>In the PC app, the two PCs of a rental connect directly to each other. To find a direct way, the app asks free public STUN servers of Cloudflare and Google for your PC's internet address. They see your IP address, like any website you open, but nothing of the rental goes through them. When one of the two PCs has Private mode on ("Hide my IP" in Settings), they connect through the Tor network instead. Tor only carries encrypted data.</li>
-      <li>Other users see your ID or your username. When two PCs of a rental connect directly, each one can see the other's IP address. It can show your city or area, but not your home. With Private mode on, your IP address stays hidden from the other side. It only gets a Tor onion address, if it needs one to connect.</li>
+      <li>An approved reward gives 50 credits. Wait at least 5 minutes between rewards. <strong>Preview:</strong> planned limits are 48 rewards per account and 96 per IP address in 24 hours.</li>
+      <li>We request non-personalized ads from Google AdMob. For under-18 accounts, we also request a G rating and mark the user as under the age of consent. Where required, Google shows a privacy form. To change your answer, use Me &gt; Privacy choices when available.</li>
+      <li>We send your FastCompute account ID to AdMob for reward verification. Google may process device or advertising IDs, your IP, consent and ad interactions. Read <a href="https://policies.google.com/technologies/partner-sites">how Google uses information from apps</a>.</li>
+      <li>The hub keeps ad claims, the latest ad-check IP and records of rule violations with IP addresses. FastCompute does not sell personal data, build advertising profiles or give data to brokers.</li>
     </ul>
+
+    <h2>Other services</h2>
+    <p>Supabase runs the hub. Google handles sign-in. GitHub hosts this site, downloads and update checks. These services can see the address used to contact them, even with Private mode on.</p>
+    <p>Google and Cloudflare address-discovery servers can see your IP during direct setup or when the app checks the renter's public address for mini-PC internet access. A private relay can see connection details but carries encrypted data.</p>
 
     <h2>How long we keep it</h2>
+    <p>Cleanup runs periodically. These are the usual retention periods:</p>
     <ul class="ticks">
-      <li>Your profile, devices, shares, rentals, credit history, Trust Score, agreements and Help reports: as long as your account exists. <a href="delete-account.html">Delete your account</a> to remove them.</li>
-      <li>The IP addresses of ad rewards and the usernames you used before: 90 days.</li>
-      <li>Messages from the hub to your apps: 7 days.</li>
-      <li>Connection setup messages with IP addresses: a few minutes (about 10 minutes at the latest).</li>
-      <li>Use checks from rentals: 7 days.</li>
-      <li>The scrambled code of a PC or phone: kept, also after its accounts are deleted, so the free 200 credits are not given again on that device.</li>
-      <li>When an account is deleted, a scrambled code of its email address (made with SHA-256) is kept, so the same Google account does not get the free 200 credits again. The email address itself is deleted.</li>
-      <li>Records of breaking the ad rules, with the IP address used: as long as your account exists.</li>
-      <li>Blocked accounts and IP addresses: as long as the block lasts. How often an IP address was used for cheating is kept, so cheating again leads to a longer block.</li>
+      <li><strong>Connection setup messages:</strong> removed when read, when the rental ends or during cleanup after 10 minutes. Relay tickets are cleaned up 2 days after expiry.</li>
+      <li><strong>7 days:</strong> hub messages and renter CPU checks.</li>
+      <li><strong>30 days:</strong> work-package details and, in Preview, welcome-gift addresses.</li>
+      <li><strong>90 days:</strong> past usernames, ad claims with IPs and, in Preview, optional answers about why you rented.</li>
+      <li><strong>Until account deletion:</strong> other account, device, rental, agreement, billing, support and enforcement records. Blocked accounts may be kept while blocked. IP blocks and repeat-offence counts are separate.</li>
+      <li><strong>No scheduled expiry:</strong> hashed email and device codes and ad verification transactions used to prevent duplicate gifts and rewards. See <a href="delete-account.html">what stays after deletion</a>.</li>
     </ul>
 
     <h2>Your choices</h2>
-    <ul class="ticks">
-      <li>Ask us for a copy of your data, ask us to fix something that is wrong, or delete your account. Email <a href="mailto:Support.FastCompute@gmail.com">Support.FastCompute@gmail.com</a> from the Gmail address you sign in with. We answer within 30 days.</li>
-      <li>Turn off "Show a username instead of my ID" at any time: the username is deleted from your profile.</li>
-      <li>Ads are optional: you never have to watch one, and they are not based on your data (non-personalized).</li>
-      <li>Sign out on any device at any time.</li>
-    </ul>
-
-    <h2>On your own devices</h2>
-    <p>Your sign-in and your keys are kept in the app's own data folder on your computer or phone. Always sign out before you leave a shared or public computer.</p>
+    <p>For a copy, correction or deletion of your data, email <a href="mailto:Support.FastCompute@gmail.com">Support.FastCompute@gmail.com</a> from your sign-in email. We answer within 30 days. To remove your account, follow <a href="delete-account.html">Delete your account</a>.</p>
+    <p>Your sign-in and private keys are kept on your own device. Sign out on shared devices. Signing out does not delete your account or stop rentals.</p>
 
     <h2>Children</h2>
-    <p>FastCompute is for general audiences. If you are under 18, you can only use it with a parent's or guardian's OK, and they agree to the Terms for you.</p>
-
-    <h2>Delete your data or ask a question</h2>
-    <p>To delete your FastCompute account, read <a href="delete-account.html">Delete your account</a>. To delete only some records, or to ask anything about your data, email <a href="mailto:Support.FastCompute@gmail.com">Support.FastCompute@gmail.com</a>.</p>
+    <p>If you are under 18, a parent or guardian must read and accept the Terms for you and supervise your use. Upcoming versions will also require you to be at least 13.</p>
 
     <h2>When this page changes</h2>
-    <p>The date at the top of this page changes. When the Terms change, the apps show you the new Terms and ask you to agree before you can go on.</p>
+    <p>When the Terms version changes, the apps ask you to read and agree again. You can sign out instead.</p>
 
     <div class="doc-actions">
       <a class="btn btn-primary btn-lg" href="index.html">Back to FastCompute</a>
