@@ -1,5 +1,6 @@
 package com.fastcompute.app.data
 
+import com.fastcompute.app.BuildConfig
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
@@ -137,55 +138,56 @@ object Updates {
     }
 }
 
-/** The signed latest.json (only made after the signature checked out). */
+/** The phone update in a verified latest.json. Its download tag belongs to the PC release carrying it. */
 data class UpdateManifest(
-    val version: String,
+    val androidVersion: String,
     val tag: String,
     val notes: String?,
-    val minSupported: String?,
+    val hubVersion: String,
     val androidFile: String,
     val androidSize: Long,
     val androidSha256: String,
     val androidVersionCode: Int,
 ) {
     companion object {
+        private val pcVersion = Regex("""\d{1,5}(?:\.\d{1,5}){3}""")
+        private val phoneVersion = Regex("""\d{1,4}(?:\.\d{1,2}){2}""")
+
         /** Null when something needed is missing or looks wrong. */
-        fun parse(raw: String): UpdateManifest? = try {
-            val o = JSONObject(raw)
-            val a = o.optJSONObject("android")
-            val version = o.str("version")
-            val tag = o.str("tag")
-            val file = a?.str("file")
-            val size = a?.long("size")
-            val sha = a?.str("sha256")
-            val code = a?.long("versionCode")?.toInt()
-            if (version == null || tag == null || file == null || size == null || size <= 0 || sha == null || code == null) {
-                null
-            } else if (!Regex("^[A-Za-z0-9._-]+\\.apk$").matches(file) || !Regex("^[A-Za-z0-9._-]+$").matches(tag) ||
-                !Regex("^[0-9a-fA-F]{64}$").matches(sha)
-            ) {
-                null // only plain file names and tags may go into the download address
-            } else {
-                UpdateManifest(version, tag, o.str("notes"), o.str("minSupported"), file, size, sha, code)
+        fun parse(raw: String): UpdateManifest? {
+            val o = try { JSONObject(raw) } catch (e: org.json.JSONException) { return null }
+            val a = o.optJSONObject("android") ?: return null
+            val pc = o.str("version")?.takeIf(pcVersion::matches) ?: return null
+            val tag = o.str("tag")?.takeIf { Regex("^[A-Za-z0-9][A-Za-z0-9._-]*$").matches(it) } ?: return null
+            val file = a.str("file")?.takeIf { Regex("^[A-Za-z0-9._-]+\\.apk$").matches(it) } ?: return null
+            val size = a.str("size")?.toLongOrNull()?.takeIf { it > 0 } ?: return null
+            val sha = a.str("sha256")?.takeIf { Regex("^[0-9a-fA-F]{64}$").matches(it) } ?: return null
+            val code = a.str("versionCode")?.toIntOrNull()?.takeIf { it in 1..2_100_000_000 } ?: return null
+            // Older manifests shared the PC compatibility number; some supplied a phone display name.
+            if (!a.has("version") && !a.has("hubVersion")) {
+                val name = a.str("versionName") ?: pc
+                val notes = a.str("notes") ?: o.str("notes").takeIf { name == pc }
+                return UpdateManifest(name, tag, notes, pc, file, size, sha, code)
             }
-        } catch (e: Exception) {
-            null
+            val name = a.str("version")?.takeIf(phoneVersion::matches) ?: return null
+            val compat = a.str("hubVersion")?.takeIf(pcVersion::matches) ?: return null
+            return UpdateManifest(name, tag, a.str("notes"), compat, file, size, sha, code)
         }
 
         /**
          * Offer this update? Only when it is newer than the app ([installedCode]) and the hub already knows this version
-         * ([hubLatest] >= version: the hub is always updated first). No hub answer: no offer yet.
+         * ([hubLatest] >= the APK's compatibility version, not the PC patch carrying it). No hub answer: no offer yet.
          */
         fun shouldOffer(m: UpdateManifest, installedCode: Int, hubLatest: String?): Boolean =
-            m.androidVersionCode > installedCode && hubLatest != null && AppVersion.compare(hubLatest, m.version) >= 0
+            m.androidVersionCode > installedCode && hubLatest != null && AppVersion.compare(hubLatest, m.hubVersion) >= 0
     }
 }
 
 /** A "known problem" banner from status/notices.json. Plain text only. */
 data class Notice(val id: String, val warn: Boolean, val text: String) {
     companion object {
-        /** The notices for [appVersion] (from/to are an optional version range). Bad or missing parts are skipped. */
-        fun parseList(raw: String, appVersion: String): List<Notice> = try {
+        /** Notice ranges refer to PC compatibility versions, including on the phone. */
+        fun parseList(raw: String, hubVersion: String = BuildConfig.HUB_VERSION): List<Notice> = try {
             val a = JSONObject(raw).optJSONArray("notices") ?: return emptyList()
             (0 until a.length()).mapNotNull { i ->
                 val o = a.optJSONObject(i) ?: return@mapNotNull null
@@ -193,8 +195,8 @@ data class Notice(val id: String, val warn: Boolean, val text: String) {
                 val text = o.str("text")?.let { plain(it) }?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
                 val from = o.str("from")
                 val to = o.str("to")
-                if (from != null && AppVersion.isOlder(appVersion, from)) return@mapNotNull null
-                if (to != null && AppVersion.compare(appVersion, to) > 0) return@mapNotNull null
+                if (from != null && AppVersion.isOlder(hubVersion, from)) return@mapNotNull null
+                if (to != null && AppVersion.compare(hubVersion, to) > 0) return@mapNotNull null
                 Notice(id, o.str("level") == "warn", text)
             }
         } catch (e: Exception) {

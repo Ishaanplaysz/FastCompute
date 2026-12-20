@@ -1,0 +1,15 @@
+[Unit]
+Description=FastCompute image setup (runs once, only while the host builds the image)
+Wants=network-online.target
+# Not After=cloud-final.service: cloud-final starts after multi-user.target, which waits for the units it wants (this
+# one): an ordering cycle that systemd breaks by dropping a job; on 16 Dec 2026 (cloud-init 26.2) it dropped this one.
+After=network-online.target snapd.seeded.service cloud-config.service
+ConditionPathExists=/dev/disk/by-label/fcbuild
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'mkdir -p /run/fcbuild && mount -t vfat -o ro LABEL=fcbuild /run/fcbuild && exec /bin/sh /run/fcbuild/provision-desktop.sh'
+TimeoutStartSec=infinity
+
+[Install]
+WantedBy=multi-user.target

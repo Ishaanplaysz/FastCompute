@@ -36,6 +36,9 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.FastCompute">
 
+        <!-- Lets release packaging check the compatibility version of the actual signed APK. -->
+        <meta-data android:name="com.fastcompute.app.HUB_VERSION" android:value="${hubVersion}" />
+
         <!-- Google's official AdMob TEST app id (set in app/build.gradle.kts). -->
         <meta-data
             android:name="com.google.android.gms.ads.APPLICATION_ID"

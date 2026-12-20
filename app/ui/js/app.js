@@ -140,7 +140,7 @@
       return;
     }
     openWanted = null;
-    if (FC.isDesktopOs(r.os) && FC.openDesktop) FC.openDesktop(r);
+    if (FC.hasDesktop(r) && FC.openDesktop) FC.openDesktop(r);
     else if (FC.openTerminal) FC.openTerminal(r);
   }
 

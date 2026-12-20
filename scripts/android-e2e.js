@@ -86,10 +86,11 @@ function topActivity() {
   return m ? m[1] : '';
 }
 
-/** The installed app's versionName (e.g. "0.0.1.4"). */
+/** The installed phone's visible versionName, not the version used in hub requests. */
 function installedVersion() {
   const m = /versionName=([\d.]+)/.exec(ui.adb(['shell', 'dumpsys', 'package', PKG]));
-  return m ? m[1] : '0.0.0.0';
+  if (!m) throw new Error('Could not read the installed APK version');
+  return m[1];
 }
 
 /** The next version after [v] ("0.0.1.4" -> "0.0.1.5"). */
@@ -1006,16 +1007,18 @@ async function fullRun(hub, api, hubUrl) {
   if (!args.includes('--skip-google')) {
     ui.adb(['logcat', '-c']);
     tapNow('signin_google');
-    // The Terms come first: title, version, the full text, two choices (none picked) and the buttons.
+    // The Terms come first: title, version, the full text, three age choices (none picked) and the buttons.
     ({ nodes } = await ui.waitFor('terms_screen', { timeout: 20_000 }));
     const version = termsVersion();
     check('"Sign in with Google" shows the Terms first, with the version and the full text',
       ui.find(nodes, 'Terms and Privacy') && ui.textOf(nodes, 'terms_version') === `Version ${version}`
         && ui.find(nodes, /^FastCompute .*Terms and Conditions/) && ui.find(nodes, 'terms_text'),
       `${ui.textOf(nodes, 'terms_version')} (file: ${version})`);
-    check('two choices, none picked, and "Agree and continue" waits for one',
+    check('three age choices (like the PC app), none picked, and "Agree and continue" waits for one',
       ui.find(nodes, 'I am 18 or older. I agree to the Terms and the Privacy Notice.')
-        && ui.find(nodes, 'I am under 18. My parent or guardian read this with me and agrees for me.')
+        && ui.find(nodes, 'I am 13 to 17. My parent or guardian read this with me and agrees for me.')
+        && ui.find(nodes, 'I am under 13.') && !ui.find(nodes, 'terms_under13_note')
+        && ['terms_adult', 'terms_minor', 'terms_under13'].every((t) => ui.find(nodes, t) && ui.find(nodes, t).checked !== 'true')
         && ui.find(nodes, 'terms_agree')?.enabled === 'false' && ui.find(nodes, 'Cancel'));
     shot('27-terms-before-sign-in.png');
     const box = ui.find(nodes, 'terms_text');
@@ -1029,6 +1032,19 @@ async function fullRun(hub, api, hubUrl) {
     }
     check('the Terms text scrolls to the end', lastSeen && !ui.find(nodes, /^1\. What FastCompute Is/), texts(nodes, /^\d+\. /).join(' | ') || 'no part heading on screen');
     shot('27b-terms-end.png');
+    // "I am under 13": the same note as the PC app, and Agree stays off (the hub only knows adult and minor_with_parent).
+    tapNow('terms_under13');
+    ({ nodes } = await ui.waitFor('terms_under13_note', { timeout: 10_000 }).catch(() => ({ nodes: ui.dump() })));
+    check('"I am under 13" says FastCompute is for 13 and older, and "Agree and continue" stays off',
+      ui.textOf(nodes, 'terms_under13_note') === "Sorry, FastCompute is only for people who are 13 or older. You can't make an account yet."
+        && ui.find(nodes, 'terms_under13')?.checked === 'true' && ui.find(nodes, 'terms_agree')?.enabled === 'false',
+      ui.textOf(nodes, 'terms_under13_note'));
+    shot('27c-terms-under-13.png');
+    tapNow('terms_minor');
+    ({ nodes } = await ui.waitFor((ns) => !ui.find(ns, 'terms_under13_note') && ui.find(ns, 'terms_agree')?.enabled === 'true', { timeout: 10_000 })
+      .catch(() => ({ nodes: ui.dump() })));
+    check('choosing "13 to 17" instead hides the note and lets you agree',
+      !ui.find(nodes, 'terms_under13_note') && ui.find(nodes, 'terms_agree')?.enabled === 'true');
     tapNow('terms_cancel');
     ({ nodes } = await ui.waitFor('signin_google', { timeout: 15_000 }));
     check('"Cancel" goes back without opening Google', !/com\.android\.chrome/.test(topActivity()));
@@ -1104,9 +1120,17 @@ async function fullRun(hub, api, hubUrl) {
   check('blocking Terms: nothing picked, "Agree" waits, and "Sign out" is offered',
     ui.find(nodes, 'terms_agree')?.enabled === 'false' && ui.find(nodes, 'Agree') && ui.find(nodes, 'Sign out'));
   shot('28-terms-blocking.png');
+  // Someone under 13 can only sign out: "Agree" stays off and nothing is sent to the hub.
+  tapNow('terms_under13');
+  ({ nodes } = await ui.waitFor('terms_under13_note', { timeout: 10_000 }).catch(() => ({ nodes: ui.dump() })));
+  check('blocking Terms, "I am under 13": the note, "Agree" off, "Sign out" still there',
+    ui.find(nodes, 'terms_under13_note') && ui.find(nodes, 'terms_agree')?.enabled === 'false' && ui.find(nodes, 'terms_cancel')?.enabled === 'true');
   tapNow('terms_cancel');
   ({ nodes } = await ui.waitFor('signin_google', { timeout: 20_000 }));
   check('"Sign out" on the Terms leaves without agreeing', !ui.find(nodes, `Continue as ${NEW_USER}`));
+  const [young] = await hub.sql('select terms_version, age_group from profiles where display_name = $1', [NEW_USER]);
+  check('"I am under 13" sends nothing to the hub (no Terms version, no age)', young && !young.terms_version && !young.age_group,
+    young ? `${young.terms_version} / ${young.age_group}` : 'no profile');
   ({ nodes } = await openDeveloper());
   await devLogin(NEW_USER);
   await agreeToTerms('terms_minor');
@@ -1352,8 +1376,10 @@ async function newPartsRun(hub, api) {
 async function versionHelpAndReports(hub) {
   let nodes;
   const version = installedVersion();
-  const newer = nextVersion(version);
-  const esc = (v) => v.replace(/\./g, '\\.');
+  const mobile = require('../android/release.json');
+  check('the installed package shows the phone version', version === mobile.version, version);
+  const newer = nextVersion(mobile.hubVersion);
+  const unsupported = `FastCompute for Android V${version} is out of support. Please update the phone app to keep using FastCompute.`;
   const [meta] = await hub.sql('select min_app, latest_app from hub_meta where id = 1');
   // Signed out after the ban checks: sign in again.
   ({ nodes } = await openDeveloper());
@@ -1425,8 +1451,8 @@ async function versionHelpAndReports(hub) {
   check('"Report a problem" gives a ticket number', /^Thanks! Your ticket number is FC-\d{6}\.$/.test(ticketText), ticketText || ui.textOf(nodes, 'ticket_error'));
   shot('37b-help-ticket.png');
   const [tk] = code ? await hub.sql('select kind, platform, app_version, text, coalesce(length(logs), 0) as notes from support_tickets where code = $1', [code]) : [];
-  check(`the hub has the ticket (phone, V${version} from the version header, with the app's notes)`,
-    tk && tk.kind === 'problem' && tk.platform === 'phone' && tk.app_version === version && /Market list/.test(tk.text) && Number(tk.notes) > 0,
+  check(`the hub has the ticket (phone, compatibility V${mobile.hubVersion} from the version header, with the app's notes)`,
+    tk && tk.kind === 'problem' && tk.platform === 'phone' && tk.app_version === mobile.hubVersion && /Market list/.test(tk.text) && Number(tk.notes) > 0,
     tk ? `${tk.kind} / ${tk.platform} / V${tk.app_version} / notes ${tk.notes}` : 'not found');
   check('"Email us" is there', ui.find(nodes, 'email_us'));
   tapNow('help_close');
@@ -1458,8 +1484,8 @@ async function versionHelpAndReports(hub) {
   await hub.sql('update hub_meta set min_app = $1, latest_app = $1 where id = 1', [newer]);
   tapNow('tab_market');
   ({ nodes } = await ui.waitFor('out_of_support_screen', { timeout: 45_000 }).catch(() => ({ nodes: ui.dump() })));
-  check('an app the hub no longer serves shows "Please update FastCompute" with the hub\'s words',
-    ui.find(nodes, 'Please update FastCompute') && new RegExp(`^This version of FastCompute \\(V${esc(version)}\\) is out of support\\.`).test(ui.textOf(nodes, 'out_of_support_text') || ''),
+  check('an app the hub no longer serves says to update the phone, not to install a PC patch',
+    ui.find(nodes, 'Please update FastCompute') && ui.textOf(nodes, 'out_of_support_text') === unsupported,
     ui.textOf(nodes, 'out_of_support_text'));
   check('only "Update now" and "Help" are left', ui.find(nodes, 'update_now') && ui.find(nodes, 'out_of_support_help') && !ui.find(nodes, 'tab_market'));
   shot('39-out-of-support.png');
@@ -1475,7 +1501,7 @@ async function versionHelpAndReports(hub) {
   ui.adb(['shell', 'am', 'start', '-n', `${PKG}/.MainActivity`]);
   ({ nodes } = await ui.waitFor('out_of_support_screen', { timeout: 45_000 }).catch(() => ({ nodes: ui.dump() })));
   check('at start, hub_info says the version is too old, so the app opens on the update screen',
-    ui.textOf(nodes, 'out_of_support_text') === `This version of FastCompute (V${version}) is out of support. Please update to the newest version (V${newer}) to keep using FastCompute.`,
+    ui.textOf(nodes, 'out_of_support_text') === unsupported,
     ui.textOf(nodes, 'out_of_support_text'));
   const updRe = /(no update information.*|verified latest\.json.*|latest\.json did not verify.*|update check:.*)/;
   await waitUntil('the update check', () => updRe.test(ui.adb(['logcat', '-d', '-s', 'FastCompute:D'])), 30_000).catch(() => null);
@@ -1718,6 +1744,30 @@ async function tourRun(hub) {
   await devLogin(NEW_USER);
   ({ nodes } = await ui.waitFor('terms_screen', { timeout: 30_000 }));
   await tourShot('12-terms-first');
+  // "I am under 13": the note and "Agree" off; then the same on a small phone with big text (the choices scroll there).
+  tapNow('terms_under13');
+  await ui.waitFor('terms_under13_note', { timeout: 10_000 }).catch(() => null);
+  nodes = await tourShot('12a-terms-under-13');
+  check('Terms: "I am under 13" shows the note and keeps "Agree" off',
+    ui.find(nodes, 'terms_under13_note') && ui.find(nodes, 'terms_agree')?.enabled === 'false');
+  ui.adb(['logcat', '-c']);
+  ui.adb(['shell', 'settings', 'put', 'system', 'font_scale', '1.3']);
+  await setScreen('720x1280', '320');
+  try {
+    nodes = await tourShot('12c-terms-small-bigtext');
+    const { h, scale } = screenNow();
+    const note = ui.find(nodes, 'terms_under13_note');
+    const agree = ui.find(nodes, 'terms_agree');
+    const box = ui.find(nodes, 'terms_text');
+    check('Terms on a small phone with big text: the note and the buttons are on screen, the text keeps room',
+      note && agree && box && note.y2 > note.y1 && agree.y2 <= h && (box.y2 - box.y1) / scale >= 60,
+      note && agree && box ? `note y ${note.y1}-${note.y2}, Agree y ${agree.y1}-${agree.y2}, Terms text ${Math.round((box.y2 - box.y1) / scale)} dp high` : 'missing');
+    const cut = cutOff();
+    check('Terms on a small phone with big text: no text is cut off', cut.length === 0, cut.slice(0, 5).join(' | '));
+  } finally {
+    ui.adb(['shell', 'settings', 'put', 'system', 'font_scale', '1.0']);
+    await setScreen(null, null);
+  }
   tapNow('terms_adult');
   await ui.sleep(600);
   await tourShot('12b-terms-chosen');

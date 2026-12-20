@@ -147,6 +147,7 @@
       const base = {
         found: true, os, host: real ? real.host : 'Host #E5D2', hostName: real ? real.hostName : 'maya_pc', startedAt: new Date(began.get(id)).toISOString(),
         spentCredits: real ? Number(real.spentCredits) || 0 : 0, canUseAlpine: false,
+        storageOnStop: real?.storageOnStop, payWith: real?.payWith,
       };
       if (demo && demo[1] === 'fail' && t >= 6) {
         return Object.assign(base, { state: 'error', ready: false, start: null, message: 'The mini-PC stopped while it was starting. Please try again.', screen: 'waiting', lines: text.slice(0, shown) });

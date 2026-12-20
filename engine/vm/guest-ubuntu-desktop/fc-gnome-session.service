@@ -1,0 +1,13 @@
+[Unit]
+Description=FastCompute: the renter's Ubuntu desktop (a headless GNOME session for fc, shown by fc-desktop)
+Requires=gdm.service
+After=gdm.service systemd-user-sessions.service fc-init.service
+
+[Service]
+Type=simple
+ExecStartPre=/usr/local/sbin/fc-gnome-session wait-gdm
+# GDM starts the session like a login (PAM "gdm-autologin"), on a virtual monitor. (Ubuntu's own
+# gnome-headless-session@.service runs this in a sandbox in which it fails on 26.04: "The connection is closed".)
+ExecStart=/usr/libexec/gdm-new-session fc --headless
+Restart=on-failure
+RestartSec=3

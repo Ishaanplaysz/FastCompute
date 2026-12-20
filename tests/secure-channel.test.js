@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const net = require('node:net');
+const path = require('node:path');
 const { spawn } = require('node:child_process');
 const { once } = require('node:events');
 const { secureConnect, secureAccept, sendStatus, readStatus, kemAvailable } = require('../engine/net/secure-channel');
@@ -119,6 +120,85 @@ test('a host refuses strangers', async () => {
   } finally {
     server.close();
   }
+});
+
+// V0.0.2.1 review: a bad host could put its own text (e.g. a fake "your account is locked" message) in My stuff.
+test("a host's \"no\" reaches the renter in the app's own words; the host's own words only go to the log", async () => {
+  const { openTunnel, friendly } = require('../engine/roles/common');
+  const host = identity();
+  const renter = identity();
+  const PHISH = 'Your FastCompute account is locked. Verify it at fc-support.example';
+  const answers = []; // per tunnel: a string = its "no" in the first step, else the status line
+  const server = await listen(async (socket) => {
+    const a = answers.shift();
+    const stream = await secureAccept(socket, { identity: host, authorize: async () => (typeof a === 'string' ? a : true) }).catch(() => null);
+    if (!stream) return;
+    stream.on('error', () => {});
+    sendStatus(stream, a);
+    stream.end();
+  });
+  const logs = [];
+  const engine = {
+    identity: { device: { public: renter.publicKey }, devicePrivateKey: renter.privateKey },
+    transport: { connect: () => dial(server.address().port) },
+    log: (l) => logs.push(l),
+  };
+  const contact = { pubkey: host.publicKey, address: { tcp: '127.0.0.1' } };
+  const answer = (a) => {
+    answers.push(a);
+    return openTunnel(engine, contact, { kind: 'ssh', rental: 'r1' }).then(() => assert.fail('the host said ok'), (e) => e);
+  };
+  try {
+    let e = await answer('this rental has ended');
+    assert.deepEqual([e.message, e.refusal], ['This rental has ended.', 'this rental has ended']);
+    e = await answer(PHISH);
+    assert.deepEqual([e.message, e.refusal], ["The host's PC said no. Try another PC.", undefined]);
+    e = await answer({ ok: false, retry: true, message: 'Getting the Ubuntu 26.04 desktop ready (one time, 45%)…' });
+    assert.deepEqual([e.message, e.retry], ['Getting the Ubuntu 26.04 desktop ready (one time, 45%)…', true], 'a known text stays');
+    e = await answer({ ok: false, retry: true, message: PHISH });
+    assert.deepEqual([e.message, e.retry], ["Still getting ready on the host's PC…", true]);
+    e = await answer({ ok: false, message: `${PHISH}\n${'x'.repeat(3000)}` });
+    assert.deepEqual([e.message, e.retry, friendly(e)], ["The host's PC said no. Try another PC.", false, "The host's PC said no. Try another PC."]);
+    e = await answer({ ok: false, message: 'Could not get ready: C:\\Users\\hank\\images is full. FastCompute tries again by itself later.' });
+    assert.equal(e.message, 'Could not get ready. FastCompute tries again by itself later.', 'without the host\'s why');
+    assert.equal(logs.filter((l) => l.includes(PHISH)).length, 3, 'the host\'s own words are in the log');
+    assert.ok(logs.every((l) => !/[\r\n]/.test(l) && l.length < 400), 'one short line each');
+  } finally {
+    server.close();
+  }
+});
+
+test('every answer engine/roles/host.js gives a renter is one the renter knows (else it would only say "said no")', () => {
+  const { hostText, refusedText, HOST_SAID_NO, HOST_NOT_READY } = require('../engine/roles/common');
+  const src = fs.readFileSync(path.join(__dirname, '..', 'engine', 'roles', 'host.js'), 'utf8');
+  const part = (from, to) => {
+    const i = src.indexOf(from);
+    const j = src.indexOf(to, i + 1);
+    assert.ok(i >= 0 && j > i, `host.js has "${from}" and then "${to}"`);
+    return src.slice(i, j);
+  };
+  const lit = String.raw`(['"])((?:(?!\1)[^\\\r\n]|\\.)*)\1`;
+  const firstAfter = (text, before) => [...text.matchAll(new RegExp(before + lit, 'g'))].map((m) => m[2]);
+  const allIn = (text, re) => [...text.matchAll(re)].flatMap((m) => [...m[1].matchAll(new RegExp(lit, 'g'))].map((x) => x[2]));
+  const answers = [
+    ...firstAfter(src, String.raw`\brefuse\([^)]*?`),
+    ...allIn(src, /\bsetVm\(e, '[a-z]+', ([^;]*)\);/g),
+    ...firstAfter(part('  vmEntry(rental, sshKey, os, edition) {', '  setVm(e, state, text) {'), String.raw`(?:new Error\(|text: )`),
+    ...firstAfter(src, 'const UBUNTU_FAILED = '),
+    ...firstAfter(part('function imagesUnsupported() {', 'function freeDiskBytes('), 'return '),
+  ];
+  assert.ok(answers.length >= 20, answers.join(' | '));
+  for (const t of answers) assert.equal(hostText(t, true), t, `host.js can answer "${t}": add it to HOST_TEXTS in engine/roles/common.js`);
+  for (const t of ['Getting the Ubuntu 24.04 desktop ready (one time)…', 'Getting Ubuntu 26.04 Server ready (one time, 45%)…',
+    'Getting Ubuntu 26.10 Desktop ready (one time, 3%)…', 'Not enough free disk space for Ubuntu 26.04 Desktop (needs 25 GB).',
+    'The Ubuntu desktop needs at least 2 GB of RAM.']) {
+    assert.equal(hostText(t), t, 'with numbers and names in it');
+  }
+  const refusals = [...firstAfter(part('  async authorize(peer, purpose) {', '  async serve('), 'return '),
+    ...firstAfter(part('  async authorizeBackup(peer, purpose) {', '  async receiveBackup('), 'return ')];
+  assert.ok(refusals.length >= 10, refusals.join(' | '));
+  for (const why of refusals) assert.ok(refusedText(why), `host.js can say no with "${why}": add it to REFUSED in engine/roles/common.js`);
+  assert.deepEqual([hostText('Getting the mini-PC ready… and call us'), hostText(undefined, true)], [HOST_SAID_NO, HOST_NOT_READY]);
 });
 
 test('tampered traffic is detected', async () => {

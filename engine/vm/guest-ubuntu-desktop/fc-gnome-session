@@ -1,0 +1,38 @@
+#!/bin/sh
+# Starts or stops the renter's headless GNOME session (fc-gnome-session.service). fc-desktop runs it as fc with
+# "sudo -n" (sudoers-fc-desktop).
+#   fc-gnome-session start | stop | status | wait-gdm
+set -u
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+UNIT=fc-gnome-session.service
+case "${1:-}" in
+start)
+	if ! systemctl is-active --quiet "$UNIT"; then
+		systemctl reset-failed "$UNIT" 2>/dev/null
+		systemctl start --no-block "$UNIT" || exit 1
+	fi
+	echo started
+	;;
+stop)
+	systemctl stop "$UNIT"
+	echo stopped
+	;;
+status)
+	if systemctl is-active --quiet "$UNIT"; then echo running; else echo stopped; fi
+	;;
+wait-gdm)
+	# GDM takes new sessions once it is on the system bus (about a second after it starts).
+	i=0
+	while [ "$i" -lt 300 ]; do
+		busctl --system status org.gnome.DisplayManager >/dev/null 2>&1 && exit 0
+		sleep 0.2
+		i=$((i + 1))
+	done
+	echo "fc-gnome-session: GDM did not start" >&2
+	exit 1
+	;;
+*)
+	echo "usage: fc-gnome-session start|stop|status" >&2
+	exit 1
+	;;
+esac

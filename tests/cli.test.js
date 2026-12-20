@@ -98,6 +98,10 @@ test('fc says the app is not running when it is closed, or when it closed withou
   const stale = await fc(['status', '--profile', 'crashed']);
   assert.equal(stale.code, 1);
   assert.equal(stale.stderr.trim(), NOT_RUNNING);
+  // ... or nothing listens on its named pipe any more.
+  fs.writeFileSync(path.join(ROOT, 'profiles', 'crashed', 'control.json'),
+    JSON.stringify({ pipe: '\\\\.\\pipe\\fastcompute-crashed-00000000000000000000000000000000', token: 'x', pid: 1 }));
+  assert.equal((await fc(['status', '--profile', 'crashed'])).stderr.trim(), NOT_RUNNING);
 
   fs.mkdirSync(path.join(ROOT, 'profiles', 'broken'), { recursive: true });
   fs.writeFileSync(path.join(ROOT, 'profiles', 'broken', 'control.json'), '{"port":');
@@ -118,6 +122,15 @@ test('fc status shows the credits and what is still rented, or that nobody is si
   assert.deepEqual((await fc(['status'], { env: { FC_PROFILE: 'idle' } })).lines, ['You: 200 credits', 'Renting nothing right now.']);
   await app(t, 'signed-out', () => ({ user: null, rentals: [] }));
   assert.deepEqual((await fc(['status'], { env: { FC_PROFILE: 'signed-out' } })).lines, ['Not signed in. Open the FastCompute app and register.']);
+});
+
+test('fc still talks to an older app (a 127.0.0.1 port in control.json instead of a named pipe)', async (t) => {
+  const file = path.join(ROOT, 'profiles', 'older', 'control.json');
+  const control = startControlServer({ engine: new FakeApp(() => ({ user: { name: 'Old', credits: 3 }, rentals: [] })), file, usePipe: false });
+  t.after(() => control.close());
+  await control.ready;
+  assert.ok(JSON.parse(fs.readFileSync(file, 'utf8')).port);
+  assert.deepEqual((await fc(['status', '--profile', 'older'])).lines, ['Old: 3 credits', 'Renting nothing right now.']);
 });
 
 test('--profile and FC_PROFILE pick which running app fc talks to; --profile wins', async (t) => {

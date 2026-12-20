@@ -1,6 +1,7 @@
 # AdMob for FastCompute: setup and staying safe
 
-The phone app pays **50 credits for a rewarded ad** (one every 5 minutes, up to 35 in 3 hours). Since V0.0.1.7 the
+The phone app pays **50 credits for a rewarded ad** (with a wait between ads and a daily limit: the exact numbers are
+in the `_ad_*` functions in `supabase/setup.sql`). Since V0.0.1.7 the
 **release** build uses the real AdMob app `ca-app-pub-5413014537901773~6555602698` and its rewarded unit
 `ca-app-pub-5413014537901773/3943036744`. **Debug** builds keep **Google's test ads** (`android/app/build.gradle.kts`).
 This page says how the setup works and how to keep the AdMob account from being limited or closed.
@@ -16,7 +17,8 @@ they do not say clearly are marked *(not sure)*.
    later. ([AdMob policies](https://support.google.com/admob/answer/2753860))
 3. **An APK from GitHub only gets "limited" ads.** AdMob only fully serves ads to apps listed in a supported store
    (Google Play, Amazon, Samsung Galaxy Store, Xiaomi GetApps, OPPO, vivo). Until then it shows few ads, so you
-   earn very little. The plan is Google Play (step 8). ([Supported stores](https://support.google.com/admob/answer/9989980),
+   earn very little. For no-fee distribution options see [Android](android/README.md#free-distribution-phones-vs-amazon-fire).
+   ([Supported stores](https://support.google.com/admob/answer/9989980),
    [App readiness](https://support.google.com/admob/answer/10564477),
    [Link to a store](https://support.google.com/admob/answer/10037806))
 
@@ -41,20 +43,47 @@ Steps 1, 2, 3 and 5 are done. Step 4 needs your Supabase and AdMob logins (about
    - The privacy policy is https://ishaanplaysz.github.io/FastCompute/privacy.html (`docs/privacy.html`). It says
      ads may use the advertising ID and cookies, and links to
      [How Google uses data](https://policies.google.com/technologies/partner-sites).
-   - Europe, the UK and Switzerland need a consent popup (Google's **UMP**, set up under Privacy & messaging).
-     Until it is added, the simplest safe choice is to show **no ads** to people there.
+   - Europe, the UK and Switzerland need a consent popup: Google's **UMP** (User Messaging Platform).
      ([Consent rules](https://support.google.com/admob/answer/13554116))
-   - Under-18 accounts: ads must be marked for kids or teens (no personalised ads).
-     ([Age treatment](https://support.google.com/admob/answer/6219315))
-7. **app-ads.txt:** not needed for apps that are only in other stores (Samsung, Xiaomi): AdMob does not ask for it
-   there, and its crawler only checks apps on Google Play and the App Store
-   ([app-ads.txt](https://support.google.com/admob/answer/9363762),
-   [other stores](https://support.google.com/admob/answer/14538460)). **For Google Play it is needed:** AdMob looks
-   for it at the **top** of the website in your store listing, so for `ishaanplaysz.github.io/FastCompute/` it must
-   be at `https://ishaanplaysz.github.io/app-ads.txt`. That needs a second GitHub repo named exactly
-   **`Ishaanplaysz.github.io`** with the `app-ads.txt` line from AdMob in it.
+     - **In the app (done):** `android/app/src/main/java/com/fastcompute/app/ads/ConsentManager.kt` asks Google at
+       every app start (once the account is known) and shows Google's form when needed. **No ad loads or shows, and
+       the ad SDK does not start, until Google says `canRequestAds()`.** When Google says people must be able to
+       change their answer, the Me screen shows a **Privacy choices** row (it opens Google's form again).
+       Under-18 accounts are tagged "under the age of consent" in this question too (they get no form).
+     - **In AdMob (you must do this, about 10 minutes), or the form never shows:**
+       1. Sign in at [admob.google.com](https://admob.google.com) > **Privacy & messaging**.
+       2. On the **European regulations** card click **Create** (or **Manage** > **Create message**).
+       3. **Select apps** > tick **FastCompute** > **Confirm**.
+       4. Languages: default **English** (add more only if the app is in those languages).
+       5. User choices: turn **"Do not consent" ON** (one click to say no is the fairest; the UK asks for it).
+          You may also turn on **Close (do not consent)**.
+       6. Targeting: **Countries subject to GDPR (EEA, UK, and Switzerland)**.
+       7. Message name: `FastCompute GDPR`.
+       8. Privacy policy URL: `https://ishaanplaysz.github.io/FastCompute/privacy.html`.
+       9. Click **Publish** (not Save draft). Leave the ad partners on the default "commonly used" list.
+       ([Create the message](https://support.google.com/admob/answer/10113207))
+     - **Test it** (debug build, test ads): build with `.\gradlew.bat assembleDebug -P"fastcompute.consentTest=eea"`
+       and open the Wallet on an emulator: Google's form should show before the first ad. A real phone also needs
+       `-P"fastcompute.consentTestDevice=<the hashed id that logcat prints>"`. Release builds never use these.
+       Google's form only shows after step 9 is published.
+   - Under-18 accounts: ads are marked for kids or teens (tag for under the age of consent, rating G, no
+     personalised ads: `RewardedAds.kt`). ([Age treatment](https://support.google.com/admob/answer/6219315))
+   - The Terms (`legal/terms.txt`, version 0.1.5) say FastCompute is for **13 and older** (13 to 17 with a parent's
+     OK) and describe the ads truthfully: real Google AdMob ads, you choose to watch, consent form in some countries.
+7. **app-ads.txt is published.** [The live file](https://ishaanplaysz.github.io/app-ads.txt) returned HTTP 200
+   on 17 Dec 2026 with the seller line below. It belongs at the root of `Ishaanplaysz.github.io`, **not** under
+   `FastCompute/`.
+
+   ```
+   google.com, pub-5413014537901773, DIRECT, f08c47fec0942fa0
+   ```
+
+   Publication is not AdMob authorization. If listing on Google Play, set the developer website in the store
+   listing to `https://ishaanplaysz.github.io`. Then use **AdMob > Apps > app-ads.txt > Check for updates** and
+   check for **Authorized** after Google crawls it. See [Google's setup guide](https://support.google.com/admob/answer/9363762)
+   and [other stores](https://support.google.com/admob/answer/14538460).
 8. **Get into a store** (for full ads).
-   - **The plan: Google Play**, with a **parent's personal** developer account (the owner must be 18+): a one-time
+   - **Optional: Google Play**, with a **parent's personal** developer account (the owner must be 18+): a one-time
      **US$25** fee and an ID check, then a closed test with **12 testers for 14 days** (new personal accounts), then
      publish. Upload the **store build** as an app bundle (`-Pfastcompute.store=play`, see `android/README.md`):
      stores don't allow apps that update themselves. Play also needs the Data safety form, with the account
@@ -94,7 +123,8 @@ Steps 1, 2, 3 and 5 are done. Step 4 needs your Supabase and AdMob logins (about
 - Before every ad, show what you get ("Watch 1 ad to get 50 credits") and let people say no. The app already
   does this, and the ad can be skipped.
 - Always give the reward when the ad was watched (SSV makes this exact).
-- Keep FastCompute's own limits on: one ad every 5 minutes, 35 in 3 hours, and the bot strikes (hub v9).
+- Keep FastCompute's own limits on: the wait between ads, the daily limit and the bot strikes (the `_ad_*`
+  functions in `supabase/setup.sql`).
 - Test with debug builds (test ads) or with your phone added as a **test device**, never with real ads.
 - Check AdMob's **Policy center** every week and fix anything it shows quickly.
 - Watch for sudden jumps in ad views from one country or one Wi-Fi: it can look like invalid traffic.
@@ -104,6 +134,11 @@ something that goes to another person). FastCompute credits can be spent renting
 host earns credits. Before switching to real ads, ask AdMob support if that is OK. A safe fix, if they say no:
 credits from ads can only pay the platform part, or are kept as separate "ad credits".
 ([Rewarded ads policy](https://support.google.com/admob/answer/7313578))
+
+**Rewards stay with the person who watched** (what the app does today): the reward goes to the account that
+watched the ad (with SSV, AdMob sends that account's hub ID itself), and only that account can spend those
+credits, on its own rentals. There is no way to gift, send or move credits to another account, and the Terms
+(section 2, "Mobile Ads") say so. Keep it that way: never add credit gifts or transfers while the app has ads.
 
 ## Other stores
 

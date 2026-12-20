@@ -1,5 +1,7 @@
 package com.fastcompute.app.data
 
+import com.fastcompute.app.BuildConfig
+
 /** App versions like "0.0.1.4" (a leading "V" is allowed). */
 object AppVersion {
     /** Compares part by part: "0.0.1.10" is newer than "0.0.1.9"; missing parts count as 0. */
@@ -25,13 +27,29 @@ object AppVersion {
         v.orEmpty().trim().removePrefix("V").removePrefix("v").split('.').map { s -> s.trim().takeWhile { it.isDigit() }.toIntOrNull() ?: 0 }
 }
 
-/** What the hub says about itself (hub_info, callable signed out). */
-data class HubInfo(val hub: Int?, val latest: String?, val min: String?, val download: String?, val support: String?) {
-    /** True when the hub no longer serves this app version. */
-    fun outOfSupport(appVersion: String): Boolean = min != null && AppVersion.isOlder(appVersion, min)
+/**
+ * What the hub says about itself (hub_info, callable signed out). [activeMin] (hub v15, "active_min"): the oldest app
+ * version that may still rent and share; null means the same as [min].
+ */
+data class HubInfo(
+    val hub: Int?,
+    val latest: String?,
+    val min: String?,
+    val download: String?,
+    val support: String?,
+    val activeMin: String? = null,
+) {
+    /** Both hub minimums use the PC compatibility version, not the phone's versionName. */
+    fun outOfSupport(hubVersion: String = BuildConfig.HUB_VERSION): Boolean = min != null && AppVersion.isOlder(hubVersion, min)
+
+    /**
+     * True when this app version can't rent or share any more (older than [activeMin]). It is "view only": sign-in,
+     * wallet, history, free credits and updates still work. When [outOfSupport] is also true, that screen wins.
+     */
+    fun tooOldToRentShare(hubVersion: String = BuildConfig.HUB_VERSION): Boolean = activeMin != null && AppVersion.isOlder(hubVersion, activeMin)
 
     companion object {
         fun parse(o: org.json.JSONObject): HubInfo =
-            HubInfo(o.long("hub")?.toInt(), o.str("latest"), o.str("min"), o.str("download"), o.str("support"))
+            HubInfo(o.long("hub")?.toInt(), o.str("latest"), o.str("min"), o.str("download"), o.str("support"), o.str("active_min"))
     }
 }

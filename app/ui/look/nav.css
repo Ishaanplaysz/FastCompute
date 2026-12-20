@@ -12,7 +12,7 @@
 .nav { padding-top: 6px; }
 .nav-list { gap: 4px; }
 .nav-item { height: 38px; gap: 10px; padding: 0 6px 0 8px; transition: background-color .15s, color .15s; }
-.nav-icon { flex: none; display: grid; place-items: center; width: 24px; height: 24px; border-radius: var(--radius); background: rgba(110, 118, 129, .14); color: var(--muted); transition: background-color .15s, color .15s; }
+.nav-icon { flex: none; display: grid; place-items: center; width: 24px; height: 24px; border-radius: var(--radius-sm); background: rgba(110, 118, 129, .14); color: var(--muted); transition: background-color .15s, color .15s; }
 .nav-item:hover .nav-icon { background: rgba(177, 186, 196, .18); color: var(--fg); }
 
 /* The page you are on: a blue tint, a solid blue icon square and a small blue bar on the left edge. */

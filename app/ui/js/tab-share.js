@@ -57,7 +57,7 @@
     cpuCoreHour: ['Per core, per hour', 2],
     ramGbHour: ['Per GB of RAM, per hour', 2],
     diskGbDay: ['Per GB of disk, per day', 3],
-    storageGb: ['Per GB (paid once)', 2],
+    storageGb: ['Per GB every 30 days', 2],
     gpuMinute: ['Per GPU-minute', 2],
   };
 
@@ -276,6 +276,18 @@
     };
   }
 
+  // V0.0.2.1 "Windows 11 Pro bonus": while the hub gives graphics cards on Windows 11 Pro a lower fee
+  // (state.hub.fees.gpuPro), such a PC says how much more it keeps. Other PCs and older hubs show nothing new.
+  function gpuProText(s) {
+    const fees = s.hub && s.hub.fees && typeof s.hub.fees === 'object' ? s.hub.fees : {};
+    if (s.machine.win11Pro !== true || !has(fees.gpuPro)) return '';
+    const base = [fees.platform, s.user && s.user.fee].find(has);
+    const mine = Math.round((1 - num(fees.gpuPro)) * 100);
+    const others = Math.round((1 - (base === undefined ? 0.5 : num(base))) * 100);
+    if (!(mine > others) || mine > 100 || others < 0) return '';
+    return `Windows 11 Pro bonus: you keep ${mine}% for your graphics card (others keep ${others}%).`;
+  }
+
   // ---------------------------------------------------------------- the Share your PC view
   const DISK_STEPS = [5, 10, 20, 40, 60, 80, 120, 160, 200, 300, 500, 1000];
   const STORAGE_STEPS = [5, 10, 20, 50, 100, 200, 500, 1000, 2000];
@@ -302,10 +314,13 @@
   // ---------------------------------------------------------------- the Ubuntu desktops for renters
   // One line per Ubuntu this PC makes for renters (state.sharing.minipc.desktops: ubuntu = 24.04, ubuntu2604, ubuntu2610;
   // each { state, progress, text, step, label, detail }). Older engines send only desktop (24.04): one line, as before.
+  // V0.0.2.1: the Ubuntu Servers too ('ubuntu-server', ...: "Ubuntu 26.04 Server"), after the desktops.
   const isWaiting = (d) => d.state === 'idle' || (d.state === 'building' && /wait/i.test(String(d.detail || '')));
   function desktopRows(mp) {
     const all = mp.desktops && typeof mp.desktops === 'object' ? mp.desktops : null;
-    let rows = all ? FC.UBUNTUS.filter((u) => all[u.os] && typeof all[u.os] === 'object').map((u) => ({ key: u.os, name: u.name, d: all[u.os] })) : [];
+    const kinds = [...FC.UBUNTUS.map((u) => ({ key: u.os, name: u.name })),
+      ...FC.UBUNTUS.map((u) => ({ key: `${u.os}-server`, name: `${u.name} Server` }))];
+    let rows = all ? kinds.filter((u) => all[u.key] && typeof all[u.key] === 'object').map((u) => ({ key: u.key, name: u.name, d: all[u.key] })) : [];
     if (!rows.length && mp.desktop && typeof mp.desktop === 'object') rows = [{ key: 'desktop', name: 'Ubuntu desktop', d: mp.desktop, only: true }];
     // The one getting ready now gets the live bar (the others wait for their turn).
     const building = rows.filter((x) => x.d.state === 'building');
@@ -377,6 +392,17 @@
     // CPU and RAM: the whole mini-PC (cores + RAM + disk) in a private, locked space on this PC
     t.mp = section(PC.minipc, 'server', 'CPU and RAM');
     t.mpNote = h('div', { class: 'flash flash-warn', id: 'share-minipc-note', hidden: true });
+    // No Windows Hypervisor Platform: the engine does not share mini-PCs (they would be kept apart from this PC less well).
+    t.mpWhpx = ui.button('Turn on Windows Hypervisor Platform', { kind: 'soft', id: 'btn-share-whpx' });
+    t.mpWhpx.hidden = true;
+    t.mpWhpx.addEventListener('click', () => {
+      ui.busy(t.mpWhpx, async () => {
+        const r = await FC.call('settings.enableSpeedBoost', {});
+        t.whpxRestart = !!(r && r.ok);
+        FC.toast(t.whpxRestart ? 'success' : 'warn', t.whpxRestart ? 'It is on! Restart your PC, then you can share mini-PCs.' : 'It was not turned on.');
+        if (FC.state) update(FC.state);
+      }, 'Asking Windows…').catch(() => {});
+    });
     t.mpCores = ui.selectField({ id: 'share-cores', label: 'CPU cores', onCommit: (v) => PC.minipc.update({ cores: num(v) }) });
     t.mpRam = ui.selectField({ id: 'share-ram', label: 'Memory', onCommit: (v) => PC.minipc.update({ ramGb: num(v) }) });
     t.mpDisk = ui.selectField({ id: 'share-disk', label: 'Disk space', onCommit: (v) => PC.minipc.update({ diskGb: num(v) }) });
@@ -399,14 +425,14 @@
       h('div', { class: 'price-grid' }, t.mpPriceCore.el, t.mpPriceRam.el, t.mpPriceDisk.el));
     t.mpHours = cashHoursBox(PC.minipc);
     for (const [f, icon] of [[t.mpCores, 'cpu'], [t.mpRam, 'ram'], [t.mpDisk, 'storage'], [t.mpPeople, 'user']]) rowIcon(f.el, icon);
-    t.mp.card.body.append(t.mpNote, t.mpCores.el, t.mpRam.el, t.mpDisk.el, t.mpPeople.el, t.mpEach, t.mpPrices, t.mpHours.el, t.mpNet, t.mpDesktopBox, t.mpUsing);
+    t.mp.card.body.append(t.mpNote, t.mpWhpx, t.mpCores.el, t.mpRam.el, t.mpDisk.el, t.mpPeople.el, t.mpEach, t.mpPrices, t.mpHours.el, t.mpNet, t.mpDesktopBox, t.mpUsing);
 
     // Storage
     t.st = section(PC.storage, 'storage', 'Storage', 'Others keep files in a folder you choose.');
     t.stFolder = folderRow('share-folder');
     t.stGb = ui.selectField({ id: 'share-storage-gb', label: 'Space to share', sub: 'Taken from your free disk space', onCommit: (v) => PC.storage.update({ gb: num(v) }) });
     t.stPrice = priceField(PC.storage, 'storageGb', 'share-price-storage');
-    t.stPriceNote = h('p', { class: 'card-note', id: 'share-storage-price-note', text: 'People pay this once for every GB they keep with you.' });
+    t.stPriceNote = h('p', { class: 'card-note', id: 'share-storage-price-note', text: 'Renters pay for 30 days at a time. You earn your share each day.' });
     t.stUsed = ui.meter({ label: 'Used by others' });
     rowIcon(t.stFolder.el, 'folder');
     rowIcon(t.stGb.el, 'storage');
@@ -417,12 +443,20 @@
     t.gpName = gpuRow('share-gpu-name');
     t.gpUnsupported = h('div', { class: 'flash flash-warn', id: 'share-gpu-unsupported', hidden: true, text: GPU_UNSUPPORTED });
     t.gpPrice = priceField(PC.gpu, 'gpuMinute', 'share-price-gpu');
+    t.gpPro = h('p', { class: 'card-note', id: 'share-gpu-pro', hidden: true });
     t.gpBusy = h('div', { class: 'stat-line', id: 'share-gpu-busy' });
     t.gpHours = cashHoursBox(PC.gpu);
     rowIcon(t.gpName.el, 'gpu');
-    t.gp.card.body.append(t.gpName.el, t.gpUnsupported, h('div', { class: 'price-grid price-grid-1' }, t.gpPrice.el), t.gpHours.el, t.gpBusy);
+    t.gp.card.body.append(t.gpName.el, t.gpUnsupported, h('div', { class: 'price-grid price-grid-1' }, t.gpPrice.el), t.gpPro, t.gpHours.el, t.gpBusy);
 
     panel.append(t.mp.card.el, t.st.card.el, t.gp.card.el);
+  }
+
+  // View only (hub v15, state.rentShareBlocked): the switch of a share that is off says why it can't be turned on.
+  const SHARE_OFF = 'Update FastCompute to share again.';
+  function lockTitle(sec, locked) {
+    const why = locked ? SHARE_OFF : '';
+    if (sec.toggle.button.title !== why) sec.toggle.button.title = why;
   }
 
   function update(s) {
@@ -440,14 +474,24 @@
     const maxRam = has(mx.minipc.ramGb) ? Math.floor(num(mx.minipc.ramGb)) : pcRam;
     const maxDisk = has(mx.minipc.diskGb) ? Math.floor(num(mx.minipc.diskGb)) : Math.max(5, Math.floor(num(m.diskFreeGb)) - 10);
     const canShare = !limited || (maxCores >= 1 && maxRam >= 1);
-    t.mp.toggle.set(!!mp.enabled, { disabled: !canShare && !mp.enabled });
+    // View only: a share that is off can't be turned on (Update first). One that is on is paused (the engine's status
+    // line says so) and can still be turned off.
+    const viewOnly = !!s.rentShareBlocked;
+    t.mp.toggle.set(!!mp.enabled, { disabled: (!canShare || viewOnly) && !mp.enabled });
+    lockTitle(t.mp, viewOnly && !mp.enabled);
     t.mp.status.set(mp.status);
     t.mp.notice.set(mp.enabled ? mp.stoppingAt : null);
     let note = '';
-    if (known && pcCores < 1) note = 'This PC needs at least 2 CPU cores to share.';
+    const noWhpx = m.accel === 'tcg';
+    if (noWhpx) {
+      note = t.whpxRestart
+        ? 'Restart your PC to finish turning on Windows Hypervisor Platform. Then you can share mini-PCs.'
+        : 'To share mini-PCs, this PC needs Windows Hypervisor Platform: it keeps people safely inside their mini-PC. Turn it on (Windows asks for permission), then restart your PC. You can share storage and your graphics card without it.';
+    } else if (known && pcCores < 1) note = 'This PC needs at least 2 CPU cores to share.';
     else if (known && pcRam < 1) note = 'This PC needs more than 5 GB of RAM to share.';
     setText(t.mpNote, note);
     show(t.mpNote, !!note);
+    show(t.mpWhpx, noWhpx && !t.whpxRestart);
     const coresNow = Math.max(1, Math.round(num(mp.cores, 1)));
     const ramNow = Math.max(1, Math.round(num(mp.ramGb, 1)));
     const diskNow = Math.round(num(mp.diskGb, 20));
@@ -474,15 +518,16 @@
     if (mp.enabled) {
       using = num(used.cores) > 0
         ? `Others are using ${num(used.cores)} of ${fmt.plural(num(mp.cores), 'core', 'cores')} and ${num(used.ramGb)} of ${num(mp.ramGb)} GB RAM.`
-        : 'Ready. Waiting for someone to use it.';
+        : viewOnly ? '' : 'Ready. Waiting for someone to use it.';
     }
     setText(t.mpUsing, busyStatus ? '' : using);
-    show(t.mpUsing, !busyStatus);
+    show(t.mpUsing, !busyStatus && !!using);
     t.mp.card.el.classList.toggle('is-on', !!mp.enabled);
 
     // Storage
     const st = sh.storage;
-    t.st.toggle.set(!!st.enabled);
+    t.st.toggle.set(!!st.enabled, { disabled: viewOnly && !st.enabled });
+    lockTitle(t.st, viewOnly && !st.enabled);
     t.st.status.set(st.status);
     t.st.notice.set(st.enabled ? st.stoppingAt : null);
     t.stFolder.set(st.folder);
@@ -499,17 +544,21 @@
     const supported = m.gpuSupported !== false;
     t.gpName.set(m);
     show(t.gpUnsupported, !supported);
-    t.gp.toggle.set(!!g.enabled && supported, { disabled: !supported && !g.enabled });
+    t.gp.toggle.set(!!g.enabled && supported, { disabled: (!supported || viewOnly) && !g.enabled });
+    lockTitle(t.gp, viewOnly && supported && !g.enabled);
     t.gp.status.set(g.status);
     t.gp.notice.set(g.enabled ? g.stoppingAt : null);
     t.gpPrice.set(num(g.prices.gpuMinute), { disabled: !supported });
     show(t.gpPrice.el.parentElement, supported);
+    const pro = supported ? gpuProText(s) : '';
+    setText(t.gpPro, pro);
+    show(t.gpPro, !!pro);
     t.gpHours.set(g.acceptCashHours);
     show(t.gpHours.el, supported);
     let busy = 'Sharing is off.';
-    if (g.enabled) busy = g.busy ? 'Busy: someone is using your graphics card right now.' : 'Ready. Waiting for work.';
+    if (g.enabled) busy = g.busy ? 'Busy: someone is using your graphics card right now.' : viewOnly ? '' : 'Ready. Waiting for work.';
     setText(t.gpBusy, busy);
-    show(t.gpBusy, supported && !(g.status && g.status.text && (g.status.kind === 'busy' || g.status.kind === 'error')));
+    show(t.gpBusy, supported && !!busy && !(g.status && g.status.text && (g.status.kind === 'busy' || g.status.kind === 'error')));
     t.gp.card.el.classList.toggle('is-on', !!g.enabled && supported);
   }
 

@@ -17,7 +17,7 @@ const { Transport } = require('./net/transport');
 const { Relay } = require('./net/relay');
 const { PortMapper } = require('./net/portmap');
 const { powershell } = require('./winutil');
-const { toCredits, toMicro, readJson, writeJson, debounce, clamp, every } = require('./util');
+const { MICRO, toCredits, toMicro, readJson, writeJson, debounce, clamp, every } = require('./util');
 const { HostRole } = require('./roles/host');
 const { RenterRole } = require('./roles/renter');
 const { Cart } = require('./cart');
@@ -32,7 +32,7 @@ const HUB_NEEDED = 14; // the oldest hub (supabase/setup.sql version) this app f
 const HUB_CHECK_MS = 30 * 60 * 1000;
 
 // ---- unit conversions between the UI (credits, camelCase) and the hub (micro-credits, snake_case)
-// Storage: credits per GB paid once (hub v10 'gb'). Hubs before v10 only know a price per GB-day ('gb_day'), so
+// Storage: credits per GB per 30 days (one-time for v10-v14). Hubs before v10 only know a price per GB-day ('gb_day'), so
 // gb_day = gb / 10 is sent too, and read when 'gb' is missing.
 const PRICE_KEYS = {
   minipc: { cpuCoreHour: 'cpu_core_h', ramGbHour: 'ram_gb_h', diskGbDay: 'disk_gb_day', netGb: 'net_gb' },
@@ -53,8 +53,9 @@ function pricesToMicro(kind, prices = {}) {
 function pricesFromMicro(kind, prices) {
   if (!prices || typeof prices !== 'object') return null;
   const out = {};
-  for (const [ui, db] of Object.entries(PRICE_KEYS[kind])) out[ui] = toCredits(prices[db]);
-  if (kind === 'storage' && prices.gb === undefined) out.storageGb = toCredits(Number(prices.gb_day || 0) * 10);
+  // Keep the unit price exact through checkout: rounding before multiplying can change the bill.
+  for (const [ui, db] of Object.entries(PRICE_KEYS[kind])) out[ui] = Number(prices[db] || 0) / MICRO;
+  if (kind === 'storage' && prices.gb === undefined) out.storageGb = Number(prices.gb_day || 0) * 10 / MICRO;
   return out;
 }
 
@@ -93,7 +94,7 @@ const UBUNTU_NOT_READY = 'This PC can not get Ubuntu ready right now. Pick Alpin
 const DESKTOP_STATES = ['idle', 'building', 'ready', 'error', 'unsupported'];
 // The desktops a renter can pick (engine/roles/host.js DESKTOPS): 'ubuntu' = Ubuntu 24.04, 'ubuntu2604' = Ubuntu 26.04,
 // 'ubuntu2610' = Ubuntu 26.10.
-const { DESKTOPS, isDesktop } = require('./roles/host');
+const { DESKTOPS, isDesktop, serverKey } = require('./roles/host');
 // A desktop can be rented from a hub offer (snake_case) when that PC has it ready, or is getting it ready right now
 // (the renter watches it get ready, free until it starts). Older hosts and hubs only say ready or not for Ubuntu
 // 24.04, and nothing for the newer ones (then they can't be picked there).
@@ -101,17 +102,37 @@ const desktopReadyAt = (o, os) => (os === 'ubuntu' ? o.desktop_ready === true : 
 const ubuntuCanStart = (o, os = 'ubuntu') => desktopReadyAt(o, os)
   || (os === 'ubuntu' ? o.desktop_state === 'building' : o.desktops?.[os]?.state === 'building');
 // hub v13 list_offers desktops: { ubuntu2604: { state, pct }, ubuntu2610: ... } -> only known names, words and numbers.
-function desktopsOf(o) {
+// hub v15 list_offers servers (the Ubuntu Servers, V0.0.2.1 hosts): { ubuntu: { state, pct }, ubuntu2604: ..., ...}
+// the same way (with 24.04). A missing one: that PC can't make that Server (an older host or hub).
+function desktopsOf(o, field = 'desktops') {
   const out = {};
-  const src = o.desktops && typeof o.desktops === 'object' ? o.desktops : {};
+  const src = o[field] && typeof o[field] === 'object' ? o[field] : {};
   for (const os of Object.keys(DESKTOPS)) {
-    if (os === 'ubuntu') continue;
+    if (os === 'ubuntu' && field === 'desktops') continue;
     const d = src[os];
     if (!d || typeof d !== 'object' || !DESKTOP_STATES.includes(d.state)) continue;
     const pct = Number(d.pct);
     out[os] = { state: d.state, pct: d.pct !== null && Number.isFinite(pct) ? Math.max(0, Math.min(100, pct)) : null };
   }
   return out;
+}
+// An Ubuntu Server can be rented on a PC that has it ready, or is getting it ready right now (like the desktops).
+const serverReadyAt = (o, os) => o.servers?.[os]?.state === 'ready';
+const serverCanStart = (o, os) => serverReadyAt(o, os) || o.servers?.[os]?.state === 'building';
+const SERVER_NOT_READY = "This PC can't get Ubuntu Server ready right now. Pick Desktop, or another PC.";
+// "Why are you renting this?" (V0.0.2.1, hub v15 rentals.use_reason): null = skipped.
+const USE_REASONS = ['ai', 'gaming', 'render', 'general'];
+function useReasonOf(v) {
+  if (v === undefined || v === null || v === '' || v === 'skip') return null;
+  if (!USE_REASONS.includes(v)) throw new Error('Pick a reason, or Skip.');
+  return v;
+}
+// "Desktop or Server?" (V0.0.2.1): only for the Ubuntus; anything else has none (null).
+function editionOf(system, v) {
+  if (!isDesktop(system)) return null;
+  if (v === undefined || v === null || v === '' || v === 'desktop') return 'desktop';
+  if (v === 'server') return 'server';
+  throw new Error('Pick Desktop or Server.');
 }
 
 function specFromDb(spec = {}) {
@@ -139,7 +160,10 @@ const INBOX_TEXT = {
     : ['success', 'Someone rented space on your PC! You are earning credits.']),
   rental_ended: (p) => ['info', p.reason === 'out_of_credit' ? 'A rental ended because the renter ran out of credits.'
     : p.reason === 'host_left' ? 'A rental ended because its host stopped sharing (after a notice).'
-      : p.reason === 'cash_removed' ? 'A rental paid with Cash credits was stopped, because Cash credits were removed.' : 'A rental has ended.'],
+      : p.reason === 'cash_removed' ? 'A rental paid with Cash credits was stopped, because Cash credits were removed.'
+        // hub v15 (review 3): a graphics card rented with an old app whose PC went quiet
+        : p.reason === 'renter_gone' ? 'A graphics card rental ended: the renter\'s FastCompute was closed for more than 3 minutes.'
+          : 'A rental has ended.'],
   rental_request: () => ['info', 'Someone wants to pay you with Bonus hours. Say yes or no on the Home page (you earn Trust Score).'],
   request_accepted: () => ['success', 'The host said yes to your Bonus hours. Starting now.'],
   request_denied: (p) => ['warn', p.reason === 'request_expired' ? 'The host did not answer in time. Try another host.' : 'The host said no. Try another host.'],
@@ -155,10 +179,19 @@ const INBOX_TEXT = {
     : 'A mini-PC moved away from your PC.'],
   // hub v14: credits taken back for cheating (it also stays as a banner, see noteCheatWarning)
   cheat_warning: (p) => ['error', String(p.text || 'We took back credits that were got by cheating.').slice(0, 300)],
+  storage_renew_low: (p) => ['warn', `Storage renewals need ${Number(p.need_micro) / MICRO} credits soon. Earn credits or download your files.`],
 };
 
 // "Stop sharing" with notice: how many minutes people can get (the hub decides the Trust Score: 45+ minutes cost nothing).
 const NOTICE_MINUTES = [10, 30, 60];
+
+// Hub v15 "view only" (hub_info active_min): the sentence for this version, and the status line of shares that are on.
+const viewOnlyText = (latest) => `This version of FastCompute (V${APP_VERSION}) can't rent or share any more. `
+  + (latest ? `Please update to V${latest} to rent and share again.` : 'Please update FastCompute to rent and share again.');
+const PAUSED_SHARE = { kind: 'warn', text: "Paused. This version can't share any more. Update to share again." };
+
+// A fee from hub_info (the part of what renters pay that the hub keeps, 0 to 1), or null (none, or not a fee).
+const feeOf = (v) => ((typeof v === 'number' || (typeof v === 'string' && v.trim() !== '')) && Number(v) >= 0 && Number(v) <= 1 ? Number(v) : null);
 
 class Engine extends EventEmitter {
   constructor({ profileName = 'default', config = {}, bridge, log = () => {} }) {
@@ -188,6 +221,9 @@ class Engine extends EventEmitter {
     this.hubOld = false;       // the hub is older than this app needs (it is being updated)
     this.hubDownSince = Date.now();
     this.outOfSupport = null;  // { message }: this app is too old, only updating works
+    // { message, latest }: hub v15 "view only": this app is too old to rent or share (hub_info active_min); everything
+    // else still works (the wallet, updates), and people's rentals that already run go on until they end
+    this.rentShareBlocked = null;
     this.blocked = null;       // { kind: 'account'|'ip', message }: banned
     this.hostNeeded = false;   // the hub wants the host promise before sharing again
     this.pendingHost = null;   // { id: share id | '*', version }: host promise to send with the next publish
@@ -219,6 +255,8 @@ class Engine extends EventEmitter {
     // the home router to open their ports (net/portmap.js).
     const portmap = typeof this.bridge?.relayStart === 'function' ? new PortMapper({ log: (l) => this.log(`router: ${l}`) }) : null;
     this.relay = new Relay({ engine: this, portmap });
+    // Router ports an earlier run could not close (FastCompute was closed hard) go, in the background (never blocks).
+    if (portmap) setTimeout(() => portmap.cleanup(), 5000).unref?.();
     this.relay.setFast(this.fastMode());
     this.relay.on('stream', (stream) => this.hostRole.accept(stream));
 
@@ -392,7 +430,8 @@ class Engine extends EventEmitter {
       .map((w) => ({ id: w.id, level: 'warn', text: w.text }));
   }
 
-  // Asks the hub which app versions it serves. An app older than its minimum is out of support (update popup).
+  // Asks the hub which app versions it serves. An app older than its minimum is out of support (update popup); one older
+  // than active_min (hub v15) is "view only": it can't rent or share any more (a banner; see setRentShareBlocked).
   checkHub() {
     if (this.checkingHub) return this.checkingHub;
     this.checkingHub = (async () => {
@@ -416,6 +455,13 @@ class Engine extends EventEmitter {
         } else if (this.outOfSupport && this.hubInfo) {
           this.outOfSupport = null;
         }
+        const activeMin = this.hubInfo?.active_min;
+        if (activeMin && compareVersions(APP_VERSION, activeMin) < 0) {
+          const latest = this.hubInfo.latest || null;
+          this.setRentShareBlocked({ message: viewOnlyText(latest), latest });
+        } else if (this.rentShareBlocked && this.hubInfo) {
+          this.setRentShareBlocked(null);
+        }
       } catch (e) {
         if (e.hubOld) this.hubOld = true;
         this.log(`hub info: ${e.message}`);
@@ -427,7 +473,32 @@ class Engine extends EventEmitter {
     return this.checkingHub;
   }
 
-  // Hub errors the whole app reacts to: the hub is being updated, this app is out of support, or a ban.
+  // Hub v15 "view only" on (v = { message, latest }) or off (null). While it is on, this PC's shares take no new
+  // renters (their offers are sent as not active; the people using them now go on until their rentals end) and nothing
+  // new can be rented. When it goes off, the shares that are on take renters again.
+  setRentShareBlocked(v) {
+    const next = v ? { message: String(v.message), latest: v.latest || null } : null;
+    const was = this.rentShareBlocked;
+    if (JSON.stringify(was) === JSON.stringify(next)) return;
+    this.rentShareBlocked = next;
+    if (!was !== !next) {
+      this.viewOnlyPublished = false;
+      this.log(next ? `view only: ${next.message}` : 'view only is over: this version can rent and share again');
+      if (this.user) this.publishOffers().catch((e) => this.log(`publish: ${e.message}`));
+    }
+    this.emitState();
+  }
+
+  // Renting and turning a share on refuse while this version is view only (updating still works).
+  requireRentShare() {
+    if (this.rentShareBlocked) throw Object.assign(new Error(this.rentShareBlocked.message), { tooOldToRentShare: true });
+  }
+
+  requireCheckout() {
+    if (!(Number(this.hubInfo?.hub) >= 15)) throw new Error('Storage checkout needs a newer hub. Try again later.');
+  }
+
+  // Hub errors the whole app reacts to: the hub is being updated, this app is out of support or view only, or a ban.
   noteHubError(e) {
     if (!e) return;
     let changed = false;
@@ -437,6 +508,12 @@ class Engine extends EventEmitter {
       // link, which the update popup shows as its button instead.
       const message = this.outOfSupport?.message || String(e.message || '').replace(/:\s*https?:\/\/\S+\s*$/, '.');
       if (this.outOfSupport?.message !== message) [this.outOfSupport, changed] = [{ message }, true];
+    }
+    if (e.tooOldToRentShare && !this.rentShareBlocked) {
+      // (hub_info said nothing yet, or the hub was changed since: the hub's own words, they name the new version)
+      const message = String(e.message || '').replace(/:\s*https?:\/\/\S+\s*$/, '.');
+      const latest = /update to V(\d+(?:\.\d+){0,3})/i.exec(message)?.[1] || this.hubInfo?.latest || null;
+      this.setRentShareBlocked({ message, latest });
     }
     if (e.blocked) [this.blocked, changed] = [{ kind: e.blocked, message: e.message }, true];
     if (changed) this.emitState();
@@ -460,10 +537,10 @@ class Engine extends EventEmitter {
     if (this.stopHubCheck) this.stopHubCheck();
     this.updater?.stop();
     this.hotfix?.stop();
-    this.cart?.stop();
-    this.relay?.stop();
+    const closingPorts = this.relay?.stop(); // (closes the ports routers opened for direct lines)
     await this.hostRole?.stop().catch(() => {});
     await this.renterRole?.stop().catch(() => {});
+    await closingPorts?.catch?.(() => {});
     this.tor?.stop();
     this.hub?.close();
   }
@@ -868,6 +945,7 @@ class Engine extends EventEmitter {
     this.identity = null;
     this.sync = null;
     this.publishedOffers = new Set();
+    this.viewOnlyPublished = false;
     this.inboxAfter = null;
     this.blocked = null;
     this.hostNeeded = false;
@@ -896,7 +974,34 @@ class Engine extends EventEmitter {
       info[`${os}_state`] = d?.state || 'idle';
       info[`${os}_pct`] = Math.max(0, Math.min(100, Math.floor(Number(d?.progress) || 0)));
     }
+    // hub v15 (V0.0.2.1): the Ubuntu Servers too (ubuntu_server_state, ubuntu_server_pct, ubuntu2604_server_state, ...).
+    // Saying them at all tells the hub this PC can make a Server (older apps can't).
+    for (const os of Object.keys(DESKTOPS)) {
+      const d = this.hostRole?.desktops?.[serverKey(os)];
+      info[`${os}_server_state`] = d?.state || 'idle';
+      info[`${os}_server_pct`] = Math.max(0, Math.min(100, Math.floor(Number(d?.progress) || 0)));
+    }
+    // hub v15: the REAL Ubuntu Desktops (from Ubuntu's own ISO; 26.04 and 26.10 only): ubuntu2604_desktop_state, ...
+    // Until one is ready here, a renter's Desktop on this PC is the light desktop ("Light desktop for now").
+    for (const os of ['ubuntu2604', 'ubuntu2610']) {
+      const d = this.hostRole?.desktops?.[`${os}-desktop`];
+      if (!d) continue;
+      info[`${os}_desktop_state`] = d.state || 'idle';
+      info[`${os}_desktop_pct`] = Math.max(0, Math.min(100, Math.floor(Number(d.progress) || 0)));
+    }
+    // V0.0.2.1: which Windows this is (EditionID, e.g. Professional or Core = Home, and CurrentBuildNumber, e.g. 26100;
+    // engine/machine.js). While the hub has a gpu_pro_fee, graphics cards on Windows 11 Pro pay that lower fee.
+    if (this.machine.windowsEdition) info.windows_edition = this.machine.windowsEdition;
+    if (this.machine.windowsBuild) info.windows_build = this.machine.windowsBuild;
     return info;
+  }
+
+  // V0.0.2.1: the fees the hub keeps of what renters pay (0 to 1), for the UI: the signed-in profile's (new every sync),
+  // else hub_info's. gpuPro: the lower fee for graphics cards on Windows 11 Pro (null = off, or an older hub).
+  feesState() {
+    const mine = this.user?.fees;
+    const f = mine && typeof mine === 'object' && 'gpu_pro' in mine ? mine : this.hubInfo?.fees;
+    return { platform: feeOf(f?.platform), gpuPro: feeOf(f?.gpu_pro) };
   }
 
   // ------------------------------------------------------------------ network (Tor / direct)
@@ -924,7 +1029,9 @@ class Engine extends EventEmitter {
 
   startNetwork() {
     if (this.transportMode === 'tor' || this.torBackup()) this.ensureTor();
-    if (!this.transport) this.transport = new Transport({ mode: this.transportMode, tor: this.tor, profile: this.profile });
+    if (!this.transport) {
+      this.transport = new Transport({ mode: this.transportMode, tor: this.tor, profile: this.profile, allowTcp: this.config.transport === 'tcp' });
+    }
     if (this.tor) {
       this.tor.start().catch((e) => {
         this.log(`tor: ${e.message}`);
@@ -980,6 +1087,11 @@ class Engine extends EventEmitter {
       this.relay.onSync(s);
       this.finishNotices();
       this.retireOldParts().catch((e) => this.log(`old parts: ${e.message}`));
+      // View only: shares this PC published before (also in an earlier run) stop taking new renters (tried once).
+      if (this.rentShareBlocked && !this.viewOnlyPublished && (s.offers || []).some((o) => o.active)) {
+        this.viewOnlyPublished = true;
+        this.publishOffers().catch((e) => this.log(`publish: ${e.message}`));
+      }
       this.emitState();
     } catch (e) {
       this.noteHubError(e);
@@ -1023,11 +1135,13 @@ class Engine extends EventEmitter {
 
   // Can this PC reach a host from the hub's list (hub v14 list_offers "reach": tor, direct, relay)? With Private mode on
   // only hosts that take Tor (or the relay, when it is on) can be reached without showing this PC's IP. Older hubs don't
-  // say, and a host with none of the three (offline, or plain TCP in tests) is shown as before.
+  // say. A host with none of the three only has plain TCP: that shows this PC's IP address, so it is only used in tests
+  // on one PC (FASTCOMPUTE_TRANSPORT=tcp) and left out otherwise.
   canReach(o) {
     const r = o?.reach;
     if (!r || typeof r !== 'object') return true;
-    if (r.tor || !(r.direct || r.relay)) return true;
+    if (r.tor) return true;
+    if (!(r.direct || r.relay)) return this.config.transport === 'tcp';
     if (r.relay && this.relay?.canAnswer()) return true;
     return !!r.direct && !!this.relay?.p2pOn();
   }
@@ -1053,15 +1167,24 @@ class Engine extends EventEmitter {
 
   // ------------------------------------------------------------------ sharing (I am a host)
 
+  // Renters' mini-PCs need WHPX here (QEMU's software emulation isolates them less well); fake test mini-PCs and the
+  // FASTCOMPUTE_ALLOW_TCG=1 test switch don't. GPU and storage sharing work either way.
+  minipcNeedsWhpx() {
+    return this.machine?.accel !== 'whpx' && !this.config.fakeVm && !require('./vm/qemu').tcgAllowed();
+  }
+
   async updateSharing(p = {}) {
     this.requireUser();
     const kind = p.kind;
     if (!['minipc', 'storage', 'gpu'].includes(kind)) throw new Error('bad kind');
     const cur = this.profile.settings.sharing[kind];
+    // View only (hub v15): a share that is off can't be turned on. One that is on can still change or turn off.
+    if (p.enabled === true && !cur.enabled) this.requireRentShare();
     const next = { ...cur, prices: { ...cur.prices } };
     if ('enabled' in p) next.enabled = !!p.enabled;
     // Turning sharing on needs the host promise ("my own PC, good cooling") every time (legal.get hostText).
     const hostAgreed = p.enabled === true && !cur.enabled ? legal.checkHost(p.agreeHost) : null;
+    if (kind === 'minipc' && p.enabled === true && !cur.enabled && this.minipcNeedsWhpx()) throw new Error(require('./vm/qemu').WHPX_NEEDED);
     if (kind === 'minipc') {
       if (p.cores !== undefined) next.cores = intIn(p.cores, 1, Math.max(1, this.machine.cores - 1), 'Cores');
       if (p.ramGb !== undefined) next.ramGb = intIn(p.ramGb, 1, Math.max(1, this.machine.ramGb - 4), 'RAM');
@@ -1262,7 +1385,9 @@ class Engine extends EventEmitter {
     let failed = null;
     for (const sh of sharesOf(sharing)) {
       const cfg = sh.cfg;
-      const active = !!cfg.enabled && !cfg.stoppingAt && this.hostRole.ready(sh.kind);
+      // (view only: every share is sent as not active, so nobody new can rent it; settings stay as they are)
+      const active = !!cfg.enabled && !cfg.stoppingAt && this.hostRole.ready(sh.kind) && !(sh.kind === 'minipc' && this.minipcNeedsWhpx())
+        && !this.rentShareBlocked;
       // (an offer published a moment ago is not in the last sync yet, but turning it off must still reach the hub)
       const key = `${sh.kind}:${sh.shareAs}`;
       const existing = this.sync?.offers?.some((o) => o.kind === sh.kind && (o.share_as || 'pc') === sh.shareAs)
@@ -1290,6 +1415,10 @@ class Engine extends EventEmitter {
         // Shared before the host promise existed: the hub waits for it (state.legal.hostNeeded -> legal.acceptHost).
         if (/agree to the host rules/i.test(e.message)) this.hostNeeded = true;
         this.log(`publish ${sh.id}: ${e.message}`);
+        if (e.tooOldToRentShare) {
+          this.noteHubError(e); // view only now
+          if (!active) continue; // (a hub that refuses even "not active" from this version lets nobody rent from it anyway)
+        }
         failed = failed || e;
       }
     }
@@ -1374,6 +1503,12 @@ class Engine extends EventEmitter {
       // hub v13: the other desktops on that PC: { ubuntu2604: { state, pct }, ubuntu2610: { state, pct } }. A missing one:
       // an older host or hub (then that PC can't start it).
       desktops: o.kind === 'minipc' ? desktopsOf(o) : {},
+      // hub v15: the Ubuntu Servers on that PC: { ubuntu: { state, pct }, ubuntu2604: ..., ubuntu2610: ... }. Empty: an
+      // older host or hub (then that PC can't start a Server).
+      servers: o.kind === 'minipc' ? desktopsOf(o, 'servers') : {},
+      // hub v15: the REAL Ubuntu Desktops on that PC (26.04, 26.10): { ubuntu2604: { state, pct }, ... }. Until one is
+      // ready there, Desktop on that PC is the light desktop ("Light desktop for now").
+      realDesktops: o.kind === 'minipc' ? desktopsOf(o, 'real_desktops') : {},
       // A PC split into places (hub v11): how many people may rent it at once (null: not split), how many places are
       // free, and the most one person may rent (cap is never more than that).
       slots: o.kind === 'minipc' && Number(o.slots) > 0 ? Number(o.slots) : null,
@@ -1396,27 +1531,37 @@ class Engine extends EventEmitter {
     return {};
   }
 
-  async rentMiniPC({ offerId, cores, ramGb, diskGb, backup = true, payWith, os, agreeRules } = {}) {
+  async rentMiniPC({ offerId, cores, ramGb, diskGb, backup = true, payWith, os, edition, useReason, agreeRules,
+    expectedPrices } = {}) {
     this.requireUser();
+    this.requireRentShare();
     const pay = payWithOf(payWith);
     // What kind of PC: 'terminal' (small Linux, a command line), 'ubuntu' (the Ubuntu 24.04 desktop), 'ubuntu2604' /
     // 'ubuntu2610' (the Ubuntu 26.04 / 26.10 desktop) or 'alpine' (the same small Linux as terminal, with its handy
     // tools; hosts and the hub only ever see 'terminal' for it).
     const system = os === undefined || os === null || os === '' ? 'terminal' : os;
     if (!['terminal', 'alpine', ...Object.keys(DESKTOPS)].includes(system)) throw new Error('Pick Terminal, Ubuntu Linux or Alpine Linux.');
+    // V0.0.2.1: an Ubuntu as a Desktop (default) or a Server (no desktop, just the terminal: 1 GB of RAM is enough),
+    // and why it is rented (null = skipped).
+    const ed = editionOf(system, edition);
+    const reason = useReasonOf(useReason);
+    const server = ed === 'server';
     const desktop = isDesktop(system);
-    if (desktop && Number(ramGb) < 2) throw new Error('The Ubuntu desktop needs at least 2 GB of RAM.');
+    const ubuntuName = desktop ? `${DESKTOPS[system]}${server ? ' Server' : ''}` : '';
+    if (desktop && !server && Number(ramGb) < 2) throw new Error('The Ubuntu desktop needs at least 2 GB of RAM.');
     const rules = legal.checkRules(agreeRules); // the renter promised (just now, in the app) to follow the rules
     const spec = this.needToDb('minipc', { cores, ramGb, diskGb });
+    const readyAt = (o) => (server ? serverReadyAt(o, system) : desktopReadyAt(o, system));
+    const canStart = (o) => (server ? serverCanStart(o, system) : ubuntuCanStart(o, system));
     let offer = offerId;
     if (!offer) {
       const list = (await this.hub.rpc('list_offers', { p_kind: 'minipc', p_need: spec, p_limit: 20 })).filter((o) => this.canReach(o));
       const fits = (o) => o.prices && (pay !== 'cash_hours' || o.accept_cash_hours);
-      // A desktop: a PC that has it ready first, else one that is getting it ready right now.
+      // A desktop (or Server): a PC that has it ready first, else one that is getting it ready right now.
       const ok = !desktop ? list.find(fits)
-        : list.find((o) => fits(o) && desktopReadyAt(o, system)) || list.find((o) => fits(o) && ubuntuCanStart(o, system));
+        : list.find((o) => fits(o) && readyAt(o)) || list.find((o) => fits(o) && canStart(o));
       if (!ok) {
-        throw new Error(desktop ? `No host with ${DESKTOPS[system]} has that much free right now. Pick Alpine or Terminal, or try smaller numbers.`
+        throw new Error(desktop ? `No host with ${ubuntuName} has that much free right now. Pick Alpine or Terminal, or try smaller numbers.`
           : pay === 'cash_hours' ? 'No host that takes Bonus hours has that much free right now.' : 'No host has that much free right now. Try smaller numbers.');
       }
       offer = ok.offer_id;
@@ -1424,43 +1569,99 @@ class Engine extends EventEmitter {
       // A desktop only starts on a PC that has it ready or is getting it ready now (hosts that don't say count as not ready).
       const list = await this.hub.rpc('list_offers', { p_kind: 'minipc', p_need: spec, p_limit: 50 });
       const listed = list.find((o) => o.offer_id === offer);
-      if (listed && !ubuntuCanStart(listed, system)) throw new Error(UBUNTU_NOT_READY);
+      if (listed && !canStart(listed)) throw new Error(server ? SERVER_NOT_READY : UBUNTU_NOT_READY);
     }
-    const r = await this.hub.rpc('create_rental', {
+    const args = {
       p_offer: offer, p_renter_device: this.identity.deviceId, p_spec: spec, p_backup: !!backup && pay === 'platform',
       p_pay_with: pay, p_purpose: 'minipc', p_agreed_rules: rules,
-    });
-    if (system !== 'terminal') this.renterRole.setOs(r.rental_id, system); // before the first connection to the host
+    };
+    if (expectedPrices && Number(this.hubInfo?.hub) >= 15) args.p_expected_prices = pricesToMicro('minipc', expectedPrices);
+    // hub v15: Desktop or Server, and why. An older hub doesn't know them: then a Server can't be rented (its hosts
+    // can't make one anyway), and the rest is rented without them.
+    const extra = { ...(ed ? { p_edition: ed } : {}), ...(reason ? { p_use_reason: reason } : {}) };
+    const knownOld = !!this.hubInfo && !(Number(this.hubInfo.hub) >= 15);
+    let r;
+    if (!Object.keys(extra).length || (knownOld && !server)) {
+      r = await this.hub.rpc('create_rental', args);
+    } else {
+      try {
+        r = await this.hub.rpc('create_rental', { ...args, ...extra });
+      } catch (e) {
+        if (!e.hubOld || args.p_expected_prices) throw e;
+        if (server) throw new Error("This PC can't make Ubuntu Server yet. Pick Desktop, or another PC.");
+        r = await this.hub.rpc('create_rental', args);
+      }
+    }
+    if (system !== 'terminal') this.renterRole.setOs(r.rental_id, system, ed); // before the first connection to the host
     if (r.state === 'requested') this.toast('info', 'Asked the host. They have 10 minutes to say yes.');
-    else if (desktop) this.toast('success', `Your ${DESKTOPS[system]} PC is starting. It can take a few minutes the first time.`);
+    else if (desktop) this.toast('success', `Your ${ubuntuName} PC is starting. It can take a few minutes the first time.`);
     else this.toast('success', 'Your mini-PC is starting. It will be ready in a minute or two.');
     this.syncNow();
     return { rentalId: r.rental_id, state: r.state };
   }
 
-  async rentStorage({ gb, payWith, agreeRules } = {}) {
+  async quoteStorage({ gb, offerId, copies } = {}) {
     this.requireUser();
-    if (payWithOf(payWith) !== 'platform') throw new Error('Storage is paid with credits only.');
-    const need = this.needToDb('storage', { gb });
-    const rules = legal.checkRules(agreeRules);
-    const list = (await this.hub.rpc('list_offers', { p_kind: 'storage', p_need: need, p_limit: 20 })).filter((o) => o.prices && this.canReach(o));
-    if (!list.length) throw new Error('No one is sharing that much storage right now. Try fewer GB.');
-    const picks = list.slice(0, 2);
-    const rentalIds = [];
-    for (const o of picks) {
-      const r = await this.hub.rpc('create_rental', {
-        p_offer: o.offer_id, p_renter_device: this.identity.deviceId, p_spec: need, p_backup: false, p_agreed_rules: rules,
-      });
-      rentalIds.push(r.rental_id);
+    this.requireRentShare();
+    this.requireCheckout();
+    if (copies != null && (!Array.isArray(copies) || !copies.length || copies.length > 2 || copies.some((c) => !c?.offerId))) {
+      throw new Error('Review the storage copies and their prices before renting.');
     }
-    if (picks.length < 2) this.toast('warn', 'Only one host has room right now, so your files have 1 copy for now.');
-    else this.toast('success', 'Storage ready: every file is kept on 2 hosts.');
+    const list = await this.marketList({ kind: 'storage', need: { gb: gb ?? 1 }, limit: 50 });
+    if (!list.length) throw new Error('No one is sharing that much storage right now. Try fewer GB.');
+    const first = offerId ? list.find((o) => o.offerId === offerId) : list[0];
+    if (!first) throw new Error('That storage is not available. Pick another host or fewer GB.');
+    const size = this.needToDb('storage', { gb: gb ?? Math.min(10, first.cap.gb) }).gb;
+    const fits = list.filter((o) => o.cap.gb >= size && o.offerId !== first.offerId);
+    // Never replace a quoted copy, even if the market's ranking or the number of hosts has changed.
+    const picks = copies ? copies.map((c) => list.find((o) => o.offerId === c.offerId)) : [first, ...fits.slice(0, 1)];
+    if (!picks.length || picks.length > 2 || picks.some((o) => !o || o.cap.gb < size)
+      || (offerId && picks[0] !== first) || new Set(picks).size !== picks.length) {
+      throw new Error('A storage host is no longer available. Review storage again.');
+    }
+    const quoted = picks.map((o) => ({
+      offerId: o.offerId, host: o.hostName || o.host, gb: size, cost: size * toMicro(o.prices.storageGb) / MICRO,
+    }));
+    if (copies && quoted.some((c, i) => c.cost !== copies[i].cost || c.gb !== copies[i].gb)) {
+      throw new Error('The storage price changed. Review storage again.');
+    }
+    return { gb: size, copies: quoted, total: quoted.reduce((s, c) => s + toMicro(c.cost), 0) / MICRO };
+  }
+
+  async rentStorage({ copies, payWith, agreeRules, waitingId } = {}, pcId = null) {
+    this.requireUser();
+    this.requireRentShare();
+    if (payWithOf(payWith) !== 'platform') throw new Error('Storage is paid with credits only.');
+    const rules = legal.checkRules(agreeRules);
+    this.requireCheckout();
+    if (!Array.isArray(copies) || !copies.length || copies.length > (pcId ? 100 : 2)
+      || copies.some((c) => !c?.offerId || !Number.isInteger(c.gb) || c.gb < 1 || c.gb > 10000
+        || !Number.isFinite(c.cost) || c.cost < 0 || c.cost > 100 * c.gb || toMicro(c.cost) / MICRO !== c.cost)
+      || (!pcId && (new Set(copies.map((c) => c.offerId)).size !== copies.length || copies.some((c) => c.gb !== copies[0].gb)))) {
+      throw new Error('Review the storage copies and their prices before renting.');
+    }
+    const waiting = waitingId && this.cart.data().waiting.find((w) => w.id === waitingId);
+    if (waitingId && (!waiting || waiting.gb !== copies[0].gb)) throw new Error('Review the waiting storage again.');
+    if (waiting && this.cart.confirming.has(waitingId)) throw new Error('This storage request is already being confirmed.');
+    if (waiting) this.cart.confirming.add(waitingId);
+    let rentalIds;
+    try {
+      rentalIds = await this.hub.rpc('create_storage_rentals', {
+        p_renter_device: this.identity.deviceId, p_agreed_rules: rules, p_pc: pcId,
+        p_copies: copies.map((c) => ({ offer_id: c.offerId, gb: c.gb, cost_micro: toMicro(c.cost) })),
+      });
+      if (waiting) this.cart.replaceWaiting(waiting, rentalIds);
+    } finally {
+      if (waiting) this.cart.confirming.delete(waitingId);
+    }
+    this.toast('success', `Storage rented: ${rentalIds.length} ${rentalIds.length === 1 ? 'copy' : 'copies'}. Renews every 30 days.`);
     this.syncNow();
     return { rentalIds };
   }
 
-  async rentGpu({ offerId, payWith } = {}) {
+  async rentGpu({ offerId, payWith, expectedPrices } = {}) {
     this.requireUser();
+    this.requireRentShare();
     const pay = payWithOf(payWith);
     let offer = offerId;
     if (!offer) {
@@ -1471,6 +1672,7 @@ class Engine extends EventEmitter {
     }
     const r = await this.hub.rpc('create_rental', {
       p_offer: offer, p_renter_device: this.identity.deviceId, p_spec: {}, p_backup: false, p_pay_with: pay,
+      ...(expectedPrices && Number(this.hubInfo?.hub) >= 15 ? { p_expected_prices: pricesToMicro('gpu', expectedPrices) } : {}),
     });
     if (r.state === 'requested') this.toast('info', 'Asked the host. They have 10 minutes to say yes.');
     this.syncNow();
@@ -1481,13 +1683,17 @@ class Engine extends EventEmitter {
     this.requireUser();
     // Storage still waiting for a storage host (cart.assemble with "Keep my files") only exists on this PC.
     if (this.cart.isWaiting(rentalId)) {
+      if (this.cart.confirming.has(rentalId)) throw new Error('This storage request is being confirmed. Check My stuff in a moment.');
       this.cart.dropWaiting(rentalId);
       return {};
     }
     await this.hub.rpc('end_rental', { p_rental: rentalId });
     // The PC part of an assembled computer: its other parts stop too (storage stays with "Keep my files").
-    await this.cart.afterEnd(rentalId).catch((e) => this.log(`cart: ${e.message}`));
-    this.syncNow();
+    try {
+      await this.cart.afterEnd(rentalId);
+    } finally {
+      this.syncNow();
+    }
     return {};
   }
 
@@ -1496,6 +1702,7 @@ class Engine extends EventEmitter {
   // I am the host: yes or no to someone who wants to pay with Cash hours (yes earns Trust Score).
   async answerRequest({ rentalId, accept } = {}) {
     this.requireUser();
+    if (accept) this.requireRentShare(); // (saying no still works in view only)
     const h = (this.sync?.hosting || []).find((x) => x.rental_id === rentalId);
     if (accept && h && !this.hostRole.shareOn(h.kind, this.hostRole.shareOf(h))) {
       throw new Error('That share is turned off now. Turn it on again to say yes.');
@@ -1702,19 +1909,21 @@ class Engine extends EventEmitter {
     const live = (h, kind, shareAs) => h.kind === kind && h.role === 'main' && shareOfRental(h, offers) === shareAs
       && !['ended', 'out_of_credit', 'denied', 'requested'].includes(h.state);
     const guests = (kind, shareAs) => (sync.hosting || []).filter((h) => live(h, kind, shareAs)).length;
+    // View only (hub v15): a share that is on says it is paused (it takes no new renters).
+    const shareStatus = (kind, status) => (this.rentShareBlocked && s.sharing?.[kind]?.enabled ? { ...PAUSED_SHARE } : status || null);
     const sharing = s.sharing ? {
       minipc: {
         ...s.sharing.minipc,
         used: { cores: Number(usedMini.cores || 0), ramGb: Number(usedMini.ram_gb || 0), diskGb: Number(usedMini.disk_gb || 0) },
         guests: guests('minipc', 'pc'),
-        status: hostSummary.minipc?.status || null,
+        status: shareStatus('minipc', hostSummary.minipc?.status),
         // the Ubuntu desktop renters can pick: state idle | building | ready | error (made once, in the background)
         desktop: this.hostRole ? { ...this.hostRole.ubuntuImage } : null,
         // every Ubuntu desktop: { ubuntu: 24.04, ubuntu2604: 26.04, ubuntu2610: 26.10 }, each { state, progress, label, ... }
         desktops: this.hostRole ? Object.fromEntries(Object.entries(this.hostRole.desktops).map(([k, v]) => [k, { ...v }])) : null,
       },
-      storage: { ...s.sharing.storage, usedGb: hostSummary.storage?.usedGb || 0, status: hostSummary.storage?.status || null },
-      gpu: { ...s.sharing.gpu, busy: !!hostSummary.gpu?.busy, status: hostSummary.gpu?.status || null },
+      storage: { ...s.sharing.storage, usedGb: hostSummary.storage?.usedGb || 0, status: shareStatus('storage', hostSummary.storage?.status) },
+      gpu: { ...s.sharing.gpu, busy: !!hostSummary.gpu?.busy, status: shareStatus('gpu', hostSummary.gpu?.status) },
       max: this.shareMax(),
       earnedToday: toCredits(this.user?.earned_today_micro),
       earnedTotal: toCredits(this.user?.earned_micro),
@@ -1725,12 +1934,15 @@ class Engine extends EventEmitter {
       hub: {
         mode: this.hub?.mode || 'local', connected: !!this.hub?.ready, status: this.hubStatus(),
         version: this.hubInfo ? Number(this.hubInfo.hub) || null : null,
+        // V0.0.2.1: platform, and gpuPro = the lower fee for graphics cards on Windows 11 Pro (null = off); see feesState
+        fees: this.feesState(),
       },
       support: {
         state: this.outOfSupport ? 'out_of_support' : 'ok',
         latest: this.hubInfo?.latest || null, min: this.hubInfo?.min || null, message: this.outOfSupport?.message || null,
       },
       blocked: this.blocked,
+      rentShareBlocked: this.rentShareBlocked ? { ...this.rentShareBlocked } : null,
       update: this.updater ? this.updater.state() : {
         state: 'none', version: null, notes: null, sizeMb: null, progress: 0, message: null, later: false, busyHosting: 0,
       },
@@ -1807,6 +2019,7 @@ class Engine extends EventEmitter {
       case 'sharing.chooseFolder': return this.chooseStorageFolder();
       case 'market.list': return this.marketList(p);
       case 'rent.minipc': return this.rentMiniPC(p);
+      case 'rent.quoteStorage': return this.quoteStorage(p);
       case 'rent.storage': return this.rentStorage(p);
       case 'rent.gpu': return this.rentGpu(p);
       case 'cart.add': return this.cart.add(p);
@@ -1819,6 +2032,7 @@ class Engine extends EventEmitter {
       case 'rental.bootConsole': this.requireUser(); return this.renterRole.bootConsole(p.rentalId);
       case 'rental.useAlpine': this.requireUser(); return this.renterRole.useAlpine(p.rentalId);
       case 'rental.login': this.requireUser(); return this.renterRole.login(p.rentalId);
+      case 'rental.internet': this.requireUser(); return this.renterRole.setInternet(p.rentalId, p.on !== false);
       case 'desktop.open': this.requireUser(); return this.renterRole.openDesktop(p);
       case 'desktop.close': return this.renterRole.closeDesktop(p);
       case 'wallet.history': return this.walletHistory();

@@ -106,7 +106,9 @@ private fun CreditsBlock(vm: AppViewModel, profile: Profile?, now: Long, elapsed
     val state = if (safety) vm.ad?.state else null
     val left = if (safety) vm.adMsLeft(elapsed) else null
     val oldWait = if (safety) 0L else vm.adWaitMs(now)
-    FcCard(Modifier.testTag("platform_block")) {
+    // View only (older than the hub's active_min): the hub pays nothing for ads, so the ad button is off and says why.
+    val viewOnly = vm.tooOldToRentShare
+    FcCard(Modifier.testTag("platform_block"), wash = Fc.Accent) {
         // "Your credits 250.00 credits" is read as one item by TalkBack.
         Column(Modifier.fillMaxWidth().semantics(mergeDescendants = true) {}) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -148,14 +150,14 @@ private fun CreditsBlock(vm: AppViewModel, profile: Profile?, now: Long, elapsed
             }
         }
         val waiting = if (safety) state?.allowed != true else oldWait > 0
-        val canTap = profile != null && !waiting && !claiming && !checking &&
+        val canTap = profile != null && !waiting && !claiming && !checking && !viewOnly &&
             adStatus != RewardedAds.Status.Loading && adStatus != RewardedAds.Status.Showing
         if (state?.stillHere == true) {
             // Hub v14: after 3 hours of ads without a break the person answers "Still here?" before more ads.
             PrimaryButton(
                 text = "Keep going",
                 onClick = { vm.keepGoing() },
-                enabled = profile != null && !claiming && !checking,
+                enabled = profile != null && !claiming && !checking && !viewOnly,
                 icon = R.drawable.ic_play,
                 modifier = Modifier.fillMaxWidth().testTag("ad_keep_going"),
             )
@@ -170,18 +172,21 @@ private fun CreditsBlock(vm: AppViewModel, profile: Profile?, now: Long, elapsed
             )
         }
         Spacer(Modifier.height(Gap.Medium))
-        Text(
-            "+$reward credits - you keep all $reward, no fee",
-            style = MaterialTheme.typography.bodyLarge,
-            color = Fc.Success,
-            modifier = Modifier.testTag("ad_no_fee"),
-        )
-        Spacer(Modifier.height(Gap.Tiny))
+        if (!viewOnly) {
+            Text(
+                "+$reward credits - you keep all $reward, no fee",
+                style = MaterialTheme.typography.bodyLarge,
+                color = Fc.Success,
+                modifier = Modifier.testTag("ad_no_fee"),
+            )
+            Spacer(Modifier.height(Gap.Tiny))
+        }
         val timer = left?.takeIf { it > 0 && state?.waits == true }
         val line = when {
             profile == null -> "Loading your credits..."
             checking || state?.status == AdState.PENDING -> "Checking your reward..."
             claiming -> "Adding your credits..."
+            viewOnly -> AppViewModel.TOO_OLD_FOR_ADS
             state != null && timer != null -> when (state.status) {
                 AdState.LIMIT -> "More ads in ${Format.countdown(timer)}"
                 AdState.BANNED_6H -> "Ads come back in ${Format.countdown(timer)}"
@@ -202,14 +207,15 @@ private fun CreditsBlock(vm: AppViewModel, profile: Profile?, now: Long, elapsed
             line,
             style = MaterialTheme.typography.bodyMedium.merge(com.fastcompute.app.ui.theme.Digits),
             color = when {
+                viewOnly -> Fc.AccentText
                 state?.status == AdState.BANNED_6H || state?.blocksAccount == true -> Fc.Danger
                 timer != null || oldWait > 0 -> Fc.Warning
                 else -> Fc.Muted
             },
             modifier = Modifier.testTag("ad_status"),
         )
-        // A bar that fills up while the wait runs out (it only shows time; it can't be dragged).
-        val barLeft = timer ?: oldWait.takeIf { it > 0 }
+        // A bar that fills up while the wait runs out (it only shows time; it can't be dragged). None while view only.
+        val barLeft = if (viewOnly) null else timer ?: oldWait.takeIf { it > 0 }
         if (barLeft != null) {
             Spacer(Modifier.height(Gap.Small))
             val cooldown = (state?.cooldownSeconds ?: 300) * 1000L
@@ -239,7 +245,7 @@ private fun AdNote(text: String, color: androidx.compose.ui.graphics.Color, tag:
 /** Free Bonus hours (hub: cash_hours): earned by sharing, spent on hosts that take them (the host says yes first). */
 @Composable
 private fun CashHoursBlock(hours: Double, profile: Profile) {
-    FcCard(Modifier.testTag("cash_hours_block")) {
+    FcCard(Modifier.testTag("cash_hours_block"), wash = Fc.Success) {
         Column(Modifier.fillMaxWidth().semantics(mergeDescendants = true) {}) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 IconTile(R.drawable.ic_hourglass, Fc.Success, size = 36.dp)

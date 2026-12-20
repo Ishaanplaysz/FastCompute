@@ -7,6 +7,9 @@
 // <dataDir> (%LOCALAPPDATA%\FastCompute\hotfix):
 //   staged\<n>\files\<path>    the files of hotfix <n>, downloaded and checked by the engine
 //   staged\<n>\manifest.json   written last by the engine: { version, number, critical, notes, files: [{ path, size, sha256 }] }
+//   staged\<n>\hotfix.json(.sig)  the signed list as it was on the release
+//   signed\<n>\hotfix.json(.sig)  the same, kept while the hotfix is in use: the installed app's tamper lock
+//                              (app/guard/check.js) only accepts hotfix files a signed list names
 //   backup\<n>\files\<path>    the app's files as they were before hotfix <n>
 //   backup\<n>\list.json       { replaced: [paths], added: [paths] }
 //   state.json                 { version, current, trial, failed, event } (written only here, in the main process)
@@ -90,7 +93,12 @@ function checkStaged(dir, appVersion, number) {
     if (st.size !== f.size || sha256(file) !== String(f.sha256).toLowerCase()) return { why: `${p} does not match` };
     files.push({ path: p, file, size: f.size, sha256: String(f.sha256).toLowerCase() });
   }
-  return { files, notes: typeof man.notes === 'string' ? man.notes.slice(0, 4000) : '' };
+  // The signed hotfix.json and its signature (engine/hotfix.js keeps them): the installed app's tamper lock only accepts
+  // hotfix files that a signed list names (app/guard/check.js), so without them the hotfix can't be put in there.
+  const signed = ['hotfix.json', 'hotfix.json.sig'].map((n) => path.join(dir, n));
+  const hasSigned = signed.every((f) => fs.existsSync(f));
+  if (!hasSigned && globalThis.__fcGuard) return { why: 'the signed list is missing' };
+  return { files, notes: typeof man.notes === 'string' ? man.notes.slice(0, 4000) : '', signed: hasSigned ? signed : null };
 }
 
 /**
@@ -211,6 +219,15 @@ function createHotfixBoot({ appDir, dataDir, appVersion, enabled = true, log = n
       rm(staged);
       return false;
     }
+    // The signed list goes first (kept while the hotfix is in use): the tamper lock reads it when the files load.
+    if (checked.signed) {
+      try {
+        for (const f of checked.signed) copyIn(f, path.join(dataDir, 'signed', String(number), path.basename(f)));
+      } catch (e) {
+        say(`hotfix ${number}: not put in (its signed list could not be kept: ${e.message})`);
+        return false;
+      }
+    }
     // First the backup (the files as they are now), then the trial is written down, and only then the new files are
     // copied in: whatever stops this half way, the next start can go back.
     const backup = path.join(dataDir, 'backup', String(number));
@@ -256,6 +273,7 @@ function createHotfixBoot({ appDir, dataDir, appVersion, enabled = true, log = n
           say(`hotfix: FastCompute is V${appVersion} now, so the hotfixes for V${saved.version} are done with`);
           rm(path.join(dataDir, 'staged'));
           rm(path.join(dataDir, 'backup'));
+          rm(path.join(dataDir, 'signed'));
           save();
         }
         if (st.current && !(st.trial && !st.trial.copied) && filesGone(st.current)) {

@@ -201,14 +201,22 @@ class MiniPC extends EventEmitter {
     try {
       const base = this.baseImage ? await this.baseImage() : await ensureBaseImage({ log: (l) => this.log(`base image: ${l}`) });
       await fsp.mkdir(this.dir, { recursive: true });
+      // Low rights (engine/vm/lowrights.js): QEMU may only write in this folder. A new folder gets its label before
+      // anything is made in it, so all files made in it later are QEMU's to write; it is never relabelled after that.
+      await lowrights.prepareFolder(this.dir, (l) => this.log(l));
       await this._killStale();
       this._checkAborted();
       await this._prepareDisks(base);
       const accel = await qemu.resolveAccel(this.accel);
+      // No WHPX: software emulation isolates a renter's mini-PC less well (an explicit 'tcg' or the test switch only).
+      if (accel === 'tcg' && this.accel === 'auto' && !qemu.tcgAllowed()) throw new Error(qemu.WHPX_NEEDED);
       this.accelUsed = accel;
       this._checkAborted();
-      // Low rights: QEMU may only write in this mini-PC's own folder (engine/vm/lowrights.js).
-      this.lowRights = await lowrights.prepare({ exe: paths.qemuSystemExe(), dirs: [this.dir], log: (l) => this.log(l) });
+      // Low rights: QEMU may only write in this mini-PC's own folder (its disks there), and QEMU's file must be the one
+      // FastCompute shipped. If that can't be made sure, the mini-PC does not start (engine/vm/lowrights.js).
+      this.lowRights = await lowrights.prepare({
+        exe: paths.qemuSystemExe(), dirs: [this.dir], files: ['root', 'data', 'swap'].map((n) => this._file(n)), log: (l) => this.log(l),
+      });
       await this._launch(accel);
       await this._waitForSsh(t0 + this.bootTimeoutMs);
       this.bootMs = Date.now() - t0;
@@ -346,8 +354,9 @@ class MiniPC extends EventEmitter {
       '-device', disk('swap'),
       '-drive', `file=${v(this._file('seed'))},if=none,id=seed,format=raw,readonly=on`,
       '-device', disk('seed'),
-      // restrict=on: the guest cannot open connections to the host, LAN or internet.
-      '-netdev', `user,id=n0,restrict=on,hostfwd=tcp:127.0.0.1:${sshPort}-:22`,
+      // restrict=on: the guest cannot open connections to the host, LAN or internet. ipv6=off: no IPv6 in that network
+      // either (SSH comes in over IPv4).
+      '-netdev', `user,id=n0,restrict=on,ipv6=off,hostfwd=tcp:127.0.0.1:${sshPort}-:22`,
       '-device', 'virtio-net-pci,netdev=n0',
       '-device', 'virtio-rng-pci',
       '-qmp', `tcp:127.0.0.1:${qmpPort},server=on,wait=off`,
@@ -383,11 +392,15 @@ class MiniPC extends EventEmitter {
       }
 
       try {
+        // Windows lets nobody rewrite QEMU's file while it runs: checked again now, so the program that started is the
+        // one that was checked (not one swapped in just before the start).
+        await lowrights.checkQemu(paths.qemuSystemExe(), (l) => this.log(l), { quiet: true });
         this._qmp = await this._connectQmp(child, qmpPort);
         this._watchSerial(child);
         return;
       } catch (err) {
         await this._killProcess();
+        if (err.code === lowrights.QEMU_CHANGED_CODE) throw err;
         const portClash = /host forwarding|address already in use|could not set up|bind/i.test(stderr);
         if (attempt < 3 && portClash) {
           this.log(`port clash, retrying (${stderr.trim().split('\n').pop()})`);
@@ -617,7 +630,7 @@ class MiniPC extends EventEmitter {
 
   async _liveBackup(data, part, report, timeoutMs) {
     const qmp = this._qmp;
-    const info = await qemu.imageInfo(data, { shared: true });
+    const info = await qemu.imageInfo(data, { shared: true, format: 'qcow2' });
     await qemu.qemuImg(['create', '-q', '-f', 'qcow2', part, String(info['virtual-size'])]);
     // A low-rights QEMU may only write its own folder: the backup file (made elsewhere) is opened up for it while it
     // writes, and set back to normal before anyone uses it (engine/vm/lowrights.js).
@@ -702,9 +715,16 @@ class MiniPC extends EventEmitter {
   /** Brings an encrypted data-disk backup into place (first start on a standby host). */
   async _restoreDataDisk(src, data, diskGb) {
     if (!fs.existsSync(src)) throw new Error(`restoreDataDisk: ${src} not found`);
-    const info = await qemu.imageInfo(src);
-    // The file comes from another host: a backing file or external data file
-    // would let the guest read host files, so accept only a standalone qcow2.
+    // The file comes from another host. It is checked before qemu-img reads it, and qemu-img is always told it is a
+    // qcow2: left to guess, qemu-img also reads formats that name other files (even \\server\share paths, which this
+    // PC would then connect to). A backing file or external data file would let the guest read host files, so accept
+    // only a standalone qcow2.
+    try {
+      qemu.checkStandaloneQcow2(src);
+    } catch (err) {
+      throw new Error(`restoreDataDisk: ${err.message}`);
+    }
+    const info = await qemu.imageInfo(src, { format: 'qcow2' });
     const specific = (info['format-specific'] && info['format-specific'].data) || {};
     if (info.format !== 'qcow2') throw new Error(`restoreDataDisk: ${path.basename(src)} is ${info.format}, not qcow2`);
     if (info['backing-filename'] || info['full-backing-filename'] || specific['data-file']) {

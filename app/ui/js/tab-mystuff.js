@@ -4,7 +4,7 @@
   const { h, setText, show, num, fmt, ui } = FC;
   FC.tabs = FC.tabs || {};
 
-  const KIND = { minipc: ['cpu', 'Mini-PC'], storage: ['storage', 'Safe storage'], gpu: ['gpu', 'GPU'] };
+  const KIND = { minipc: ['cpu', 'Mini-PC'], storage: ['storage', 'Storage'], gpu: ['gpu', 'GPU'] };
   // The small picture in front of a rental or a hosting row (only redrawn when it changes).
   function setIcon(el, name) {
     if (el.dataset.icon === name) return;
@@ -14,6 +14,7 @@
   const kindOf = (k) => KIND[k] || ['box', 'Rental'];
   // state -> [badge text, tone, show a moving bar]
   const STATE = {
+    waiting: ['Not rented', 'amber', false],
     requested: ['Waiting for the host', 'blue', true],
     starting: ['Starting', 'amber', true],
     booting: ['Booting', 'blue', true],
@@ -47,6 +48,28 @@
     if (spec.gb !== undefined && spec.gb !== null) parts.push(`${num(spec.gb)} GB`);
     return parts.join(' · ');
   }
+
+  FC.vmBackupHistory = function () {
+    const details = ui.details({ label: 'VM Backup History' });
+    const list = h('ul', { class: 'rental-extra' });
+    details.body.append(list);
+    details.el.hidden = true;
+    let last;
+    return {
+      el: details.el,
+      set(history) {
+        const events = Array.isArray(history) ? history : [];
+        const key = JSON.stringify(events);
+        if (key === last) return;
+        last = key;
+        show(details.el, events.length > 0);
+        if (!events.length) details.el.open = false;
+        list.replaceChildren(...events.map(({ at, diskReset }) => h('li', {},
+          h('time', { dateTime: at, text: new Date(at).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }) }),
+          `: Moved to a backup PC. ${diskReset ? 'Started with a new disk.' : 'Kept the original disk.'}`)));
+      },
+    };
+  };
 
   function mount(panel) {
     t.rentals = h('div', { class: 'rental-grid', id: 'mystuff-rentals' });
@@ -105,6 +128,7 @@
     // The live numbers (CPU, RAM, disk, GPU time) are under Details.
     const more = ui.details();
     more.body.append(meterBox, extra);
+    const history = r.kind === 'minipc' ? FC.vmBackupHistory() : null;
     const money = h('div', { class: 'rental-money' });
     const msg = h('div', { class: 'rental-msg' });
     const term = ui.button('Open terminal', { kind: 'primary', size: 'sm', icon: 'terminal', data: { act: 'terminal' } });
@@ -120,16 +144,22 @@
     const report = FC.reportButton(() => FC.reportUser(el.fcRental, 'host'), 'Report this host');
     // Mini-PCs: username fc and this rental's own password (for sudo inside it).
     const login = ui.loginRow({ id: `rent-login-${String(r.id || '').replace(/[^\w-]/g, '')}` });
+    // Mini-PCs: "Internet for this computer" (it uses this PC's own internet) and how much it used.
+    const inet = ui.toggle({ label: 'Internet for this computer', id: `rent-inet-${String(r.id || '').replace(/[^\w-]/g, '')}`,
+      onChange: (on) => FC.call('rental.internet', { rentalId: el.fcRental.id, on }) });
+    inet.el.classList.add('rental-internet');
+    inet.el.hidden = true;
     const el = h('article', { class: 'card rental' },
       h('div', { class: 'rental-head' }, icon, h('div', { class: 'rental-titles' }, title, spec), badge.el),
-      quit, working, msg, login.el, money, more.el, h('div', { class: 'rental-actions' }, desk, term, conn, earn, again, stop, report));
-    el.fcRefs = { icon, title, badge, spec, working, meters, meterBox, extra, more: more.el, money, msg, desk, term, conn, earn, again, stop, quit, quitText, report, login };
+      quit, working, msg, login.el, inet.el, money, more.el, history?.el, h('div', { class: 'rental-actions' }, desk, term, conn, earn, again, stop, report));
+    el.fcRefs = { icon, title, badge, spec, working, meters, meterBox, extra, more: more.el, money, msg, desk, term, conn, earn, again, stop, quit, quitText, report, login, inet, history };
     quitStop.addEventListener('click', () => stopRental(el.fcRental, quitStop));
     desk.addEventListener('click', () => FC.openDesktop(el.fcRental));
     term.addEventListener('click', () => FC.openTerminal(el.fcRental));
     conn.addEventListener('click', () => openConnect(el.fcRental));
     earn.addEventListener('click', toSharePc);
-    again.addEventListener('click', () => FC.goRent(el.fcRental && el.fcRental.kind === 'gpu' ? 'gpu' : 'cpu'));
+    again.addEventListener('click', () => el.fcRental.state === 'waiting'
+      ? FC.reviewStorage(el.fcRental) : FC.goRent(el.fcRental.kind === 'gpu' ? 'gpu' : 'cpu'));
     stop.addEventListener('click', () => stopRental(el.fcRental, stop));
     return el;
   }
@@ -138,7 +168,7 @@
   function leavingText(r) {
     const at = fmt.time(r.quitAt);
     const who = `${r.host || 'The host'} is leaving ${at ? `at ${at}` : 'soon'}.`;
-    if (r.kind === 'storage') return `${who} Your files will move to another host by themselves.`;
+    if (r.kind === 'storage') return `${who} Download your files before this copy stops.`;
     if (r.kind === 'gpu') return `${who} Your GPU will move to another host by itself.`;
     return `${who} Your PC will move to another host by itself (your files come along).`;
   }
@@ -147,11 +177,14 @@
     el.fcRental = r;
     const x = el.fcRefs;
     const [icon, name0] = kindOf(r.kind);
-    // Every Ubuntu (24.04, 26.04, 26.10) is a desktop: "Ubuntu 26.04 @ Host #E5D2" (the picture says desktop).
+    // Every Ubuntu (24.04, 26.04, 26.10) is a desktop: "Ubuntu 26.04 @ Host #E5D2" (the picture says desktop), except a
+    // Server (V0.0.2.1): "Ubuntu 26.04 Server @ Host #E5D2", Open terminal only.
     const ubuntu = r.kind === 'minipc' && FC.isDesktopOs(r.os);
-    const name = ubuntu ? FC.osName(r.os) : name0;
-    setIcon(x.icon, ubuntu ? 'desktop' : icon);
-    setText(x.title, r.hostName || r.host ? `${name} @ ${r.hostName || r.host}` : name);
+    const desktop = r.kind === 'minipc' && FC.hasDesktop(r);
+    const name = ubuntu ? FC.osName(r.os, r.edition) : name0;
+    setIcon(x.icon, desktop ? 'desktop' : ubuntu ? 'server' : icon);
+    const waiting = r.state === 'waiting';
+    setText(x.title, waiting ? 'Storage to review' : r.hostName || r.host ? `${name} @ ${r.hostName || r.host}` : name);
     const hoursPay = r.payWith === 'cash_hours';
     const noHours = r.state === 'out_of_credit' && hoursPay;
     const st = noHours ? ['Out of Bonus hours', 'red', false] : STATE[r.state] || [String(r.state || '…'), 'grey', false];
@@ -171,38 +204,59 @@
     show(x.meterBox, running && x.meterBox.children.length > 0);
     setText(x.extra, r.kind === 'gpu' && u.gpuSeconds !== undefined ? `${num(u.gpuSeconds).toFixed(1)} GPU-seconds used` : '');
     show(x.more, !x.meterBox.hidden || !!x.extra.textContent);
+    x.history?.set(r.backupHistory);
     // "14.15 credits/hour · spent 3.20" while it runs.
     const rate = r.ratePerHour !== undefined && r.ratePerHour !== null && !DONE.includes(r.state);
     let moneyParts;
     if (r.state === 'requested') moneyParts = [hoursPay ? 'Pays with Bonus hours' : '', timeLeft(r.requestExpiresAt)];
-    else if (r.state === 'denied') moneyParts = [];
+    else if (r.state === 'denied' || waiting) moneyParts = [];
+    else if (r.kind === 'storage') moneyParts = [fmt.renewal(r), `Spent ${fmt.price(r.spentCredits)} credits`];
     else if (hoursPay) moneyParts = ['Paid with Bonus hours', `${fmt.cashHours(r.hoursUsed)} used`];
-    else if (rate) moneyParts = [`${fmt.credits(r.ratePerHour)} credits/hour`, `spent ${fmt.credits(r.spentCredits)}`];
+    else if (rate) moneyParts = [`${fmt.price(r.ratePerHour)} credits/hour`, `spent ${fmt.credits(r.spentCredits)}`];
     else moneyParts = [`Spent ${fmt.credits(r.spentCredits)} credits`];
     setText(x.money, moneyParts.filter(Boolean).join(' · '));
     show(x.money, !!x.money.textContent);
     setText(x.msg, r.message || (noHours ? 'You ran out of Bonus hours. Share your PC to earn more.' : DEFAULT_MSG[r.state]) || '');
     const active = r.state === 'active';
-    show(x.desk, ubuntu && active);
+    show(x.desk, desktop && active);
     show(x.term, r.kind === 'minipc' && active);
     // With a desktop, the terminal is the second choice.
-    x.term.classList.toggle('btn-primary', !ubuntu);
-    x.term.classList.toggle('btn-soft', ubuntu);
+    x.term.classList.toggle('btn-primary', !desktop);
+    x.term.classList.toggle('btn-soft', desktop);
     show(x.conn, r.kind === 'minipc' && active);
     show(x.earn, r.state === 'out_of_credit');
-    show(x.again, r.state === 'denied');
+    show(x.again, waiting || r.state === 'denied');
+    ui.setLabel(x.again, waiting ? 'Review storage' : 'Find another host');
     show(x.stop, !DONE.includes(r.state));
     // The login shows while the mini-PC is on or starting (not while it waits for a yes, has a problem, or stopped).
     x.login.set(r.kind === 'minipc' && !DONE.includes(r.state) && !['requested', 'error'].includes(r.state) ? r.login : null, r.id);
-    ui.setLabel(x.stop, r.state === 'requested' ? 'Cancel' : 'Stop');
-    show(x.report, !!r.host);
+    const net = r.kind === 'minipc' && !DONE.includes(r.state) && !['requested', 'error'].includes(r.state) ? r.internet : null;
+    show(x.inet.el, !!net);
+    if (net) x.inet.set(!!net.on, { sub: internetText(net) });
+    ui.setLabel(x.stop, waiting ? 'Remove' : r.state === 'requested' ? 'Cancel' : 'Stop');
+    show(x.report, !waiting && !!r.host);
     if (x.report.title !== `Report ${r.host || 'this host'}`) x.report.title = `Report ${r.host || 'this host'}`;
     if (el.dataset.state !== r.state) el.dataset.state = r.state || '';
   }
 
+  // "Internet used: 120 MB" under the internet switch of a mini-PC (also on the combined cards, computers.js).
+  function internetText(net) {
+    if (!net.on) return 'Off: this computer has no internet.';
+    if (net.pausedUntil) return 'Paused: it used a lot of internet this hour. It comes back by itself.';
+    const mb = (Number(net.usedBytes) || 0) / 1048576;
+    return `Internet used: ${mb < 1024 ? `${Math.round(mb)} MB` : `${(mb / 1024).toFixed(1)} GB`}`;
+  }
+  FC.internetText = internetText;
+
   async function stopRental(r, btn) {
     const asking = r.state === 'requested';
-    const ok = await FC.confirm(asking ? {
+    const ok = await FC.confirm(r.state === 'waiting' ? {
+      title: 'Remove this storage request?', text: 'No storage has been rented or paid for.', yes: 'Remove',
+    } : r.kind === 'storage' ? {
+      title: 'Stop this storage copy?',
+      text: `Download your files first. This removes the copy on ${r.hostName || r.host} and stops future payments. Stopping an online copy does not refund it.`,
+      yes: 'Stop copy', danger: true,
+    } : asking ? {
       title: 'Cancel this request?',
       text: `${r.host || 'The host'} will not be asked any more. Nothing was used.`,
       yes: 'Cancel request',
@@ -217,7 +271,7 @@
     if (!ok) return;
     try {
       await ui.busy(btn, () => FC.call('rental.end', { rentalId: r.id }), asking ? 'Cancelling…' : 'Stopping…');
-      FC.toast('success', asking ? 'Request cancelled.' : 'Stopped.');
+      FC.toast('success', asking || r.state === 'waiting' ? 'Request cancelled.' : 'Stopped.');
     } catch (_) {
       // toast already shown
     }
@@ -284,6 +338,7 @@
     show(t.files.el, signedIn);
   }
 
+  FC.stopRental = stopRental;
   FC.openConnect = (r) => openConnect(r);
   FC.tabs.mystuff = { mount, update };
 })();

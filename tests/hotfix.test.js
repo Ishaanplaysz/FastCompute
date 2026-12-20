@@ -13,6 +13,7 @@ const path = require('node:path');
 const { defaultRoot } = require('../engine/profile');
 const { parseHotfix, safeHotfixPath, HotfixUpdater } = require('../engine/hotfix');
 const { createHotfixBoot, MAX_BOOTS } = require('../app/main/hotfix-boot');
+const { readSignedHotfixes } = require('../app/guard/check');
 
 const HASH = 'a'.repeat(64);
 const file = (over = {}) => ({ path: 'engine/vm/guest-ubuntu/provision.sh', size: 12000, sha256: HASH, asset: 'hotfix-1-1.bin', ...over });
@@ -330,6 +331,8 @@ test('a critical hotfix is downloaded and checked, then FastCompute restarts to 
   const man = JSON.parse(fs.readFileSync(path.join(e.staged(1), 'manifest.json'), 'utf8'));
   assert.deepEqual(man.files.map((x) => x.path), ['engine/engine.js', 'support/help.txt']);
   assert.equal(man.notes, 'Fix 1.');
+  assert.ok(fs.existsSync(path.join(e.staged(1), 'hotfix.json')) && fs.existsSync(path.join(e.staged(1), 'hotfix.json.sig')),
+    'the signed list is kept with the download');
 
   // ... and the start-up part puts exactly that in.
   const appDir = path.join(e.dataDir, 'app');
@@ -339,6 +342,12 @@ test('a critical hotfix is downloaded and checked, then FastCompute restarts to 
   assert.equal(b.atStart().trial.number, 1);
   assert.equal(fs.readFileSync(path.join(appDir, 'engine', 'engine.js'), 'utf8'), 'new engine');
   assert.equal(fs.readFileSync(path.join(appDir, 'support', 'help.txt'), 'utf8'), 'new help');
+
+  // The installed app's tamper lock accepts exactly these files, because the signed list was kept.
+  const signed = readSignedHotfixes(path.join(e.dataDir, 'hotfix'), '0.0.1.9', PUBLIC_PEM);
+  assert.deepEqual([...signed.keys()].sort(), ['resources/app/engine/engine.js', 'resources/app/support/help.txt']);
+  assert.deepEqual(signed.get('resources/app/engine/engine.js'), [{ size: 10, sha256: sha(Buffer.from('new engine')) }]);
+  assert.equal(readSignedHotfixes(path.join(e.dataDir, 'hotfix'), '0.0.2.1', PUBLIC_PEM).size, 0, 'only for its own version');
 
   // After that start: the engine shows the "Important notice" once and knows hotfix 1 is in.
   const after = new HotfixUpdater({ appVersion: '0.0.1.9', dataDir: e.dataDir, baseUrl: site.base, publicKeyPem: PUBLIC_PEM });

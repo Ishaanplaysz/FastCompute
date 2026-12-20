@@ -1,6 +1,7 @@
 'use strict';
 // App-wide pieces around the pages:
-// - top bar: the status light (dot + word), the "Update" button and Help; known-problem banners under it;
+// - top bar: the status light (dot + word), the "Update" button and Help; known-problem banners under it, and the
+//   "view only" banner (this version can't rent or share any more: Update);
 // - updates: the popup, its progress, and "What's new" after an update;
 // - Help: questions and answers, Report a problem, Email us; and "Report" on rentals (FC.reportUser);
 // - two notices over the whole window (nothing else can be clicked): this version is out of support, and the hub
@@ -71,8 +72,16 @@
     const titlebar = document.getElementById('titlebar');
     titlebar.append(h('div', { class: 'titlebar-tools' }, light, pill, help));
     const notices = h('div', { class: 'notices', id: 'notices', hidden: true });
-    titlebar.after(notices);
-    bar = { light, word, more, pill, help, notices };
+    // View only (hub v15): this version can't rent or share any more. A calm banner with Update, no X (it stays until
+    // the update).
+    const viewOnlyBtn = ui.button('Update', { kind: 'primary', size: 'sm', icon: 'download', id: 'btn-view-only-update' });
+    viewOnlyBtn.addEventListener('click', () => updateFromBanner(viewOnlyBtn));
+    const viewOnlyText = h('span', { class: 'notice-text', id: 'view-only-text', text: VIEW_ONLY });
+    const viewOnly = h('div', { class: 'notices', id: 'view-only', hidden: true },
+      h('div', { class: 'notice-bar view-only-bar', role: 'status', data: { level: 'info' } },
+        h('span', { class: 'notice-icon', aria: { hidden: 'true' } }, FC.icon('info')), viewOnlyText, viewOnlyBtn));
+    titlebar.after(viewOnly, notices);
+    bar = { light, word, more, pill, help, notices, viewOnly, viewOnlyText };
   }
 
   function paintLight(s) {
@@ -117,6 +126,34 @@
       }
     });
     return row;
+  }
+
+  // View only (hub v15, state.rentShareBlocked): renting and sharing stop until FastCompute is updated; the rest works.
+  const VIEW_ONLY = "This version can't rent or share any more. Update to rent and share again.";
+  function paintViewOnly(s) {
+    const b = obj(s.rentShareBlocked);
+    show(bar.viewOnly, !!(s.ready && str(b.message)));
+    if (bar.viewOnlyText.title !== str(b.message)) bar.viewOnlyText.title = str(b.message);
+  }
+  // Update: the update popup. No update found yet (or the last check failed): look for it first.
+  async function updateFromBanner(button) {
+    let u = updateOf(FC.state);
+    if (u.state === 'none' || (u.state === 'error' && !u.version)) {
+      let res;
+      try {
+        res = await ui.busy(button, () => quiet('update.check'), 'Checking…');
+      } catch (e) {
+        FC.toast('error', `Could not check for updates. ${e.message}`);
+        return;
+      }
+      if (res && typeof res === 'object' && FC.state) FC.patchState({ update: Object.assign({}, obj(FC.state.update), res) });
+      u = updateOf({ update: res && typeof res === 'object' ? res : FC.state && FC.state.update });
+      if (u.state === 'none') {
+        FC.toast('info', 'The new version is not ready yet. Please try again a bit later.');
+        return;
+      }
+    }
+    openUpdate();
   }
 
   // ---------------------------------------------------------------- updates
@@ -808,6 +845,7 @@
     update(s) {
       mountBar();
       paintLight(s);
+      paintViewOnly(s);
       paintNotices(s);
       const blocking = paintLayer(s);
       paintUpdate(s, blocking);

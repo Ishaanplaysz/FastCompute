@@ -12,7 +12,7 @@
 .share-card .card-sub { margin-top: 2px; font-size: 13px; line-height: 1.4; }
 .share-card .card-head-extra { flex: none; padding-left: 4px; }
 
-.share-card.is-on { border-color: var(--success-muted); box-shadow: var(--shadow-sm), 0 0 0 1px var(--success-subtle); }
+.share-card.is-on { border-color: var(--success-muted); box-shadow: var(--shadow-card), 0 0 0 1px var(--success-subtle); }
 .share-card.is-on .card-head { background: linear-gradient(90deg, var(--success-subtle), rgba(46, 160, 67, 0) 65%), var(--surface-2); box-shadow: inset 3px 0 0 var(--success); }
 .share-card.is-on .card-icon { background: var(--success-subtle); color: var(--success); box-shadow: inset 0 0 0 1px var(--success-muted); }
 /* The on/off switch itself is the shared big green switch from look/widgets.css (no override here). */

@@ -66,7 +66,8 @@ class LocalHubClient extends EventEmitter {
       if (!p) return;
       this.pending.delete(msg.id);
       clearTimeout(p.timer);
-      if (msg.error) p.reject(new Error(msg.error));
+      // (the hub's hint goes along, like Supabase's: out_of_support, too_old_to_rent_share)
+      if (msg.error) p.reject(Object.assign(new Error(msg.error), typeof msg.hint === 'string' ? { hint: msg.hint } : {}));
       else p.resolve(msg.result);
     });
     ws.on('close', () => {
@@ -166,7 +167,7 @@ class LocalHubClient extends EventEmitter {
     try {
       return await this.send({ op: 'rpc', fn, args });
     } catch (e) {
-      throw hubError(null, e.message);
+      throw hubError(null, e.message, e.hint);
     }
   }
 
@@ -176,7 +177,7 @@ class LocalHubClient extends EventEmitter {
     try {
       return await this.send({ op: 'rpc', fn: 'hub_info', args: {} });
     } catch (e) {
-      throw hubError(null, e.message);
+      throw hubError(null, e.message, e.hint);
     }
   }
 

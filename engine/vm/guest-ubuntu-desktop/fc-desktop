@@ -1,0 +1,243 @@
+#!/bin/bash
+# The renter's Ubuntu Desktop (fc-ubuntu2604-desktop): Ubuntu's own GNOME desktop on the same private screen as the
+# other Ubuntu images: VNC on 127.0.0.1:5901 inside this mini-PC only, no password, reached only through SSH as fc
+# (engine/roles/renter.js openDesktop). GNOME 50 has no X11 session any more, so the screen has three parts, all
+# inside this mini-PC:
+#   1. the renter's GNOME session, headless: GDM starts it like a login, on a virtual monitor (fc-gnome-session);
+#   2. GNOME Remote Desktop in that session: RDP on 127.0.0.1:3399, with a TLS key and a random password made in this
+#      mini-PC; GNOME's monitor takes the size of the screen and follows it when the window is resized;
+#   3. Xvnc (the VNC screen the app shows) with the RDP viewer (xfreerdp) full-screen inside it.
+#   fc-desktop start [WIDTHxHEIGHT]   prints "ready 5901" once the screen answers
+#   fc-desktop stop
+#   fc-desktop status                 prints "running" or "stopped"
+set -u
+DISP=:59 # Xvnc's display number (GNOME's own Xwayland takes the low numbers, :0 and :1 at least)
+XSOCK="/tmp/.X11-unix/X${DISP#:}"
+PORT=5901
+RDP=3399
+DIR="$HOME/.local/share/fc-desktop"
+LOG="$HOME/.cache/fc-desktop.log"
+ME=$(id -u)
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$ME}"
+export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}"
+
+running() { pgrep -u "$ME" -f "^Xvnc $DISP " >/dev/null 2>&1; }
+bridging() { pgrep -u "$ME" -f "fc-desktop bridge$" >/dev/null 2>&1; }
+answers() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
+say() { printf '%s %s\n' "$(date '+%F %T')" "$*" >>"$LOG"; }
+
+# Do not start ss, grep and sleep in two loops five times a second while GNOME is starting.
+# Watch the guest's own listening or connected endpoint without making a throwaway RDP login.
+wait_rdp() {
+	perl - "$XSOCK" "$RDP" "$1" "$2" <<'PERL'
+use strict;
+use warnings;
+use Time::HiRes qw(time sleep);
+my ($screen, $port, $phase, $seconds) = @ARGV;
+my $until = time + $seconds;
+my $hex = sprintf '%04X', $port;
+my $state = $phase eq 'listen' ? '0A' : '01'; # Linux TCP_LISTEN / TCP_ESTABLISHED
+my @tables = grep { -r $_ } qw(/proc/net/tcp /proc/net/tcp6);
+die "cannot read the guest TCP state" unless @tables;
+while (-S $screen && time < $until) {
+    for my $table (@tables) {
+        open my $tcp, '<', $table or die "open $table: $!";
+        while (<$tcp>) {
+            exit 0 if /^\s*\d+:\s+\w+:$hex\s+\S+\s+$state\s/;
+        }
+    }
+    sleep 0.2;
+}
+exit 1;
+PERL
+}
+
+# The renter's SSH login is no login session (this mini-PC's sshd runs without PAM): no /run/user/<uid>, no user
+# manager, no session D-Bus, so GNOME's settings (dconf) and services can not be reached from it. The GNOME session
+# (a login through GDM) brings them up: start it and wait for its bus before talking to GNOME (16 Dec 2026).
+session_bus() {
+	for _ in $(seq 1 300); do
+		[ -S "$XDG_RUNTIME_DIR/bus" ] && return 0
+		sleep 0.2
+	done
+	say "GNOME's session bus did not appear"
+	return 1
+}
+
+# GNOME Remote Desktop for the headless session: its own TLS key and a random password, made once in this mini-PC.
+rdp_setup() {
+	install -d -m 0700 "$DIR" || return 1
+	if [ ! -s "$DIR/tls.key" ] || [ ! -s "$DIR/tls.crt" ]; then
+		openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj /CN=minipc \
+			-keyout "$DIR/tls.key" -out "$DIR/tls.crt" >/dev/null 2>&1 || return 1
+	fi
+	if [ ! -s "$DIR/rdp.pass" ]; then
+		(umask 077 && tr -dc 'A-Za-z0-9' </dev/urandom | head -c 32 >"$DIR/rdp.pass") || return 1
+	fi
+	chmod 600 "$DIR/tls.key" "$DIR/tls.crt" "$DIR/rdp.pass"
+	session_bus || return 1
+	say "GNOME session bus ready"
+	local g="grdctl --headless rdp"
+	{
+		$g set-tls-cert "$DIR/tls.crt" && $g set-tls-key "$DIR/tls.key" && $g set-port "$RDP" &&
+			$g disable-port-negotiation && $g set-credentials fc "$(cat "$DIR/rdp.pass")" &&
+			$g disable-view-only && $g enable
+	} >>"$LOG" 2>&1
+}
+
+# There is no window manager on :59. /dynamic-resolution updates GNOME but /f leaves the X window at its
+# original size. Follow Xvnc's root and each newly mapped FreeRDP window, including after a GNOME logout.
+fit_viewer() {
+	DISPLAY="$DISP" perl - "$DIR/fit.lock" <<'PERL'
+use strict;
+use warnings;
+use Fcntl qw(:flock);
+use POSIX qw(setsid);
+use X11::Protocol;
+
+# X11::Protocol 0.56 retries zero-byte reads forever when Xvnc closes.
+# Stop at EOF so the next screen can take the lock, even after an unexpected exit.
+package ScreenSocket {
+    use parent 'X11::Protocol::Connection::UNIXSocket';
+    sub get {
+        my ($self, $length) = @_;
+        my $data = '';
+        while (length($data) < $length) {
+            my $n = sysread($self->fh, $data, $length - length($data), length($data));
+            die "read Xvnc: $!" unless defined $n;
+            exit 0 unless $n;
+        }
+        return $data;
+    }
+}
+
+open my $lock, '>', $ARGV[0] or die "open fit lock: $!";
+unless (flock($lock, LOCK_EX | LOCK_NB)) {
+    exit 0 if $!{EWOULDBLOCK};
+    die "lock viewer: $!";
+}
+my $x = X11::Protocol->new(ScreenSocket->open('unix', substr($ENV{DISPLAY}, 1)));
+$x->choose_screen(0);
+my $root = $x->root;
+$x->{event_handler} = 'queue';
+$x->ChangeWindowAttributes($root, event_mask => $x->pack_event_mask('StructureNotify', 'SubstructureNotify'));
+my $class = $x->atom('WM_CLASS');
+my $string = $x->atom('STRING');
+$x->GetInputFocus();  # confirm the subscription before returning to the renter
+my $pid = fork() // die "fork viewer: $!";
+exit 0 if $pid;
+setsid() or die "detach viewer: $!";
+
+while (1) {
+    my %screen = $x->GetGeometry($root);
+    my (undef, undef, @windows) = $x->QueryTree($root);
+    for my $win (@windows) {
+        # A window can disappear between QueryTree and the next request.
+        my ($prop) = $x->robust_req('GetProperty', $win, $class, $string, 0, 64, 0);
+        next unless ref($prop) && $prop->[0] =~ /(?:^|\0)x?freerdp(?:\0|$)/i;
+        my ($result) = $x->robust_req('GetGeometry', $win);
+        next unless ref($result);
+        my %g = @$result;
+        next if !$g{x} && !$g{y} && $g{width} == $screen{width} && $g{height} == $screen{height};
+        my ($ok) = $x->robust_req('ConfigureWindow', $win, x => 0, y => 0,
+                                  width => $screen{width}, height => $screen{height});
+        warn "resize viewer: $ok\n" unless ref($ok) || $ok eq 'Window';
+    }
+    my %event;
+    do { %event = $x->next_event() } until $event{name} eq 'MapNotify' || $event{name} eq 'ConfigureNotify';
+}
+PERL
+}
+
+# Keeps the RDP viewer connected while the screen (Xvnc) runs. If the renter logs out of GNOME, a new session starts
+# (like logging in again).
+bridge() {
+	local fp
+	fp=$(openssl x509 -in "$DIR/tls.crt" -noout -fingerprint -sha256 | sed 's/.*=//; s/://g' | tr 'A-F' 'a-f')
+	while running; do
+		if ! sudo -n /usr/local/sbin/fc-gnome-session start >>"$LOG" 2>&1 || ! session_bus; then
+			sleep 2
+			continue
+		fi
+		# After a logout the new user manager needs the service again.
+		systemctl --user start --no-block gnome-remote-desktop-headless.service >>"$LOG" 2>&1
+		if ! wait_rdp listen 120; then
+			[ -S "$XSOCK" ] || return 0
+			say "GNOME Remote Desktop did not start; retrying"
+			continue
+		fi
+		say "connecting the screen to GNOME"
+		# The arguments (with the password) go in on stdin, so they are not in the process list. GNOME Remote Desktop
+		# only takes clients with the graphics pipeline (/gfx); "/network:lan" would turn it off (16 Dec 2026).
+		printf '%s\n' "/v:127.0.0.1:$RDP" /u:fc "/p:$(cat "$DIR/rdp.pass")" "/cert:fingerprint:sha256:$fp" /f /gfx \
+			/dynamic-resolution +auto-reconnect /auto-reconnect-max-retries:20 /kbd:unicode:on \
+			/log-level:WARN | DISPLAY="$DISP" xfreerdp /args-from:stdin >>"$LOG" 2>&1
+		say "the screen lost GNOME (xfreerdp exit $?)"
+		sleep 2
+	done
+}
+
+stop_all() {
+	pkill -u "$ME" -f "fc-desktop bridge$" 2>/dev/null
+	pkill -u "$ME" -x xfreerdp 2>/dev/null
+	pkill -u "$ME" -f "^Xvnc $DISP " 2>/dev/null
+	for _ in $(seq 1 20); do
+		pgrep -u "$ME" -x xfreerdp >/dev/null 2>&1 || running || break
+		sleep 0.1
+	done
+	pkill -KILL -u "$ME" -x xfreerdp 2>/dev/null
+	pkill -KILL -u "$ME" -f "^Xvnc $DISP " 2>/dev/null
+}
+
+case "${1:-}" in
+start)
+	size="${2:-1600x900}"
+	[[ "$size" =~ ^[0-9]{3,4}x[0-9]{3,4}$ ]] || size=1600x900
+	mkdir -p "$HOME/.cache"
+	# A close/reopen can race an earlier SSH channel still starting the same screen.
+	exec 9>"$HOME/.cache/fc-desktop.start.lock" || exit 1
+	flock -w 75 9 || exit 1
+	if ! running; then
+		pkill -u "$ME" -f "fc-desktop bridge$" 2>/dev/null
+		# Start the login without blocking: generate the local key while GDM brings up the session bus.
+		say "requesting GNOME session"
+		sudo -n /usr/local/sbin/fc-gnome-session start >>"$LOG" 2>&1 || { echo "fc-desktop: the GNOME session did not start (see $LOG)" >&2; exit 1; }
+		rdp_setup || { echo "fc-desktop: GNOME Remote Desktop could not be set up (see $LOG)" >&2; exit 1; }
+		# Start the service alongside Xvnc rather than waiting for the viewer to be ready.
+		systemctl --user start --no-block gnome-remote-desktop-headless.service >>"$LOG" 2>&1 || say "GNOME Remote Desktop will retry in the bridge"
+		say "starting the screen ($size)"
+		setsid -f Xvnc "$DISP" -localhost -rfbport "$PORT" -SecurityTypes None -geometry "$size" -depth 24 \
+			-AlwaysShared -desktop "FastCompute PC" -nolisten tcp >>"$LOG" 2>&1 </dev/null 9>&-
+		for _ in $(seq 1 100); do answers "$PORT" && break; sleep 0.1; done
+	fi
+	fit_viewer >>"$LOG" 2>&1 9>&- || { echo "fc-desktop: could not follow screen size (see $LOG)" >&2; exit 1; }
+	bridging || setsid -f "$0" bridge >>"$LOG" 2>&1 </dev/null 9>&-
+	exec 9>&-
+	# A listener alone can still give a blank screen. Give the whole login two minutes,
+	# returning as soon as FreeRDP connects, even on a slow first GNOME start.
+	if wait_rdp connected "$((120 - SECONDS))" && answers "$PORT"; then echo "ready $PORT"; exit 0; fi
+	echo "fc-desktop: the screen did not start (see $LOG)" >&2
+	exit 1
+	;;
+bridge)
+	bridge
+	;;
+stop)
+	stop_all
+	sudo -n /usr/local/sbin/fc-gnome-session stop >/dev/null 2>&1
+	# fc's user manager (and its bus) ends about 10 s after the session: a "start" before that would talk to the
+	# ending bus (grdctl is killed when it closes), so wait for it.
+	for _ in $(seq 1 100); do
+		[ -S "$XDG_RUNTIME_DIR/bus" ] || break
+		sleep 0.2
+	done
+	echo stopped
+	;;
+status)
+	if running; then echo running; else echo stopped; fi
+	;;
+*)
+	echo "usage: fc-desktop start [WIDTHxHEIGHT] | stop | status" >&2
+	exit 1
+	;;
+esac

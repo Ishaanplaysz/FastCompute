@@ -241,7 +241,8 @@ async function startHub({ port = 8787, host = '127.0.0.1', dataDir = null, googl
       return await db.call(uid, fn, args, callHeaders(req));
     } catch (e) {
       const code = /^[0-9A-Z]{5}$/.test(e.code || '') ? e.code : 'P0001';
-      throw new HttpError(400, { code, message: e.message || String(e), details: null, hint: null });
+      // (like PostgREST: the hint goes along, e.g. out_of_support or too_old_to_rent_share)
+      throw new HttpError(400, { code, message: e.message || String(e), details: null, hint: typeof e.hint === 'string' ? e.hint : null });
     }
   }
 
@@ -299,7 +300,8 @@ async function startHub({ port = 8787, host = '127.0.0.1', dataDir = null, googl
         const result = await handle(ws, msg);
         if (ws.readyState === ws.OPEN) ws.send(JSON.stringify({ id, result }));
       } catch (e) {
-        if (ws.readyState === ws.OPEN) ws.send(JSON.stringify({ id, error: e.message || String(e) }));
+        const hint = typeof e.hint === 'string' ? { hint: e.hint } : {};
+        if (ws.readyState === ws.OPEN) ws.send(JSON.stringify({ id, error: e.message || String(e), ...hint }));
       }
     });
     ws.on('close', () => detach(ws));

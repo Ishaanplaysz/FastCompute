@@ -39,6 +39,10 @@
   let timer = 0;
   let lastPrivate = null;
   const privateOn = (s = FC.state) => !!(s && s.settings && s.settings.privateMode);
+  // View only (hub v15, state.rentShareBlocked): this version can't rent any more. The buttons stay, turned off.
+  const viewOnly = (s = FC.state) => !!(s && s.rentShareBlocked);
+  const RENT_OFF = 'Update FastCompute to rent again.';
+  let lastViewOnly = null;
 
   // A PC split into places (slots, hub v11): one person can never rent more than one place (slotCap).
   const capOf = (o) => {
@@ -55,11 +59,11 @@
   const pricesOf = (o) => (o.prices && typeof o.prices === 'object' ? o.prices : {});
   function estimate(o, p) {
     if (o.kind === 'gpu') return num(p.gpuMinute) * 60;
-    if (o.kind === 'storage') return (num(p.storageGbDay) * 10) / 24;
     return num(p.cpuCoreHour) * 2 + num(p.ramGbHour) * 4 + (num(p.diskGbDay) * 20) / 24;
   }
-  // Credits per hour, used for the price column, sorting and the price filter.
+  // For the hourly filter only, compare one GB of storage over its 30-day term.
   function perHour(o) {
+    if (o.kind === 'storage') return gbPrice(pricesOf(o)) / (30 * 24);
     if (o.estPerHour !== undefined && o.estPerHour !== null && Number.isFinite(Number(o.estPerHour))) return num(o.estPerHour);
     return estimate(o, pricesOf(o));
   }
@@ -92,7 +96,9 @@
     if (o.kind === 'gpu') words.push('gpu graphics card');
     if (o.fast) words.push('fast whpx');
     if (takesHours(o)) words.push('bonus hours');
-    if (hasDesktop(o)) words.push('desktop ubuntu linux', ...FC.UBUNTUS.filter((u) => canPick(o, u.os)).map((u) => u.name.replace(/^Ubuntu /, '')));
+    if (hasDesktop(o)) words.push('desktop');
+    if (FC.UBUNTUS.some((u) => canStartServer(o, u.os))) words.push('server');
+    for (const u of FC.UBUNTUS) if (canPick(o, u.os)) words.push('linux', u.name);
     words.push(o.online === false ? 'offline' : 'online');
     return words.filter(Boolean).join(' ').toLowerCase();
   }
@@ -267,7 +273,7 @@
       t.recList);
     t.list = h('div', { class: 'market', id: 'rent-results', role: 'table', aria: { label: 'Available hosts' } });
     t.head = h('div', { class: 'market-head', role: 'row' },
-      h('span', { text: 'Host' }), h('span', { text: 'What you get' }), h('span', { class: 'col-num', text: 'Trust' }), h('span', { class: 'col-num', text: 'Price per hour' }), h('span'));
+      h('span', { text: 'Host' }), h('span', { text: 'What you get' }), h('span', { class: 'col-num', text: 'Trust' }), h('span', { class: 'col-num', text: 'Price' }), h('span'));
     t.msg = h('div', { class: 'offers-msg', hidden: true });
     t.skel = ui.skeleton(4, { chip: true, label: 'Looking for hosts…', id: 'rent-loading' });
     t.skel.hidden = true;
@@ -294,12 +300,11 @@
     paint();
   }
 
-  // "1.20 credits" (per hour; the column and the card say so). Storage is paid once: "2.00 credits per GB".
   function priceText(o) {
-    if (o.kind === 'storage') return `${fmt.credits(gbPrice(pricesOf(o)))} per GB`;
-    return `${fmt.credits(perHour(o))} credits`;
+    if (o.kind === 'storage') return `${fmt.price(gbPrice(pricesOf(o)))} credits / GB`;
+    return `${fmt.credits(perHour(o))} credits / hour`;
   }
-  const recPriceText = (o) => (o.kind === 'storage' ? `${fmt.credits(gbPrice(pricesOf(o)))} credits per GB (paid once)` : `${priceText(o)} / hour`);
+  const recPriceText = (o) => o.kind === 'storage' ? `${priceText(o)} per copy every 30 days` : priceText(o);
 
   // Hosts can let renters pay with Bonus hours (never for storage: credits only).
   const takesHours = (o) => !!o.acceptCashHours && o.kind !== 'storage';
@@ -307,9 +312,13 @@
   // Mini-PCs that can start an Ubuntu (24.04, 26.04 or 26.10): it is ready there (starts in about a minute), or that PC
   // is getting it ready right now (the renter watches it get ready, free until it starts). FC.deskOf reads each one.
   const deskOf = (o, os) => (o.kind === 'minipc' ? FC.deskOf(o, os) : FC.deskOf(null, os));
+  const canStartServer = (o, os) => {
+    const s = FC.serverOf(o, os);
+    return s.ready || s.soon;
+  };
   const canPick = (o, os) => {
     const d = deskOf(o, os);
-    return d.ready || d.soon;
+    return canStartServer(o, os) || (num(capOf(o).ramGb) >= DESKTOP_MIN_RAM && (d.ready || d.soon));
   };
   const desktopReady = (o) => FC.UBUNTUS.some((u) => deskOf(o, u.os).ready);
   const desktopSoon = (o) => !desktopReady(o) && FC.UBUNTUS.some((u) => deskOf(o, u.os).soon);
@@ -404,14 +413,16 @@
     // The CPU's name shows in the Add to cart window, and when you point at the specs.
     const cpu = o.kind === 'minipc' ? String(o.cpuModel || '') : '';
     if (r.spec.title !== cpu) r.spec.title = cpu;
-    setText(r.sub, o.kind === 'storage' ? 'Kept on 2 computers' : '');
+    setText(r.sub, o.kind === 'storage' ? 'Per copy, every 30 days' : '');
     const relKey = `${num(o.trust)}`;
     if (r.rel.dataset.key !== relKey) {
       r.rel.dataset.key = relKey;
       r.rel.replaceChildren(trustBadge(o));
     }
     setText(r.price, priceText(o));
-    r.btn.disabled = !online;
+    const off = !online || viewOnly();
+    r.btn.disabled = off;
+    if (r.btn.title !== (online && off ? RENT_OFF : '')) r.btn.title = online && off ? RENT_OFF : '';
     show(r.btn, online);
     setCartButton(r.add, o);
     el.dataset.kind = o.kind || '';
@@ -473,16 +484,17 @@
   function setCartButton(btn, o) {
     const added = inCart(o);
     const online = o.online !== false;
+    const locked = viewOnly();
     const label = added ? 'In your cart' : 'Add to cart';
-    if (btn.dataset.state !== `${added}|${online}`) {
-      btn.dataset.state = `${added}|${online}`;
+    if (btn.dataset.state !== `${added}|${online}|${locked}`) {
+      btn.dataset.state = `${added}|${online}|${locked}`;
       ui.setLabel(btn, label);
       btn.classList.toggle('btn-primary', !added);
       btn.classList.toggle('btn-soft', added);
       btn.classList.toggle('is-added', added);
-      btn.title = added ? 'Open My cart' : online ? 'Add this to your cart' : 'This host is offline';
+      btn.title = added ? 'Open My cart' : locked ? RENT_OFF : online ? 'Add this to your cart' : 'This host is offline';
     }
-    btn.disabled = !online && !added;
+    btn.disabled = (!online || locked) && !added;
   }
   let cartSig = '';
   function cartChanged(s) {
@@ -497,6 +509,10 @@
     if (!FC.requireAccount('Sign in to fill your cart.')) return;
     if (inCart(o)) {
       FC.goTab('cart');
+      return;
+    }
+    if (viewOnly()) {
+      FC.toast('info', RENT_OFF);
       return;
     }
     const kind = CART_KIND[o.kind];
@@ -514,7 +530,8 @@
       });
       if (!ok) return;
     }
-    openAddDialog(o, kind);
+    if (kind === 'storage') openStorage(o, true);
+    else openAddDialog(o, kind);
   }
 
   async function sendAdd(params, btn) {
@@ -529,7 +546,82 @@
 
   const gbPrice = (p) => (p.storageGb !== undefined ? num(p.storageGb) : p.storageGbDay !== undefined ? num(p.storageGbDay) * 10 : 2);
 
-  // How much of this host's PC (or how much storage) goes into the cart.
+  // Both Rent and Add to cart use the same quote. An older reply must never replace a newer selection.
+  function openStorage(o, add, waiting) {
+    const user = FC.state.user;
+    const prefix = add ? 'cart-add' : 'rent';
+    const list = waiting ? [waiting.spec.gb] : FC.cartChoices(GB_STEPS, Math.floor(capOf(o).gb));
+    const amount = selectRow(`${prefix}-gb`, 'Amount', list, 'GB', pickDefault(list, 10));
+    const hosts = h('p', { class: 'dialog-text' });
+    const est = h('div', { class: 'estimate', id: `${prefix}-estimate`, role: 'status' });
+    const retry = ui.button('Check again', { kind: 'soft', size: 'sm', onClick: refresh });
+    let quote = null;
+    let request = 0;
+    const dialog = FC.dialog({
+      title: add ? 'Add storage' : 'Rent storage',
+      className: `dialog-small dialog-rent${add ? ' dialog-cart-add' : ''}`,
+      body: h('div', { class: 'form rent-form' }, amount.el, hosts, est, retry,
+        h('p', { class: 'dialog-note', id: `${prefix}-balance`, text: `You have ${fmt.credits(user.credits)} credits.` }),
+        h('p', { class: 'dialog-note', text: (add ? 'You pay when you assemble. ' : '') + FC.storageBilling })),
+      actions: [
+        { label: 'Cancel', kind: 'soft', value: false, id: `${prefix}-cancel` },
+        { label: add ? 'Add to cart' : 'Rent', kind: 'primary', value: true, id: `${prefix}-confirm`, onClick: checkout },
+      ],
+    });
+    const confirm = dialog.el.querySelector(`#${prefix}-confirm`);
+    amount.sel.addEventListener('change', refresh);
+    refresh();
+
+    async function refresh() {
+      const seq = ++request;
+      quote = null;
+      confirm.disabled = true;
+      show(retry, false);
+      setText(hosts, '');
+      setText(est, 'Checking hosts and prices…');
+      try {
+        const q = await FC.call('rent.quoteStorage', { gb: num(amount.sel.value), offerId: o?.offerId }, { quiet: true });
+        if (seq !== request) return;
+        quote = q;
+        setText(hosts, `${q.copies.length === 1 ? 'Only 1 copy (no second host)' : '2 copies'}: ${fmt.copies(q.copies)}`);
+        setText(est, fmt.storagePrice(q.total));
+        confirm.disabled = false;
+      } catch (err) {
+        if (seq !== request) return;
+        setText(est, err.message);
+        show(retry, true);
+      }
+    }
+
+    async function checkout(btn) {
+      const q = quote;
+      if (!q) return false;
+      const rules = add ? null : await FC.askRules([`${q.gb} GB · ${hosts.textContent}`, est.textContent, FC.storageBilling]);
+      if (!add && !rules) return false;
+      if (q !== quote || FC.state.user?.id !== user.id) {
+        FC.toast('warn', 'Your selection or account changed. Open storage again.');
+        return false;
+      }
+      amount.sel.disabled = true;
+      try {
+        if (add) {
+          if (await sendAdd({ kind: 'storage', offerId: o.offerId, gb: q.gb, copies: q.copies }, btn)) return true;
+        } else {
+          await ui.busy(btn, () => FC.call('rent.storage', { copies: q.copies, agreeRules: rules, waitingId: waiting?.id }), 'Renting…');
+          setTimeout(() => FC.goTab('mystuff'), 0);
+          return true;
+        }
+      } catch (_) {
+        // FC.call showed the reason. Never buy a replacement with the previous approval.
+      }
+      amount.sel.disabled = false;
+      refresh();
+      return false;
+    }
+  }
+  FC.reviewStorage = (waiting) => openStorage(null, false, waiting);
+
+  // How much of this host's PC goes into the cart.
   function openAddDialog(o, kind) {
     const c = capOf(o);
     const p = pricesOf(o);
@@ -537,9 +629,8 @@
     const est = h('div', { class: 'estimate', id: 'cart-add-estimate' });
     const body = h('div', { class: 'form rent-form' });
     let params;
-    let title;
-    if (kind === 'pc') {
-      title = `Add a PC from ${hostLabel(o)}`;
+    const title = `Add a PC from ${hostLabel(o)}`;
+    {
       const coreList = [];
       for (let i = 1; i <= Math.max(1, Math.floor(num(c.cores, 1))); i++) coreList.push(i);
       const ramList = (FC.cartChoices || ((l) => l))(steps.RAM_STEPS, Math.max(1, Math.floor(num(c.ramGb, 1))));
@@ -553,7 +644,7 @@
       const calc = () => {
         const need = { cores: num(cores.sel.value), ramGb: num(ram.sel.value), diskGb: num(disk.sel.value) };
         const v = num(p.cpuCoreHour) * need.cores + num(p.ramGbHour) * need.ramGb + (num(p.diskGbDay) * need.diskGb) / 24;
-        setText(est, `About ${fmt.credits(v)} credits per hour`);
+        setText(est, fmt.computePrice(v, v * 1.25));
         params = Object.assign({ offerId: o.offerId, kind }, need);
       };
       for (const s of [cores.sel, ram.sel, disk.sel]) s.addEventListener('change', calc);
@@ -562,18 +653,6 @@
         h('p', { class: 'dialog-note', text: [o.cpuModel, specText(o)].filter(Boolean).join(' · ') }),
         h('p', { class: 'dialog-note', text: 'This is the brain (CPU), the memory (RAM) and the disk of your computer.' }),
         cores.el, ram.el, disk.el, est);
-    } else {
-      title = 'Add storage';
-      const list = (FC.cartChoices || ((l) => l))(steps.GB_STEPS, Math.max(5, Math.floor(num(c.gb, 10))));
-      const amount = selectRow('cart-add-gb', 'How much', list, 'GB', pickDefault(list, 10));
-      const calc = () => {
-        const gb = num(amount.sel.value);
-        setText(est, `${fmt.credits(gbPrice(p) * gb)} credits, paid once`);
-        params = { offerId: o.offerId, kind, gb };
-      };
-      amount.sel.addEventListener('change', calc);
-      calc();
-      body.append(h('p', { class: 'dialog-note', text: 'Your files are kept on 2 computers, so they stay safe if one goes offline.' }), amount.el, est);
     }
     FC.dialog({
       title,
@@ -625,7 +704,7 @@
 
   // "What kind of PC?" A terminal, or one of the Ubuntu desktops (each needs 2 GB of RAM or more, on a PC that has that
   // Ubuntu ready or is getting it ready right now: then the renter watches it get ready, free until it starts).
-  const UBUNTU_MIN_RAM = 2;
+  const DESKTOP_MIN_RAM = 2;
   const OS_SUB = {
     terminal: 'A command line. Small and fast.',
     ubuntu: 'A desktop with Firefox. Starts the fastest.',
@@ -636,11 +715,12 @@
   function ubuntuNote(o, os, fits) {
     const name = FC.osName(os);
     const d = deskOf(o, os);
-    if (!fits) return `This host does not have the ${UBUNTU_MIN_RAM} GB of RAM Ubuntu needs.`;
+    if (canStartServer(o, os) && (!fits || (!d.ready && !d.soon))) return 'Server only: a terminal without a desktop.';
+    if (!fits) return `The desktop needs ${DESKTOP_MIN_RAM} GB of memory. This host does not offer Server.`;
     if (d.ready) return '';
     if (d.soon) {
       const pct = d.pct === null ? '' : ` (${Math.floor(d.pct)}%)`;
-      return `This PC is getting ${name} ready${pct}. You can pick it: you watch it get ready, and it's free until your computer starts.`;
+      return `This PC is getting ${name} ready${pct}. You can watch it start.`;
     }
     if (d.state === 'idle') return `This PC gets ${name} ready later. Pick another one for now.`;
     return `This PC can't run ${name} right now. Pick another one, or another PC.`;
@@ -654,11 +734,11 @@
       if (disabled) el.classList.add('is-disabled');
       return { input, el };
     };
-    const fits = maxRam >= UBUNTU_MIN_RAM;
+    const fits = maxRam >= DESKTOP_MIN_RAM;
     const choices = [make('terminal', 'Terminal', OS_SUB.terminal)];
     for (const u of FC.UBUNTUS) {
       const note = ubuntuNote(o, u.os, fits);
-      choices.push(make(u.os, u.name, note || OS_SUB[u.os], !fits || !canPick(o, u.os)));
+      choices.push(make(u.os, u.name, note || OS_SUB[u.os], !canPick(o, u.os)));
     }
     choices[0].input.checked = true;
     const el = h('fieldset', { class: 'os-row', id: 'rent-os' },
@@ -671,13 +751,18 @@
   function openRentDialog(o) {
     if (!o) return;
     if (!FC.requireAccount('Sign in to rent computer power.')) return;
+    if (viewOnly()) {
+      FC.toast('info', RENT_OFF);
+      return;
+    }
+    if (o.kind === 'storage') return openStorage(o, false);
     const c = capOf(o);
     const p = pricesOf(o);
     const body = h('div', { class: 'form rent-form' });
     const est = h('div', { class: 'estimate', id: 'rent-estimate' });
     const u = (FC.state && FC.state.user) || {};
     const balance = h('p', { class: 'dialog-note', id: 'rent-balance',
-      text: o.kind === 'storage' ? `You have ${fmt.credits(u.credits)} credits.` : `You have ${fmt.credits(u.credits)} credits and ${fmt.cashHours(u.cashHours)}.` });
+      text: `You have ${fmt.credits(u.credits)} credits and ${fmt.cashHours(u.cashHours)}.` });
     const hoursNote = h('p', { class: 'dialog-note rent-hours-note', id: 'rent-hours-note', text: HOURS_NOTE, hidden: true });
     let pay = null;
     let params;
@@ -696,28 +781,28 @@
       const cores = selectRow('rent-cores', 'CPU cores', coreList, '', last(coreList));
       const ram = selectRow('rent-ram', 'Memory', ramList, 'GB', last(ramList));
       const disk = selectRow('rent-disk', 'Disk', diskList, 'GB', last(diskList));
-      const backup = ui.checkbox({ label: 'Keep a backup host (+25%)', sub: 'If this host goes offline, the backup takes over.', id: 'rent-backup', checked: true });
+      const backup = ui.checkbox({ label: 'Keep a backup host (+25%)', sub: FC.backupBilling, id: 'rent-backup', checked: true });
       pay = payRow(o, u);
       const osPick = osRow(last(ramList), o);
       const ramNote = h('p', { class: 'dialog-note', id: 'rent-ram-note', hidden: true });
       const calc = () => {
-        // Every Ubuntu needs 2 GB of RAM or more: smaller amounts can't be picked, and a smaller pick goes up to 2 GB.
-        const ubuntu = FC.isDesktopOs(osPick.get());
-        for (const opt of ram.sel.options) opt.disabled = ubuntu && Number(opt.value) < UBUNTU_MIN_RAM;
-        if (ubuntu && num(ram.sel.value) < UBUNTU_MIN_RAM) {
-          ram.sel.value = String(ramList.find((v) => v >= UBUNTU_MIN_RAM));
-          setText(ramNote, `Ubuntu needs ${UBUNTU_MIN_RAM} GB of RAM or more, so Memory is now ${ram.sel.value} GB.`);
-          show(ramNote, true);
-        } else if (!ubuntu) show(ramNote, false);
+        const os = osPick.get();
+        const server = canStartServer(o, os);
+        const desktopOnly = FC.isDesktopOs(os) && !server;
+        for (const opt of ram.sel.options) opt.disabled = desktopOnly && Number(opt.value) < DESKTOP_MIN_RAM;
+        const small = num(ram.sel.value) < DESKTOP_MIN_RAM;
+        if (small && desktopOnly) ram.sel.value = String(DESKTOP_MIN_RAM);
+        show(ramNote, small && FC.isDesktopOs(os));
+        setText(ramNote, server ? 'Only Server fits in 1 GB. The desktop needs at least 2 GB.'
+          : 'This host offers only the desktop, so Memory is now 2 GB.');
         const need = { cores: num(cores.sel.value), ramGb: num(ram.sel.value), diskGb: num(disk.sel.value) };
         const hoursPay = pay.get() === 'cash_hours';
         show(backup.el, !hoursPay);
         show(hoursNote, hoursPay);
         if (hoursPay) setText(est, 'Uses 1 Bonus hour for every hour you use it');
         else {
-          let v = num(p.cpuCoreHour) * need.cores + num(p.ramGbHour) * need.ramGb + (num(p.diskGbDay) * need.diskGb) / 24;
-          if (backup.get()) v *= 1.25;
-          setText(est, `Up to ${fmt.credits(v)} credits per hour`);
+          const v = num(p.cpuCoreHour) * need.cores + num(p.ramGbHour) * need.ramGb + (num(p.diskGbDay) * need.diskGb) / 24;
+          setText(est, fmt.computePrice(v, backup.get() ? v * 1.25 : null));
         }
         params = Object.assign({ offerId: o.offerId, backup: !hoursPay && backup.get(), payWith: pay.get(), os: osPick.get() }, need);
       };
@@ -726,20 +811,8 @@
       calc();
       body.append(h('p', { class: 'dialog-note', text: [o.cpuModel, specText(o)].filter(Boolean).join(' · ') }),
         h('p', { class: 'dialog-note', id: 'rent-net-note', text: 'Your rented PC uses your internet.' }),
-        osPick.el, cores.el, ram.el, ramNote, disk.el, pay.el, pay.why, backup.el, est, hoursNote, balance);
-    } else if (o.kind === 'storage') {
-      title = 'Rent safe storage';
-      method = 'rent.storage';
-      const list = GB_STEPS.filter((v) => v <= Math.max(5, num(c.gb, 10)));
-      const amount = selectRow('rent-gb', 'Amount', list.length ? list : [5], 'GB', pickDefault(list.length ? list : [5], 10));
-      const calc = () => {
-        const gb = num(amount.sel.value);
-        setText(est, `${fmt.credits(gbPrice(p) * gb)} credits, paid once`);
-        params = { gb };
-      };
-      amount.sel.addEventListener('change', calc);
-      calc();
-      body.append(h('p', { class: 'dialog-note', text: 'Each file is kept on 2 computers, so it stays safe if one goes offline.' }), amount.el, est, balance);
+        osPick.el, cores.el, ram.el, ramNote, disk.el, pay.el, pay.why, backup.el, est, hoursNote, balance,
+        h('p', { class: 'dialog-note', text: FC.pcBilling }));
     } else {
       title = `Rent a GPU from ${o.host || 'this host'}`;
       method = 'rent.gpu';
@@ -747,7 +820,7 @@
       const calc = () => {
         const hoursPay = pay.get() === 'cash_hours';
         show(hoursNote, hoursPay);
-        setText(est, hoursPay ? 'Uses 1 Bonus hour for every hour you use it' : `${fmt.credits(num(p.gpuMinute))} credits per GPU-minute`);
+        setText(est, hoursPay ? 'Uses 1 Bonus hour for every hour you use it' : `${fmt.price(p.gpuMinute)} credits per GPU-minute`);
         params = { offerId: o.offerId, payWith: pay.get() };
       };
       pay.sel.addEventListener('change', calc);
@@ -764,12 +837,28 @@
           label: 'Rent', kind: 'primary', value: true, id: 'rent-confirm',
           onClick: async (b) => {
             const asking = params.payWith === 'cash_hours';
-            let send = params;
-            // A PC or storage starts: the FastCompute rules first, every time.
-            if (method === 'rent.minipc' || method === 'rent.storage') {
-              const rules = await FC.askRules();
+            let send = { ...params, expectedPrices: p };
+            if (method === 'rent.minipc') {
+              // V0.0.2.1: an Ubuntu asks "Desktop or Server?" (on PCs that can make Ubuntu Server; Back keeps this
+              // dialog open), then every PC asks "Why are you renting this?" (Skip is fine).
+              let edition = null;
+              if (FC.isDesktopOs(params.os)) {
+                const server = FC.serverOf(o, params.os);
+                edition = server.offered && FC.askEdition
+                  ? await FC.askEdition({ os: params.os, ramGb: params.ramGb, desk: FC.deskOf(o, params.os), server, real: FC.realDeskReady(o, params.os) })
+                  : 'desktop';
+                if (!edition) return false;
+              }
+              const useReason = FC.askUseReason ? await FC.askUseReason() : null;
+              const charges = [est.textContent, FC.pcBilling];
+              if (send.backup) charges.push(FC.backupBilling);
+              const rules = await FC.askRules(charges);
               if (!rules) return false;
-              send = Object.assign({}, params, { agreeRules: rules });
+              send = { ...send, edition, useReason, agreeRules: rules };
+            }
+            if (FC.state.user?.id !== u.id) {
+              FC.toast('warn', 'Your account changed. Open Rent again.');
+              return false;
             }
             try {
               await ui.busy(b, () => FC.call(method, send), asking ? 'Asking…' : 'Renting…');
@@ -791,6 +880,12 @@
     // The share tab is kept up to date even when hidden, so switching to it is instant.
     update(s) {
       cartChanged(s);
+      // View only turned on or off: the Add to cart and Rent now buttons follow.
+      const locked = viewOnly(s);
+      if (locked !== lastViewOnly) {
+        lastViewOnly = locked;
+        paint();
+      }
       // Private mode turned on or off: the engine lists other PCs now, so load the list again.
       const priv = privateOn(s);
       if (priv !== lastPrivate) {

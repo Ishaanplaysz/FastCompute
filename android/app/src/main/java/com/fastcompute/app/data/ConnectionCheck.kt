@@ -1,5 +1,6 @@
 package com.fastcompute.app.data
 
+import com.fastcompute.app.BuildConfig
 import com.fastcompute.app.auth.LoopbackServer
 import java.io.IOException
 import java.net.HttpURLConnection
@@ -23,7 +24,7 @@ object ConnectionCheck {
     private const val GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 
     /** Runs every check (blocking: call it from Dispatchers.IO). [hubUrl]/[apiKey]: the hub this app uses. */
-    fun run(hubUrl: String, apiKey: String, appVersion: String): List<Step> {
+    fun run(hubUrl: String, apiKey: String): List<Step> {
         val steps = ArrayList<Step>()
         steps += internet()
         val host = try {
@@ -33,7 +34,7 @@ object ConnectionCheck {
         }
         val dns = hubAddress(host, hubUrl)
         steps += dns
-        steps += if (dns.ok) hub(hubUrl, apiKey, appVersion) else Step(HUB, false, "Skipped: the hub's address was not found.")
+        steps += if (dns.ok) hub(hubUrl, apiKey) else Step(HUB, false, "Skipped: the hub's address was not found.")
         steps += google()
         steps += helper()
         return steps
@@ -79,12 +80,12 @@ object ConnectionCheck {
             "or turn on Private DNS: Settings > Network > Private DNS > dns.google",
     )
 
-    private fun hub(hubUrl: String, apiKey: String, appVersion: String): Step = try {
+    internal fun hub(hubUrl: String, apiKey: String): Step = try {
         val res = Http.post(
             "$hubUrl/rest/v1/rpc/hub_info",
             "{}",
             "application/json",
-            mapOf("apikey" to apiKey, "x-fastcompute-version" to appVersion, "x-fastcompute-platform" to "phone"),
+            mapOf("apikey" to apiKey, "x-fastcompute-version" to BuildConfig.HUB_VERSION, "x-fastcompute-platform" to "phone"),
         )
         when {
             res.status in 200..299 -> {
@@ -95,9 +96,9 @@ object ConnectionCheck {
                 }
                 when {
                     info == null -> Step(HUB, true, "Working.")
-                    info.outOfSupport(appVersion) ->
-                        Step(HUB, false, "Working, but this app (V$appVersion) is too old. Please update to V${info.latest}.")
-                    else -> Step(HUB, true, "Working (hub ${info.hub}, newest app V${info.latest}).")
+                    info.outOfSupport() -> Step(HUB, false, OutOfSupportException.phoneMessage)
+                    info.tooOldToRentShare() -> Step(HUB, true, "Working (view only). Update the phone app to rent, share or earn from ads.")
+                    else -> Step(HUB, true, "Working (hub ${info.hub}).")
                 }
             }
             res.status == 404 -> Step(HUB, false, "The hub is being updated. Please try again in a few minutes.")

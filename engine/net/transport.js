@@ -11,11 +11,30 @@ const { EventEmitter } = require('node:events');
 // The open connections of each listener (they end when it closes: see close()).
 const OPEN = new WeakMap();
 
+const ONION_RE = /^[a-z2-7]{56}\.onion$/;
+const NO_SAFE_WAY = 'This host has no safe way in (it would see your IP address). Rent another PC.';
+
+function goodPort(p) {
+  return Number.isInteger(p) && p >= 1 && p <= 65535;
+}
+
+// The onion address and port of a hub address, or null when it is not a real (v3) onion address on a normal port.
+function onionTarget(address) {
+  const onion = address?.onion;
+  const port = address?.port === undefined || address?.port === null ? 443 : Number(address.port);
+  if (typeof onion !== 'string' || !ONION_RE.test(onion) || !goodPort(port)) return null;
+  return { onion, port };
+}
+
 class Transport extends EventEmitter {
-  constructor({ mode, tor, bindHost = '127.0.0.1', publicHost = '127.0.0.1', profile }) {
+  // allowTcp: plain TCP to a published ip:port shows this PC's IP address to the host, so it is only for tests on one
+  // PC (FASTCOMPUTE_TRANSPORT=tcp). Otherwise a host that publishes only { tcp } is never connected to (a bad host
+  // could use it to learn the IP address of a renter with Private mode on).
+  constructor({ mode, tor, bindHost = '127.0.0.1', publicHost = '127.0.0.1', profile, allowTcp = false }) {
     super();
     this.mode = mode;
     this.tor = tor;
+    this.allowTcp = !!allowTcp;
     this.bindHost = bindHost;
     this.publicHost = publicHost;
     this.profile = profile;
@@ -85,12 +104,17 @@ class Transport extends EventEmitter {
 
   async connect(address, timeoutMs = 180000) {
     if (address?.onion) {
+      const target = onionTarget(address);
+      if (!target) throw new Error('This host has a broken address. Rent another PC.');
       if (!this.tor) throw new Error('private mode (Tor) is needed to reach this host');
-      return this.tor.connect(address.onion, address.port || 443, timeoutMs);
+      return this.tor.connect(target.onion, target.port, timeoutMs);
     }
+    if (address?.tcp && !this.allowTcp) throw new Error(NO_SAFE_WAY);
     if (address?.tcp) {
-      const [host, port] = String(address.tcp).split(/:(?=\d+$)/);
-      const socket = net.connect(Number(port), host);
+      const [host, portText] = String(address.tcp).split(/:(?=\d+$)/);
+      const port = Number(portText);
+      if (!host || !goodPort(port)) throw new Error('This host has a broken address. Rent another PC.');
+      const socket = net.connect(port, host);
       socket.setNoDelay(true);
       await new Promise((resolve, reject) => {
         const timer = setTimeout(() => {
@@ -130,4 +154,4 @@ class Transport extends EventEmitter {
   }
 }
 
-module.exports = { Transport };
+module.exports = { Transport, onionTarget, ONION_RE };

@@ -11,6 +11,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -60,7 +61,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -75,6 +78,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.fastcompute.app.BuildConfig
 import com.fastcompute.app.R
+import com.fastcompute.app.auth.SignInException
 import com.fastcompute.app.data.ConnectionCheck
 import com.fastcompute.app.data.Format
 import com.fastcompute.app.data.Notice
@@ -110,8 +114,24 @@ fun MessagePage(
             verticalArrangement = Arrangement.Center,
         ) {
             Column(Modifier.widthIn(max = 520.dp).fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
-                Box(Modifier.size(64.dp).clip(CircleShape).background(Fc.tint(color)), contentAlignment = Alignment.Center) {
-                    Icon(painterResource(icon), contentDescription = null, tint = color, modifier = Modifier.size(32.dp))
+                // The picture in a soft circle with a faint ring of light around it.
+                Box(
+                    Modifier
+                        .size(96.dp)
+                        .appear()
+                        .drawBehind { drawCircle(color.copy(alpha = 0.07f)) },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(
+                        Modifier
+                            .size(68.dp)
+                            .clip(CircleShape)
+                            .background(Brush.verticalGradient(listOf(color.copy(alpha = 0.22f), color.copy(alpha = 0.08f))))
+                            .border(1.dp, color.copy(alpha = 0.3f), CircleShape),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(painterResource(icon), contentDescription = null, tint = color, modifier = Modifier.size(32.dp))
+                    }
                 }
                 Spacer(Modifier.height(Gap.Normal))
                 Text(
@@ -122,7 +142,7 @@ fun MessagePage(
                     modifier = Modifier.semantics { heading() }.testTag(titleTag).longPress(onLongPressTitle),
                 )
                 Spacer(Modifier.height(Gap.Large))
-                FcCard { content() }
+                FcCard(Modifier.appear(delayMillis = 120)) { content() }
             }
         }
     }
@@ -144,8 +164,10 @@ fun OutOfSupportScreen(vm: AppViewModel, onHelp: () -> Unit, onLongPressTitle: (
         SelectionContainer {
             Text(vm.outOfSupport.orEmpty(), style = MaterialTheme.typography.bodyLarge, color = Fc.Text, modifier = Modifier.testTag("out_of_support_text"))
         }
-        Spacer(Modifier.height(Gap.Small))
-        Muted("You have V${BuildConfig.VERSION_NAME}." + (vm.hubInfo?.latest?.let { " The newest is V$it." } ?: ""), small = true)
+        vm.updateOffer?.let {
+            Spacer(Modifier.height(Gap.Small))
+            Muted("Android V${it.androidVersion} is available.", small = true)
+        }
         UpdateProgress(vm)
         Spacer(Modifier.height(Gap.Large))
         PrimaryButton(
@@ -172,6 +194,50 @@ private fun updateNow(vm: AppViewModel, context: Context) {
         return
     }
     if (vm.updateOffer != null) vm.installUpdate(context) else openCustomTab(context, vm.hubInfo?.download ?: Updates.RELEASES_PAGE)
+}
+
+/**
+ * View only (hub v15): this version can't rent, share or earn from ads any more, but the rest of the app still works. A
+ * calm note at the top of every tab, with Update: the checked update's window when there is one, else like "Update now".
+ */
+@Composable
+fun TooOldToRentShareBanner(vm: AppViewModel) {
+    if (!vm.tooOldToRentShare) return
+    val context = LocalContext.current
+    Column(Modifier.fillMaxWidth()) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .background(Fc.tint(Fc.Accent))
+                .padding(start = Gap.Normal, end = Gap.Small)
+                .testTag("too_old_banner"),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(painterResource(R.drawable.ic_info), contentDescription = null, tint = Fc.AccentText, modifier = Modifier.size(20.dp))
+            Spacer(Modifier.width(Gap.Medium))
+            Text(
+                AppViewModel.TOO_OLD_TEXT,
+                style = MaterialTheme.typography.bodyMedium,
+                color = Fc.Text,
+                modifier = Modifier.weight(1f).padding(vertical = Gap.Medium).testTag("too_old_text"),
+            )
+            Spacer(Modifier.width(Gap.Small))
+            QuietButton(
+                "Update",
+                onClick = {
+                    try {
+                        if (BuildConfig.SELF_UPDATE && vm.updateOffer != null) vm.reopenUpdate() else updateNow(vm, context)
+                    } catch (noBrowser: SignInException) {
+                        // No web browser and no store app: nothing can open the download page on this phone.
+                    }
+                },
+                color = Fc.AccentText,
+                icon = R.drawable.ic_download,
+                modifier = Modifier.testTag("too_old_update"),
+            )
+        }
+        HorizontalDivider(color = Fc.Accent.copy(alpha = 0.4f))
+    }
 }
 
 @Composable
@@ -205,12 +271,12 @@ fun UpdateDialog(vm: AppViewModel) {
     AlertDialog(
         modifier = DialogTags,
         onDismissRequest = { if (!vm.update.downloading) vm.dismissUpdate() },
-        containerColor = Fc.Surface,
+        containerColor = Fc.Raised,
         titleContentColor = Fc.Text,
         textContentColor = Fc.Text,
         shape = Corners.Dialog,
         icon = { Icon(painterResource(R.drawable.ic_download), contentDescription = null, tint = Fc.AccentText) },
-        title = { Text("FastCompute V${m.version} is ready", textAlign = TextAlign.Center, modifier = Modifier.testTag("update_title")) },
+        title = { Text("FastCompute V${m.androidVersion} is ready", textAlign = TextAlign.Center, modifier = Modifier.testTag("update_title")) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 m.notes?.takeIf { it.isNotBlank() }?.let { Text(it, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.testTag("update_notes")) }
@@ -241,7 +307,7 @@ fun InstallPermissionDialog(vm: AppViewModel) {
     AlertDialog(
         modifier = DialogTags,
         onDismissRequest = { vm.closeInstallPermission() },
-        containerColor = Fc.Surface,
+        containerColor = Fc.Raised,
         titleContentColor = Fc.Text,
         textContentColor = Fc.Text,
         shape = Corners.Dialog,
@@ -282,7 +348,7 @@ fun WhatsNewDialog(vm: AppViewModel) {
     AlertDialog(
         modifier = DialogTags,
         onDismissRequest = { vm.closeWhatsNew() },
-        containerColor = Fc.Surface,
+        containerColor = Fc.Raised,
         titleContentColor = Fc.Text,
         textContentColor = Fc.Text,
         shape = Corners.Dialog,
@@ -595,7 +661,7 @@ fun ReportUserDialog(vm: AppViewModel, rentalId: String, onClose: () -> Unit) {
     AlertDialog(
         modifier = DialogTags,
         onDismissRequest = { if (!vm.ticket.sending) onClose() },
-        containerColor = Fc.Surface,
+        containerColor = Fc.Raised,
         titleContentColor = Fc.Text,
         textContentColor = Fc.Text,
         shape = Corners.Dialog,
@@ -662,7 +728,7 @@ fun ReportUserDialog(vm: AppViewModel, rentalId: String, onClose: () -> Unit) {
                 ) {
                     Text(
                         if (vm.ticket.sending) "Sending..." else "Send report",
-                        color = if (reason != null) Fc.Danger else Fc.Muted,
+                        color = if (reason != null) Fc.DangerText else Fc.Muted,
                         style = MaterialTheme.typography.labelLarge,
                     )
                 }
@@ -681,12 +747,12 @@ fun ReportUserDialog(vm: AppViewModel, rentalId: String, onClose: () -> Unit) {
 /** Shown in Me when a checked update waits: "FastCompute V0.0.1.5 is ready". */
 @Composable
 fun UpdateRow(m: UpdateManifest, onOpen: () -> Unit) {
-    FcCard(Modifier.testTag("update_row"), onClick = onOpen, border = Fc.Accent.copy(alpha = 0.6f)) {
+    FcCard(Modifier.testTag("update_row"), onClick = onOpen, border = Fc.Accent.copy(alpha = 0.6f), wash = Fc.Accent) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             IconTile(R.drawable.ic_download, Fc.AccentText, size = 36.dp)
             Spacer(Modifier.width(Gap.Medium))
             Column(Modifier.weight(1f)) {
-                Text("FastCompute V${m.version} is ready", style = MaterialTheme.typography.titleSmall, color = Fc.Text)
+                Text("FastCompute V${m.androidVersion} is ready", style = MaterialTheme.typography.titleSmall, color = Fc.Text)
                 Muted("Tap to install the update.", small = true)
             }
             Icon(painterResource(R.drawable.ic_chevron_right), contentDescription = null, tint = Fc.Muted, modifier = Modifier.size(20.dp))

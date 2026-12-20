@@ -48,6 +48,7 @@ class GpuClient {
     const stream = await this.openTunnel(rental, { kind: 'gpu', rental: rental.rental_id, epoch: rental.epoch });
     stream.on('error', (e) => this.log(`gpu tunnel: ${e.message}`));
     let answered = false;
+    const t0 = Date.now();
     try {
       if (!writeLine(stream, { v: VERSION, demo })) throw fail('The GPU host hung up.', true);
       let line;
@@ -71,7 +72,9 @@ class GpuClient {
       }
       if (!msg || typeof msg !== 'object') throw fail('The GPU host sent a bad answer.');
       if (msg.ok !== true) throw fail(String(msg.error || 'The GPU job failed.').slice(0, 200), !!msg.retry);
-      return cleanResult(msg.result, demo);
+      // a job never took longer than we waited for it (hub v15 charges at most what the renter's app saw)
+      const res = cleanResult(msg.result, demo);
+      return { ...res, gpuSeconds: Math.min(res.gpuSeconds, (Date.now() - t0) / 1000) };
     } finally {
       if (answered) {
         // hang up politely (the host has already ended its side), so neither side sees an error
@@ -117,6 +120,7 @@ class GpuClient {
       const hungUp = (e) => (e.message === 'connection closed' ? fail('The GPU host hung up.', true) : e);
 
       if (!writeLine(stream, header)) throw fail('The GPU host hung up.', true);
+      const t0 = Date.now();
       // a failed upload shows up as a closed stream or a missing answer below
       sendBytes(stream, payload, touch, () => finished).catch(() => {});
       const reading = readLine(stream, { ...opts, maxBytes: MAX_RESPONSE_BYTES });
@@ -152,7 +156,7 @@ class GpuClient {
         throw hungUp(e);
       }
       answered = true;
-      return { outputs, text: result.text, gpuSeconds: result.gpuSeconds };
+      return { outputs, text: result.text, gpuSeconds: Math.min(result.gpuSeconds, (Date.now() - t0) / 1000) };
     } finally {
       finished = true;
       clearTimeout(idle);

@@ -1,7 +1,9 @@
 'use strict';
 // Builds and verifies the Ubuntu desktop images for "Build your PC": Ubuntu 24.04 LTS (os 'ubuntu', fc-ubuntu-v4.qcow2),
 // Ubuntu 26.04 LTS (os 'ubuntu2604') and Ubuntu 26.10 (os 'ubuntu2610'), all with Ubuntu's own look, each with
-// a light desktop (XFCE), Firefox and a private screen (VNC inside the mini-PC only). Same mini-PC rules as the Alpine
+// a light desktop (XFCE), Firefox and a private screen (VNC inside the mini-PC only); and (V0.0.2.1) each as an Ubuntu
+// Server without any desktop ('ubuntu-server', 'ubuntu2604-server', 'ubuntu2610-server'). systemFor() maps a renter's
+// pick (os + edition) to one of them. Same mini-PC rules as the Alpine
 // terminal image (engine/vm/base-image.js): the renter's encrypted data disk, encrypted swap, the SSH users fc and
 // fcnet, and no network except the pipe to the renter's own internet.
 //
@@ -37,6 +39,20 @@ const VARIANTS = {
 };
 /** The desktop systems a renter can pick ('ubuntu' = Ubuntu 24.04, 'ubuntu2604' = 26.04 LTS, 'ubuntu2610' = 26.10). */
 const DESKTOP_OSES = Object.keys(VARIANTS);
+// V0.0.2.1 "Desktop or Server?": every Ubuntu also as a Server ('<os>-server'): the same official cloud image (one
+// download for both) and the same mini-PC parts (users fc and fcnet, the encrypted data disk and swap, the renter's
+// password, the pipe to the renter's own internet), but no desktop: no XFCE, Firefox or private screen. Light and
+// quick to make. Bump these too when provision.sh changes for Servers. (Named -srv-: engine/vm/ubuntu-desktop-iso.js
+// has its own fc-ubuntu2604-server-v1.)
+const SERVER_VERSIONS = { ubuntu: 'fc-ubuntu-srv-v1', ubuntu2604: 'fc-ubuntu2604-srv-v1', ubuntu2610: 'fc-ubuntu2610-srv-v1' };
+for (const os of DESKTOP_OSES) {
+  const v = VARIANTS[os];
+  VARIANTS[`${os}-server`] = {
+    ...v, os: `${os}-server`, desktopOs: os, server: true, newLook: false, VERSION: SERVER_VERSIONS[os], name: `${v.name} Server`,
+  };
+}
+/** The Ubuntu Servers ('ubuntu-server' = 24.04, 'ubuntu2604-server', 'ubuntu2610-server'). */
+const SERVER_OSES = DESKTOP_OSES.map((os) => `${os}-server`);
 const VERSION = VARIANTS.ubuntu.VERSION;
 const variantOf = (os = 'ubuntu') => {
   const v = VARIANTS[os || 'ubuntu'];
@@ -213,7 +229,7 @@ async function build(v, log, onProgress) {
     files: [
       { name: 'meta-data', data: `instance-id: ${v.VERSION}-build\nlocal-hostname: minipc\n` },
       { name: 'user-data', data: lf(GUEST_DIR, 'provision.sh') },
-      { name: 'fc-variant', data: `${v.os}${v.newLook ? ' newlook' : ''}\n` },
+      { name: 'fc-variant', data: `${v.desktopOs || v.os}${v.newLook ? ' newlook' : ''}${v.server ? ' server' : ''}\n` },
       ...UBUNTU_FILES.map((name) => ({ name, data: lf(GUEST_DIR, name) })),
       ...SHARED_FILES.map((name) => ({ name, data: lf(SHARED_DIR, name) })),
     ],
@@ -222,7 +238,8 @@ async function build(v, log, onProgress) {
   const accel = await qemu.resolveAccel('auto');
   progress(30, `starting the setup computer (${accel})`);
   const result = await runBuilder({
-    accel, root, cidata, serialLog, log, memMb: 3072, timeoutMs: BUILD_TIMEOUT_MS, what: `${v.name} image`, steps: BUILD_STEPS,
+    // A Server installs much less (no desktop): 2 GB of memory is plenty for its setup.
+    accel, root, cidata, serialLog, log, memMb: v.server ? 2048 : 3072, timeoutMs: BUILD_TIMEOUT_MS, what: `${v.name} image`, steps: BUILD_STEPS,
     progress: (pct, text, info) => progress(mapSetup(info ? info.raw : (pct - 10) / 0.7), text, { detail: info?.detail }),
   });
 
@@ -263,14 +280,15 @@ async function build(v, log, onProgress) {
     fs.copyFileSync(serialLog, path.join(dir, `${v.VERSION}.build.log`));
   } catch { /* the log is optional */ }
   await fsp.rm(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
-  progress(100, `${v.name} desktop ready (${(size / 2 ** 20).toFixed(0)} MiB)`, { step: 'check' });
+  progress(100, `${v.name}${v.server ? '' : ' desktop'} ready (${(size / 2 ** 20).toFixed(0)} MiB)`, { step: 'check' });
 }
 
 const inflight = new Map(); // os -> promise
 
 /**
- * Path of a verified Ubuntu desktop image (os 'ubuntu' = 24.04, 'ubuntu26' = 26.04), building it first if needed (one
- * build per image at a time in this process; engine/roles/host.js makes sure only one is built at a time).
+ * Path of a verified Ubuntu image (os 'ubuntu' = 24.04, 'ubuntu2604' = 26.04, ..., '<os>-server' = its Server),
+ * building it first if needed (one build per image at a time in this process; engine/roles/host.js makes sure only
+ * one is built at a time).
  */
 function ensureUbuntuImage({ log = () => {}, onProgress = () => {}, os = 'ubuntu' } = {}) {
   const v = variantOf(os);
@@ -288,6 +306,59 @@ function ubuntuImageReady(os = 'ubuntu') {
   return fs.existsSync(imagePath(os)) && !!(readJson(metaPath(os)) || {}).sha256;
 }
 
+/**
+ * THE one place that maps Ubuntu systems to images and builders. Every Ubuntu a host can make, by id (the key in
+ * engine/roles/host.js desktops and in the device info):
+ *   'ubuntu', 'ubuntu2604', 'ubuntu2610'                         the light desktops (XFCE, this file)
+ *   'ubuntu-server', 'ubuntu2604-server', 'ubuntu2610-server'    the Ubuntu Servers, no desktop (this file, V0.0.2.1)
+ *   'ubuntu2604-desktop', 'ubuntu2610-desktop'                   the REAL Ubuntu Desktop (GNOME), installed from the
+ *       official ISO by engine/vm/ubuntu-desktop-iso.js. The owner chose (15 Dec 2026): 26.04 and 26.10 only, every
+ *       host makes both ready in the background; until a host has one ready, "Desktop" there is the light desktop.
+ * Returns { id, os, edition, real, name, minRamGb, minFreeBytes, ensure({ log, onProgress }) -> image path,
+ * ready() -> boolean, workDir() } or null (unknown id, or the ISO builder does not make it).
+ */
+const REAL_DESKTOPS = { ubuntu2604: 'ubuntu2604-desktop', ubuntu2610: 'ubuntu2610-desktop' };
+function systemById(id) {
+  const realOs = Object.keys(REAL_DESKTOPS).find((os) => REAL_DESKTOPS[os] === id);
+  if (realOs) {
+    const iso = require('./ubuntu-desktop-iso');
+    if (!iso.VARIANTS || !iso.VARIANTS[id]) return null;
+    const v = iso.variantOf(id);
+    return {
+      id, os: realOs, edition: 'desktop', real: true, name: v.name, minRamGb: v.minRamGb || 4, minFreeBytes: iso.buildSpaceBytes(id),
+      ensure: ({ log, onProgress } = {}) => iso.ensureUbuntuImage({ os: id, log, onProgress }),
+      ready: () => iso.ubuntuImageReady(id),
+      workDir: () => iso.workDir(id),
+    };
+  }
+  const v = VARIANTS[id];
+  if (!v) return null;
+  return {
+    id: v.os, os: v.desktopOs || v.os, edition: v.server ? 'server' : 'desktop', real: false, name: v.name,
+    minRamGb: v.server ? 1 : 2,
+    // one Ubuntu download (0.6-0.9 GB, shared by a desktop and its Server), the setup and the finished system
+    minFreeBytes: v.server ? 4e9 : 6e9,
+    ensure: ({ log, onProgress } = {}) => ensureUbuntuImage({ os: v.os, log, onProgress }),
+    ready: () => ubuntuImageReady(v.os),
+    workDir: () => workDir(v.os),
+  };
+}
+
+/**
+ * The system a NEW mini-PC gets from what the renter picked: os 'ubuntu' (24.04), 'ubuntu2604' or 'ubuntu2610' with
+ * edition 'desktop' (default) or 'server' ("Desktop or Server?", V0.0.2.1), and its memory. A Desktop is the real Ubuntu
+ * Desktop when this PC has it ready and the mini-PC has the memory it needs, else the light desktop ("Light desktop for
+ * now"). A mini-PC keeps that system for good (its root disk is an overlay on that image): engine/roles/host.js stores
+ * its id. To change which image a pick gets, change only REAL_DESKTOPS / systemById / this function.
+ */
+function systemFor(os, edition = 'desktop', { ramGb = Infinity } = {}) {
+  if (edition === 'server') return systemById(`${os}-server`);
+  const real = REAL_DESKTOPS[os] ? systemById(REAL_DESKTOPS[os]) : null;
+  if (real && Number(ramGb) >= real.minRamGb && real.ready()) return real;
+  return systemById(os);
+}
+
 module.exports = {
-  ensureUbuntuImage, ubuntuImageReady, imagePath, workDir, VERSION, VARIANTS, DESKTOP_OSES, variantOf, BUILD_STEPS, mapSetup,
+  ensureUbuntuImage, ubuntuImageReady, imagePath, workDir, VERSION, VARIANTS, DESKTOP_OSES, SERVER_OSES, variantOf, BUILD_STEPS, mapSetup,
+  systemFor, systemById, REAL_DESKTOPS,
 };

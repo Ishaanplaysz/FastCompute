@@ -216,6 +216,30 @@ test("local hub client: the hub's words for old apps, bans and blocked connectio
   assert.ok(Array.isArray(await c.rpc('list_trust_events', { p_limit: 5 })));
 });
 
+test('local hub client: a version too old to rent or share gets the hub\'s hint and words; turning a share off still works', async (t) => {
+  const c = localClient(hub.url, t);
+  c.start(null);
+  await c.whenReady(10000);
+  await c.login({ mode: 'dev', name: 'Vera' });
+  await c.rpc('ensure_profile');
+  const dev = await c.rpc('register_device', { p_pubkey: crypto.randomBytes(32).toString('base64'), p_name: 'vera-pc', p_info: {} });
+  const { rows: [meta] } = await hub.db.query('select active_min_app, latest_app from hub_meta');
+  t.after(() => hub.db.query('update hub_meta set active_min_app = $1, latest_app = $2', [meta.active_min_app, meta.latest_app]));
+  await hub.db.query("update hub_meta set active_min_app = '99.0.0.0', latest_app = '99.0.0.1'");
+
+  const words = `This version of FastCompute (V${APP_VERSION}) can't rent or share any more. Please update to V99.0.0.1 to rent and share again.`;
+  const share = { p_device: dev.id, p_kind: 'storage', p_active: true, p_cap: { gb: 5 }, p_prices: { gb: 1_000_000 }, p_internet: true };
+  // The hint comes along over the WebSocket (like Supabase's), and the app reads it.
+  await assert.rejects(c.send({ op: 'rpc', fn: 'upsert_offer', args: share }), (e) => e.hint === 'too_old_to_rent_share' && e.message === words);
+  await assert.rejects(c.rpc('upsert_offer', share), (e) => e.tooOldToRentShare === true && !e.outOfSupport && e.message === words);
+  assert.equal((await c.info()).active_min, '99.0.0.0', 'hub_info says the oldest version that may rent and share');
+  // Everything else still works, also turning a share off.
+  assert.equal((await c.rpc('ensure_profile')).id, c.userId);
+  await c.rpc('upsert_offer', { ...share, p_active: false });
+  const { rows: [offer] } = await hub.db.query('select active from offers where device_id = $1', [dev.id]);
+  assert.equal(offer.active, false);
+});
+
 // ---------------------------------------------------------------- SupabaseHubClient
 
 const b64url = (o) => Buffer.from(JSON.stringify(o)).toString('base64url');

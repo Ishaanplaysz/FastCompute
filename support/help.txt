@@ -1,5 +1,5 @@
 FastCompute Help
-Version 7
+Version 11
 
 Q: What is FastCompute?
 A: FastCompute lets people share their computer's power. You can rent parts from other people (a PC, a graphics card or space for files), put them in your cart and build your own computer. You pay with credits. You can also share your own PC and earn credits.
@@ -11,25 +11,31 @@ Q: Why can my cart only have one PC?
 A: The PC is the brain of your computer: its cores (CPU), memory (RAM) and disk. The brain (CPU) and the memory (RAM) of a computer have to be in the same PC. If you add another PC, FastCompute asks if you want to replace the one in your cart. A graphics card and storage can come from other people.
 
 Q: How do I build my computer?
-A: Open My cart and press Assemble. Your cart needs a PC first. If your computer is a bit small, FastCompute tells you, and you can add more or build it anyway. Then pick a system, agree to the rules and watch it start: a window shows your computer's screen, a progress bar and about how long it will take. It is free until it is ready. When it is ready, the window shows your login: the username fc and a new password, just for this rental (you can also find it in My stuff: press Show or Copy). Then press Open terminal or Open desktop. You are the boss of your rented PC, so you can install apps: type sudo apt install and the app's name (on Ubuntu) or sudo apk add and the app's name (on Alpine), then your password. A PC with an older FastCompute has no password, so sudo does not work there.
+A: Open My cart and press Assemble. Add a PC first. Pick a system (for Ubuntu, also Desktop or Server), say why you rent it or press Skip, check the price and agree to the rules. PC billing starts when it is ready or 15 minutes after the host first reports it running, whichever comes first. A confirmed backup adds 25% to the PC price. On older hosts the extra charge can start when a backup host is assigned. Storage is paid separately. When the PC is ready, the window shows your username fc and a new password (also in My stuff: Show or Copy). Press Open terminal or Open desktop. To install apps, type sudo apt install and the app's name (on Ubuntu) or sudo apk add and the app's name (on Alpine), then your password. A PC with an older FastCompute has no password, so sudo does not work there.
 
 Q: Which system should I pick?
-A: Terminal is the fastest: just a text window where you type commands. Alpine Linux is the same small Linux, and it comes with Python, Git, nano, htop, ffmpeg and zip ready. Ubuntu Linux is a full desktop with windows and Firefox, and there are three. Ubuntu 24.04 is the older one and starts the fastest. Ubuntu 26.04 LTS is the newest Ubuntu with long support: it has a new dark look and gets updates until 2031. Ubuntu 26.10 is the very newest and gets updates until about July 2027. Every Ubuntu needs at least 2 GB of memory. Every PC gets the Ubuntus ready by itself, one time, when FastCompute opens (about 3 GB of downloads). You can pick an Ubuntu on PCs that have it ready, and on PCs that are getting it ready right now: then you watch it get ready (free), or press "Use Alpine instead" or "Cancel".
+A: Terminal is a text window where you type commands. Alpine Linux comes with Python, Git, nano, htop, ffmpeg and zip ready. Ubuntu comes in three versions: 24.04, 26.04 LTS (updates until 2031) and 26.10 (until about July 2027). Ubuntu Server needs 1 GB of memory and gives you a terminal only. The light desktop needs 2 GB. The full Ubuntu Desktop needs at least 4 GB and a host with that image ready (26.04 or 26.10). The app shows which one you will get. Each PC prepares Ubuntu once (about 3 GB of downloads). Sharing PCs also prepare full desktops (about 6.5 GB each). While the host prepares Ubuntu, you can wait, press "Use Alpine instead" or cancel.
+
+Q: Why does FastCompute ask why I am renting?
+A: When you rent a whole PC, the app asks what it is for: AI, gaming, video or 3D, or general. It only helps us count what people use FastCompute for. You can press Skip, and the host never sees your answer.
 
 Q: Can my computer use the graphics card I rented?
-A: Yes, for GPU programs. Your rented computer has no graphics card of its own, but it can send jobs to the one you rented. In your computer's terminal, type curl gpu.fastcompute.internal to see which graphics card it can use and how. For a speed test, type curl gpu.fastcompute.internal/speedtest. For your own programs, type curl -O gpu.fastcompute.internal/fcgpu.py and then python3 fcgpu.py --help. The programs are written in WGSL (the language WebGPU uses for GPU programs). A job can use up to 32 MB of data and run for up to 60 seconds. Games, Blender, CUDA, PyTorch and other normal apps can't use this graphics card. You only pay for the GPU-seconds your jobs use, at the host's price per GPU minute. Rent the graphics card first: add it to your cart with the PC and press Assemble, or rent one on the Rent page.
+A: Yes, for GPU programs. Your rented computer has no graphics card of its own, but it can send jobs to a graphics card you rented with it. In your computer's terminal, type curl gpu.fastcompute.internal to see which graphics card it can use and how to run the speed test (jobs that cost credits need two extra headers, so websites can't start them). For your own programs, type curl -O gpu.fastcompute.internal/fcgpu.py and then python3 fcgpu.py --help. The programs are written in WGSL (the language WebGPU uses for GPU programs). A job can use up to 32 MB of data and run for up to 60 seconds. Games, Blender, CUDA, PyTorch and other normal apps can't use this graphics card. You only pay for the GPU-seconds your jobs use, at the host's price per GPU minute. Rent the graphics card with the computer: add both to your cart and press Assemble. A graphics card rented on its own can't be used from inside a computer.
 
 Q: What does "Keep my files" do?
-A: It is on at first. Your storage keeps your files on other people's PCs, so they are still there when your computer is off. If no storage host is online, your files wait safely on your own PC until one is.
+A: It is on at first. It requests a backup host for your PC and keeps rented storage running when you cancel or stop the PC. Storage can keep renewing. Turn it off to stop attached storage with the PC instead. Only files you upload to storage are kept there, not the whole PC disk. If no host is online, a waiting request costs nothing. Use Review storage in My stuff to confirm a new price before paying.
 
 Q: How much does storage cost?
-A: Storage is paid once, when you store your files, not every day. Each host picks a price per GB: 2 credits at first, and never more than 100. Your files are kept on 2 PCs, so you pay both hosts.
+A: Check the hosts, price per copy and total before you rent. With one copy you have no second host. New storage costs credits now, even if empty, then automatically every 30 days at the same price per copy. Older one-time purchases do not renew. In the last 3 days, when hosts report in, the app checks what all copies due soon cost together and warns if you are short. Each copy you cannot pay for stops. Download your files first, then stop each copy in My stuff to prevent renewal. Stopping an online copy does not refund it. If a host stops sharing or is away for 7 days, you get the unpaid days back.
 
 Q: Can people see my name?
 A: No. Other people see an ID like Host #30BB or Renter #9C2B, not your name. If you like, you can show a username instead: turn on "Show a username instead of my ID" (in Settings on the PC, or Me on the phone) and type one. Do not use your real name. Rude names get removed. Turn it off and your ID shows again.
 
 Q: How do I get credits?
 A: You get 200 free credits when you sign up (once per PC or phone, and once per Google account). You earn more when people use what you share: you get half of the credits they pay. New accounts get what they earn 24 hours later. In the phone app you can also watch an ad for 50 credits (one every 5 minutes).
+
+Q: What is the Windows 11 Pro bonus?
+A: For a while, PCs with Windows 11 Pro (or Enterprise or Education) get more than half of what people pay to use their graphics card. When this bonus is on, the Share page shows how much you keep. For everything else, you still get half.
 
 Q: Why can't I watch more ads right now?
 A: You can watch one ad every 5 minutes. The app shows a timer. When it ends, you can watch the next one. After 3 hours of ads, the app asks "Still here?": tap Keep going to watch more.
@@ -44,13 +50,16 @@ Q: Is it safe to share my PC?
 A: We made it as safe as we could. People get a locked box (a mini-PC) on your PC. They can't see your files and you can't see theirs. They are the boss of their mini-PC only: it can't reach your PC, your home network or your internet. Only share a PC that is yours and stays cool.
 
 Q: Can the host see what I do on my mini-PC?
-A: No. Your mini-PC is locked and its connection is encrypted. The host can't look inside it, and you never learn who the host is. The host never sees your password either: it is made on your PC and goes to your mini-PC through the private connection.
+A: Your mini-PC runs separately and the connection is encrypted. But the host controls the hardware and could inspect a running mini-PC's memory. Do not use it for secrets or important files.
 
 Q: Can the host see my IP address?
 A: Yes, while Private mode is off. It is off at the start, because then your PC and the host's PC talk straight to each other, and that is much faster. Each PC can then see the other's IP address. It can show your city or area, but not your home. To hide it, turn on "Hide my IP" in Settings. Then your PC talks to other PCs only through Tor, which hides both addresses, but it is slower: a key press takes about 1-2 seconds. Either way, everything is locked on your PC before it leaves, so nobody on the way can read it.
 
 Q: Why does it say "Can't reach this PC right now"?
-A: Your PC and the host's PC first try to talk straight to each other (the fast direct line). If a router (yours or the host's) blocks that, FastCompute asks the router to open a way in, like torrent apps do. If the router can't, FastCompute goes through Tor instead, all by itself: it works through any router, just a little slower. You only see this message when the host's Tor way is still starting, for example right after the host turned sharing on. Try again in a minute, or rent another PC. The Rent list marks PCs that only work through Tor with "Private: slower". Tip: if your router's settings have "UPnP", turning it on helps the fast direct line.
+A: The host may still be getting ready. Try again in a minute or choose another PC. If a direct connection is blocked, FastCompute can try Tor instead. With "Hide my IP" on, it only uses Tor, which can take longer.
+
+Q: What if my desktop disconnects?
+A: If your mini-PC is still running, FastCompute tries to reconnect by itself. If it stops trying, press Reconnect. Closing the desktop window does not end your rental. To stop renting, open My stuff and press Stop.
 
 Q: Can FastCompute promise that I am 100% safe?
 A: No, and no app can. We built in as much safety as we could: locked mini-PCs, encrypted connections and rules against cheating. But FastCompute can't guarantee that nothing bad will ever happen. Only share what you are okay with sharing, and never keep important or secret files on a rented PC.
@@ -60,6 +69,9 @@ A: It shows how reliable someone is. Hosts get points when they finish jobs prop
 
 Q: My mini-PC stopped. What happened?
 A: Its host may have gone offline. If you picked a backup, it moves to another PC by itself. You stop paying when it stops.
+
+Q: How do I know if my mini-PC switched to its backup?
+A: In My stuff, open VM Backup History on the card for your mini-PC or assembled computer. It appears only after a move to another host finishes. Each entry shows when it moved and whether it kept the original disk or started with a new one. This history stays on this device. Making a backup or reconnecting to the same host does not add a move.
 
 Q: How do I stop sharing?
 A: Go to Share your PC and press Stop. If someone is using it, pick how much notice to give them. 60 minutes of notice costs no Trust Score. For storage, any notice costs nothing, and stopping right away costs at most 1 point.
@@ -73,6 +85,9 @@ If a fix does not work well on your PC, FastCompute goes back to how it was befo
 
 Q: Why does it say "out of support"?
 A: Your FastCompute is too old to work any more. Press Update now to get the newest one. Your sign-in, settings and files stay.
+
+Q: Why can't I rent or share?
+A: Only the newest two versions of FastCompute can rent and share. An older one still opens and shows your wallet, but a blue bar at the top says it can't rent or share any more. Press Update in that bar to get the newest version. Your sign-in, credits and files stay, and PCs you already rent keep running.
 
 Q: The phone app can't connect or sign in. What do I do?
 A: Open Help and press Check my connection. It tests your internet, the FastCompute hub, Google sign-in and the app's sign-in helper, and tells you which one is not working. If your internet provider blocks the hub, try another Wi-Fi or turn on Private DNS (dns.google).

@@ -7,9 +7,12 @@
 //     again and puts it in again;
 //  3. a broken hotfix 2 (the engine can not start with it): the app restarts, the engine fails, FastCompute takes the fix
 //     back out by itself and starts again on hotfix 1 (notice: taken back out). Hotfix 2 is never downloaded again.
-// Run: node scripts\dev.mjs node scripts\hotfix-e2e.js <FastCompute-Setup-V<version>.exe> [--real <folder>]
+// Run: node scripts\dev.mjs node scripts\hotfix-e2e.js <FastCompute-Setup-V<version>.exe> [--real <folder> | --tamper]
 // --real <folder>: instead of 1-3, the real hotfix that make-hotfix.js made (its signed hotfix.json, the signature and
 // the files, exactly as they go on the release): it goes in, every file matches, its notes show, and it stays.
+// --tamper: instead of 1-3, the tamper lock (app/guard): the installed app refuses to open with a changed engine, main or
+// window file, an extra program file, a changed app.asar or a debugging switch; NODE_OPTIONS code never runs; with
+// everything put back it opens again and its background check is happy. (FASTCOMPUTE_TAMPER_TEST: no message box.)
 // Needs %LOCALAPPDATA%\FastCompute\release-keys\update-signing-private.pem (the app only trusts hotfixes signed with it).
 // Installs a test copy in %TEMP%\fc-hotfix-test with its own data folder (its setup and uninstaller get it too), keeps the
 // real install's Windows registration (uninstall entry + Start menu shortcut) aside and restores it at the end (the
@@ -29,8 +32,8 @@ if (!SETUP || !fs.existsSync(SETUP)) throw new Error('usage: hotfix-e2e.js <Fast
 const VERSION = /V([\d.]+)\.exe$/.exec(SETUP)[1];
 const realArg = process.argv.indexOf('--real');
 const REAL = realArg > 0 && process.argv[realArg + 1] ? path.resolve(process.argv[realArg + 1]) : null;
-// %TEMP% can be an 8.3 short path (C:\Users\DNANDA~1\...) while Windows names running programs by their long path
-// (C:\Users\dnandargi\...): the test folder is the long one, so the test copy's processes can be found.
+const TAMPER = process.argv.includes('--tamper');
+// Resolve short %TEMP% paths to match the long paths Windows reports for running processes.
 const TMP = os.tmpdir();
 const LONG_TMP = fs.realpathSync.native(TMP);
 const BASE = path.join(LONG_TMP, 'fc-hotfix-test');
@@ -44,7 +47,9 @@ const REG_BACKUP = path.join(process.env.TEMP, 'fc-hotfix-test-uninstall-key.reg
 const START_LNK = path.join(process.env.APPDATA, 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'FastCompute.lnk');
 const LNK_BACKUP = path.join(process.env.TEMP, 'fc-hotfix-test-startmenu.lnk');
 const PRIVATE_KEY = path.join(process.env.LOCALAPPDATA, 'FastCompute', 'release-keys', 'update-signing-private.pem');
-const INSTALL_ARGS = ['/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', '/MERGETASKS="!desktopicon"', `/DIR=${APP}`];
+// (No quotes around the task: Node would send them as \" and the setup would not know the task, so it put a FastCompute
+// shortcut on the real Desktop pointing at this test copy; 16 Dec 2026.)
+const INSTALL_ARGS = ['/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', '/MERGETASKS=!desktopicon', `/DIR=${APP}`];
 
 const t0 = Date.now();
 const log = (m) => console.log(`[${String(Math.round((Date.now() - t0) / 1000)).padStart(4)}s] ${m}`);
@@ -134,12 +139,34 @@ async function control(after = 0, timeoutMs = 120_000) {
     if (f && fs.statSync(f).mtimeMs > after) {
       try {
         const c = JSON.parse(fs.readFileSync(f, 'utf8'));
-        const call = async (method, params = {}) => {
-          const res = await fetch(`http://127.0.0.1:${c.port}/call`, {
-            method: 'POST', headers: { authorization: `Bearer ${c.token}`, 'content-type': 'application/json' },
-            body: JSON.stringify({ method, params }), signal: AbortSignal.timeout(30_000),
+        // A named pipe (current apps) or a 127.0.0.1 port (older apps).
+        const post = (body) => new Promise((resolve, reject) => {
+          const data = Buffer.from(JSON.stringify(body));
+          const req = http.request({
+            ...(c.pipe ? { socketPath: c.pipe } : { host: '127.0.0.1', port: c.port }),
+            path: '/call', method: 'POST', timeout: 30_000,
+            headers: {
+              host: c.pipe ? 'localhost' : `127.0.0.1:${c.port}`, authorization: `Bearer ${c.token}`,
+              'content-type': 'application/json', 'content-length': data.length,
+            },
+          }, (res) => {
+            let text = '';
+            res.setEncoding('utf8');
+            res.on('data', (x) => { text += x; });
+            res.on('end', () => {
+              try {
+                resolve(JSON.parse(text));
+              } catch {
+                reject(new Error(`the app said ${res.statusCode}`));
+              }
+            });
           });
-          const j = await res.json();
+          req.on('timeout', () => req.destroy(new Error('the app did not answer in 30 seconds')));
+          req.on('error', reject);
+          req.end(data);
+        });
+        const call = async (method, params = {}) => {
+          const j = await post({ method, params });
           if (j.error) throw new Error(typeof j.error === 'string' ? j.error : JSON.stringify(j.error));
           return j.result;
         };
@@ -183,7 +210,7 @@ function releaseServer() {
     res.writeHead(200, { 'content-length': body.length, 'content-type': 'application/octet-stream' });
     return res.end(body);
   });
-  const key = fs.readFileSync(PRIVATE_KEY, 'utf8');
+  const key = require('./signing-key.js').loadSigningKey(PRIVATE_KEY);
   const publish = (number, contents, notes) => {
     const list = Object.entries(contents).map(([p, text], i) => {
       const buf = Buffer.from(text);
@@ -255,6 +282,107 @@ async function realRun(rel) {
   check('the app log tells the story', text.includes(`hotfix ${hf.number}: put in`) && text.includes(`hotfix ${hf.number}: FastCompute runs fine with it`));
 }
 
+// --tamper: the tamper lock on the installed copy (running, signed in as hftest, no hotfix).
+async function tamperRun(env) {
+  const exe = path.join(APP, 'FastCompute.exe');
+  const lockLog = () => {
+    try {
+      return fs.readFileSync(path.join(DATA, 'logs', 'tamper-lock.log'), 'utf8');
+    } catch {
+      return '';
+    }
+  };
+  const fuses = require(path.join(ROOT, 'scripts', 'tamper-lock.js')).readFuses(exe);
+  check('the installed app has the tamper lock (app.asar; asar check, NODE_OPTIONS and --inspect fuses; fc still works)',
+    fs.existsSync(path.join(APP, 'resources', 'app.asar')) && fuses.EnableEmbeddedAsarIntegrityValidation && fuses.OnlyLoadAppFromAsar
+    && !fuses.EnableNodeOptionsEnvironmentVariable && !fuses.EnableNodeCliInspectArguments && fuses.RunAsNode, JSON.stringify(fuses));
+  await waitFor('the background check', () => /background check: all \d+ files are fine/.test(lockLog()), 6 * 60_000, 2000).catch(() => null);
+  check('a clean install: the background check finds every file as shipped', /background check: all \d+ files are fine/.test(lockLog()),
+    lockLog().split('\n').slice(-3).join(' | '));
+  if ((await stopTestProcesses('before changing files')).length) throw new Error('the app did not close');
+
+  // Starts the test copy and waits until it closes by itself (or waitMs). code null: still running.
+  const runOnce = async ({ args = [], extraEnv = {}, waitMs = 90_000 } = {}) => {
+    const before = lockLog().length;
+    const t = Date.now();
+    const p = spawn(exe, ['--hidden', ...args], { env: { ...env, FASTCOMPUTE_TAMPER_TEST: '1', ...extraEnv }, stdio: 'ignore' });
+    const code = await new Promise((resolve) => {
+      const timer = setTimeout(() => resolve(null), waitMs);
+      p.once('exit', (c) => {
+        clearTimeout(timer);
+        resolve(c);
+      });
+      p.once('error', () => {
+        clearTimeout(timer);
+        resolve('error');
+      });
+    });
+    const lines = lockLog().slice(before);
+    if (code === null) await stopTestProcesses('after a run that kept going');
+    else await stopTestProcesses('after the run');
+    return { code, lines, secs: Math.round((Date.now() - t) / 1000) };
+  };
+  const change = (rel, fn) => {
+    const f = inApp(rel);
+    const orig = fs.readFileSync(f);
+    fs.writeFileSync(f, fn(orig));
+    return () => fs.writeFileSync(f, orig);
+  };
+  const refused = (r, rel, why) => r.code === 86 && r.lines.includes(`${rel}: ${why}`);
+  const say = (r) => `exit ${r.code} after ${r.secs} s; ${r.lines.trim().split('\n').pop() || 'no lock lines'}`;
+
+  for (const [rel, what] of [['engine/version.js', 'an engine file'], ['app/main/protocol.js', 'a main-process file'],
+    ['app/ui/js/app.js', 'a window file'], ['app/main/preload.js', 'the preload']]) {
+    const undo = change(rel, (b) => Buffer.concat([b, Buffer.from('\n// changed by hand\n')]));
+    const r = await runOnce();
+    undo();
+    check(`refuses to open with ${what} changed (${rel})`, refused(r, `resources/app/${rel}`, 'it was changed'), say(r));
+  }
+
+  const extra = inApp('engine/roles/cheat.js');
+  fs.writeFileSync(extra, "module.exports = 'cheat';\n");
+  const rExtra = await runOnce({ waitMs: 6 * 60_000 });
+  fs.rmSync(extra, { force: true });
+  check('an extra program file: the background check finds it and FastCompute closes', refused(rExtra, 'resources/app/engine/roles/cheat.js', 'it is not part of FastCompute'), say(rExtra));
+
+  const asarFile = path.join(APP, 'resources', 'app.asar');
+  const asarOrig = fs.readFileSync(asarFile);
+  const at = asarOrig.indexOf(Buffer.from('tamper lock'));
+  const bad = Buffer.from(asarOrig);
+  bad[at] = bad[at] === 0x74 ? 0x54 : 0x74; // t <-> T inside guard.js's text
+  fs.writeFileSync(asarFile, bad);
+  const rAsar = await runOnce({ waitMs: 45_000 });
+  fs.writeFileSync(asarFile, asarOrig);
+  check('a changed app.asar: FastCompute.exe itself refuses to run it (no lock line, no app)', at > 0 && rAsar.code !== 0 && !rAsar.lines.trim(), say(rAsar));
+
+  const rDebug = await runOnce({ args: ['--remote-debugging-port=9555'], waitMs: 45_000 });
+  check('refuses to open with --remote-debugging-port', rDebug.code === 86 && /refused to start with --remote-debugging-port/.test(rDebug.lines), say(rDebug));
+  // Chromium also reads "-x" and "/x" switches, in any case.
+  for (const sw of ['-remote-debugging-port=9555', '/REMOTE-DEBUGGING-PORT=9555']) {
+    const r = await runOnce({ args: [sw], waitMs: 45_000 });
+    check(`refuses to open with ${sw}`, r.code === 86 && /refused to start with --remote-debugging-port/.test(r.lines), say(r));
+  }
+
+  const marker = path.join(BASE, 'node-options-ran.txt');
+  const evil = path.join(BASE, 'evil.js');
+  fs.writeFileSync(evil, `require('fs').writeFileSync(${JSON.stringify(marker)}, 'ran');\n`);
+  const t0 = Date.now();
+  spawn(exe, ['--hidden'], { env: { ...env, NODE_OPTIONS: `--require "${evil}"` }, detached: true, stdio: 'ignore' }).unref();
+  const call = await control(t0, 3 * 60_000);
+  const s = await waitFor('sign-in', async () => {
+    const st = await call('app.getState');
+    return st.user ? st : null;
+  }, 60_000);
+  check('with every file put back FastCompute opens again (signed in); NODE_OPTIONS code never ran',
+    s.user && s.user.name === 'hftest' && !fs.existsSync(marker), `${s.user && s.user.name}, marker ${fs.existsSync(marker)}`);
+  const logAt = lockLog().length;
+  await waitFor('the background check again', () => /background check: all \d+ files are fine/.test(lockLog().slice(logAt)), 6 * 60_000, 2000).catch(() => null);
+  check('...and its background check is happy again', /background check: all \d+ files are fine/.test(lockLog().slice(logAt)), lockLog().slice(logAt).trim().split('\n').pop());
+
+  const fc = spawnSync(exe, [inApp('bin/fc.js'), 'help'], { env: { ...env, ELECTRON_RUN_AS_NODE: '1' }, encoding: 'utf8', timeout: 60_000 });
+  check('the fc command (FastCompute.exe as Node) still works', fc.status === 0 && /fc/i.test(fc.stdout), `exit ${fc.status}: ${(fc.stdout || fc.stderr || '').trim().split('\n')[0]}`);
+}
+
 async function main() {
   if ((await stopTestProcesses('left from an earlier run')).length) throw new Error(`a test copy still runs from ${BASE}`);
   fs.rmSync(BASE, { recursive: true, force: true });
@@ -309,6 +437,7 @@ async function main() {
       `V${s.app.version}, hotfix ${s.app.hotfix}, notice ${JSON.stringify(s.hotfixNotice)}`);
 
     if (REAL) await realRun(rel);
+    else if (TAMPER) await tamperRun(env);
     else {
       // ---- 1. a good hotfix
       const help0 = readApp('support/help.txt').toString('utf8');

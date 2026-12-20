@@ -19,6 +19,9 @@ From Python:
   outputs = fcgpu.run(code, workgroups=16, buffers=[my_bytes, 4096])   # a list of bytes, one per buffer
 
 Limits: 8 buffers, 16 MB each, 32 MB in total; 60 seconds per job. You pay only for the GPU-seconds your jobs use.
+Jobs that cost credits are POSTs with the headers X-FastCompute-GPU: 1 and Content-Type: application/json. This helper
+sends them (web pages can't). With curl:
+  curl -X POST -H 'X-FastCompute-GPU: 1' -H 'Content-Type: application/json' gpu.fastcompute.internal/speedtest
 Games and normal apps can't use this graphics card: it runs GPU programs written in WGSL.
 """
 import argparse
@@ -56,12 +59,14 @@ def _opener():
 
 
 def _call(path, body=None):
+    # body: a job that costs credits (a POST with FastCompute's header); None: a free page (GET)
     data = None
     headers = {}
     if body is not None:
         data = json.dumps(body).encode('utf-8')
         headers['Content-Type'] = 'application/json'
-    req = urllib.request.Request(ADDRESS + path, data=data, headers=headers, method='POST' if data else 'GET')
+        headers['X-FastCompute-GPU'] = '1'
+    req = urllib.request.Request(ADDRESS + path, data=data, headers=headers, method='GET' if data is None else 'POST')
     try:
         with _opener().open(req, timeout=TIMEOUT) as res:
             return res.read(), res.headers.get('Content-Type', '')
@@ -83,12 +88,12 @@ def info():
 
 def speedtest():
     """Runs the speed test; returns its text."""
-    return _call('/speedtest')[0].decode('utf-8', 'replace')
+    return _call('/speedtest', {})[0].decode('utf-8', 'replace')
 
 
 def fractal(path='fractal.png'):
     """Draws a fractal picture and saves it as a PNG file."""
-    png = _call('/fractal')[0]
+    png = _call('/fractal', {})[0]
     with open(path, 'wb') as f:
         f.write(png)
     return path

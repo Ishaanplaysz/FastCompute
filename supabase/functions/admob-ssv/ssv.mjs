@@ -4,11 +4,26 @@
 // After a rewarded ad, Google calls GET <function url>?ad_network=...&ad_unit=...&...&user_id=...&signature=...&key_id=...
 // The signature (ECDSA P-256 with SHA-256, DER encoded, web-safe base64) covers the exact query text before
 // "&signature=". Google's public keys: https://www.gstatic.com/admob/reward/verifier-keys.json (they rotate).
-// A verified callback is passed to the hub (ssv_ad_reward), which pays each AdMob transaction at most once, by the same
-// rules as the apps' own claims (5 minutes apart, 35 in 3 hours, bot strikes).
+// A verified callback for OUR ad unit and reward (see AD_UNITS, REWARD) is passed to the hub (ssv_ad_reward), which
+// pays each AdMob transaction at most once, by the same rules as the apps' own claims (5 minutes apart, at most 48 a
+// day per account and 96 per internet address, "Still here?", bot strikes).
 
 export const KEYS_URL = 'https://www.gstatic.com/admob/reward/verifier-keys.json';
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+// Our rewarded ad unit (ca-app-pub-5413014537901773/3943036744) and its reward in the AdMob console (50 "credits").
+// Google signs callbacks for EVERY app's ad units, so anyone could point their own ad unit's callback here: only ours pays.
+export const AD_UNITS = ['3943036744'];
+export const REWARD = { amount: 50, item: 'credits' };
+
+/** Why a signed callback is not for our ad (null when it is): another ad unit, or another reward. */
+export function wrongAd(params, { adUnits = AD_UNITS, reward = REWARD } = {}) {
+  // Google sends the ad unit's number (the part after the "/"); the full id is accepted too.
+  const unit = String(params.ad_unit ?? '').trim().split('/').pop();
+  if (!unit || !adUnits.includes(unit)) return 'not our ad unit';
+  if (Number(params.reward_amount) !== Number(reward.amount)) return 'wrong reward';
+  if (String(params.reward_item ?? '').trim().toLowerCase() !== String(reward.item).toLowerCase()) return 'wrong reward';
+  return null;
+}
 
 /** The signed text, signature and key id of a callback URL (null when it is not a signed callback). */
 export function parseCallback(url) {
@@ -127,10 +142,10 @@ function reply(status, body) {
 }
 
 /**
- * Handles one callback. 200: done (paid, or nothing to pay; AdMob stops). 400: not a valid Google callback.
- * 500: the hub could not be reached (AdMob tries again later; each transaction still pays only once).
+ * Handles one callback. 200: done (paid, or nothing to pay; AdMob stops). 400: not a valid Google callback for our ad
+ * unit and reward. 500: the hub could not be reached (AdMob tries again later; each transaction still pays only once).
  */
-export async function handle(request, { keys, rpc, log = () => {} }) {
+export async function handle(request, { keys, rpc, log = () => {}, adUnits = AD_UNITS, reward = REWARD }) {
   if (request.method !== 'GET') return reply(405, { error: 'GET only' });
   const parsed = parseCallback(request.url);
   if (!parsed) return reply(400, { error: 'not a signed AdMob callback' });
@@ -149,6 +164,11 @@ export async function handle(request, { keys, rpc, log = () => {} }) {
   if (!tx) return reply(400, { error: 'no transaction_id' });
   // AdMob's "Verify URL" test callback has no FastCompute user: nothing to pay, but it worked.
   if (!user || !UUID.test(user)) return reply(200, { status: 'ignored' });
+  const wrong = wrongAd(parsed.params, { adUnits, reward });
+  if (wrong) {
+    log(`refused a callback (${wrong}): ad unit ${adUnit}, reward ${parsed.params.reward_amount} ${parsed.params.reward_item}`);
+    return reply(400, { error: wrong });
+  }
   try {
     const result = await rpc('ssv_ad_reward', { p_transaction: tx, p_user: user, p_ad_unit: adUnit ?? null });
     return reply(200, { status: (result && result.status) || 'ok' });

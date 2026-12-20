@@ -8,8 +8,8 @@
 //
 // Writes <out>\NN-name.png plus report.json (console messages, layout warnings, checks).
 // Default out folder: %LOCALAPPDATA%\FastCompute\dev\ui-shots. Quits by itself; hard timeout 7 minutes (--timeout ms).
-// --only step1,step2 runs some steps only. Always include signed-out (it opens the page) and, for the signed-in
-// steps, sign-in: without them the run just waits for the hard timeout.
+// --only step1,step2 runs some steps only. Steps that don't open their own page need signed-out and, for the
+// signed-in steps, sign-in. --only backup-history --hidden checks both demo cards by itself, off screen.
 // --width/--height set the window size in CSS pixels (default 1100x760); --scale 2 saves sharper 2x screenshots;
 // --boxes also writes <name>.json per screenshot (visible buttons, inputs, headings, cards, labels and their boxes).
 const path = require('node:path');
@@ -23,7 +23,7 @@ const DEV_DIR = path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'A
 process.env.NODE_PATH = process.env.NODE_PATH || process.env.FASTCOMPUTE_DEPS || path.join(DEV_DIR, 'node_modules');
 Module._initPaths();
 
-const { registerSchemes, handleProtocol } = require('../app/main/protocol.js');
+const { registerSchemes, handleProtocol, setUiPermissions } = require('../app/main/protocol.js');
 const { METHOD_NAMES } = require('../app/shared/contract.js');
 
 const argv = process.argv.slice(2);
@@ -36,6 +36,7 @@ const WIDTH = Number(opt('width', 1100));
 const HEIGHT = Number(opt('height', 760));
 const HARD_TIMEOUT_MS = Number(opt('timeout', 420000));
 const ONLY = opt('only', '') ? new Set(opt('only', '').split(',')) : null;
+const HIDDEN = argv.includes('--hidden');
 // --scale 2: sharper screenshots (WIDTH x HEIGHT CSS pixels at 2x, e.g. --width 1280 --height 800 gives 2560x1600)
 const SCALE = Math.min(4, Math.max(1, Number(opt('scale', 1)) || 1));
 // --boxes: also <name>.json per screenshot: the visible buttons, inputs, headings, cards and labels with their boxes.
@@ -382,6 +383,13 @@ async function shot(name, note) {
     win.webContents.invalidate();
     await Promise.race([frames(), late(2000)]);
   }
+  // A hidden window can still have the loading screen in its compositor after requestAnimationFrame.
+  if (HIDDEN) {
+    for (let i = 0; i < 3; i++) {
+      await win.webContents.capturePage();
+      await sleep(45);
+    }
+  }
   await sleep(450);
   const img = await win.webContents.capturePage();
   const file = path.join(OUT, `${name}.png`);
@@ -486,6 +494,21 @@ async function agreeRules(shotName, note) {
   await waitShown('#btn-rules-agree');
   if (shotName) await shot(shotName, note);
   await click('#btn-rules-agree');
+}
+// V0.0.2.1: before a PC starts, "Desktop or Server?" (an Ubuntu on a PC that can make Ubuntu Server) and "Why are you
+// renting this?" come before the rules. Answers them (when they come); then the rules are next.
+async function answerAsks({ edition = 'desktop', reason = 'skip' } = {}) {
+  const shown = (sel) => `(() => { const el = document.querySelector(${q(sel)}); return !!el && el.getClientRects().length > 0; })()`;
+  await waitFor(`${shown('#edition-back')} || ${shown('#reason-skip')} || ${shown('#btn-rules-agree')}`, 'the questions before the rules');
+  if (await js(shown('#edition-back'))) {
+    await sleep(200);
+    await click(`#edition-${edition}`);
+    await waitFor(`${shown('#reason-skip')} || ${shown('#btn-rules-agree')}`, 'why are you renting this');
+  }
+  if (await js(shown('#reason-skip'))) {
+    await sleep(200);
+    await click(`#reason-${reason}`);
+  }
 }
 // Before a share is turned on: the host rules (Agree / Cancel).
 async function agreeHost(shotName, note) {
@@ -601,7 +624,9 @@ async function tour() {
     await setValue('#test-login-name', 'Jordan Lee');
     await click('#btn-test-login-go');
     await agreeTerms('minor');
-    await waitFor(`FC.state && FC.state.user && FC.state.user.name === 'Jordan Lee'`, 'added account is current', 10000);
+    // State arrives before the account-change render, which closes any open menu.
+    await waitFor(`FC.state.user?.name === 'Jordan Lee' && document.querySelector('#avatar-btn .account-row-name').textContent === 'Jordan Lee'`, 'added account is current');
+    await waitGone('#test-login-name');
     await waitGone('#switch-cover', 8000);
     await clearToasts();
     await click('#avatar-btn');
@@ -609,7 +634,7 @@ async function tour() {
     report.checks.switchRows = await js(`[...document.querySelectorAll('#account-switch-list .account-switch-row')].map((r) => r.textContent.trim())`);
     await shot('07b-account-switch', 'two accounts on this PC: switch back to Sam');
     await click('#account-switch-list .account-switch-row');
-    await waitFor(`FC.state && FC.state.user && FC.state.user.name === 'Sam Rivera'`, 'switched back to Sam', 10000);
+    await waitFor(`FC.state.user?.name === 'Sam Rivera' && document.querySelector('#avatar-btn .account-row-name').textContent === 'Sam Rivera'`, 'switched back to Sam');
     await waitGone('#switch-cover', 8000);
     report.checks.accountsAfterSwitch = await js(`FC.state.accounts.map((a) => a.name + (a.current ? ' (current)' : ''))`);
     await clearToasts();
@@ -664,6 +689,8 @@ async function tour() {
     await waitGone('#share-minipc-notice');
     await clearToasts();
     await scrollTo('#share-gpu-toggle');
+    // V0.0.2.1: this demo PC is Windows 11 Pro and the demo hub has a gpu_pro fee: "Windows 11 Pro bonus: you keep 60% ..."
+    report.checks.shareGpuPro = await js(`(() => { const p = document.getElementById('share-gpu-pro'); return p && !p.hidden ? p.textContent : null; })()`);
     await shot('11-share-storage-gpu', 'storage and GPU sections');
     await scrollTop();
   });
@@ -707,27 +734,42 @@ async function tour() {
     await click('label[for="rent-os-ubuntu2604"]');
     report.checks.rentFourChoices = await js(`[...document.querySelectorAll('#rent-os .os-choice')].map((c) => c.querySelector('.os-title').textContent
       + (c.querySelector('input').disabled ? ' (off)' : '') + (c.querySelector('input').checked ? ' (picked)' : '') + ': ' + c.querySelector('.os-sub').textContent)`);
+    await setValue('#rent-ram', '1');
+    if (!await js(`document.getElementById('rent-ram').value === '2' && document.querySelector('#rent-ram option[value="1"]').disabled`)) {
+      problem('Rent allowed a desktop-only host to start with 1 GB');
+    }
     await shot('15b-rent-four-choices', 'What kind of PC? Terminal, Ubuntu 24.04, 26.04 (picked) and 26.10 (getting ready)');
     await click('#rent-cancel');
     await waitGone('.dialog-backdrop');
-    await click('#rent-results .offer[data-kind="minipc"]:not(.is-offline) [data-act="rent"]');
+    await click('#rent-results .offer[data-offer="minipc-E5D2"] [data-act="rent"]');
     await waitShown('#rent-confirm');
     await js(`(() => { for (const [id, v] of [['rent-cores', '4'], ['rent-ram', '8']]) { const s = document.getElementById(id); s.value = v; s.dispatchEvent(new Event('change', { bubbles: true })); } })()`);
     await sleep(200);
     await shot('16-rent-dialog', 'rent a mini-PC: cores/RAM/disk dropdowns, backup, estimate');
-    // Ubuntu desktop needs 2 GB of RAM: picking it with 1 GB raises Memory to 2 GB.
+    // This host has a Server image too, so keep the renter's 1 GB selection.
     await setValue('#rent-ram', '1');
     await click('label[for="rent-os-ubuntu"]');
     report.checks.ubuntuChoice = await js(`({ os: document.getElementById('rent-os-ubuntu').checked, ram: document.getElementById('rent-ram').value,
       note: document.getElementById('rent-ram-note').textContent, oneGbOff: document.querySelector('#rent-ram option[value="1"]').disabled })`);
-    await shot('16a-rent-ubuntu', 'What kind of PC? Ubuntu desktop (Memory raised to 2 GB)');
-    // The FastCompute rules come before every PC start. Cancel keeps the rent dialog open.
+    if (report.checks.ubuntuChoice.ram !== '1' || report.checks.ubuntuChoice.oneGbOff) problem('Rent raised memory when Server fits');
     await click('#rent-confirm');
+    await waitShown('#edition-server');
+    if (!await js(`document.getElementById('edition-desktop').getAttribute('aria-disabled') === 'true'
+      && document.getElementById('edition-server').getAttribute('aria-disabled') !== 'true'`)) problem('Rent should offer only Server at 1 GB');
+    await shot('16a-rent-ubuntu', 'Ubuntu Server available with 1 GB, Desktop needs 2 GB');
+    await click('#edition-back');
+    await waitGone('#edition-back');
+    await setValue('#rent-ram', '2');
+    // The FastCompute rules come before every PC start (after "Desktop or Server?" and "Why are you renting this?").
+    // Cancel keeps the rent dialog open.
+    await click('#rent-confirm');
+    await answerAsks();
     await waitShown('#btn-rules-cancel');
     await click('#btn-rules-cancel');
     await waitGone('#btn-rules-cancel');
     report.checks.rulesCancelKeepsDialog = await js(`!!document.querySelector('#rent-confirm') && document.querySelector('#rent-confirm').getClientRects().length > 0`);
     await click('#rent-confirm');
+    await answerAsks();
     report.checks.rulesText = await js(`new Promise((r) => setTimeout(() => r({ title: (document.querySelector('.dialog-rules .dialog-title') || {}).textContent,
       bullets: [...document.querySelectorAll('#rules-text li')].map((li) => li.textContent) }), 300))`);
     await agreeRules('16b-rules', 'the FastCompute rules before the PC starts (Agree / Cancel)');
@@ -795,6 +837,7 @@ async function tour() {
       balance: document.getElementById('rent-balance').textContent })`);
     await shot('18b-rent-pay-with-hours', 'rent dialog: Pay with Bonus hours (no backup, host has 10 minutes)');
     await click('#rent-confirm');
+    await answerAsks();
     await agreeRules();
     await waitFor(`document.body.dataset.tab === 'mystuff'`, 'switch to My stuff');
     await waitFor(`document.querySelector('#mystuff-rentals [data-state="requested"]')`, 'request waiting', 5000);
@@ -869,7 +912,7 @@ async function tour() {
     report.checks.cartBadge = await js(`document.getElementById('cart-count').textContent`);
     report.checks.cartItems = await js(`[...document.querySelectorAll('#cart-items .cart-item')].map((c) => c.innerText.replace(/\\s+/g, ' '))`);
     await shot('33-cart', 'My cart: PC + graphics card + storage, totals, Assemble');
-    // 1 GB of memory: "Your computer is a bit small", and Ubuntu can not be picked.
+    // 1 GB of memory: the warning is about the desktop, not the server.
     const ram = await js(`document.querySelector('.cart-item[data-kind="pc"] select[id$="-ram"]').id`);
     await setValue(`#${ram}`, '1');
     await waitFor(`FC.state.cart.warnings.some((w) => w.level === 'warn')`, 'a warning');
@@ -897,15 +940,123 @@ async function tour() {
     report.checks.sysInfoOnHover = await js(`document.getElementById('sys-info').innerText.replace(/\\s+/g, ' ')`);
     await shot('35-cart-pick-system', 'Pick a system: 5 cards (Terminal, Alpine; Ubuntu 24.04, 26.04, 26.10), the info box, Keep my files');
     await click('#assemble-build');
-    await agreeRules();
+    // V0.0.2.1: this PC can make Ubuntu Server, so "Desktop or Server?" comes next (two big choices, Back).
+    await waitShown('#edition-server');
+    await sleep(250);
+    report.checks.editionChoices = await js(`[...document.querySelectorAll('#edition-pick .sys-card')].map((c) => c.innerText.replace(/\\s+/g, ' ')
+      + (c.getAttribute('aria-disabled') === 'true' ? ' (off)' : ''))`);
+    await shot('35b-cart-desktop-or-server', 'Desktop or Server? Desktop (windows, mouse and apps) or Server (just the terminal), Back');
+    // Back goes to Pick a system again, with Ubuntu 24.04 still picked.
+    await click('#edition-back');
+    await waitShown('#sys-terminal');
+    await sleep(250);
+    report.checks.backKeepsPick = await js(`document.getElementById('sys-ubuntu').getAttribute('aria-checked')`);
+    // Ubuntu 26.04 on a PC that is still making the full Ubuntu Desktop: "Light desktop for now".
+    await click('#sys-ubuntu2604');
+    await click('#assemble-build');
+    await waitShown('#edition-desktop');
+    await sleep(250);
+    report.checks.lightDesktopForNow = await js(`document.getElementById('edition-pick').innerText.replace(/\\s+/g, ' ')`);
+    await shot('35b2-cart-light-desktop-for-now', 'Desktop or Server? for Ubuntu 26.04: Light desktop for now (the full Ubuntu Desktop is still getting ready)');
+    await click('#edition-desktop');
+    // "Why are you renting this?": 4 big buttons and Skip; Gaming shows one short, honest tip.
+    await waitShown('#reason-gaming');
+    await sleep(250);
+    report.checks.reasonChoices = await js(`[...document.querySelectorAll('#reason-pick .sys-card')].map((c) => c.innerText.replace(/\\s+/g, ' '))`);
+    await shot('35c-cart-why-renting', 'Why are you renting this? AI training / AI use, Gaming, Video / 3D render, General, Skip');
+    await click('#reason-gaming');
+    report.checks.reasonTip = await js(`new Promise((r) => setTimeout(() => r([...document.querySelectorAll('#toasts .toast-text')].map((t) => t.textContent)), 300))`);
+    await waitShown('#checkout-summary');
+    const charges = report.checks.cartCharges = await js(`document.getElementById('checkout-summary').innerText`);
+    if (!['KaiBuilds: 44.00', 'nova_rigs: 50.00', '94.00 credits now and every 30 days', '15 minutes', '+25%', 'Stop each copy'].every((s) => charges.includes(s))) {
+      problem(`Cart: missing costs or renewal terms: ${charges}`);
+    }
+    await agreeRules('35e-cart-charges', 'Check the charges for both storage copies, PC and backup before agreeing');
     await waitFor(`document.body.dataset.tab === 'mystuff'`, 'My stuff');
     report.checks.cartEmptyAfter = await js(`FC.state.cart.items.length === 0`);
+    report.checks.assembledEdition = await js(`(FC.state.rentals.find((r) => r.kind === 'minipc' && r.computerId) || {}).edition || null`);
     await waitFor(`FC.state.rentals.some((r) => r.start && r.start.pct >= 35)`, 'start progress', 8000);
     await clearToasts();
     await shot('36-computer-starting', 'the new computer starting: one card, progress bar with the step');
     await waitFor(`(() => { const b = document.querySelector('#mystuff-rentals .computer [data-act="desktop"]'); return !!b && b.getClientRects().length > 0; })()`, 'computer ready', 15000);
     await clearToasts();
     await shot('37-computer-ready', 'ready: one computer card listing its parts, Open desktop');
+    if (!await js(`document.querySelectorAll('.computer [data-act="stop-copy"]').length === 2
+      && FC.state.rentals.filter(r => r.kind === 'storage' && r.storageRenewsAt).reduce((s,r) => s + r.spentCredits, 0) === 94`)) {
+      problem('Cart: the two paid copies do not match the confirmed quote');
+    }
+    await click('.computer [data-act="stop"]');
+    await waitShown('#btn-confirm-yes');
+    report.checks.stopWithStorage = await js(`document.querySelector('#dialog-layer .dialog-text').innerText`);
+    if (!report.checks.stopWithStorage.includes('renew every 30 days')) problem('Missing storage reminder when stopping the PC');
+    await click('#btn-confirm-yes');
+    await waitFor(`document.querySelectorAll('#mystuff-rentals .rental:not(.computer)[data-state="active"] [data-act="stop"]').length === 2`, 'both retained copies have stop buttons');
+    await shot('37a-storage-retained', 'Stopping the PC leaves two paid copies with independent controls');
+  });
+
+  await step('storage-review', async () => {
+    await open('cart');
+    await tab('cart');
+    await js('fcMock.debug.noStorageHosts(true)');
+    const before = await js('FC.state.user.credits');
+    await click('#cart-assemble');
+    await click('#assemble-build');
+    await answerAsks();
+    await agreeRules();
+    await waitShown('#mystuff-rentals [data-state="waiting"] [data-act="again"]');
+    await js('fcMock.debug.noStorageHosts(false)');
+    await click('#mystuff-rentals [data-state="waiting"] [data-act="again"]');
+    await click('#rent-confirm');
+    await waitShown('#checkout-summary');
+    if (await js('FC.state.user.credits') !== before) problem('Charged for waiting storage before approval');
+    report.checks.waitingQuote = await js(`document.getElementById('checkout-summary').innerText`);
+    if (!report.checks.waitingQuote.includes('90.00 credits now and every 30 days')) problem('Waiting storage did not show its new total');
+    await agreeRules();
+    await waitFor(`FC.state.rentals.filter(r => r.kind === 'storage' && r.storageRenewsAt).length === 2`, 'waiting storage replaced with two paid copies');
+    if (await js('FC.state.user.credits') !== before - 90) problem('Waiting storage charged a different total');
+  });
+
+  // V0.0.2.1: an Ubuntu Server (no desktop) in 1 GB of memory: Pick a system says only the Server fits, Desktop is off
+  // in "Desktop or Server?", Skip the reason, and My stuff shows "Ubuntu 24.04 Server" with Open terminal only.
+  await step('cart-server', async () => {
+    await open('fresh');
+    await tab('rent');
+    await waitFor(`document.querySelectorAll('#rent-results .offer').length > 5`, 'offers');
+    await click('#rent-results .offer[data-offer="minipc-E5D2"] [data-act="add"]');
+    await waitShown('#cart-add-confirm');
+    await setValue('#cart-add-cores', '2');
+    await setValue('#cart-add-ram', '1');
+    await setValue('#cart-add-disk', '20');
+    await click('#cart-add-confirm');
+    await waitGone('.dialog-backdrop');
+    await clearToasts();
+    await click('#tab-cart');
+    await waitFor(`document.body.dataset.tab === 'cart'`, 'My cart');
+    await click('#cart-assemble');
+    await waitShown('#assemble-anyway');
+    await click('#assemble-anyway');
+    await waitShown('#sys-terminal');
+    await sleep(250);
+    report.checks.serverOnlyCard = await js(`document.getElementById('sys-ubuntu').getAttribute('aria-disabled')`);
+    await click('#sys-ubuntu');
+    await sleep(150);
+    report.checks.serverOnlyInfo = await js(`document.getElementById('sys-info').innerText.replace(/\\s+/g, ' ')`);
+    await click('#assemble-build');
+    await waitShown('#edition-server');
+    await sleep(250);
+    report.checks.serverOnlyEdition = await js(`[...document.querySelectorAll('#edition-pick .sys-card')].map((c) => c.innerText.replace(/\\s+/g, ' ')
+      + (c.getAttribute('aria-disabled') === 'true' ? ' (off)' : '')).concat([...document.querySelectorAll('#edition-pick .dialog-note')].map((n) => n.textContent))`);
+    await shot('35d-cart-server-only', 'Desktop or Server? with 1 GB of memory: Desktop is off (needs 2 GB), Server fits');
+    await click('#edition-server');
+    await waitShown('#reason-skip');
+    await click('#reason-skip');
+    await agreeRules();
+    await waitFor(`document.body.dataset.tab === 'mystuff'`, 'My stuff');
+    await waitFor(`(() => { const c = document.querySelector('#mystuff-rentals .computer'); const b = c && c.querySelector('[data-act="terminal"]'); return !!b && b.getClientRects().length > 0; })()`, 'server ready', 15000);
+    await clearToasts();
+    report.checks.serverCard = await js(`(() => { const c = document.querySelector('#mystuff-rentals .computer'); const d = c.querySelector('[data-act="desktop"]');
+      return { text: c.innerText.split('\\n')[0], desktopButton: !!d && d.getClientRects().length > 0 }; })()`);
+    await shot('37b-computer-server-ready', 'an Ubuntu 24.04 Server computer ready: Open terminal, no Open desktop');
   });
 
   await step('cart-nopc', async () => {
@@ -952,15 +1103,23 @@ async function tour() {
   });
 
   await step('storage', async () => {
+    await open('fresh');
     await tab('rent');
     await click('#rent-cat-storage');
     await sleep(300);
-    await click('#rent-results .offer[data-kind="storage"]:not(.is-offline) [data-act="rent"]');
+    await click('#rent-results .offer[data-offer="storage-C4B8"] [data-act="rent"]');
     await waitShown('#rent-confirm');
+    const before = await js('FC.state.user.credits');
     await shot('20-rent-storage-dialog', 'rent storage dialog');
     await click('#rent-confirm');
+    await waitShown('#checkout-summary');
+    const quote = report.checks.directStorage = await js(`document.getElementById('checkout-summary').innerText`);
+    if (!['KaiBuilds: 22.00', 'nova_rigs: 25.00', '47.00 credits now and every 30 days'].every((s) => quote.includes(s))) {
+      problem(`Direct storage: wrong hosts or total: ${quote}`);
+    }
     await agreeRules();
     await waitFor(`document.body.dataset.tab === 'mystuff'`, 'My stuff');
+    if (await js('FC.state.user.credits') !== before - 47) problem('Direct storage charged a different total');
     await waitShown('#files-upload', 6000);
     for (let i = 1; i <= 3; i++) {
       await click('#files-upload');
@@ -1050,6 +1209,7 @@ async function tour() {
     await js(`window.fcMock.debug.failNext('rent.minipc', 'Not enough credits. Share your PC to earn more.')`);
     await click('#rent-results .offer[data-kind="minipc"]:not(.is-offline) [data-act="rent"]');
     await click('#rent-confirm');
+    await answerAsks();
     await agreeRules();
     await waitShown('.toast-error');
     await shot('31-error-toast', 'a failed call shows its error message');
@@ -1067,6 +1227,76 @@ async function tour() {
     await tab('mystuff');
     await shot('40-mystuff-empty', 'signed in, nothing rented or shared');
     await scrollTop();
+  });
+
+  await step('backup-history', async () => {
+    await open('fresh');
+    await tab('mystuff');
+    report.checks.backupHistory = await js(`(() => {
+      const pc = { kind: 'minipc', state: 'active', host: 'Test host', spec: { cores: 2, ramGb: 4, diskGb: 10 }, usage: {} };
+      const old = { at: '2026-12-15T10:00:00Z', diskReset: false };
+      const recent = { at: '2026-12-17T10:00:00Z', diskReset: true };
+      const render = (moved) => FC.tabs.mystuff.update({ ...FC.state, rentals: [
+        { ...pc, id: 'solo', backupHistory: moved ? [recent, old] : [] },
+        { ...pc, id: 'card', kind: 'gpu', computerId: 'group' },
+        { ...pc, id: 'brain', computerId: 'group', backupHistory: moved ? [old] : undefined },
+      ] });
+      const visible = () => [...document.querySelectorAll('#mystuff-rentals details')].filter(d =>
+        d.querySelector('summary').textContent.trim() === 'VM Backup History' && d.getClientRects().length);
+      render(false);
+      if (visible().length) throw new Error('Empty history is visible');
+      render(true);
+      const details = visible();
+      if (details.length !== 2 || details.filter(d => d.closest('.computer')).length !== 1)
+        throw new Error('Expected history on both rental cards');
+      const shown = details.map(d => {
+        const assembled = !!d.closest('.computer');
+        if (d.open) throw new Error('History must start collapsed');
+        d.querySelector('summary').click();
+        const rows = [...d.querySelectorAll('li')];
+        const expected = assembled ? [old] : [recent, old];
+        if (rows.length !== expected.length || rows.some((r, i) => !r.getClientRects().length ||
+          r.querySelector('time')?.dateTime !== expected[i].at || !r.querySelector('time').innerText || r.innerText.includes(pc.host) ||
+          !r.innerText.includes(expected[i].diskReset ? 'new disk' : 'original disk'))) throw new Error('Wrong history rows');
+        return { card: assembled ? 'assembled' : 'standalone', rows: rows.map(r => r.innerText) };
+      });
+      render(false);
+      if (visible().length || details.some(d => d.open)) throw new Error('Removed history is still visible or open');
+      // The fresh demo pushes an empty rental list while the screenshot is being painted.
+      const preview = () => {
+        render(true);
+        for (const d of visible()) d.open = true;
+      };
+      preview();
+      FC.live.add(preview);
+      return shown;
+    })()`);
+    await shot('41-mystuff-backup-history', 'VM Backup History on a standalone mini-PC and an assembled computer');
+    if (!report.shots.at(-1).audit?.texts?.some(t => t.text === 'VM Backup History')) problem('Backup history missing from preview');
+  });
+
+  await step('fullscreen', async () => {
+    await open('busy');
+    await tab('mystuff');
+    await click('#mystuff-rentals [data-state="active"] [data-act="desktop"]:not([hidden])');
+    await waitShown('#desktop-demo');
+    const full = `document.fullscreenElement === document.getElementById('desktop-layer')`;
+    const label = `document.getElementById('desktop-fullscreen').textContent.trim()`;
+    const enter = async () => {
+      await click('#desktop-fullscreen');
+      await waitFor(`${full} && ${label} === 'Exit full screen'`, 'desktop to enter full screen', 4000);
+      await waitFor(`document.getElementById('desktop-stage').offsetWidth === innerWidth && document.getElementById('desktop-stage').offsetHeight === innerHeight`,
+        'Ubuntu stage to fill the window');
+    };
+    await enter();
+    await shot('49x-desktop-fullscreen', 'Full desktop stage with the controls tucked away');
+    await click('#desktop-fullscreen');
+    await waitFor(`!document.fullscreenElement && ${label} === 'Full screen'`, 'desktop to exit full screen');
+    await enter();
+    await click('#desktop-close');
+    await waitGone('#desktop-layer');
+    await waitFor(`!document.fullscreenElement && ${label} === 'Full screen'`, 'Close to restore the window');
+    report.checks.desktopFullscreen = true;
   });
 
   await step('busy', async () => {
@@ -1261,6 +1491,59 @@ async function tour() {
     await waitGone('#block-layer', 20000);
     await waitShown('.dialog-whats-new #btn-whats-new-ok', 10000);
     report.checks.supportAfterUpdate = await js(`({ version: FC.state.app.version, support: FC.state.support.state, appInert: document.getElementById('app').inert })`);
+    await click('#btn-whats-new-ok');
+    await waitGone('.dialog-whats-new');
+  });
+
+  // Hub v15 "view only": this version can't rent or share any more, but the rest works. A calm banner with Update;
+  // renting, Add to cart, Assemble, Yes to a request and turning a share on are off (still shown); the share that is on
+  // is paused. Update looks for the new version first, then the usual update popup.
+  await step('view-only', async () => {
+    await open('viewonly');
+    await waitShown('#view-only #btn-view-only-update');
+    await clearToasts();
+    const home = report.checks.viewOnly = await js(`(() => { const yes = document.querySelector('#home-requests [data-act="accept"]');
+      const no = document.querySelector('#home-requests [data-act="deny"]');
+      return { text: document.getElementById('view-only-text').textContent, popup: !!document.querySelector('#block-layer:not([hidden])'),
+        appInert: !!document.getElementById('app').inert, yesOff: !!yes && yes.disabled, yesTitle: yes ? yes.title : null, noOn: !!no && !no.disabled }; })()`);
+    if (home.popup || home.appInert || !home.yesOff || !home.noOn) problem(`view only: Home is wrong: ${JSON.stringify(home)}`);
+    await shot('86a-view-only-home', "this version can't rent or share any more: a calm banner with Update; Yes to a request is off");
+    await tab('rent');
+    await waitFor(`document.querySelectorAll('#rent-results .offer').length > 0`, 'offers');
+    const rent = report.checks.viewOnlyRent = await js(`(() => { const all = (sel) => [...document.querySelectorAll(sel)].filter((b) => b.getClientRects().length);
+      const add = all('#rent-results [data-act="add"], #rent-recommended-list [data-act="add"]').filter((b) => !b.classList.contains('is-added'));
+      const now = all('#rent-results [data-act="rent"]');
+      return { add: add.length, addOff: add.every((b) => b.disabled), rentNow: now.length, rentNowOff: now.every((b) => b.disabled), title: add.length ? add[0].title : null }; })()`);
+    if (!rent.add || !rent.addOff || !rent.rentNow || !rent.rentNowOff) problem(`view only: Rent buttons are not all off: ${JSON.stringify(rent)}`);
+    await shot('86b-view-only-rent', 'Rent: the hosts still show; Add to cart and Rent now are off');
+    await rentView('share-pc');
+    const share = report.checks.viewOnlyShare = await js(`({ switches: [...document.querySelectorAll('#rent-pane-share-pc .switch')].map((b) => ({ id: b.id, on: b.getAttribute('aria-checked') === 'true', off: b.disabled, title: b.title })),
+      status: (document.getElementById('share-minipc-status') || {}).innerText || '', using: (document.getElementById('share-minipc-using') || {}).innerText || '' })`);
+    if (!share.switches.length || share.switches.some((x) => x.on === x.off) || !/Paused/.test(share.status)) problem(`view only: Share is wrong: ${JSON.stringify(share)}`);
+    await shot('86c-view-only-share', 'Share: the share that is on is paused (the person using it goes on); the others can not be turned on');
+    await tab('cart');
+    await waitShown('#cart-assemble');
+    const cart = report.checks.viewOnlyCart = await js(`({ off: document.getElementById('cart-assemble').disabled, title: document.getElementById('cart-assemble').title })`);
+    if (!cart.off) problem('view only: Assemble is not off');
+    await shot('86d-view-only-cart', 'My cart: the cart still works, Assemble is off');
+    await click('#btn-wallet');
+    await waitShown('#wallet-credits');
+    await waitFor(`!/Loading/.test(document.getElementById('wallet-history').textContent)`, 'wallet history');
+    await clearToasts();
+    await shot('86e-view-only-wallet', 'the wallet works as usual');
+    await click('#wallet-close');
+    await waitGone('.dialog-backdrop');
+    // No update was found yet: Update looks for it, then shows the usual popup (someone uses this PC: "Update now" stops
+    // their PC). Installing it ends view only.
+    await click('#btn-view-only-update');
+    await waitShown('.dialog-update #btn-update-now', 10000);
+    report.checks.viewOnlyUpdate = await js(`document.querySelector('.dialog-update .dialog-title').textContent`);
+    await shot('86f-view-only-update', 'Update finds the new version: the usual update popup');
+    await click('#btn-update-now');
+    await waitShown('.dialog-whats-new #btn-whats-new-ok', 20000);
+    const after = report.checks.viewOnlyAfterUpdate = await js(`({ version: FC.state.app.version, blocked: FC.state.rentShareBlocked, banner: !document.getElementById('view-only').hidden,
+      assembleOff: document.getElementById('cart-assemble').disabled })`);
+    if (after.blocked || after.banner || after.assembleOff) problem(`view only: still on after the update: ${JSON.stringify(after)}`);
     await click('#btn-whats-new-ok');
     await waitGone('.dialog-whats-new');
   });
@@ -1469,12 +1752,13 @@ async function tour() {
       report.checks.bootLines = await js(`document.getElementById('boot-screen-text').textContent.split('\\n').length`);
       report.checks.bootEta = await js(`document.getElementById('boot-eta').textContent`);
       report.checks.bootFree = await js(`document.getElementById('boot-free').textContent`);
-      await shot('91-boot-screen', 'Alpine starting: progress, time left, free note, its screen');
+      if (!report.checks.bootFree.includes('15 minutes')) problem('Boot screen omitted the billing cutoff');
+      await shot('91-boot-screen', 'Alpine starting: progress, time left, billing cutoff, its screen');
       await bootPage('demo-ubuntu', 4);
       report.checks.bootUbuntuEta = await js(`document.getElementById('boot-eta').textContent`);
       report.checks.bootUbuntuDetail = await js(`document.getElementById('boot-detail').textContent`);
       report.checks.bootUbuntuChoices = await js(`[document.getElementById('boot-alpine'), document.getElementById('boot-cancel')].map((b) => !b.hidden)`);
-      await shot('92-boot-ubuntu-setup', 'Ubuntu: the host downloads Ubuntu (one time): real MB, Use Alpine instead, Cancel (free)');
+      await shot('92-boot-ubuntu-setup', 'Ubuntu: the host downloads Ubuntu (one time): real MB, Use Alpine instead, Cancel computer');
       await bootPage('demo-ubuntu', 8);
       report.checks.bootUbuntuInstalling = await js(`document.getElementById('boot-detail').textContent`);
       await shot('92a-boot-ubuntu-installing', 'Ubuntu: the host sets Ubuntu up: parts installed, its setup screen');
@@ -1530,6 +1814,7 @@ app.whenReady().then(async () => {
   win.setMenu(null);
   fitContent(WIDTH, HEIGHT);
   const wc = win.webContents;
+  setUiPermissions(wc.session, () => wc);
   wc.on('console-message', (...args) => {
     const e = args[0];
     const d = e && typeof e.message === 'string' ? e : { level: args[1], message: args[2], lineNumber: args[3], sourceId: args[4] };
@@ -1548,7 +1833,7 @@ app.whenReady().then(async () => {
     problem(`page tried to open ${url}`);
     return { action: 'deny' };
   });
-  win.showInactive();
+  if (!HIDDEN) win.showInactive();
 
   await tour();
   report.checks.emojiOnScreen = report.shots.filter((s) => s.audit && s.audit.emoji && s.audit.emoji.length).map((s) => s.name);

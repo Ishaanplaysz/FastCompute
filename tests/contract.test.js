@@ -8,6 +8,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const http = require('node:http');
 const path = require('node:path');
+const { execFileSync } = require('node:child_process');
 const { EventEmitter } = require('node:events');
 
 // legal.licenses would read every package's license text (seconds); here it only has to be reached.
@@ -108,9 +109,11 @@ test('every event the engine sends is one the app window forwards, and every doc
 
 // ---------------------------------------------------------------- the control server
 
-function request(port, { method = 'GET', path: urlPath = '/', headers = {}, body } = {}) {
+// to: where the control server listens ({ pipe } on Windows, { port } elsewhere).
+function request(to, { method = 'GET', path: urlPath = '/', headers = {}, body } = {}) {
   return new Promise((resolve, reject) => {
-    const req = http.request({ host: '127.0.0.1', port, method, path: urlPath, headers }, (res) => {
+    const where = to.pipe ? { socketPath: to.pipe } : { host: '127.0.0.1', port: to.port };
+    const req = http.request({ ...where, method, path: urlPath, headers }, (res) => {
       if (res.headers['content-type'] === 'text/event-stream') {
         resolve({ status: res.statusCode, res });
         return;
@@ -139,34 +142,70 @@ class FakeEngine extends EventEmitter {
   }
 }
 
-async function startControl(t, engine) {
+async function startControl(t, engine, options = {}) {
   const file = path.join(ROOT, `control-${Math.random().toString(16).slice(2)}.json`);
-  const control = startControlServer({ engine, file });
+  const control = startControlServer({ engine, file, ...options });
   t.after(() => control.close());
-  const { port, token } = await control.ready;
-  return { control, file, port, token, auth: { authorization: `Bearer ${token}` } };
+  const to = await control.ready;
+  return { control, file, to, token: to.token, auth: { authorization: `Bearer ${to.token}` } };
 }
 
-test('the control server writes where it listens, and answers only callers with its token on 127.0.0.1', async (t) => {
+test('the control server writes where it listens, and answers only callers with its token', async (t) => {
   const engine = new FakeEngine();
   const a = await startControl(t, engine);
   const b = await startControl(t, engine);
   const saved = JSON.parse(fs.readFileSync(a.file, 'utf8'));
-  assert.deepEqual(saved, { port: a.port, token: a.token, pid: process.pid });
+  if (process.platform === 'win32') {
+    // A named pipe, never a TCP port: low-rights programs can read control.json and open ports, not write to the pipe.
+    assert.match(a.to.pipe, /^\\\\\.\\pipe\\fastcompute-[A-Za-z0-9_-]+-[0-9a-f]{32}$/);
+    assert.notEqual(a.to.pipe, b.to.pipe, 'a new pipe every start');
+    assert.deepEqual(saved, { pipe: a.to.pipe, token: a.token, pid: process.pid });
+  } else {
+    assert.deepEqual(saved, { port: a.to.port, token: a.token, pid: process.pid });
+  }
   assert.ok(a.token.length >= 32);
   assert.notEqual(a.token, b.token, 'a new token every start');
 
   const call = { method: 'POST', path: '/call', body: { method: 'app.getState' } };
   for (const headers of [{}, { authorization: 'Bearer wrong' }, { authorization: a.token }, { authorization: `Bearer ${b.token}` }]) {
-    assert.equal((await request(a.port, { ...call, headers })).status, 403, JSON.stringify(headers));
-  }
-  // A web page that points its own name at 127.0.0.1 (DNS rebinding) sends its own Host header.
-  for (const host of [`localhost:${a.port}`, `evil.example:${a.port}`, '127.0.0.1']) {
-    assert.equal((await request(a.port, { ...call, headers: { ...a.auth, host } })).status, 403, host);
+    assert.equal((await request(a.to, { ...call, headers })).status, 403, JSON.stringify(headers));
   }
   assert.deepEqual(engine.calls, [], 'nothing reached the engine');
-  assert.equal((await request(a.port, { ...call, headers: a.auth })).status, 200);
-  assert.equal((await request(a.port, { method: 'GET', path: '/call', headers: a.auth })).status, 404);
+  assert.equal((await request(a.to, { ...call, headers: a.auth })).status, 200);
+  assert.equal((await request(a.to, { method: 'GET', path: '/call', headers: a.auth })).status, 404);
+
+  // Without a pipe (not Windows): 127.0.0.1 only, and a web page that points its own name at 127.0.0.1 (DNS rebinding)
+  // sends its own Host header.
+  const tcp = await startControl(t, engine, { usePipe: false });
+  assert.deepEqual(JSON.parse(fs.readFileSync(tcp.file, 'utf8')), { port: tcp.to.port, token: tcp.token, pid: process.pid });
+  for (const host of [`localhost:${tcp.to.port}`, `evil.example:${tcp.to.port}`, '127.0.0.1']) {
+    assert.equal((await request(tcp.to, { ...call, headers: { ...tcp.auth, host } })).status, 403, host);
+  }
+  assert.equal(engine.calls.length, 1, 'nothing more reached the engine');
+  assert.equal((await request(tcp.to, { ...call, headers: tcp.auth })).status, 200);
+});
+
+// QEMU runs mini-PCs with low rights: if a renter broke out of one, they could read control.json (low rights can read
+// files) but must not be able to use the app's control server. A copy of PowerShell labelled Low runs with low rights.
+test('a low-rights program can not open the control pipe; a normal one can', { skip: process.platform !== 'win32' && 'Windows only' }, async (t) => {
+  const engine = new FakeEngine();
+  const { to } = await startControl(t, engine);
+  const ps = path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const lowPs = path.join(fs.mkdtempSync(path.join(ROOT, 'low-')), 'powershell.exe');
+  fs.copyFileSync(ps, lowPs);
+  execFileSync('icacls', [lowPs, '/setintegritylevel', 'Low'], { windowsHide: true });
+  // Says whether it runs with low rights (S-1-16-4096: the Low label), then opens the pipe to read AND write (an HTTP
+  // request needs both).
+  const script = `$low = [bool]((whoami /groups) -match 'S-1-16-4096')
+$p = New-Object IO.Pipes.NamedPipeClientStream('.', '${to.pipe.slice('\\\\.\\pipe\\'.length)}', [IO.Pipes.PipeDirection]::InOut)
+try { $p.Connect(5000); $r = 'connected' } catch { $r = $_.Exception.GetBaseException().GetType().Name } finally { $p.Dispose() }
+"low=$low $r"`;
+  const run = (exe) => execFileSync(exe, ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], {
+    encoding: 'utf8', windowsHide: true, timeout: 60_000,
+  }).trim();
+  assert.equal(run(lowPs), 'low=True UnauthorizedAccessException');
+  assert.equal(run(ps), 'low=False connected');
+  assert.deepEqual(engine.calls, []);
 });
 
 test('the control server runs only allowlisted methods and returns results and errors as JSON', async (t) => {
@@ -175,8 +214,8 @@ test('the control server runs only allowlisted methods and returns results and e
     if (method === 'notices.dismiss') return undefined;
     return { method, params };
   });
-  const { port, auth } = await startControl(t, engine);
-  const call = (body) => request(port, { method: 'POST', path: '/call', headers: auth, body });
+  const { to, auth } = await startControl(t, engine);
+  const call = (body) => request(to, { method: 'POST', path: '/call', headers: auth, body });
 
   assert.deepEqual((await call({ method: 'market.list', params: { kind: 'gpu' } })).json, { result: { method: 'market.list', params: { kind: 'gpu' } } });
   assert.deepEqual((await call({ method: 'app.getState' })).json, { result: { method: 'app.getState', params: {} } });
@@ -186,14 +225,14 @@ test('the control server runs only allowlisted methods and returns results and e
     assert.deepEqual((await call({ method })).json, { error: `unknown method ${method}` }, String(method));
   }
   assert.deepEqual(engine.calls.map(([m]) => m), ['market.list', 'app.getState', 'notices.dismiss', 'rental.end']);
-  const bad = await request(port, { method: 'POST', path: '/call', headers: auth, body: '{"method":' });
+  const bad = await request(to, { method: 'POST', path: '/call', headers: auth, body: '{"method":' });
   assert.equal(bad.status, 400);
 });
 
 test('the control server streams the engine events by name, and stops when closed', async (t) => {
   const engine = new FakeEngine();
-  const { control, port, auth } = await startControl(t, engine);
-  const { status, res } = await request(port, { path: '/events', headers: auth });
+  const { control, to, auth } = await startControl(t, engine);
+  const { status, res } = await request(to, { path: '/events', headers: auth });
   assert.equal(status, 200);
   res.setEncoding('utf8');
   let text = '';

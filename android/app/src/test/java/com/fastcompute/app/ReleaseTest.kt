@@ -5,6 +5,7 @@ import com.fastcompute.app.data.HelpDoc
 import com.fastcompute.app.data.HubInfo
 import com.fastcompute.app.data.Notice
 import com.fastcompute.app.data.OutOfSupportException
+import com.fastcompute.app.data.TooOldToRentShareException
 import com.fastcompute.app.data.UpdateManifest
 import com.fastcompute.app.data.Updates
 import org.json.JSONObject
@@ -42,9 +43,37 @@ class ReleaseTest {
         assertFalse(info.outOfSupport("0.0.1.5"))
         assertFalse(HubInfo(8, "0.0.1.4", null, null, null).outOfSupport("0.0.1.4"))
         val msg = "This version of FastCompute (V0.0.1.3) is out of support. Please update to the newest version (V0.0.1.4) to keep using FastCompute: https://x"
-        assertEquals(msg, OutOfSupportException.from(msg, null)!!.message)
+        assertEquals(msg, OutOfSupportException.from(msg, null)!!.detail)
         assertNotNull(OutOfSupportException.from("anything", "out_of_support"))
         assertNull(OutOfSupportException.from("please agree to the Terms first", null))
+    }
+
+    @Test
+    fun versionsBetweenMinAndActiveMinAreViewOnly() {
+        val info = HubInfo.parse(JSONObject("""{"hub":15,"latest":"0.0.2.1","min":"0.0.1.9","active_min":"0.0.2.1","download":"https://x"}"""))
+        assertEquals("0.0.2.1", info.activeMin)
+        // V0.0.2.0 is still served (sign-in, wallet, updates) but can't rent, share or earn from ads.
+        assertFalse(info.outOfSupport("0.0.2.0"))
+        assertTrue(info.tooOldToRentShare("0.0.2.0"))
+        assertFalse(info.tooOldToRentShare("0.0.2.1"))
+        assertFalse(info.tooOldToRentShare("V0.0.2.10"))
+        // Older than min: the hard block, which the app shows instead.
+        assertTrue(info.outOfSupport("0.0.1.8"))
+        // Hubs without active_min, or active_min null (= the same as min): nothing is view only.
+        assertFalse(HubInfo.parse(JSONObject("""{"hub":14,"latest":"0.0.2.0","min":"0.0.1.9"}""")).tooOldToRentShare("0.0.1.9"))
+        assertFalse(HubInfo.parse(JSONObject("""{"hub":15,"latest":"0.0.2.1","min":"0.0.1.9","active_min":null}""")).tooOldToRentShare("0.0.1.9"))
+        assertFalse(HubInfo(8, "0.0.1.4", "0.0.1.4", null, null).tooOldToRentShare("0.0.1.4"))
+        // A refused call: the hub's hint, or its words (in case a hub drops hints). Not "out of support".
+        val words = "This version of FastCompute (V0.0.2.0) can't rent or share any more. Please update to V0.0.2.1 to rent and share again."
+        val adWords = "This version of FastCompute (V0.0.2.0) can't rent, share or earn credits from ads any more. Please update to V0.0.2.1 to use them again."
+        assertEquals(words, TooOldToRentShareException.from(words, null)!!.message)
+        assertEquals(adWords, TooOldToRentShareException.from(adWords, null)!!.message)
+        assertNotNull(TooOldToRentShareException.from("anything", "too_old_to_rent_share"))
+        assertNull(TooOldToRentShareException.from("not enough credits", null))
+        assertNull(TooOldToRentShareException.from("You can't rent your own PC. Its share is not on the market any more.", null))
+        assertNull(TooOldToRentShareException.from("This version of FastCompute (V0.0.1.3) is out of support.", "out_of_support"))
+        assertNull(OutOfSupportException.from(words, "too_old_to_rent_share"))
+        assertNull(OutOfSupportException.from(adWords, "too_old_to_rent_share"))
     }
 
     private val manifest = """{"app":"FastCompute","version":"0.0.1.5","tag":"V0.0.1.5","released":"2026-12-07","minSupported":"0.0.1.4",
@@ -74,6 +103,9 @@ class ReleaseTest {
     @Test
     fun updatesAreOfferedOnlyWhenNewerAndTheHubIsReady() {
         val m = UpdateManifest.parse(manifest)!!
+        assertEquals("0.0.1.5", m.androidVersion)
+        assertEquals(m.androidVersion, m.hubVersion)
+        assertEquals("Faster sign-in.", m.notes)
         assertEquals("FastCompute-V0.0.1.5.apk", m.androidFile)
         assertEquals(105, m.androidVersionCode)
         assertEquals("https://github.com/Ishaanplaysz/FastCompute/releases/download/V0.0.1.5/FastCompute-V0.0.1.5.apk", Updates.downloadUrl(m))
@@ -89,6 +121,39 @@ class ReleaseTest {
     }
 
     @Test
+    fun androidUpdateUsesItsOwnVersionWithoutBypassingHubCompatibility() {
+        val raw = manifest.replace("\"versionCode\":105", "\"versionName\":\"0.2.0\",\"versionCode\":20000,\"notes\":\"Phone changes.\"")
+        val update = UpdateManifest.parse(raw)!!
+        assertEquals("0.2.0", update.androidVersion)
+        assertEquals("Phone changes.", update.notes)
+        assertTrue(UpdateManifest.shouldOffer(update, installedCode = 201, hubLatest = "0.0.1.5"))
+        assertFalse(UpdateManifest.shouldOffer(update, installedCode = 201, hubLatest = "0.0.1.4"))
+        assertFalse(UpdateManifest.shouldOffer(update, installedCode = 20000, hubLatest = "0.0.1.6"))
+    }
+
+    @Test
+    fun pcPatchOffersAMissedPhoneReleaseOnlyToOlderPhonesWhenTheHubSupportsIt() {
+        val patch = JSONObject(manifest).put("version", "0.0.2.9").put("tag", "V0.0.2.9").put("notes", "PC only.")
+        val a = patch.getJSONObject("android").put("version", "0.2.0").put("versionCode", 20000)
+            .put("hubVersion", "0.0.2.1").put("notes", "Phone changes.").put("file", "FastCompute-V0.2.0.apk")
+        val update = UpdateManifest.parse(patch.toString())!!
+        assertEquals("0.2.0", update.androidVersion)
+        assertEquals("Phone changes.", update.notes)
+        assertTrue(Updates.downloadUrl(update).endsWith("/V0.0.2.9/FastCompute-V0.2.0.apk"))
+        assertTrue(UpdateManifest.shouldOffer(update, installedCode = 201, hubLatest = "0.0.2.1"))
+        assertFalse(UpdateManifest.shouldOffer(update, installedCode = 201, hubLatest = "0.0.2.0"))
+        assertFalse(UpdateManifest.shouldOffer(update, installedCode = 20000, hubLatest = "0.0.2.9"))
+        a.remove("notes")
+        assertNull(UpdateManifest.parse(patch.toString())!!.notes)
+        a.put("versionCode", 4_294_987_296L)
+        assertNull(UpdateManifest.parse(patch.toString()))
+        a.put("versionCode", 20000).remove("hubVersion")
+        assertNull(UpdateManifest.parse(patch.toString()))
+        a.put("hubVersion", "0.0.2.1").remove("version")
+        assertNull(UpdateManifest.parse(patch.toString()))
+    }
+
+    @Test
     fun noticesArePlainTextForThisVersionOnly() {
         val raw = """{"notices":[
             {"id":"a","level":"warn","text":"Sign-in is slow <b>today</b>."},
@@ -101,6 +166,9 @@ class ReleaseTest {
         assertEquals("Sign-in is slow today.", list[0].text)
         assertTrue(list[0].warn)
         assertEquals(emptyList<Notice>(), Notice.parseList("not json", "0.0.1.4"))
+        val scoped = """{"notices":[{"id":"pc","text":"Compatible build","from":"${BuildConfig.HUB_VERSION}","to":"${BuildConfig.HUB_VERSION}"},
+            {"id":"wrong","text":"Mobile number in a PC range","from":"${BuildConfig.VERSION_NAME}","to":"${BuildConfig.VERSION_NAME}"}]}"""
+        assertEquals(listOf("pc"), Notice.parseList(scoped).map { it.id })
     }
 
     @Test

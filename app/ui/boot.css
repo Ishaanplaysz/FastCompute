@@ -19,11 +19,11 @@ body.boot-page:has(.boot-progress.is-failed) { background: radial-gradient(120% 
 .boot-sub:empty { display: none; }
 
 /* How far it is: one card with the step, a big percent, the bar, the time left and the two ways out */
-.boot-status { display: flex; flex-direction: column; gap: 10px; padding: 16px 18px; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); box-shadow: var(--shadow-sm); }
+.boot-status { display: flex; flex-direction: column; gap: 10px; padding: 16px 18px; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); box-shadow: var(--shadow-card); }
 .boot-step-row { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; font-size: var(--text-lg); }
 .boot-step { min-width: 0; font-weight: 600; overflow-wrap: anywhere; }
 .boot-pct { flex: none; font-family: var(--font-display); font-size: var(--text-xl); font-weight: 600; line-height: 1.2; font-variant-numeric: tabular-nums; color: var(--fg); }
-.boot-progress { height: 12px; border-radius: 6px; background: var(--border-muted); box-shadow: inset 0 1px 2px rgba(1, 4, 9, 0.45); }
+.boot-progress { height: 12px; border-radius: 6px; background: rgba(240, 246, 252, 0.08); box-shadow: inset 0 1px 2px rgba(1, 4, 9, 0.45); }
 .boot-progress .progress-fill { background: linear-gradient(90deg, var(--accent-emphasis), var(--accent)); box-shadow: 0 0 10px rgba(68, 147, 248, 0.35); }
 .boot-progress.is-done .progress-fill { background: var(--success); box-shadow: 0 0 10px rgba(63, 185, 80, 0.35); }
 .boot-progress.is-failed .progress-fill { background: var(--danger); box-shadow: none; }
@@ -35,9 +35,11 @@ body.boot-page:has(.boot-progress.is-failed) { background: radial-gradient(120% 
 .boot-free { margin: 0; padding: 10px 14px 10px 16px; border: 1px solid var(--success-muted); border-radius: var(--radius-md); background: var(--success-subtle); box-shadow: inset 3px 0 0 var(--success); color: var(--fg); font-size: 15px; }
 .boot-problem { padding: 10px 14px 10px 16px; border: 1px solid var(--danger-muted); border-radius: var(--radius-md); background: var(--danger-subtle); box-shadow: inset 3px 0 0 var(--danger); color: var(--fg); font-size: 15px; overflow-wrap: anywhere; }
 .boot-login { padding: 10px 14px; border-color: var(--border); border-radius: var(--radius-md); background: var(--surface); }
+/* Windows high contrast drops shadows: the green and red stripes come back as a thick left edge */
+@media (forced-colors: active) { .boot-free, .boot-problem { border-left-width: 4px; } }
 
 /* The computer's screen (text only). The waiting message sits in the middle. */
-.boot-screen { flex: 1 1 auto; min-height: 120px; overflow: auto; box-sizing: border-box; padding: 14px 16px; border: 1px solid var(--border-muted); border-radius: var(--radius-lg); background: #010409; box-shadow: inset 0 1px 0 rgba(240, 246, 252, 0.03), var(--shadow-sm); }
+.boot-screen { flex: 1 1 auto; min-height: 120px; overflow: auto; box-sizing: border-box; padding: 14px 16px; border: 1px solid var(--border-muted); border-radius: var(--radius-lg); background: var(--inset); box-shadow: inset 0 1px 0 rgba(240, 246, 252, 0.03), var(--shadow-sm); }
 .boot-screen:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 .boot-screen:has(> .boot-screen-wait:not([hidden])) { display: flex; align-items: center; justify-content: center; text-align: center; }
 .boot-screen-text { margin: 0; font: 14px/1.45 var(--mono); color: #d0d7de; white-space: pre-wrap; overflow-wrap: anywhere; }

@@ -2,7 +2,10 @@
 
 ## How versions work
 
-- A version has four numbers, like `0.0.1.4`. Its GitHub tag is `V` + the version: `V0.0.1.4`.
+- A **PC** version has four numbers, like `0.0.1.4`. Its GitHub tag is `V` + the version: `V0.0.1.4`.
+- Android has its own three-number version. Phone **0.2.0** uses APK code **20000** and speaks hub version
+  **0.0.2.1**. After this transition, only a new major PC series can introduce a new phone build.
+  PC patches keep the identical APK available; someone who already installed it sees no update.
 - The hub serves every version from `min_app` (the first version of the current big Alpha series, see Version numbers)
   up to the newest (`latest_app`). Anything older is out of support: it asks people to update before they can use
   FastCompute.
@@ -25,24 +28,29 @@ completely safe workspace (see `SECURITY.md` and `legal/terms.txt`).
 
 - Numbers may skip (for example V0.0.2.4 straight to V0.0.2.9): the jump tells people several builds were made and bugs
   were fixed on the way. The app, the hub and the Android versionCode only compare numbers, so a gap is fine.
-- A big Alpha update (like V0.0.2.0) starts a series. Every version of that series keeps working until the next big
-  Alpha update comes, so `min_app` stays at the series' first version (0.0.2.0 for every 0.0.2.x), except versions we
-  turn off for good on purpose (for example a broken one). The hub only has a lowest version (`min_app`) today, so
-  turning off one version in the middle of a series needs a block list (still to build).
+- **The newest two versions rule (owner's decision, 16 Dec 2026):** only the newest two versions can rent and share
+  (`hub_meta.active_min_app` = the second-newest version; `hub_info.active_min`). Older versions down to `min_app`
+  are view-only: they still open, sign in, show the wallet, ledger and inbox and can update, but `create_rental`,
+  turning a share on (`upsert_offer`) and accepting a rental request (`answer_rental_request`) refuse them with hint
+  `too_old_to_rent_share` ("This version of FastCompute (V…) can't rent or share any more. Please update to V… to rent
+  and share again."). Their running rentals finish normally and their offers leave the lists. Apps from V0.0.2.1 show
+  a banner with an Update button; older apps just show that message when they try. `min_app` stays the hard block
+  ("out of support"): 0.0.1.7 from V0.0.2.1 on (the first public Alpha). With every new version, raise
+  `active_min_app` to the previous one (at V0.0.2.1: `active_min_app` 0.0.2.0).
 
 ## Release steps
 
-1. Bump the version in `package.json` (`"version"`) and in `android/app/build.gradle.kts` (`appVersion`).
+1. Bump the PC version in `package.json`. Leave `android/release.json` untouched on PC-only patches.
 2. Bump the Release block near the end of `supabase/setup.sql`: `latest_app` = the new version, `min_app` = the oldest
    version that should still work (see Version numbers above; and `hub_version` + 1 when the hub changed).
 3. Write `release-notes/V<version>.txt`: short lines, simple words.
 4. Build the installer: `node scripts\dev.mjs node scripts\build-installer.js`
-   (makes `%LOCALAPPDATA%\FastCompute\installer\output\FastCompute-Setup-V<version>.exe`).
-5. Build the signed APK: in `android`, `.\gradlew.bat assembleRelease` (needs
-   `release-keys\android-signing.properties`; makes `FastCompute-V<version>.apk` under
-   `%LOCALAPPDATA%\FastCompute\android-build\app\outputs\apk\release`).
+   (makes `%LOCALAPPDATA%\FastCompute\installer\output\FastCompute-Setup-V<version>.exe`). From V0.0.2.1 it also puts
+   in the tamper lock (see [Tamper lock](#tamper-lock)) and stops if the lock's self-test fails.
+5. **PC-only patch:** skip the Android build. **New phone release:** follow [Android](#android) below.
 6. Commit and push everything. The release tag is made from `main`, and the hub update runs the tag's `setup.sql`.
-7. `node scripts\dev.mjs node scripts\release.js`. It checks the Release block, copies the files to
+7. `node scripts\dev.mjs node scripts\release.js` (add the [Android](#android) arguments only for a new APK or
+   an archive in another folder). It checks the Release block, copies the files to
    `%LOCALAPPDATA%\FastCompute\release\V<version>`, writes and signs `latest.json`, writes `SHA256SUMS.txt` and
    prints a `gh release create ...` command. It also keeps `shipped-files-V<version>.json` there (not uploaded):
    `make-hotfix.js --changed` needs it for hotfixes of this version (see [Hotfixes](#hotfixes)).
@@ -121,6 +129,36 @@ notice and stays; a broken one is taken back out). Before uploading a real hotfi
 `... hotfix-e2e.js <FastCompute-Setup-V<version>.exe> --real <the hotfix-out folder>` (the signed hotfix from step 3
 goes in on a test copy, every file matches, its notes show and it stays).
 
+## Tamper lock
+
+
+- `build-installer.js` lists every file of the build with its size and SHA-256 (not `images\`, `vendor\downloads\`,
+  the uninstaller, the setup's icon, `fc-files.txt` and FastCompute.exe itself: they change by themselves) and puts that
+  list, the update key and the lock's code
+  (`app/guard/guard.js`, `check.js`, `child.js`) into `resources\app.asar`. FastCompute.exe gets the hash of
+  app.asar and Electron's fuses: it checks app.asar before it runs it, only starts the app from app.asar, and ignores
+  `NODE_OPTIONS` and `--inspect`. (`RunAsNode` stays on for the `fc` command.) The build then runs
+  `FastCompute.exe --fc-self-test=<file>` on the staged app and stops if a single file is off.
+- In the app, every file Node loads (main process, engine, local test hub) must match the list, files from outside the
+  app can't be loaded, every file a window gets (`fc://`) is checked first, the preloads and the GPU and relay windows
+  are checked at the start, and 20 seconds after every start (then every 6 hours) every file is checked again in the
+  background, with no extra files in the program code or in Tor/QEMU. `--remote-debugging-port`, `--inspect`,
+  `--js-flags` and similar switches are refused.
+- Anything wrong: "FastCompute can't open", with the download link, and the app closes (exit code 86). Why is in
+  `%LOCALAPPDATA%\FastCompute\logs\tamper-lock.log`.
+- Hotfixes still work: the engine keeps the signed `hotfix.json` and its signature with the download, the start keeps
+  them in `hotfix\signed\<n>` while the hotfix is in use, and the lock accepts a changed file only if a list signed
+  with the update key (the key inside app.asar, not one from `config.json`) names exactly those bytes.
+- The two build-only tools (@electron/asar, resedit) are pinned in `scripts/build-tools/package-lock.json` and
+  installed into `%LOCALAPPDATA%\FastCompute\build-tools` by the build itself.
+- Test it on an installed copy (about 5 minutes): `node scripts\dev.mjs node scripts\hotfix-e2e.js
+  <FastCompute-Setup-V<version>.exe> --tamper` (changed engine, main, window and preload files, an extra file, a
+  changed app.asar and a debugging switch are all refused; NODE_OPTIONS code never runs; put back, it opens again).
+  The normal `hotfix-e2e.js` run checks that signed hotfixes still go in.
+- Its limits: it stops people who change the app's files. It can't stop someone who patches FastCompute.exe itself,
+  runs the engine with their own Node, or talks to the hub directly, so the hub must never trust what an app says.
+  Keep `release-keys` safe: whoever has the update key can sign hotfixes the lock accepts.
+
 ## One-time setup: the hub secret
 
 1. Supabase: open the project, press **Connect** (top of the page), choose **Session pooler** and copy the URI
@@ -141,6 +179,21 @@ the app only accepts updates signed with it), the Android key and its `android-s
 `windows-signing.json`. **Back up this folder** (for example on an encrypted USB drive) and never commit or share it.
 If you lose the update key or the Android key, every user has to reinstall FastCompute by hand.
 
+**Give the update key a passphrase** (once): any program on this PC that can read files (even one running with low
+rights, like a mini-PC's QEMU if someone broke out of it) could otherwise sign hotfixes that every app accepts.
+
+```
+node scripts\dev.mjs node scripts\protect-signing-key.js
+```
+
+It asks for a new passphrase twice (at least 12 characters, for example 4 random words; typing is not shown), checks
+the protected key is the same key, keeps the old file as `update-signing-private.unprotected-backup-<time>.pem` and
+replaces `update-signing-private.pem` with the protected one. Then: put the backup and the passphrase (written down) in
+your offline backup and delete the backup file from this PC. From then on `release.js` and `make-hotfix.js` ask for the
+passphrase (or read it from the `FASTCOMPUTE_SIGNING_PASSPHRASE` environment variable). If you forget the passphrase,
+use the backup. Note: `hotfix-e2e.js` and `update-e2e.js` still read the key without a passphrase; they need
+`loadSigningKey` from `scripts\signing-key.js` before they work with the protected key.
+
 ## Windows code signing
 
 Without it, Windows SmartScreen warns people when they open the installer. You need a code-signing certificate.
@@ -156,6 +209,32 @@ Check it with `node scripts\dev.mjs node scripts\sign-windows.js --status` (and 
 throwaway certificate). `build-installer.js` then signs `FastCompute.exe`, Setup and the uninstaller by itself.
 
 ## Android
+
+`android/release.json` is the single source for the phone's version, code, hub compatibility and phone release notes.
+The first split release is Android **0.2.0** alongside PC **V0.0.2.1**; subsequent new APKs go out at a major
+series boundary (for example **V0.0.3.0**). The phone's `hubVersion` is its compatibility header, not the hub's
+minimum. Do not raise `min_app` past it on a PC patch: the same gate protects signed-in requests and signed-out
+checks. Check the hub's separate eligibility rules for phone features before moving `active_min_app`.
+
+- **New APK:** set the phone version (`a.b.c`), code (`a*1000000 + b*10000 + c*100`, increasing), `hubVersion`
+  (the designated four-part PC release) and notes. Run `.\gradlew.bat testDebugUnitTest assembleRelease` in `android`
+  with the normal release signer. In this OneDrive checkout, the APK folder is
+  `%LOCALAPPDATA%\FastCompute\android-build\app\outputs\apk\release`. From the repository root, for the first migration:
+  ```
+  node scripts\dev.mjs node scripts\release.js --apk "<APK folder>\FastCompute-V0.2.0.apk" --android-from "<previous published PC release folder>"
+  ```
+  The previous folder must contain its `latest.json`, `latest.json.sig` and APK. The packer checks the signed
+  manifest and bytes, a higher code, the same APK signer, actual package/version/hub metadata, and that this is the
+  non-debug GitHub build, not a store APK. New APKs need Android SDK build-tools (`aapt2` and `apksigner`).
+- **PC-only patch:** run the usual `release.js` command with **no `--apk`**. No Gradle, APK signing key or store
+  upload is needed. By default it reads the three archived files from `%LOCALAPPDATA%\FastCompute\release\V<hubVersion>`.
+  If that folder is missing, restore the three published assets there or pass `--android-from "<restored folder>"`.
+  Packaging stops on missing files, an invalid signature, changed bytes/metadata or an incompatible hub minimum.
+- **Publish all the listed assets, including the unchanged APK on patches.** Older phones construct the download
+  URL from the latest PC tag; a link to an earlier release would break those installs. The filename, size, hash,
+  phone notes and APK code stay the same. The signed manifest's top-level version/notes are still for Windows;
+  `android.version`, `android.versionCode`, `android.hubVersion` and `android.notes` are for the phone.
+  Pre-0.2.0 clients may label that one-time upgrade with the PC tag until 0.2.0 is installed.
 
 Phones with the old debug test app must uninstall it once before installing the release APK (it was signed with a
 different key, so Android refuses to update it).

@@ -110,7 +110,7 @@
     const speed = ui.button('Run a speed test', { kind: 'soft', id: 'gpu-demo-speed' });
     const result = h('div', { class: 'gpu-result', id: 'gpu-result', data: { mode: 'idle' } }, h('div', { class: 'gpu-placeholder', text: 'Results show up here.' }));
     const cost = h('div', { class: 'gpu-cost', id: 'gpu-cost', hidden: true });
-    const inside = h('p', { class: 'card-note', text: 'Use a rented graphics card inside your computer too: type curl gpu.fastcompute.internal in its terminal.' });
+    const inside = h('p', { class: 'card-note', text: 'To use a graphics card inside your computer, add it to your cart with the PC and press Assemble. Then type curl gpu.fastcompute.internal in the computer\'s terminal.' });
     card.body.append(h('div', { class: 'gpu-actions' }, fractal, speed), result, cost, inside);
     let working = false;
     let runId = 0;

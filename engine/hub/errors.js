@@ -1,6 +1,7 @@
 'use strict';
 // Hub errors in plain words, tagged for the app: hubOld (the hub is older than this app: status light "Updating"),
-// outOfSupport (this app is too old: the update popup), blocked ('account' | 'ip': the ban screen).
+// outOfSupport (this app is too old: the update popup), tooOldToRentShare (hub v15: this app is too old to rent or
+// share, everything else still works: "view only"), blocked ('account' | 'ip': the ban screen).
 function hubError(code, message, hint) {
   const text = String(message || 'The FastCompute hub had a problem.');
   if (code === 'PGRST202' || /Could not find the function|^unknown function /i.test(text)) {
@@ -8,7 +9,9 @@ function hubError(code, message, hint) {
   }
   const e = new Error(text);
   if (code) e.code = code;
+  // (by the hint, or by the words: an older local hub sent no hint)
   if (hint === 'out_of_support' || /is out of support/i.test(text)) e.outOfSupport = true;
+  else if (hint === 'too_old_to_rent_share' || /can[’']?t rent or share any more/i.test(text)) e.tooOldToRentShare = true;
   if (/banned from FastCompute/i.test(text)) e.blocked = 'account';
   else if (/blocked on this internet connection/i.test(text)) e.blocked = 'ip';
   return e;

@@ -26,6 +26,8 @@ if (app.requestSingleInstanceLock()) hotfix.atStart(); // (without the lock main
 try {
   require('./main');
 } catch (err) {
+  // A changed file (the tamper lock, app/guard/guard.js) already said so and closes FastCompute: not a hotfix problem.
+  if (err && err.code === 'FASTCOMPUTE_TAMPERED') return;
   // A hotfix on trial that breaks the start itself: take it back out and start again.
   if (!hotfix.status().trial) throw err;
   hotfix.rollback(`FastCompute could not start: ${err && err.message}`);

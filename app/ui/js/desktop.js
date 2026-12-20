@@ -3,15 +3,21 @@
 // that page is the only one allowed to connect to ws://127.0.0.1, the engine's local address for the screen.
 (function () {
   const { h, setText, show, num, ui } = FC;
-  const clampSize = (v, lo, hi) => Math.max(lo, Math.min(hi, Math.round(num(v, lo))));
+  // noVNC floors fractional pixels. Rounding up at 125/150% scale forces a redraw just after connecting.
+  const clampSize = (v, lo, hi) => Math.max(lo, Math.min(hi, Math.floor(num(v, lo))));
   let layer = null;
   let refs = null;
-  let session = null; // { rental, gen, live }
+  let session = null; // { rental, gen, live, tries, busyText, retryTimer, slowTimer }
+  // A screen that drops (or can't connect yet) while the PC still runs tries again by itself, up to MAX_TRIES times;
+  // a screen that never answers counts as failed after CONNECT_MS (16 Dec 2026: a frozen host left this window on
+  // "Connecting…" until the renter pressed Stop).
+  const MAX_TRIES = 8;
+  const CONNECT_MS = 45000;
 
   function build() {
     layer = document.getElementById('desktop-layer');
     const title = h('div', { class: 'term-title', id: 'desktop-title' });
-    const hint = h('div', { class: 'term-hint', text: 'Click inside to use it.' });
+    const hint = h('div', { class: 'term-hint', text: 'In full screen, move to the top center for controls.' });
     const status = h('span', { class: 'term-status', id: 'desktop-status' });
     const full = ui.button('Full screen', { kind: 'soft', size: 'sm', id: 'desktop-fullscreen' });
     full.addEventListener('click', toggleFullScreen);
@@ -21,11 +27,13 @@
     const coverBar = h('div', { class: 'progress progress-moving desktop-cover-bar' }, h('span', { class: 'progress-fill' }));
     const again = ui.button('Reconnect', { kind: 'primary', id: 'desktop-reconnect' });
     again.addEventListener('click', () => {
-      if (session) connect(session);
+      if (!session || session.ended) return;
+      session.tries = 0;
+      connect(session);
     });
     const coverIcon = h('span', { class: 'desktop-cover-icon', aria: { hidden: 'true' } }, FC.icon('desktop', 30));
     const cover = h('div', { class: 'desktop-cover', id: 'desktop-cover', role: 'status', aria: { live: 'polite' } }, coverIcon, coverText, coverBar, again);
-    const stage = h('div', { class: 'desktop-stage', id: 'desktop-stage' }, cover);
+    const stage = h('div', { class: 'desktop-stage', id: 'desktop-stage', tabIndex: -1 }, cover);
     const icon = h('span', { class: 'term-icon', aria: { hidden: 'true' } }, FC.icon('desktop', 20));
     layer.append(h('div', { class: 'term-bar' }, icon, h('div', { class: 'term-titles' }, title, hint), status, full, close), stage);
     refs = { title, status, full, cover, coverText, coverBar, again, stage, frame: null, demo: null };
@@ -50,6 +58,11 @@
   }
   document.addEventListener('fullscreenchange', () => {
     if (refs) ui.setLabel(refs.full, document.fullscreenElement ? 'Exit full screen' : 'Full screen');
+    if (layer && document.fullscreenElement === layer) {
+      // Release the toolbar's focus even while the viewer is still connecting.
+      refs.stage.focus({ preventScroll: true });
+      viewer()?.focus();
+    }
   });
 
   function viewer() {
@@ -57,28 +70,27 @@
     return w && w.fcDesktop ? w.fcDesktop : null;
   }
 
-  // Loads desktop.html once per opened desktop; calls back with its viewer (or null when it could not load).
-  function withViewer(me, done) {
+  // Load noVNC while the PC starts its screen. It cannot connect until desktop.open returns the private URL.
+  function loadViewer(fresh) {
     const api = viewer();
-    if (api) {
-      done(api);
-      return;
-    }
+    if (api) return Promise.resolve(api);
     if (refs.frame) refs.frame.remove();
     const frame = h('iframe', { class: 'desktop-frame', id: 'desktop-frame', title: 'Ubuntu desktop', src: 'desktop.html' });
     refs.frame = frame;
-    frame.addEventListener('load', () => {
-      // The viewer's modules can finish after the frame's load event: wait for it (up to 10 seconds).
-      const until = Date.now() + 10000;
-      const look = () => {
-        if (session !== me || refs.frame !== frame) return;
-        const api = viewer();
-        if (api || Date.now() > until) done(api);
-        else setTimeout(look, 100);
-      };
-      look();
-    }, { once: true });
-    refs.stage.insertBefore(frame, refs.cover);
+    return new Promise((resolve) => {
+      frame.addEventListener('load', () => {
+        // The viewer's modules can finish after the frame's load event.
+        const until = Date.now() + 10000;
+        const look = () => {
+          if (!fresh() || refs.frame !== frame) return resolve(null);
+          const api = viewer();
+          if (api || Date.now() > until) resolve(api);
+          else setTimeout(look, 100);
+        };
+        look();
+      }, { once: true });
+      refs.stage.insertBefore(frame, refs.cover);
+    });
   }
 
   // Demo engine (no real PC): a picture of a desktop instead of the real screen.
@@ -97,55 +109,95 @@
     setStatus('Connected', 'ok');
   }
 
+  // Busy over the screen; while it shows, the rental's own words come after it (watch: "Reconnecting…", "Unlocking…").
+  function waitCover(me, text) {
+    me.busyText = text;
+    setCover(text, true);
+  }
+
+  function stopScreen(me) {
+    viewer()?.disconnect();
+    FC.call('desktop.close', { rentalId: me.rental.id }, { quiet: true })
+      .catch((e) => console.warn('Could not close the desktop connection:', e.message));
+  }
+
+  // Something went wrong while the PC still runs: try again by itself (after 2, 4, 8, then 15 seconds), then show the
+  // Reconnect button.
+  function problem(me, why) {
+    if (session !== me || me.ended) return;
+    me.gen++;
+    clearTimeout(me.retryTimer);
+    clearTimeout(me.slowTimer);
+    stopScreen(me);
+    if (me.tries < MAX_TRIES) {
+      me.tries += 1;
+      waitCover(me, `${why} Trying again…`);
+      setStatus('Reconnecting…', 'busy');
+      me.retryTimer = setTimeout(() => {
+        if (session === me && !me.ended) connect(me);
+      }, Math.min(15000, 1000 * 2 ** me.tries));
+      return;
+    }
+    me.busyText = null;
+    setCover(why, false);
+    setStatus('Not connected', 'error');
+  }
+
   async function connect(me) {
     const gen = ++me.gen;
-    const fresh = () => session === me && me.gen === gen;
-    setCover('Connecting to your desktop…', true);
-    setStatus('Connecting…', 'busy');
+    clearTimeout(me.retryTimer);
+    clearTimeout(me.slowTimer);
+    const fresh = () => session === me && !me.ended && me.gen === gen;
+    waitCover(me, me.tries ? 'Reconnecting to your desktop…' : 'Connecting to your desktop…');
+    setStatus(me.tries ? 'Reconnecting…' : 'Connecting…', 'busy');
     const box = refs.stage.getBoundingClientRect();
     const width = clampSize(box.width, 800, 3840);
     const height = clampSize(box.height, 600, 2160);
+    const loading = window.fcMock ? null : loadViewer(fresh);
     let res;
     try {
       res = await FC.call('desktop.open', { rentalId: me.rental.id, width, height }, { quiet: true });
     } catch (e) {
       if (!fresh()) return;
-      setCover(`Could not open the desktop. ${e.message}`, false);
-      setStatus('Not connected', 'error');
+      problem(me, `Could not open the desktop. ${e.message}`);
       return;
     }
     if (!fresh()) return;
     if (window.fcMock) {
+      me.busyText = null;
       showDemo();
       return;
     }
     const url = res && typeof res.url === 'string' ? res.url : '';
     if (!url) {
-      setCover('Could not open the desktop. Try again in a moment.', false);
-      setStatus('Not connected', 'error');
+      problem(me, 'Could not open the desktop.');
       return;
     }
-    withViewer(me, (api) => {
+    // Count a stuck frame load as well as a stalled VNC handshake.
+    me.slowTimer = setTimeout(() => {
       if (!fresh()) return;
-      if (!api) {
-        setCover('Could not load the desktop viewer.', false);
-        setStatus('Not connected', 'error');
-        return;
+      problem(me, 'The desktop did not answer.');
+    }, CONNECT_MS);
+    const api = await loading;
+    if (!fresh()) return;
+    if (!api) {
+      problem(me, 'Could not load the desktop viewer.');
+      return;
+    }
+    api.connect(url, (news) => {
+      if (!fresh() || !news) return;
+      if (news.type === 'connected') {
+        clearTimeout(me.slowTimer);
+        me.tries = 0;
+        me.busyText = null;
+        setCover(null);
+        setStatus('Connected', 'ok');
+      } else if (news.type === 'failed') {
+        problem(me, `Could not connect to the desktop.${news.reason ? ` ${news.reason}` : ''}`);
+      } else if (news.type === 'disconnected') {
+        problem(me, 'The desktop was disconnected.');
       }
-      api.connect(url, (news) => {
-        if (!fresh() || !news) return;
-        if (news.type === 'connected') {
-          setCover(null);
-          setStatus('Connected', 'ok');
-        } else if (news.type === 'failed') {
-          setCover(`Could not connect to the desktop.${news.reason ? ` ${news.reason}` : ''}`, false);
-          setStatus('Not connected', 'error');
-        } else if (news.type === 'disconnected') {
-          setCover('The desktop was disconnected.', false);
-          setStatus('Disconnected', 'error');
-        }
-      });
-    });
+    }, res.fastInput === true);
   }
 
   // Stops the screen when the rented PC stops (or is gone).
@@ -153,10 +205,15 @@
     return (s) => {
       if (session !== me || me.ended) return;
       const r = (s.rentals || []).find((x) => x.id === me.rental.id);
-      if (r && !['ended', 'out_of_credit', 'error', 'denied'].includes(r.state)) return;
+      if (r && !['ended', 'out_of_credit', 'error', 'denied'].includes(r.state)) {
+        if (me.busyText) setText(refs.coverText, r.message && r.message !== 'Ready' ? `${me.busyText} (${r.message})` : me.busyText);
+        return;
+      }
       me.ended = true;
-      const api = viewer();
-      if (api) api.disconnect();
+      me.busyText = null;
+      clearTimeout(me.retryTimer);
+      clearTimeout(me.slowTimer);
+      stopScreen(me);
       setCover('This PC is not running any more.', false);
       show(refs.again, false);
       setStatus('Stopped', 'off');
@@ -169,7 +226,7 @@
     if (session) FC.closeDesktop();
     if (FC.closeTerminal) FC.closeTerminal();
     if (!layer) build();
-    const me = { rental, gen: 0, ended: false };
+    const me = { rental, gen: 0, ended: false, tries: 0, busyText: null, retryTimer: null, slowTimer: null };
     me.live = watch(me);
     session = me;
     setText(refs.title, `${FC.osName(rental.os) || 'Ubuntu'} desktop @ ${rental.host || 'Host'}`);
@@ -184,14 +241,14 @@
     if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
     if (layer) layer.hidden = true;
     if (!me) return;
+    clearTimeout(me.retryTimer);
+    clearTimeout(me.slowTimer);
     if (FC.live) FC.live.delete(me.live);
-    const api = viewer();
-    if (api) api.disconnect();
+    if (!me.ended) stopScreen(me);
     for (const k of ['frame', 'demo']) {
       if (refs[k]) refs[k].remove();
       refs[k] = null;
     }
-    FC.call('desktop.close', { rentalId: me.rental.id }, { quiet: true }).catch(() => {});
   };
 
   // The desktop belongs to the account that rented the PC: close it when another account takes over.

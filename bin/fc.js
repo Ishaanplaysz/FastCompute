@@ -33,21 +33,23 @@ function control() {
   }
 }
 
+// The app's control server: a named pipe (current apps) or a 127.0.0.1 port (older apps).
 function request(ctl, method, urlPath, body) {
   return new Promise((resolve, reject) => {
     const data = body ? Buffer.from(JSON.stringify(body)) : null;
+    const where = ctl.pipe ? { socketPath: ctl.pipe } : { host: '127.0.0.1', port: ctl.port };
     const req = http.request({
-      host: '127.0.0.1',
-      port: ctl.port,
+      ...where,
       path: urlPath,
       method,
       headers: {
-        host: `127.0.0.1:${ctl.port}`,
+        host: ctl.pipe ? 'localhost' : `127.0.0.1:${ctl.port}`,
         authorization: `Bearer ${ctl.token}`,
         ...(data && { 'content-type': 'application/json', 'content-length': data.length }),
       },
     }, resolve);
-    req.on('error', (e) => reject(new Error(e.code === 'ECONNREFUSED' ? 'FastCompute is not running. Open the FastCompute app first.' : e.message)));
+    // ENOENT: the app's pipe is gone (it closed without cleaning up).
+    req.on('error', (e) => reject(new Error(['ECONNREFUSED', 'ENOENT'].includes(e.code) ? 'FastCompute is not running. Open the FastCompute app first.' : e.message)));
     if (data) req.write(data);
     req.end();
   });

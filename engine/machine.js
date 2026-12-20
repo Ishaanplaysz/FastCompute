@@ -17,7 +17,42 @@ async function probeAccel() {
   }
 }
 
+// Which Windows this is, from what reg.exe prints for HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion: EditionID
+// (Professional, Core = Home, Enterprise, Education, ...) and CurrentBuildNumber (22000 and up = Windows 11; there
+// ProductName still says "Windows 10", so it is not used). Letters and digits only; null when unknown.
+function parseWindowsVersion(text) {
+  const value = (name) => (new RegExp(`^[ \\t]*${name}[ \\t]+REG_SZ[ \\t]+(\\S+)[ \\t]*\\r?$`, 'm').exec(String(text || '')) || [])[1] || null;
+  const edition = value('EditionID');
+  const build = value('CurrentBuildNumber');
+  return {
+    windowsEdition: /^[A-Za-z0-9]{1,40}$/.test(edition || '') ? edition : null,
+    windowsBuild: /^[0-9]{1,6}$/.test(build || '') ? build : null,
+  };
+}
+
+// Windows 11 Pro and the editions above it (Pro for Workstations, Pro Education, Enterprise, IoT Enterprise, Education).
+// While the hub has a gpu_pro_fee, their graphics cards pay a lower fee. Home is "Core"; Windows 10 is below 22000.
+// The same test as the hub's _win11_pro (supabase/setup.sql), so the app never promises a bonus the hub does not give.
+function isWin11Pro({ windowsEdition, windowsBuild } = {}) {
+  const edition = String(windowsEdition || '');
+  return /^[A-Za-z]{1,40}$/.test(edition) && /^(professional|enterprise|iotenterprise|education)/i.test(edition)
+    && /^[0-9]{1,6}$/.test(String(windowsBuild || '')) && Number(windowsBuild) >= 22000;
+}
+
+// Reads EditionID and CurrentBuildNumber, one value per reg.exe call (about 0.1 s each; listing the whole key once took
+// 35 s on this PC). {} when it is not Windows or they can't be read; never throws.
+function windowsVersion() {
+  if (process.platform !== 'win32') return Promise.resolve({});
+  const read = (name) => new Promise((resolve) => {
+    execFile('reg', ['query', 'HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion', '/v', name, '/reg:64'],
+      { windowsHide: true, timeout: 10000 }, (err, out) => resolve(err ? '' : String(out)));
+  });
+  return Promise.all([read('EditionID'), read('CurrentBuildNumber')])
+    .then((outs) => parseWindowsVersion(outs.join('\n')), () => ({}));
+}
+
 async function detectMachine({ dataDir }) {
+  const windows = windowsVersion(); // read while the slower checks below run
   const cpus = os.cpus();
   const info = {
     cpuModel: (cpus[0]?.model || 'CPU').replace(/\s+/g, ' ').trim(),
@@ -27,6 +62,9 @@ async function detectMachine({ dataDir }) {
     gpuSupported: false,
     accel: 'tcg',
     diskFreeGb: 0,
+    windowsEdition: null, // e.g. 'Professional' (see windowsVersion)
+    windowsBuild: null,   // e.g. '26100'
+    win11Pro: false,      // Windows 11 Pro or above (see isWin11Pro)
   };
   try {
     const s = fs.statfsSync(dataDir);
@@ -46,6 +84,8 @@ async function detectMachine({ dataDir }) {
     // keep defaults
   }
   info.accel = await probeAccel();
+  Object.assign(info, await windows);
+  info.win11Pro = isWin11Pro(info);
   return info;
 }
 
@@ -89,4 +129,4 @@ async function pcCode({ root, extra = '' } = {}) {
   return crypto.createHash('sha256').update(`fastcompute-pc-v1:${id}${extra ? `:${extra}` : ''}`).digest('hex');
 }
 
-module.exports = { detectMachine, pcCode };
+module.exports = { detectMachine, pcCode, parseWindowsVersion, isWin11Pro, windowsVersion };

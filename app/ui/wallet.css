@@ -4,7 +4,7 @@
 /* Wallet window (js/wallet.js). Every rule starts with .dialog-wallet so it wins over the shared look files. */
 .dialog-wallet { width: min(600px, 100%); }
 .dialog-wallet .wallet { display: flex; flex-direction: column; gap: 12px; }
-.dialog-wallet .wallet-block { display: flex; flex-direction: column; gap: 10px; min-width: 0; padding: 16px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--canvas); }
+.dialog-wallet .wallet-block { display: flex; flex-direction: column; gap: 10px; min-width: 0; padding: 16px; border: 1px solid var(--border-muted); border-radius: var(--radius-md); background: var(--canvas); }
 .dialog-wallet .wallet-block-title { display: flex; align-items: center; gap: 8px; margin: 0; color: var(--fg); font: 600 14px/1.4 var(--font); }
 .dialog-wallet .wallet-block-icon { flex: none; display: grid; place-items: center; width: 24px; height: 24px; border-radius: var(--radius); background: var(--accent-subtle); color: var(--accent); }
 .dialog-wallet #wallet-earn-block .wallet-block-icon { background: var(--success-subtle); color: var(--success); }
@@ -14,7 +14,7 @@
 .dialog-wallet .wallet-big { min-width: 0; color: var(--fg); font: 600 30px/1.2 var(--font-display); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 
 /* The balance is the hero: a big friendly number next to a coin, on a soft green card. */
-.dialog-wallet .wallet-hero { gap: 12px; padding: 20px; border-color: var(--success-muted); background: linear-gradient(135deg, var(--success-subtle), transparent 70%), var(--canvas); }
+.dialog-wallet .wallet-hero { gap: 12px; padding: 20px; border-color: rgba(46, 160, 67, 0.3); background: linear-gradient(135deg, var(--success-subtle), transparent 70%), var(--canvas); }
 .dialog-wallet .wallet-hero-row { display: flex; align-items: center; gap: 16px; min-width: 0; }
 .dialog-wallet .wallet-hero-icon { flex: none; display: grid; place-items: center; width: 56px; height: 56px; border-radius: 50%; background: var(--success-subtle); color: var(--success); box-shadow: inset 0 0 0 1px var(--success-muted); }
 .dialog-wallet .wallet-hero-texts { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
@@ -41,7 +41,7 @@
 
 /* How to get more credits: one soft tile per way. */
 .dialog-wallet .wallet-earn { display: flex; flex-direction: column; gap: 8px; }
-.dialog-wallet .wallet-earn-item { display: flex; align-items: center; gap: 12px; min-width: 0; padding: 10px 12px; border: 1px solid var(--border-muted); border-radius: var(--radius-md); background: var(--surface); }
+.dialog-wallet .wallet-earn-item { display: flex; align-items: center; gap: 12px; min-width: 0; padding: 10px 12px; border: 1px solid transparent; border-radius: var(--radius-md); background: var(--surface); box-shadow: var(--highlight); }
 .dialog-wallet .wallet-earn-icon { flex: none; display: grid; place-items: center; width: 36px; height: 36px; border-radius: 50%; background: var(--accent-subtle); color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent-muted); }
 .dialog-wallet #wallet-earn-share .wallet-earn-icon { background: var(--success-subtle); color: var(--success); box-shadow: inset 0 0 0 1px var(--success-muted); }
 .dialog-wallet .wallet-earn-texts { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }

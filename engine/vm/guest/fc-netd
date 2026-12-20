@@ -1,0 +1,933 @@
+#!/usr/bin/env python3
+# FastCompute fc-netd (16 Dec 2026): the internet for EVERY program in the mini-PC, not only for the ones that use
+# proxy settings, and still only through the renter's own connection.
+#
+# The mini-PC has no network of its own (QEMU user networking with restrict=on: its DHCP gives no router and no DNS
+# server). Its one way out is the renter's filtering proxy at 127.0.0.1:3128, an SSH reverse forward that the renter's
+# FastCompute app opens (user fcnet) while "Internet for this computer" is on. curl, apt, pip, git over https and
+# Firefox find it through the http_proxy settings. For all the other programs fc-netd does:
+#   - TCP: a default route (the dummy device fcnet0, so connect() does not stop at "network unreachable") and nftables
+#     (tables "fc_netd") send every new outgoing TCP connection to a public IPv4 address to 127.0.0.1:3129. fc-netd reads
+#     where it was going (SO_ORIGINAL_DST), asks the proxy for "CONNECT <ip>:<port>" and passes the bytes both ways: ssh
+#     to GitHub, games and apps with their own network code, programs that ignore http_proxy.
+#   - DNS: every DNS question (UDP or TCP port 53 to any server: also QEMU's fec0::3 that Alpine's dhcpcd names, and
+#     127.0.0.1:53; Ubuntu's systemd-resolved asks 127.0.0.1:3153 straight) comes to port 3153. fc-netd asks 1.1.1.1
+#     (else 9.9.9.9) over TCP through the proxy (one connection, many questions at a time), keeps the answers for their
+#     TTL and answers.
+# Still without a way out (refused at once, so programs give up or fall back straight away): other UDP (QUIC falls back
+# to TCP; games' UDP, VPNs, NTP), ping (ICMP), IPv6, and programs in containers or VMs inside the mini-PC.
+# The protection stays outside the mini-PC and is the same as before: the renter's proxy refuses private and LAN
+# addresses, the renter's own PC and router and the blocked ports, and limits the connections; QEMU's restrict=on stops
+# everything else. Private and LAN addresses never go to the proxy (refused here, as QEMU refuses them), so a DNS answer
+# that points into a LAN reaches nothing. fc-netd runs as an unprivileged user and never logs where connections go or
+# what DNS asks (the renter's privacy).
+#
+# V0.0.2.1: the images do not have it yet. The renter's app (engine/roles/renter.js ensureNetd) puts it in after every
+# login, as root with the rental's password, and runs "fc-netd install". A later image version can bake it in:
+# "fc-netd install --boot" (plus nftables on Alpine).
+#
+#   fc-netd run                    the service itself (started at boot as an unprivileged user)
+#   fc-netd install [--restart]    (root) the service (systemd or OpenRC), its DNS settings, started; quiet if all is so
+#   fc-netd install --boot         (root) the same, but it only starts at the next boot (image builds)
+#   fc-netd off | on               (root) turn it off for good (the app then leaves it off) or on again
+#   fc-netd status                 running, stopped or off
+#   fc-netd rules on|off|check     (root) the route and nftables rules (the service sets them; check: image builds)
+import asyncio
+import ipaddress
+import os
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import time
+
+PROXY = ('127.0.0.1', 3128)  # the renter's proxy (there only while the renter's internet is on)
+TCP_PORT = 3129
+DNS_PORT = 3153
+DNS_SERVERS = ('1.1.1.1', '9.9.9.9')
+ROUTE_DEV = 'fcnet0'
+# Never sent to the proxy (it refuses them too): the same lists as V4_BLOCKED and BLOCKED_PORTS in engine/vm/netproxy.js.
+NO_PROXY_NETS = ('0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '127.0.0.0/8', '169.254.0.0/16', '172.16.0.0/12',
+                 '192.0.0.0/24', '192.0.2.0/24', '192.88.99.0/24', '192.168.0.0/16', '198.18.0.0/15',
+                 '198.51.100.0/24', '203.0.113.0/24', '224.0.0.0/4', '240.0.0.0/4')
+BLOCKED_PORTS = (23, 25, 135, 137, 138, 139, 445, 465, 587, 1433, 2323, 3306, 3389, 5432, 5900, 6667, 6697)
+MAX_TCP = 256           # redirected connections open at a time (the renter's app allows 64 per mini-PC anyway)
+MAX_DNS_TCP = 64        # DNS-over-TCP askers at a time
+MAX_DNS_WAITING = 256   # DNS questions waiting for an answer from the internet
+PROXY_TIMEOUT = 75      # seconds for the proxy to answer CONNECT (through Tor it may take 60 s)
+DNS_TIMEOUT = 10        # seconds for a DNS answer
+DNS_IDLE = 15           # a DNS-over-TCP asker with nothing more to ask is closed after this
+ROUTE_CHECK_S = 10      # how often the service checks that its route is still there
+BUF = 32 * 1024
+CACHE_MAX = 4096        # DNS answers kept
+CACHE_MAX_TTL = 3600
+NEGATIVE_MAX_TTL = 300  # "no such name" is kept at most this long
+
+_NETS = [ipaddress.ip_network(n) for n in NO_PROXY_NETS]
+
+
+def log(text):
+    # Only how fc-netd itself is doing: never an address, a port or a name (the renter's privacy).
+    print(f'fc-netd: {text}', file=sys.stderr, flush=True)
+
+
+class State:
+    online = None   # the last thing logged about the renter's internet
+    tcp_open = 0
+    dns_tcp_open = 0
+
+
+def note_online(on):
+    if State.online is not on:
+        State.online = on
+        log("the renter's internet answers" if on else "no internet: the renter's app has it off or is not connected")
+
+
+_tasks = set()
+
+
+def spawn(coro):
+    """Starts a task and keeps it referenced until it ends (asyncio itself only keeps weak references)."""
+    task = asyncio.ensure_future(coro)
+    _tasks.add(task)
+    task.add_done_callback(_tasks.discard)
+    return task
+
+
+# ----------------------------------------------------------------------------------------------------------------
+# The renter's proxy
+
+class ProxyError(Exception):
+    pass
+
+
+class NoTunnel(ProxyError):
+    """Nothing at 127.0.0.1:3128: the renter's internet is off or not connected (asking another server can't help)."""
+
+
+async def via_proxy(host, port, timeout=PROXY_TIMEOUT):
+    """A tunnel to host:port through the renter's proxy: (reader, writer). Raises ProxyError."""
+    try:
+        reader, writer = await asyncio.wait_for(asyncio.open_connection(*PROXY, limit=BUF), 10)
+    except (OSError, asyncio.TimeoutError):
+        note_online(False)
+        raise NoTunnel() from None
+    target = f'[{host}]:{port}' if ':' in host else f'{host}:{port}'
+    try:
+        writer.write(f'CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n'.encode('ascii'))
+        head = await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'), timeout)
+    except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
+        writer.transport.abort()
+        raise ProxyError('no answer from the proxy') from None
+    status = head.split(b'\r\n', 1)[0].split()
+    if len(status) < 2 or status[1] != b'200':
+        writer.transport.abort()
+        raise ProxyError('the proxy refused')
+    note_online(True)
+    return reader, writer
+
+
+# ----------------------------------------------------------------------------------------------------------------
+# TCP: redirected connections
+
+SO_ORIGINAL_DST = 80
+
+
+def original_dst(sock):
+    """Where a redirected connection was going: (ip, port). OSError if it was not redirected IPv4."""
+    raw = sock.getsockopt(socket.SOL_IP, SO_ORIGINAL_DST, 16)
+    if len(raw) < 8 or struct.unpack_from('=H', raw)[0] != socket.AF_INET:
+        raise OSError('not an IPv4 address')
+    return socket.inet_ntoa(raw[4:8]), struct.unpack_from('!H', raw, 2)[0]
+
+
+def via_proxy_ok(ip):
+    """True for public IPv4 addresses (the rest never goes to the proxy)."""
+    try:
+        addr = ipaddress.IPv4Address(ip)
+    except ValueError:
+        return False
+    return not any(addr in net for net in _NETS)
+
+
+def reset(writer):
+    """Ends a connection with a reset, so the program sees "connection reset" rather than a normal end."""
+    sock = writer.get_extra_info('socket')
+    try:
+        if sock is not None:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
+    except OSError:
+        pass
+    writer.transport.abort()
+
+
+async def pipe(src, dst):
+    """Copies src to dst until src ends, then ends dst's sending side too (half-close). False on an error."""
+    try:
+        while True:
+            data = await src.read(BUF)
+            if not data:
+                break
+            dst.write(data)
+            await dst.drain()
+        if dst.can_write_eof():
+            dst.write_eof()
+        return True
+    except (OSError, RuntimeError):
+        return False
+
+
+async def handle_tcp(reader, writer):
+    if State.tcp_open >= MAX_TCP:
+        reset(writer)
+        return
+    State.tcp_open += 1
+    up = None
+    tasks = ()
+    try:
+        try:
+            ip, port = original_dst(writer.get_extra_info('socket'))
+        except OSError:
+            ip, port = None, 0
+        if not port or not via_proxy_ok(ip):
+            reset(writer)
+            return
+        try:
+            up_reader, up = await via_proxy(ip, port)
+        except ProxyError:
+            reset(writer)
+            return
+        tasks = (spawn(pipe(reader, up)), spawn(pipe(up_reader, writer)))
+        done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        ok = all(t.result() for t in done)
+        if ok and pending:
+            await asyncio.wait(pending)  # one way ended normally; the other may still be sending
+            ok = all(t.result() for t in pending)
+        if ok:
+            writer.close()
+            up.close()
+        else:
+            reset(writer)
+            up.transport.abort()
+    except Exception as e:  # (never let asyncio print it: its messages could name the destination)
+        log(f'a connection failed ({type(e).__name__})')
+        reset(writer)
+        if up is not None:
+            up.transport.abort()
+    finally:
+        for t in tasks:
+            t.cancel()
+        State.tcp_open -= 1
+
+
+# ----------------------------------------------------------------------------------------------------------------
+# DNS
+
+def _name_end(msg, off):
+    """The offset after the (maybe compressed) name at off. ValueError if it runs past the end."""
+    while True:
+        if off >= len(msg):
+            raise ValueError('the name runs past the end')
+        n = msg[off]
+        if n == 0:
+            return off + 1
+        if n >= 0xC0:
+            if off + 2 > len(msg):
+                raise ValueError('the name runs past the end')
+            return off + 2
+        if n > 63:
+            raise ValueError('a bad label')
+        off += 1 + n
+
+
+def _records(msg, off, count):
+    """(type, offset of its TTL) of each of count records from off, and the offset after them."""
+    out = []
+    for _ in range(count):
+        off = _name_end(msg, off)
+        if off + 10 > len(msg):
+            raise ValueError('a record runs past the end')
+        rtype, _rclass, _ttl, rdlen = struct.unpack_from('!HHIH', msg, off)
+        out.append((rtype, off + 4))
+        off += 10 + rdlen
+        if off > len(msg):
+            raise ValueError('a record runs past the end')
+    return out, off
+
+
+def parse_query(msg):
+    """(cache key, end of the question, biggest UDP answer the asker takes) of a DNS question, or None."""
+    if len(msg) < 17:
+        return None
+    flags, qd, an, ns, ar = struct.unpack_from('!5H', msg, 2)
+    if flags & 0x8000 or qd != 1:
+        return None
+    try:
+        qend = _name_end(msg, 12) + 4
+        if qend > len(msg):
+            return None
+        size = 512
+        for rtype, ttl_at in _records(msg, qend, an + ns + ar)[0]:
+            if rtype == 41:  # EDNS (OPT): its class is the UDP size the asker takes
+                size = max(512, struct.unpack_from('!H', msg, ttl_at - 2)[0])
+    except ValueError:
+        return None
+    return msg[2:], qend, size
+
+
+def servfail(query, qend):
+    """A "server failure" answer to query (its id, flags and question)."""
+    flags = struct.unpack_from('!H', query, 2)[0]
+    flags = 0x8000 | (flags & 0x7910) | 0x0080 | 2  # answer, opcode/RD/CD as asked, RA, SERVFAIL
+    return query[:2] + struct.pack('!5H', flags, 1, 0, 0, 0) + query[12:qend]
+
+
+def fit_udp(resp, size):
+    """resp, or if it is bigger than size bytes just its question with TC set (the asker then asks over TCP)."""
+    if len(resp) <= size:
+        return resp
+    try:
+        qd = struct.unpack_from('!H', resp, 4)[0]
+        off = 12
+        for _ in range(qd):
+            off = _name_end(resp, off) + 4
+        if off > len(resp):
+            raise ValueError('the question runs past the end')
+    except (ValueError, struct.error):
+        qd, off = 0, 12
+    flags = struct.unpack_from('!H', resp, 2)[0] | 0x0200
+    return resp[:2] + struct.pack('!5H', flags, qd, 0, 0, 0) + resp[12:off]
+
+
+def cache_info(resp):
+    """(seconds to keep, offsets of its TTLs) for an answer that may be kept, else None."""
+    try:
+        flags, qd, an, ns, ar = struct.unpack_from('!5H', resp, 2)
+        rcode = flags & 0xF
+        if not flags & 0x8000 or flags & 0x0200 or rcode not in (0, 3) or qd != 1:
+            return None
+        records, _ = _records(resp, _name_end(resp, 12) + 4, an + ns + ar)
+    except (ValueError, struct.error):
+        return None
+    ttls = []
+    keep = soa = None
+    for i, (rtype, ttl_at) in enumerate(records):
+        if rtype == 41:  # (OPT: no TTL there)
+            continue
+        ttl = struct.unpack_from('!I', resp, ttl_at)[0]
+        ttl = 0 if ttl > 0x7FFFFFFF else ttl
+        ttls.append(ttl_at)
+        keep = ttl if keep is None else min(keep, ttl)
+        if rtype == 6 and an <= i < an + ns:
+            soa = ttl if soa is None else min(soa, ttl)
+    if rcode == 3 or an == 0:
+        # no such name / no such record: as long as the zone says (its SOA in the answer), if it says
+        return (min(soa, NEGATIVE_MAX_TTL), ttls) if soa else None
+    return (min(keep, CACHE_MAX_TTL), ttls) if keep else None
+
+
+class Cache:
+    def __init__(self, clock=time.monotonic):
+        self.clock = clock
+        self.items = {}  # key -> (answer, stored at, seconds to keep, TTL offsets)
+
+    def get(self, key, qid):
+        item = self.items.get(key)
+        if item is None:
+            return None
+        resp, stored, keep, ttls = item
+        age = int(self.clock() - stored)
+        if age >= keep:
+            del self.items[key]
+            return None
+        out = bytearray(resp)
+        out[:2] = qid
+        for at in ttls:
+            ttl = struct.unpack_from('!I', out, at)[0]
+            struct.pack_into('!I', out, at, max(0, min(ttl, 0x7FFFFFFF) - age))
+        return bytes(out)
+
+    def put(self, key, resp):
+        info = cache_info(resp)
+        if info is None:
+            return
+        if key not in self.items and len(self.items) >= CACHE_MAX:
+            now = self.clock()
+            for k in [k for k, v in self.items.items() if now - v[1] >= v[2]]:
+                del self.items[k]
+            while len(self.items) >= CACHE_MAX:
+                del self.items[next(iter(self.items))]  # still full: forget the oldest
+        self.items.pop(key, None)
+        self.items[key] = (resp, self.clock(), info[0], info[1])
+
+
+class Lost(Exception):
+    """The connection to the DNS server ended before the answer came."""
+
+
+class _Conn:
+    def __init__(self, writer):
+        self.writer = writer
+        self.waiting = {}  # id -> future answer
+        self.closed = False
+
+
+class Upstream:
+    """DNS over TCP through the renter's proxy: one connection to 1.1.1.1 (else 9.9.9.9) with many questions on it at a
+    time (answers come in any order, matched by id). After a failed try it waits 1, 2, 4, then 8 s before the next."""
+
+    def __init__(self):
+        self.conn = None
+        self.opening = None
+        self.server = 0
+        self.fails = 0
+        self.wait_until = 0.0
+
+    async def _open(self):
+        try:
+            last = ProxyError('no DNS server')
+            for i in range(len(DNS_SERVERS)):
+                n = (self.server + i) % len(DNS_SERVERS)
+                try:
+                    reader, writer = await via_proxy(DNS_SERVERS[n], 53, DNS_TIMEOUT)
+                except NoTunnel:
+                    raise
+                except ProxyError as e:
+                    last = e
+                    continue
+                self.server = n
+                self.fails = 0
+                self.conn = _Conn(writer)
+                spawn(self._read(reader, self.conn))
+                return self.conn
+            raise last
+        except ProxyError:
+            self.fails += 1
+            self.wait_until = time.monotonic() + min(8.0, 0.5 * 2 ** self.fails)
+            raise
+        finally:
+            self.opening = None
+
+    async def _connection(self):
+        if self.conn is not None:
+            return self.conn
+        if self.opening is None:
+            if time.monotonic() < self.wait_until:
+                raise ProxyError('waiting before the next try')
+            self.opening = asyncio.ensure_future(self._open())
+        return await asyncio.shield(self.opening)
+
+    async def _read(self, reader, conn):
+        try:
+            while True:
+                n = struct.unpack('!H', await reader.readexactly(2))[0]
+                resp = await reader.readexactly(n)
+                fut = conn.waiting.pop(resp[:2], None)
+                if fut is not None and not fut.done():
+                    fut.set_result(resp)
+        except (OSError, asyncio.IncompleteReadError):
+            pass
+        finally:
+            self._drop(conn)
+
+    def _drop(self, conn):
+        if self.conn is conn:
+            self.conn = None
+        conn.closed = True
+        conn.writer.transport.abort()
+        for fut in conn.waiting.values():
+            if not fut.done():
+                fut.set_exception(Lost())
+        conn.waiting.clear()
+
+    async def ask(self, query):
+        """The internet's answer to a DNS question (with the question's id). Raises ProxyError, Lost or a timeout."""
+        for _ in range(2):  # once more on a new connection if the old one ended (servers close idle ones)
+            conn = await self._connection()
+            if conn.closed:
+                continue
+            if len(conn.waiting) >= MAX_DNS_WAITING:
+                raise ProxyError('too many questions waiting')
+            qid = os.urandom(2)
+            while qid in conn.waiting:
+                qid = os.urandom(2)
+            fut = asyncio.get_running_loop().create_future()
+            conn.waiting[qid] = fut
+            try:
+                conn.writer.write(struct.pack('!H', len(query)) + qid + query[2:])
+                return query[:2] + (await asyncio.wait_for(fut, DNS_TIMEOUT))[2:]
+            except Lost:
+                continue
+            except asyncio.TimeoutError:
+                self._drop(conn)  # no answer in time: this connection is probably dead
+                raise
+            finally:
+                conn.waiting.pop(qid, None)
+        raise Lost()
+
+
+class Resolver:
+    def __init__(self, upstream=None, cache=None):
+        self.up = upstream or Upstream()
+        self.cache = cache or Cache()
+        self.asking = {}  # cache key -> future answer: one question to the internet for everyone asking it
+
+    async def answer(self, query, parsed=None):
+        """The answer to send back (with the asker's id), or None to say nothing."""
+        q = parsed or parse_query(query)
+        if q is None:
+            return None
+        key, qend, _ = q
+        hit = self.cache.get(key, query[:2])
+        if hit is not None:
+            return hit
+        fut = self.asking.get(key)
+        if fut is None:
+            if len(self.asking) >= MAX_DNS_WAITING:
+                return servfail(query, qend)
+            fut = asyncio.ensure_future(self._fetch(key, query, qend))
+            self.asking[key] = fut
+            fut.add_done_callback(lambda f: self._done(key, f))
+        try:
+            resp = await asyncio.shield(fut)
+        except Exception:
+            return servfail(query, qend)
+        return query[:2] + resp[2:]
+
+    def _done(self, key, fut):
+        if self.asking.get(key) is fut:
+            del self.asking[key]
+        if not fut.cancelled():
+            fut.exception()  # (looked at: no "exception was never retrieved")
+
+    async def _fetch(self, key, query, qend):
+        resp = await self.up.ask(query)
+        if len(resp) < qend or resp[12:qend].lower() != query[12:qend].lower() or not resp[2] & 0x80:
+            raise ProxyError('a wrong answer')
+        self.cache.put(key, resp)
+        return resp
+
+
+class DnsUdp(asyncio.DatagramProtocol):
+    def __init__(self, resolver):
+        self.resolver = resolver
+        self.transport = None
+        self.busy = 0
+
+    def connection_made(self, transport):
+        self.transport = transport
+
+    def datagram_received(self, data, addr):
+        if self.busy < MAX_DNS_WAITING:
+            self.busy += 1
+            spawn(self._reply(data, addr))
+
+    def error_received(self, exc):
+        pass
+
+    async def _reply(self, data, addr):
+        try:
+            q = parse_query(data)
+            resp = await self.resolver.answer(data, q)
+            if resp is not None:
+                self.transport.sendto(fit_udp(resp, q[2]), addr)
+        except Exception as e:
+            log(f'a DNS answer failed ({type(e).__name__})')
+        finally:
+            self.busy -= 1
+
+
+async def handle_dns_tcp(resolver, reader, writer):
+    if State.dns_tcp_open >= MAX_DNS_TCP:
+        writer.transport.abort()
+        return
+    State.dns_tcp_open += 1
+    tasks = set()
+
+    async def one(query):
+        resp = await resolver.answer(query)
+        if resp is not None and not writer.is_closing():
+            writer.write(struct.pack('!H', len(resp)) + resp)
+
+    try:
+        while True:
+            if len(tasks) >= 32:
+                await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            try:
+                n = struct.unpack('!H', await asyncio.wait_for(reader.readexactly(2), DNS_IDLE))[0]
+                query = await asyncio.wait_for(reader.readexactly(n), DNS_TIMEOUT)
+            except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError):
+                break
+            t = spawn(one(query))
+            tasks.add(t)
+            t.add_done_callback(tasks.discard)
+        if tasks:  # it may stop sending (half-close) and still wait for the answers
+            await asyncio.wait(tasks, timeout=DNS_TIMEOUT + 2)
+    except Exception as e:
+        log(f'a DNS-over-TCP asker failed ({type(e).__name__})')
+    finally:
+        for t in tasks:
+            t.cancel()
+        writer.close()
+        State.dns_tcp_open -= 1
+
+
+# ----------------------------------------------------------------------------------------------------------------
+# The service
+
+def _more_files():
+    try:
+        import resource
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        want = 8192 if hard == resource.RLIM_INFINITY else min(hard, 8192)
+        if soft < want:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
+    except (ImportError, ValueError, OSError):
+        pass
+
+
+async def watch_route():
+    """The route through fcnet0 must stay: if something removes it (the network set up again), this returns 3, fc-netd
+    ends with that exit code and the service manager starts it again, which puts the route and rules back (as root)."""
+    seen = routed()
+    while True:
+        await asyncio.sleep(ROUTE_CHECK_S)
+        if routed():
+            seen = True
+        elif seen:
+            log('the route through fcnet0 is gone: starting again to put it back')
+            return 3
+
+
+async def serve():
+    _more_files()
+    loop = asyncio.get_running_loop()
+    resolver = Resolver()
+    keep = [await asyncio.start_server(handle_tcp, '127.0.0.1', TCP_PORT, limit=BUF, backlog=256)]
+    for host in ('127.0.0.1', '::1'):  # (::1 for questions to IPv6 DNS servers, like QEMU's fec0::3)
+        try:
+            keep.append(await asyncio.start_server(lambda r, w: handle_dns_tcp(resolver, r, w), host, DNS_PORT))
+            keep.append((await loop.create_datagram_endpoint(lambda: DnsUdp(resolver), local_addr=(host, DNS_PORT)))[0])
+        except OSError:
+            if host == '127.0.0.1':
+                raise
+    log(f'ready: TCP on {TCP_PORT}, DNS on {DNS_PORT}, through the proxy at {PROXY[1]}')
+    return await watch_route()
+
+
+# ----------------------------------------------------------------------------------------------------------------
+# The route and the nftables rules (root)
+
+RULES = {
+    'ip': f'''table ip fc_netd {{
+	chain output {{
+		type nat hook output priority -100; policy accept;
+		ip daddr 127.0.0.1 udp dport 53 redirect to :{DNS_PORT}
+		ip daddr 127.0.0.1 tcp dport 53 redirect to :{DNS_PORT}
+		oifname "lo" return
+		udp dport 53 redirect to :{DNS_PORT}
+		tcp dport 53 redirect to :{DNS_PORT}
+		ip daddr {{ {", ".join(NO_PROXY_NETS)} }} return
+		tcp dport {{ {", ".join(map(str, BLOCKED_PORTS))} }} return
+		meta l4proto tcp redirect to :{TCP_PORT}
+	}}
+	chain refuse {{
+		type filter hook output priority 0; policy accept;
+		ct status dnat accept
+		oifname "{ROUTE_DEV}" meta l4proto tcp reject with tcp reset
+		oifname "{ROUTE_DEV}" reject
+	}}
+}}
+''',
+    'ip6': f'''table ip6 fc_netd {{
+	chain output {{
+		type nat hook output priority -100; policy accept;
+		oifname "lo" return
+		udp dport 53 redirect to :{DNS_PORT}
+		tcp dport 53 redirect to :{DNS_PORT}
+	}}
+	chain refuse {{
+		type filter hook output priority 0; policy accept;
+		ct status dnat accept
+		oifname "lo" accept
+		ip6 daddr 2000::/3 meta l4proto tcp reject with tcp reset
+		ip6 daddr 2000::/3 reject
+	}}
+}}
+''',
+}
+STD_PATH = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
+
+
+def _run(args, stdin=None, timeout=60):
+    try:
+        return subprocess.run(args, input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return subprocess.CompletedProcess(args, 127, b'', str(e).encode())
+
+
+def _why(r):
+    lines = (r.stderr or r.stdout or b'').decode(errors='replace').strip().splitlines()
+    return lines[-1][:300] if lines else f'exit {r.returncode}'
+
+
+def rules(action):
+    """action on: the rules, then the default route through fcnet0 (QEMU's DHCP gives no router, and without a route
+    connect() stops at "network unreachable" before the rules can send it to fc-netd; nothing ever leaves through
+    fcnet0: what the rules do not send to fc-netd is refused). off: the route, then the rules. check: the rules only."""
+    os.environ['PATH'] = STD_PATH
+    exe = shutil.which('nft')
+    if not exe or not shutil.which('ip'):
+        log('nftables (nft) or ip is missing: only programs that use the proxy settings have internet')
+        return 1
+    rc = 0
+    if action == 'off' and os.path.exists(f'/sys/class/net/{ROUTE_DEV}'):
+        _run(['ip', 'link', 'del', ROUTE_DEV])
+    for family, text in RULES.items():
+        script = f'table {family} fc_netd\ndelete table {family} fc_netd\n' + ('' if action == 'off' else text)
+        r = _run([exe, '-c', '-f', '-'] if action == 'check' else [exe, '-f', '-'], stdin=script.encode())
+        if r.returncode != 0:
+            log(f'nft ({family}, rules {action}): {_why(r)}')
+            if family == 'ip':  # (no IPv6 rules: only DNS questions to IPv6 servers go unanswered)
+                rc = 1
+    if action == 'on' and rc == 0:
+        if not os.path.exists(f'/sys/class/net/{ROUTE_DEV}'):
+            _run(['ip', 'link', 'add', ROUTE_DEV, 'type', 'dummy'])
+        try:  # (no IPv6 on it: it only holds the IPv4 default route)
+            with open(f'/proc/sys/net/ipv6/conf/{ROUTE_DEV}/disable_ipv6', 'w') as f:
+                f.write('1')
+        except OSError:
+            pass
+        _run(['ip', 'link', 'set', ROUTE_DEV, 'up'])
+        r = _run(['ip', 'route', 'replace', 'default', 'dev', ROUTE_DEV, 'metric', '4096'])
+        if r.returncode != 0:
+            log(f'no default route through {ROUTE_DEV}: {_why(r)}')
+            rc = 1
+        if shutil.which('nmcli'):  # (NetworkManager leaves it alone; the udev rule from "install" says so too)
+            _run(['nmcli', 'device', 'set', ROUTE_DEV, 'managed', 'no'], timeout=15)
+    return rc
+
+
+# ----------------------------------------------------------------------------------------------------------------
+# Install, on/off, status (root, except status)
+
+OFF = '/etc/fc-netd.off'
+UNIT_FILE = '/etc/systemd/system/fc-netd.service'
+OPENRC_FILE = '/etc/init.d/fc-netd'
+RESOLVED_FILE = '/etc/systemd/resolved.conf.d/fc-netd.conf'
+UDEV_FILE = '/etc/udev/rules.d/90-fc-netd.rules'
+ME = '/usr/local/sbin/fc-netd'
+
+UNIT = f'''[Unit]
+Description=FastCompute internet for every program (fc-netd: TCP and DNS through the renter's connection)
+After=local-fs.target network.target systemd-networkd.service NetworkManager.service
+
+[Service]
+# (the rules stay when it stops or starts again: until it is back, connections are refused at once; "fc-netd off"
+# removes them)
+ExecStartPre=-+{ME} rules on
+ExecStart=/usr/bin/python3 {ME} run
+Restart=always
+RestartSec=1
+DynamicUser=yes
+LimitNOFILE=8192
+MemoryMax=256M
+CapabilityBoundingSet=
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target
+'''
+OPENRC = f'''#!/sbin/openrc-run
+description="FastCompute internet for every program (fc-netd: TCP and DNS through the renter's connection)"
+command=/usr/bin/python3
+command_args="{ME} run"
+command_user="nobody:nobody"
+supervisor=supervise-daemon
+respawn_delay=1
+respawn_max=0
+rc_ulimit="-n 8192"
+error_log=/var/log/fc-netd.log
+
+depend() {{
+	need localmount
+	after net modules
+}}
+
+# (the rules stay when it stops or starts again: until it is back, connections are refused at once; "fc-netd off"
+# removes them)
+start_pre() {{
+	checkpath -f -o nobody:nobody -m 0640 /var/log/fc-netd.log
+	{ME} rules on || ewarn "fc-netd: no network rules, only programs with proxy settings have internet"
+	return 0
+}}
+'''
+RESOLVED = f'''# fc-netd (FastCompute): DNS through the renter's connection (QEMU gives the mini-PC no DNS server).
+# "sudo fc-netd off" removes this file.
+[Resolve]
+DNS=127.0.0.1:{DNS_PORT}
+Domains=~.
+'''
+UDEV = f'''# fc-netd (FastCompute): {ROUTE_DEV} only holds the default route; NetworkManager leaves it alone.
+SUBSYSTEM=="net", KERNEL=="{ROUTE_DEV}", ENV{{NM_UNMANAGED}}="1"
+'''
+
+
+def _put(path, text, mode=0o644):
+    """Writes path when its text differs. True if it changed."""
+    try:
+        with open(path, encoding='utf8') as f:
+            if f.read() == text:
+                return False
+    except OSError:
+        pass
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(f'{path}.new', 'w', encoding='utf8') as f:
+        f.write(text)
+    os.chmod(f'{path}.new', mode)
+    os.replace(f'{path}.new', path)
+    return True
+
+
+def _read(path):
+    try:
+        with open(path) as f:
+            return f.read()
+    except OSError:
+        return ''
+
+
+def listening(port, table=None):
+    """True if something listens on 127.0.0.1:port (table: /proc/net/tcp's text)."""
+    want = f'0100007F:{port:04X}'  # 127.0.0.1:port as the kernel writes it
+    rows = (line.split() for line in (_read('/proc/net/tcp') if table is None else table).splitlines())
+    return any(len(p) > 3 and p[1] == want and p[3] == '0A' for p in rows)
+
+
+def routed(table=None):
+    """True if the default route goes through fcnet0 (table: /proc/net/route's text)."""
+    rows = (line.split() for line in (_read('/proc/net/route') if table is None else table).splitlines())
+    return any(len(p) > 1 and p[0] == ROUTE_DEV and p[1] == '00000000' for p in rows)
+
+
+def status():
+    return 'off' if os.path.exists(OFF) else 'running' if listening(TCP_PORT) and routed() else 'stopped'
+
+
+def _systemd():
+    return os.path.isdir('/run/systemd/system')
+
+
+def _resolved(restart):
+    """resolved's DNS: fc-netd (restart: resolved reads it again; a reload did not take a new DNS= in systemd 259)."""
+    if not any(os.path.exists(p) for p in ('/usr/lib/systemd/systemd-resolved', '/lib/systemd/systemd-resolved')):
+        return
+    if _put(RESOLVED_FILE, RESOLVED) and restart:
+        _run(['systemctl', 'try-restart', 'systemd-resolved.service'], timeout=60)
+
+
+def install(args):
+    """The service and its settings, started (--boot: at the next boot); quiet when all is so already."""
+    os.environ['PATH'] = STD_PATH
+    if os.path.exists(OFF):
+        print('fc-netd: off ("sudo fc-netd on" turns it on again)')
+        return 0
+    boot = '--boot' in args
+    if not shutil.which('nft'):  # (the Alpine image has no nftables: from Alpine's servers, through the proxy)
+        if shutil.which('apk'):
+            _run(['apk', 'add', '-q', '-U', '--no-progress', 'nftables'], timeout=300)
+        if not shutil.which('nft'):
+            print('fc-netd: waiting for the internet (to get nftables)')
+            return 4
+    if _systemd() or (boot and shutil.which('systemctl')):
+        changed = _put(UNIT_FILE, UNIT)
+        if shutil.which('NetworkManager') and _put(UDEV_FILE, UDEV):
+            _run(['udevadm', 'control', '--reload'])
+        _resolved(not boot)
+        if changed:
+            _run(['systemctl', 'daemon-reload'])
+        _run(['systemctl', 'enable', '--quiet', 'fc-netd.service'])
+        if boot:
+            print('fc-netd: starts at boot')
+            return 0
+        r = _run(['systemctl', 'restart' if changed or '--restart' in args else 'start', 'fc-netd.service'], timeout=90)
+    elif os.path.exists('/sbin/openrc-run'):
+        changed = _put(OPENRC_FILE, OPENRC, 0o755)
+        _run(['rc-update', 'add', 'fc-netd', 'default'])
+        if boot:
+            print('fc-netd: starts at boot')
+            return 0
+        r = _run(['rc-service', 'fc-netd', 'restart' if changed or '--restart' in args else 'start'], timeout=90)
+    else:
+        print('fc-netd: this system has neither systemd nor OpenRC')
+        return 5
+    for i in range(50):
+        if status() == 'running':
+            print('fc-netd: ok')
+            return 0
+        if i == 25:
+            rules('on')  # it runs, but something took its route or rules away (e.g. the network was set up again)
+        time.sleep(0.2)
+    print(f'fc-netd: did not start ({_why(r)})')
+    return 1
+
+
+def turn(on):
+    os.environ['PATH'] = STD_PATH
+    if on:
+        if os.path.exists(OFF):
+            os.remove(OFF)
+        return install(['--restart'])
+    with open(OFF, 'w') as f:
+        f.write('fc-netd was turned off with "sudo fc-netd off": the FastCompute app leaves it off. '
+                '"sudo fc-netd on" turns it on again.\n')
+    if _systemd():
+        _run(['systemctl', 'disable', '--now', '--quiet', 'fc-netd.service'], timeout=90)
+    elif os.path.exists('/sbin/openrc-run'):
+        _run(['rc-service', 'fc-netd', 'stop'], timeout=90)
+        _run(['rc-update', 'del', 'fc-netd', 'default'])
+    rules('off')
+    if os.path.exists(RESOLVED_FILE):
+        os.remove(RESOLVED_FILE)
+        _run(['systemctl', 'try-restart', 'systemd-resolved.service'], timeout=60)
+    print('fc-netd: off (now only programs with proxy settings have internet; "sudo fc-netd on" turns it on again)')
+    return 0
+
+
+def main(argv):
+    cmd = argv[1:] or ['run']
+    if cmd[0] in ('rules', 'install', 'on', 'off'):
+        if os.geteuid() != 0:
+            print(f'fc-netd {cmd[0]}: run it with sudo', file=sys.stderr)
+            return 1
+        os.umask(0o022)  # (the folders it makes must be readable: systemd-resolved reads resolved.conf.d as its own user)
+    if cmd == ['run']:
+        try:
+            return asyncio.run(serve())
+        except KeyboardInterrupt:
+            return 0
+    if cmd == ['status']:
+        for _ in range(15):  # (just started: give it a moment to listen)
+            now = status()
+            if now != 'stopped':
+                break
+            time.sleep(0.2)
+        print(now)
+        return 0
+    if len(cmd) == 2 and cmd[0] == 'rules' and cmd[1] in ('on', 'off', 'check'):
+        return rules(cmd[1])
+    if cmd[0] == 'install' and set(cmd[1:]) <= {'--restart', '--boot'}:
+        return install(cmd[1:])
+    if cmd in (['on'], ['off']):
+        return turn(cmd[0] == 'on')
+    print('usage: fc-netd [run] | install [--restart|--boot] | on | off | status | rules on|off|check', file=sys.stderr)
+    return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv))

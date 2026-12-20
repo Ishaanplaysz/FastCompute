@@ -3,9 +3,9 @@
 This folder is the public website for FastCompute. It is plain HTML, CSS and JavaScript:
 no frameworks, no build step, no web fonts, no trackers.
 
-- `index.html`: the home page, two three-step guides, Coming soon, downloads and quick answers. Keep the
-  roadmap short: distinguish testing from plans and only list minor, user-visible fixes here. The V0.0.2.1
-  test candidate is separate from V0.0.3.0 development. Only a matching public PC tag gets a Released badge;
+- `index.html`: the home page, two three-step guides, Updates, downloads and quick answers. Keep the
+  roadmap short: distinguish releases from plans and only list minor, user-visible fixes here. V0.0.2.1
+  is separate from V0.0.3.0 development. Only a matching public PC tag gets a Released badge;
   a newer tag hides older plans rather than claiming skipped versions shipped.
 - `privacy.html`: a short, plain version of the privacy and connection rules in `legal/terms.txt` (sections 4 and 7). App stores ask
   for a privacy policy web address: use https://ishaanplaysz.github.io/FastCompute/privacy.html. When the

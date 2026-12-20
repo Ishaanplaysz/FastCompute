@@ -31,6 +31,12 @@ test('mini-PC disks use one queue each, so many cores stay under the 64-handle l
   }
 });
 
+test("the mini-PC's own network: no way out of the guest and no IPv6; SSH comes in on 127.0.0.1 only", () => {
+  const pc = new MiniPC({ id: 'nettest', dir: path.join(os.tmpdir(), 'fc-minipc-args') });
+  const args = pc._qemuArgs('whpx', 2222, 4444);
+  assert.equal(args[args.indexOf('-netdev') + 1], 'user,id=n0,restrict=on,ipv6=off,hostfwd=tcp:127.0.0.1:2222-:22');
+});
+
 test('Ubuntu setup progress: apt downloads, then parts installed, never backwards; the boot counts console lines', () => {
   const m = new BuildMeter({ bootLines: 100 });
   for (let i = 0; i < 50; i += 1) m.line(`[    1.${i}] booting`);
@@ -162,20 +168,26 @@ test('three Ubuntu desktops: 24.04, 26.04 and 26.10, each its own image file and
   assert.equal(require('../engine/vm/base-image').VERSION, 'fc-base-v4');
 });
 
-test('low rights (Windows): QEMU may only write in its own mini-PC folder; if that fails, everything runs as before', { skip: process.platform !== 'win32' }, async (t) => {
+test('low rights (Windows): QEMU may only write in its own mini-PC folder; when that is not sure, it does not start (never normal rights)', { skip: process.platform !== 'win32' }, async (t) => {
   const fs = require('node:fs');
+  const crypto = require('node:crypto');
   const { execFileSync } = require('node:child_process');
   const lowrights = require('../engine/vm/lowrights');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fc-lowrights-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => {
+    delete process.env.FASTCOMPUTE_QEMU_LOWRIGHTS;
+    lowrights.reset();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
   // A stand-in for QEMU: Windows' cmd.exe, copied (Windows starts a program at most at its file's level).
   const exe = path.join(dir, 'fake-qemu.exe');
   fs.copyFileSync(path.join(process.env.SystemRoot, 'System32', 'cmd.exe'), exe);
   const vm = path.join(dir, 'vm');
   const other = path.join(dir, 'host-files');
+  const data = path.join(vm, 'data.qcow2');
   fs.mkdirSync(vm);
   fs.mkdirSync(other);
-  fs.writeFileSync(path.join(vm, 'data.qcow2'), 'a disk from before this update');
+  fs.writeFileSync(data, 'a disk from before low rights');
   const run = (cmd) => {
     try {
       // cmd.exe reads its own quotes: pass the line as it is (/s /c "...").
@@ -186,52 +198,70 @@ test('low rights (Windows): QEMU may only write in its own mini-PC folder; if th
       return `failed: ${String(e.stderr || e.message).trim()}`;
     }
   };
-  lowrights.reset();
+  const refused = (e) => e.code === lowrights.LOWRIGHTS_CODE && e.message === lowrights.LOWRIGHTS_FAILED;
   const logs = [];
-  assert.equal(await lowrights.prepare({ exe, dirs: [vm], log: (l) => logs.push(l) }), true);
+  const log = (l) => logs.push(l);
+  lowrights.reset({ asar: null }); // a dev copy: no list of shipped files
+  assert.equal(await lowrights.prepareFolder(vm, log), true, 'the folder gets its label first');
+  assert.equal(await lowrights.isLow(data), true, 'a disk that was already in it gets it from the folder');
+  assert.equal(await lowrights.prepare({ exe, dirs: [vm], files: [data], log }), true);
   assert.equal(await lowrights.isLow(exe), true);
-  assert.equal(await lowrights.isLow(path.join(vm, 'data.qcow2')), true, 'disks made before the update too');
+  assert.ok(logs.some((l) => /not checked \(a dev copy/.test(l)), logs.join(' | '));
   assert.equal(run(`echo disk>"${path.join(vm, 'new.qcow2')}" && echo ok`), 'ok', 'it writes its own disks');
-  assert.equal(run(`echo x>>"${path.join(vm, 'data.qcow2')}" && echo ok`), 'ok');
+  assert.equal(run(`echo x>>"${data}" && echo ok`), 'ok');
   assert.match(run(`echo x>"${path.join(other, 'a.txt')}" && echo ok`), /denied/i, 'but nothing outside its folder');
   assert.equal(fs.existsSync(path.join(other, 'a.txt')), false);
   assert.match(run(`whoami /groups | findstr /c:"Low Mandatory Level"`), /Low Mandatory Level/);
 
-  // A folder that can't get low rights: QEMU goes back to normal rights (it must be able to write its disks).
-  lowrights.reset();
-  assert.equal(await lowrights.prepare({ exe, dirs: [path.join(dir, 'no-such-folder')], log: (l) => logs.push(l) }), false);
-  assert.equal(await lowrights.isLow(exe), false);
-  assert.equal(run(`echo x>"${path.join(other, 'b.txt')}" && echo ok`), 'ok');
-  assert.ok(logs.some((l) => /low rights not used/.test(l)), logs.join(' | '));
-  // ... and stays off until FastCompute restarts.
-  assert.equal(await lowrights.prepare({ exe, dirs: [vm] }), false);
-  assert.equal(await lowrights.isLow(exe), false);
+  // Low-rights code (someone who broke out of a mini-PC) leaves a file in its folder that nobody may relabel: icacls /T
+  // over the folder fails on it (and low rights used to be switched off then). The folder is not relabelled again.
+  const locked = path.join(vm, 'locked.bin');
+  assert.equal(run(`echo x>"${locked}" && icacls "${locked}" /deny *S-1-3-4:(RC,WO,WDAC) /deny "%USERNAME%:(WO)" /Q >nul && echo ok`), 'ok');
+  assert.equal(await lowrights.prepareFolder(vm, log), true);
+  assert.equal(await lowrights.prepare({ exe, dirs: [vm], files: [data], log }), true);
+  assert.match(run(`echo x>"${path.join(other, 'b.txt')}" && echo ok`), /denied/i, 'still low rights');
 
-  // Two mini-PCs starting at once, one folder can't be labelled: afterwards QEMU is normal and stays normal (never
-  // low with a folder it can't write).
-  lowrights.reset();
+  // A disk QEMU must write can't be labelled: that mini-PC does not start, and QEMU's file stays low.
+  assert.equal(run(`icacls "${data}" /deny "%USERNAME%:(WO)" /Q >nul && echo ok`), 'ok');
+  logs.length = 0;
+  await assert.rejects(lowrights.prepare({ exe, dirs: [vm], files: [data], log }), refused);
+  assert.ok(logs.some((l) => /low rights could not be set up/.test(l) && /data\.qcow2/.test(l)), logs.join(' | '));
+  assert.equal(await lowrights.isLow(exe), true, 'never back to normal rights');
+  execFileSync('icacls', [data, '/remove:d', process.env.USERNAME], { windowsHide: true, stdio: 'ignore' });
+  assert.equal(await lowrights.prepare({ exe, dirs: [vm], files: [data] }), true, 'nothing was switched off: the next start works');
+
+  // A folder that is not there, or a mini-PC folder that became a link: refused (two starts at once: only that one).
+  await assert.rejects(lowrights.prepare({ exe, dirs: [path.join(dir, 'no-such-folder')] }), refused);
+  const linked = path.join(dir, 'vm-link');
+  fs.symlinkSync(other, linked, 'junction');
+  await assert.rejects(lowrights.prepareFolder(linked), refused);
+  await assert.rejects(lowrights.prepare({ exe, dirs: [linked] }), refused);
+  assert.equal(await lowrights.isLow(other), false);
   const both = await Promise.all([
     lowrights.prepare({ exe, dirs: [vm] }),
-    lowrights.prepare({ exe, dirs: [path.join(dir, 'also-missing')] }),
+    lowrights.prepare({ exe, dirs: [path.join(dir, 'also-missing')] }).catch((e) => e),
   ]);
-  assert.deepEqual(both, [true, false]);
-  assert.equal(await lowrights.isLow(exe), false);
-  assert.equal(await lowrights.prepare({ exe, dirs: [vm] }), false);
-  assert.equal(await lowrights.isLow(exe), false);
-
-  // Turned off after an earlier run left QEMU's file low: it is set back to normal.
-  lowrights.reset();
-  assert.equal(await lowrights.prepare({ exe, dirs: [vm] }), true);
+  assert.equal(both[0], true);
+  assert.ok(refused(both[1]), String(both[1]));
   assert.equal(await lowrights.isLow(exe), true);
-  lowrights.reset(); // (the app starts again)
+
+  // A dev copy can turn low rights off (QEMU's file is set back to normal); the installed app ignores that switch.
   process.env.FASTCOMPUTE_QEMU_LOWRIGHTS = '0';
-  try {
-    assert.equal(await lowrights.prepare({ exe, dirs: [vm] }), false, 'can be turned off');
-    assert.equal(await lowrights.isLow(exe), false, 'and then QEMU runs with normal rights again');
-  } finally {
-    delete process.env.FASTCOMPUTE_QEMU_LOWRIGHTS;
-    lowrights.reset();
-  }
+  assert.equal(await lowrights.prepareFolder(vm), false);
+  assert.equal(await lowrights.prepare({ exe, dirs: [vm] }), false, 'a dev copy can turn it off');
+  assert.equal(await lowrights.isLow(exe), false, 'and then QEMU runs with normal rights again');
+  const bytes = fs.readFileSync(exe);
+  lowrights.reset({ asar: path.join(dir, 'app.asar'), qemu: [bytes.length, crypto.createHash('sha256').update(bytes).digest('hex')] });
+  logs.length = 0;
+  assert.equal(await lowrights.prepare({ exe, dirs: [vm], log }), true, 'the installed app always uses low rights');
+  assert.equal(await lowrights.isLow(exe), true);
+  assert.ok(logs.some((l) => /is ignored/.test(l)), logs.join(' | '));
+  delete process.env.FASTCOMPUTE_QEMU_LOWRIGHTS;
+  // ... and only starts the QEMU it shipped.
+  fs.appendFileSync(exe, 'changed');
+  await assert.rejects(lowrights.prepare({ exe, dirs: [vm] }), (e) => e.code === lowrights.QEMU_CHANGED_CODE && e.message === lowrights.QEMU_CHANGED);
+  assert.equal(await lowrights.isLow(exe), true);
+  lowrights.reset({ asar: null });
 
   // A file QEMU writes outside its folder (a live backup): opened up while it writes, normal again afterwards.
   const backup = path.join(other, 'backup.qcow2.part');
@@ -244,5 +274,156 @@ test('low rights (Windows): QEMU may only write in its own mini-PC folder; if th
   assert.equal(await lowrights.isLow(backup), false);
   assert.match(run(`echo x>>"${backup}" && echo ok`), /denied/i);
   await assert.rejects(lowrights.labelFile(path.join(other, 'gone.part'), 'Low'), /is not there/);
-  lowrights.reset();
+});
+
+test("the installed app only starts the QEMU it shipped (the tamper lock's list): low-rights code could rewrite QEMU's file", async (t) => {
+  const fs = require('node:fs');
+  const crypto = require('node:crypto');
+  const lowrights = require('../engine/vm/lowrights');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fc-qemu-check-'));
+  t.after(() => {
+    lowrights.reset();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const exe = path.join(dir, 'qemu-system-x86_64.exe');
+  fs.writeFileSync(exe, crypto.randomBytes(300_000));
+  const entry = () => [fs.statSync(exe).size, crypto.createHash('sha256').update(fs.readFileSync(exe)).digest('hex')];
+  const changed = (e) => e.code === lowrights.QEMU_CHANGED_CODE && e.message === lowrights.QEMU_CHANGED;
+  const logs = [];
+  const log = (l) => logs.push(l);
+  lowrights.reset({ asar: null });
+  assert.equal(await lowrights.checkQemu(exe, log), false, 'a dev copy has no list');
+  assert.ok(logs.some((l) => /not checked \(a dev copy/.test(l)), logs.join(' | '));
+
+  // The list as the installer build writes it (manifest.json in resources\app.asar; a plain folder stands in for it).
+  const asar = path.join(dir, 'app.asar');
+  fs.mkdirSync(asar);
+  const list = (files) => fs.writeFileSync(path.join(asar, 'manifest.json'), JSON.stringify({ version: '0.0.2.1', files }));
+  list({ 'vendor/qemu/qemu-img.exe': [1, '0'.repeat(64)], 'vendor/qemu/qemu-system-x86_64.exe': entry() });
+  lowrights.reset({ asar });
+  assert.equal(await lowrights.checkQemu(exe, log), true);
+  // Rewritten: other bytes of the same size, or more bytes.
+  fs.writeFileSync(exe, crypto.randomBytes(300_000));
+  logs.length = 0;
+  await assert.rejects(lowrights.checkQemu(exe, log), changed);
+  assert.ok(logs.some((l) => /not the one FastCompute shipped/.test(l)), logs.join(' | '));
+  list({ 'vendor/qemu/qemu-system-x86_64.exe': entry() });
+  lowrights.reset({ asar });
+  fs.appendFileSync(exe, 'x');
+  await assert.rejects(lowrights.checkQemu(exe, log), changed);
+  // Can't be checked (QEMU not in the list, no list, no QEMU): not started either.
+  list({ 'vendor/qemu/qemu-img.exe': [1, '0'.repeat(64)] });
+  lowrights.reset({ asar });
+  await assert.rejects(lowrights.checkQemu(exe, log), changed);
+  lowrights.reset({ asar: path.join(dir, 'missing.asar') });
+  await assert.rejects(lowrights.checkQemu(exe, log), changed);
+  lowrights.reset({ asar, qemu: entry() });
+  await assert.rejects(lowrights.checkQemu(path.join(dir, 'gone.exe'), log), changed);
+});
+
+test('a mini-PC does not start when its folder became a link, or when the QEMU that started is not the one shipped', { skip: process.platform !== 'win32' }, async (t) => {
+  const fs = require('node:fs');
+  const lowrights = require('../engine/vm/lowrights');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fc-minipc-refuse-'));
+  const vendorBefore = process.env.FASTCOMPUTE_VENDOR;
+  t.after(() => {
+    if (vendorBefore === undefined) delete process.env.FASTCOMPUTE_VENDOR;
+    else process.env.FASTCOMPUTE_VENDOR = vendorBefore;
+    lowrights.reset();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const logs = [];
+  const log = (l) => logs.push(l);
+  // Low-rights code can turn its own (emptied) folder into a link, e.g. to another mini-PC's folder: refused before
+  // anything is written through it, with the short reason the host and the renter see.
+  const target = path.join(dir, 'host-files');
+  fs.mkdirSync(target);
+  const linked = path.join(dir, 'vm-link');
+  fs.symlinkSync(target, linked, 'junction');
+  lowrights.reset({ asar: null });
+  const pc = new MiniPC({ id: 'linkcheck', dir: linked, baseImage: async () => path.join(dir, 'base.qcow2'), log });
+  await assert.rejects(pc.start(), (e) => e.message === lowrights.LOWRIGHTS_FAILED);
+  assert.equal(pc.state, 'error');
+  assert.deepEqual(fs.readdirSync(target), [], 'nothing was written through the link');
+
+  // QEMU's file swapped just before the start (after the check): checked again once it runs, and stopped.
+  const vendor = path.join(dir, 'vendor');
+  fs.mkdirSync(path.join(vendor, 'qemu'), { recursive: true });
+  fs.copyFileSync(path.join(process.env.SystemRoot, 'System32', 'cmd.exe'), path.join(vendor, 'qemu', 'qemu-system-x86_64.exe'));
+  process.env.FASTCOMPUTE_VENDOR = vendor;
+  const pc2 = new MiniPC({ id: 'swapcheck', dir: path.join(dir, 'vm'), log });
+  fs.mkdirSync(pc2.dir);
+  lowrights.reset({ asar: path.join(dir, 'app.asar'), qemu: [1, '0'.repeat(64)] });
+  await assert.rejects(pc2._launch('tcg'), (e) => e.code === lowrights.QEMU_CHANGED_CODE && e.message === lowrights.QEMU_CHANGED);
+  assert.equal(pc2._proc, null, 'that QEMU was stopped');
+  assert.ok(logs.some((l) => /not the one FastCompute shipped/.test(l)), logs.join(' | '));
+});
+
+// A backup comes from ANOTHER PC: at a failover the standby restores it (MiniPC._restoreDataDisk). qemu-img must never
+// read it before the check, and must never guess its format (a VMDK text file names other files, even \\server\share
+// ones, and qemu-img opens them). The VMDK files here name a file in the test folder, never a network path.
+const vmdkText = (extent) => `# Disk DescriptorFile\nversion=1\nCID=fffffffe\nparentCID=ffffffff\ncreateType="monolithicFlat"\n\n# Extent description\nRW 2048 FLAT "${extent}" 0\n`;
+
+function restoreRig(t) {
+  const fs = require('node:fs');
+  const qemu = require('../engine/vm/qemu');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fc-restore-check-'));
+  const { imageInfo, qemuImg } = qemu;
+  t.after(() => {
+    Object.assign(qemu, { imageInfo, qemuImg });
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const pc = new MiniPC({ id: 'restorecheck', dir: path.join(dir, 'vm') });
+  fs.mkdirSync(pc.dir);
+  const data = pc._file('data');
+  // Every qemu-img run of the restore goes through these two.
+  const used = [];
+  qemu.imageInfo = (...a) => { used.push(['info', ...a]); return imageInfo(...a); };
+  qemu.qemuImg = (args, ...rest) => { used.push(args); return qemuImg(args, ...rest); };
+  const refused = async (file, why) => {
+    used.length = 0;
+    await assert.rejects(pc._restoreDataDisk(file, data, 1), why);
+    assert.deepEqual(used, [], `qemu-img never read ${path.basename(file)}`);
+    assert.equal(fs.existsSync(data), false);
+  };
+  return { fs, qemu, dir, pc, data, used, refused, imageInfo, qemuImg };
+}
+
+test('a backup from another PC that is no qcow2 (a VMDK file naming another file) is refused before qemu-img reads it', async (t) => {
+  const { fs, qemu, dir, refused } = restoreRig(t);
+  const vmdk = path.join(dir, 'vmdk.qcow2');
+  fs.writeFileSync(vmdk, vmdkText(path.join(dir, 'elsewhere.vmdk')));
+  assert.throws(() => qemu.checkStandaloneQcow2(vmdk), /^Error: vmdk\.qcow2 is not a qcow2 image$/);
+  await refused(vmdk, /restoreDataDisk: vmdk\.qcow2 is not a qcow2 image/);
+});
+
+test('a backup from another PC with a backing or data file is refused before qemu-img reads it; a plain qcow2 is restored, qemu-img told the format', {
+  skip: !require('node:fs').existsSync(require('../engine/vm/paths').qemuImgExe()) && 'no bundled qemu-img',
+}, async (t) => {
+  const { fs, qemu, dir, pc, data, used, refused, imageInfo, qemuImg } = restoreRig(t);
+  // Why: the bundled qemu-img, left to guess, opens the file a VMDK names. Told "qcow2", it refuses at once.
+  const vmdk = path.join(dir, 'vmdk.qcow2');
+  fs.writeFileSync(vmdk, vmdkText(path.join(dir, 'elsewhere.vmdk')));
+  const guessed = await qemu.run(require('../engine/vm/paths').qemuImgExe(), ['info', '--output=json', vmdk]);
+  assert.match(guessed.stderr, /elsewhere\.vmdk/);
+  await assert.rejects(imageInfo(vmdk, { format: 'qcow2' }), (e) => /not in qcow2 format/.test(e.message) && !/elsewhere/.test(e.message));
+
+  const hostFile = path.join(dir, 'host-secret.txt');
+  fs.writeFileSync(hostFile, 'host secret\n');
+  const backed = path.join(dir, 'backing.qcow2');
+  await qemuImg(['create', '-q', '-f', 'qcow2', '-b', hostFile, '-F', 'raw', backed, '1G']);
+  await refused(backed, /restoreDataDisk: backing\.qcow2 must be a standalone qcow2 \(it names a backing file\)/);
+  const external = path.join(dir, 'datafile.qcow2');
+  await qemuImg(['create', '-q', '-f', 'qcow2', '-o', `data_file=${qemu.optValue(path.join(dir, 'host-data.raw'))}`, external, '1M']);
+  await refused(external, /restoreDataDisk: datafile\.qcow2 must be a standalone qcow2 \(it names an external data file\)/);
+
+  const good = path.join(dir, 'good.qcow2');
+  await qemuImg(['create', '-q', '-f', 'qcow2', good, '64M']);
+  qemu.checkStandaloneQcow2(good);
+  used.length = 0;
+  assert.equal(await pc._restoreDataDisk(good, data, 1), 1, 'restored and grown to the 1 GB disk');
+  assert.deepEqual(used[0], ['info', good, { format: 'qcow2' }]);
+  assert.deepEqual(used.slice(1).map((a) => a[0]), ['convert', 'resize']);
+  for (const args of used.slice(1)) assert.equal(args[args.indexOf('-f') + 1], 'qcow2', args.join(' '));
+  assert.equal((await imageInfo(data, { format: 'qcow2' }))['virtual-size'], 2 ** 30);
 });

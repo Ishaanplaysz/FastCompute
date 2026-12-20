@@ -10,8 +10,9 @@
     terminal: ['Terminal computer', 'terminal'],
     alpine: ['Alpine Linux computer', 'code'],
   };
-  // Every Ubuntu is a desktop: "Ubuntu 26.04 computer".
-  const osOf = (os) => (FC.isDesktopOs(os) ? [`${FC.osName(os)} computer`, 'desktop'] : OS[os] || OS.terminal);
+  // Every Ubuntu is a desktop: "Ubuntu 26.04 computer"; a Server (V0.0.2.1) has none: "Ubuntu 26.04 Server computer".
+  const osOf = (os, edition) => (FC.isDesktopOs(os)
+    ? [`${FC.osName(os, edition)} computer`, edition === 'server' ? 'server' : 'desktop'] : OS[os] || OS.terminal);
   // state -> [badge text, tone]
   const STATE = {
     requested: ['Waiting for the host', 'blue'],
@@ -33,9 +34,11 @@
   FC.rentalItems = function (rentals) {
     const out = [];
     const byId = new Map();
+    const running = new Set((rentals || []).filter((r) => r.kind === 'minipc' && !DONE.includes(r.state)).map((r) => r.computerId));
     for (const r of rentals || []) {
       const cid = r.computerId ? String(r.computerId) : '';
-      if (!cid) {
+      // Waiting is a local request, not a paid copy. After a PC stops, its remaining rentals have their own controls.
+      if (!cid || r.state === 'waiting' || (!running.has(cid) && !DONE.includes(r.state))) {
         out.push(r);
         continue;
       }
@@ -50,34 +53,24 @@
     return out;
   };
 
-  function partLine(kind, list) {
-    const r = list[0];
+  function partLine(r) {
+    const kind = r.kind;
     const sp = r.spec || {};
     if (kind === 'minipc') return { icon: 'cpu', title: 'Brain and memory', text: `${fmt.plural(num(sp.cores), 'core', 'cores')}, ${num(sp.ramGb)} GB memory, ${num(sp.diskGb)} GB disk${who(r) ? ` - from ${who(r)}` : ''}` };
     if (kind === 'gpu') return { icon: 'gpu', title: 'Graphics card', text: who(r) ? `From ${who(r)}` : 'A graphics card' };
-    const hosts = list.map(who).filter(Boolean);
-    const where = hosts.length > 1 ? ` - kept on ${hosts.slice(0, -1).join(', ')} and ${hosts[hosts.length - 1]}` : hosts.length ? ` - kept on ${hosts[0]}` : '';
-    return { icon: 'storage', title: 'Storage', text: `${num(sp.gb)} GB${where}` };
+    return { icon: 'storage', title: 'Storage copy', text: [`${num(sp.gb)} GB`, who(r), fmt.renewal(r)].filter(Boolean).join(' · ') };
   }
 
-  // One row per part (both storage copies are one row). Its state shows when it differs from "Ready".
+  // Every prepaid copy has its own host, renewal and stop button.
   function partsOf(parts) {
     const rows = [];
     for (const kind of ['minipc', 'gpu', 'storage']) {
-      const list = parts.filter((r) => r.kind === kind);
-      if (!list.length) continue;
-      if (kind === 'gpu') for (const r of list) rows.push({ kind, list: [r] });
-      else rows.push({ kind, list });
+      for (const r of parts.filter((p) => p.kind === kind)) {
+        const note = DONE.includes(r.state) || r.state === 'error' ? r.message || STATE[r.state][0] : '';
+        rows.push({ ...partLine(r), key: r.id, kind, state: r.state, note });
+      }
     }
-    return rows.map(({ kind, list }) => {
-      const line = partLine(kind, list);
-      const waiting = list.find((r) => r.state === 'waiting');
-      const bad = list.find((r) => ['error', 'out_of_credit', 'ended', 'denied'].includes(r.state));
-      let note = '';
-      if (waiting) note = waiting.message || (waiting.start && waiting.start.text) || 'Waiting for a storage host. Your files wait safely on your PC.';
-      else if (bad) note = bad.message || STATE[bad.state][0];
-      return Object.assign(line, { key: `${kind}-${list.map((r) => r.id).join('-')}`, state: (waiting || bad || list[0]).state, note });
-    });
+    return rows;
   }
 
   function create(c) {
@@ -99,6 +92,7 @@
     // The live CPU, memory and disk numbers are under Details.
     const more = ui.details();
     more.body.append(meterBox);
+    const history = FC.vmBackupHistory();
     const msg = h('div', { class: 'rental-msg' });
     const money = h('div', { class: 'rental-money' });
     const desk = ui.button('Open desktop', { kind: 'primary', size: 'sm', icon: 'desktop', data: { act: 'desktop' } });
@@ -108,11 +102,16 @@
     const report = FC.reportButton ? FC.reportButton(() => FC.reportUser(el.fcBrain, 'host'), 'Report this host') : null;
     // The PC part's login: username fc and its own password (for sudo inside it).
     const login = ui.loginRow({ id: `rent-login-${String(c.computerId || '').replace(/[^\w-]/g, '')}` });
+    // "Internet for this computer" (the PC part's internet is this PC's own) and how much it used.
+    const inet = ui.toggle({ label: 'Internet for this computer', id: `comp-inet-${String(c.computerId || '').replace(/[^\w-]/g, '')}`,
+      onChange: (on) => (el.fcBrain ? FC.call('rental.internet', { rentalId: el.fcBrain.id, on }) : false) });
+    inet.el.classList.add('rental-internet');
+    inet.el.hidden = true;
     const el = h('article', { class: 'card rental computer', data: { computer: c.computerId } },
       h('div', { class: 'rental-head' }, icon, h('div', { class: 'rental-titles' }, title, sub), badge.el),
-      quit, start, parts, msg, login.el, money, more.el,
+      quit, start, parts, msg, login.el, inet.el, money, more.el, history.el,
       h('div', { class: 'rental-actions' }, desk, term, conn, stop, report));
-    el.fcRefs = { icon, title, sub, badge, start, stepText, stepPct, fill, bar, watch, parts, quit, meters, more: more.el, msg, money, desk, term, conn, stop, report, login };
+    el.fcRefs = { icon, title, sub, badge, start, stepText, stepPct, fill, bar, watch, parts, quit, meters, more: more.el, msg, money, desk, term, conn, stop, report, login, inet, history };
     desk.addEventListener('click', () => FC.openDesktop(el.fcBrain));
     term.addEventListener('click', () => FC.openTerminal(el.fcBrain));
     watch.addEventListener('click', () => (FC.openBoot ? FC.openBoot(el.fcBrain) : null));
@@ -128,7 +127,7 @@
     const lead = brain || c.parts[0];
     el.fcBrain = brain;
     const os = brain ? brain.os : 'terminal';
-    const [name, iconName] = brain ? osOf(os) : ['Your computer', 'box'];
+    const [name, iconName] = brain ? osOf(os, brain.edition) : ['Your computer', 'box'];
     if (x.icon.dataset.icon !== iconName) {
       x.icon.dataset.icon = iconName;
       x.icon.replaceChildren(FC.icon(FC.hasIcon(iconName) ? iconName : 'box'));
@@ -157,7 +156,9 @@
         h('span', { class: 'computer-part-texts' },
           h('span', { class: 'computer-part-title', text: r.title }),
           h('span', { class: 'computer-part-text', text: r.text }),
-          ...(r.note ? [h('span', { class: 'computer-part-note', text: r.note })] : [])))));
+          ...(r.note ? [h('span', { class: 'computer-part-note', text: r.note })] : [])),
+        r.kind === 'storage' && !DONE.includes(r.state) ? ui.button('Stop copy', { size: 'sm', data: { act: 'stop-copy' },
+          onClick: (ev) => FC.stopRental(el.fcComputer.parts.find((p) => p.id === r.key), ev.currentTarget) }) : null)));
     }
     const notice = c.parts.find((r) => r.notice && !DONE.includes(r.state));
     setText(x.quit, notice ? notice.notice : '');
@@ -173,12 +174,14 @@
       x.meters.disk.set(num(sp.diskGb) ? (num(u.diskGb) / num(sp.diskGb)) * 100 : 0, `${fmt.gb(u.diskGb)} of ${fmt.gb(sp.diskGb)}`);
     }
     show(x.more, ready);
+    x.history.set(brain?.backupHistory);
     const live = c.parts.filter((r) => !DONE.includes(r.state));
     const spent = c.parts.reduce((a, r) => a + num(r.spentCredits), 0);
     const rate = live.reduce((a, r) => a + num(r.ratePerHour), 0);
     // "14.15 credits/hour · spent 3.20" while it runs.
-    setText(x.money, live.length ? `${fmt.credits(rate)} credits/hour · spent ${fmt.credits(spent)}` : `Spent ${fmt.credits(spent)} credits`);
-    const ubuntu = FC.isDesktopOs(os);
+    const money = live.length ? `${fmt.price(rate)} credits/hour · spent ${fmt.credits(spent)}` : `Spent ${fmt.credits(spent)} credits`;
+    setText(x.money, money);
+    const ubuntu = FC.hasDesktop(brain);
     show(x.desk, ready && ubuntu);
     show(x.term, ready);
     // With a desktop, the terminal is the second choice.
@@ -188,6 +191,10 @@
     show(x.stop, live.length > 0);
     // The PC's login while it is on or starting.
     x.login.set(brain && !DONE.includes(brain.state) && !['requested', 'error'].includes(brain.state) ? brain.login : null, brain ? brain.id : '');
+    // Its internet switch and "Internet used: 120 MB" (text from tab-mystuff.js) while it is on or starting.
+    const net = brain && !DONE.includes(brain.state) && !['requested', 'error'].includes(brain.state) ? brain.internet : null;
+    show(x.inet.el, !!net);
+    if (net) x.inet.set(!!net.on, { sub: FC.internetText ? FC.internetText(net) : '' });
     if (x.report) {
       show(x.report, !!(brain && brain.host));
       const label = `Report ${who(brain || {}) || 'this host'}`;
@@ -198,20 +205,19 @@
   }
 
   async function stopComputer(c, btn) {
-    if (!c) return;
+    const pc = c?.parts.find((r) => r.kind === 'minipc');
+    if (!pc) return;
+    const storage = FC.storageStopText(pc.storageOnStop);
     const ok = await FC.confirm({
       title: 'Stop this computer?',
-      text: 'All its parts are turned off. Anything saved on the computer itself will be gone. Files in your storage stay.',
+      text: `The PC and its GPUs stop. Files on the PC disk will be lost. ${storage}`.trim(),
       yes: 'Stop it',
       danger: true,
     });
     if (!ok) return;
-    const live = c.parts.filter((r) => !DONE.includes(r.state));
     try {
-      await ui.busy(btn, async () => {
-        for (const r of live) await FC.call('rental.end', { rentalId: r.id });
-      }, 'Stopping…');
-      FC.toast('success', 'Stopped.');
+      await ui.busy(btn, () => FC.call('rental.end', { rentalId: pc.id }), 'Stopping…');
+      FC.toast('success', pc.storageOnStop === 'keep' ? 'Computer stopped. Storage is still on.' : 'Stopped.');
     } catch (_) {
       // toast already shown
     }

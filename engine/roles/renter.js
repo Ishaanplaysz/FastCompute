@@ -10,12 +10,14 @@ const os = require('node:os');
 const path = require('node:path');
 const { StringDecoder } = require('node:string_decoder');
 const { Client } = require('ssh2');
-const { every, newId, sleep, toCredits, clamp } = require('../util');
-const { ENDED, uiSpec, friendly, openTunnel } = require('./common');
+const { MICRO, every, newId, sleep, toCredits, clamp } = require('../util');
+const { ENDED, uiSpec, friendly, openTunnel, oneLine, hostText } = require('./common');
+const { RentalNet } = require('../vm/netproxy');
 
 // The Ubuntu desktops (engine/roles/host.js DESKTOPS): 'ubuntu' = 24.04, 'ubuntu2604' = 26.04, 'ubuntu2610' = 26.10.
 const DESKTOP_OSES = ['ubuntu', 'ubuntu2604', 'ubuntu2610'];
 const isDesktop = (os) => DESKTOP_OSES.includes(os);
+const hasGnomeImage = (os) => os === 'ubuntu2604' || os === 'ubuntu2610';
 const LOGIN_USER = 'fc';
 // The rented PC's password (made on THIS PC for every rental): 3 groups of 4 letters and digits that are easy to read
 // and type (no 0/o, 1/l/i), e.g. "k7pm-3xqd-9rtw". About 62 bits.
@@ -32,6 +34,8 @@ function newPassword() {
 
 // Hub v14 use check: how often the renter's app tells the hub how much CPU its own mini-PC used.
 const USE_CHECK_MS = 5 * 60 * 1000;
+// ssh2 disconnects when the missed count exceeds the limit: four 15-second ticks.
+const SSH_KEEPALIVE = { keepaliveInterval: 15000, keepaliveCountMax: 3 };
 
 // The busy CPU time in /proc/stat's first line, in seconds (USER_HZ = 100): user, nice, system, irq, softirq and steal
 // (guest time is already inside user; idle and iowait are not busy). Null when it can't be read.
@@ -53,6 +57,11 @@ const END_TEXT = {
   host_denied: 'The host said no. Try another host.',
   request_expired: 'The host did not answer in time. Try another host.',
   cash_removed: 'Stopped: it was paid with Cash credits, and Cash credits were removed.',
+  // hub v15
+  never_ready: 'It never got ready on the host, so it stopped after 45 minutes.',
+  gpu_not_confirmed: 'Stopped: this PC did not say how long the graphics card worked.',
+  renter_gone: 'Stopped: FastCompute on this PC was closed for more than 3 minutes.',
+  storage_unpaid: 'Stopped: not enough credits for 30 more days of storage.',
 };
 
 // What a renter sees when their host gave notice.
@@ -87,26 +96,51 @@ function startStep(hostText) {
 }
 
 // The live start progress a host sends every second on the boot screen tunnel (host.js streamConsole, framed). The
-// host is not trusted: only known words and plain short text are kept.
+// host is not trusted: only known words and numbers are kept, and the words are the app's own.
 const LIVE_STATES = ['preparing', 'booting', 'running', 'error'];
 const PREP_STEPS = ['download', 'setup', 'pack', 'check'];
+const PREP_VERB = { download: 'Downloading', setup: 'Setting up', pack: 'Packing', check: 'Checking' }; // (as host.js)
 const LIVE_FRESH_MS = 8000;
 const shortText = (v, max) => cleanConsoleLine(typeof v === 'string' ? v : '').slice(0, max);
+// The line under the bar (host.js prepWords): only these, with the host's numbers in them...
+const NUM = String.raw`\d{1,7}(?:\.\d{1,2})?`;
+const PREP_DETAILS = [
+  /^(?:Checking the download|Packing it into one file|Checking that it is all there|Waiting for its turn|Downloading Ubuntu|Starting the setup computer)$/,
+  /^Getting Ubuntu \d{2}\.\d{2}(?: Server| Desktop)?$/,
+  new RegExp(String.raw`^Downloaded ${NUM} of ${NUM} MB(?:, ${NUM} MB/s)?$`),
+  new RegExp(String.raw`^Checking the download: checked ${NUM} of ${NUM} MB$`),
+  new RegExp(String.raw`^Waiting for free memory \(${NUM} GB free, needs ${NUM} GB\)$`),
+];
+// ...or the setup's numbers after its own words ("Installing the desktop: installed 9 of 153 parts"): the numbers only.
+const SETUP_NUMBERS = new RegExp(String.raw`(?:^|: )((?:(?:downloading|downloaded|installed|removed|copied|checked) ${NUM} of ${NUM} (?:MB|GB|parts)`
+  + String.raw`|downloaded ${NUM} MB of package lists)(?: \(still working: \d{1,6} s\))?|still working: \d{1,6} s)$`);
+function prepDetail(v) {
+  const t = shortText(v, 120);
+  if (PREP_DETAILS.some((re) => re.test(t))) return t;
+  const m = SETUP_NUMBERS.exec(t);
+  return m ? m[1][0].toUpperCase() + m[1].slice(1) : '';
+}
 function cleanLive(p) {
   if (!p || typeof p !== 'object') return null;
-  const prep = p.prep && typeof p.prep === 'object' ? {
-    what: p.prep.what === 'small' ? 'small' : 'ubuntu',
-    // the Ubuntu's name ("Ubuntu 26.04", hosts from V0.0.1.9): only that kind of text
-    ...(typeof p.prep.name === 'string' && /^Ubuntu \d{2}\.\d{2}$/.test(p.prep.name) ? { name: p.prep.name } : {}),
-    pct: Math.max(0, Math.min(100, Math.round((Number(p.prep.pct) || 0) * 10) / 10)),
-    step: PREP_STEPS.includes(p.prep.step) ? p.prep.step : 'setup',
-    label: shortText(p.prep.label, 60),
-    detail: shortText(p.prep.detail, 120),
-  } : null;
+  let prep = null;
+  if (p.prep && typeof p.prep === 'object') {
+    const what = p.prep.what === 'small' ? 'small' : 'ubuntu';
+    // the Ubuntu's name ("Ubuntu 26.04", hosts from V0.0.1.9; "Ubuntu 26.04 Server" or "... Desktop", V0.0.2.1)
+    const name = typeof p.prep.name === 'string' && /^Ubuntu \d{2}\.\d{2}( Server| Desktop)?$/.test(p.prep.name) ? p.prep.name : null;
+    const step = PREP_STEPS.includes(p.prep.step) ? p.prep.step : 'setup';
+    prep = {
+      what,
+      ...(name ? { name } : {}),
+      pct: Math.max(0, Math.min(100, Math.round((Number(p.prep.pct) || 0) * 10) / 10)),
+      step,
+      label: what === 'small' ? 'Getting the mini-PC ready' : `${PREP_VERB[step]} ${name || 'Ubuntu'}`,
+      detail: prepDetail(p.prep.detail),
+    };
+  }
   return {
     state: LIVE_STATES.includes(p.state) ? p.state : null,
     os: isDesktop(p.os) ? p.os : 'terminal',
-    text: shortText(p.text, 300),
+    text: typeof p.text === 'string' && p.text ? hostText(p.text, p.state !== 'error') : '',
     prep,
   };
 }
@@ -173,38 +207,114 @@ function maxRatePerHour(r) {
     micro = (Number(s.cores) || 0) * (Number(p.cpu_core_h) || 0) + (Number(s.ram_gb) || 0) * (Number(p.ram_gb_h) || 0)
       + ((Number(s.disk_gb) || 0) * (Number(p.disk_gb_day) || 0)) / 24;
   } else if (r.kind === 'storage') {
-    // hubs v10+ ('gb' price): storage is paid once per GB when it starts, nothing per hour
+    // Prepaid storage has no hourly cost.
     micro = p.gb !== undefined && p.gb !== null ? 0 : ((Number(s.gb) || 0) * (Number(p.gb_day) || 0)) / 24;
   } else if (r.kind === 'gpu') {
     micro = (Number(p.gpu_min) || 0) * 60;
   }
-  if (r.backup && r.has_standby) micro *= 1.25; // (a PC that only waits for a move costs nothing extra)
-  return toCredits(micro);
+  if (r.backup && (r.backup_charging ?? r.has_standby)) micro *= 1.25;
+  return Math.round(micro) / MICRO;
 }
 
-function execWithInput(conn, command, input, timeoutMs) {
+// ssh2 errors that carry the mini-PC's own words (why it hung up, or why it said no to a channel): the mini-PC runs on
+// the host's PC, so its words are not shown; they stay in e.detail for the log.
+function sshError(err) {
+  const words = String(err?.message || '');
+  if (typeof err?.code === 'number') return Object.assign(new Error('The mini-PC closed the connection.'), { detail: oneLine(words) });
+  if (/^\(SSH\) Channel open failure/.test(words)) return Object.assign(new Error('The mini-PC said no.'), { detail: oneLine(words) });
+  return err;
+}
+
+// fc-unlock (engine/vm/guest/fc-unlock) did not unlock, in the app's words (2, the wrong key, is handled first).
+const UNLOCK_FAILED = { 3: 'Your private disk has other files on it, so FastCompute did not touch it.' };
+
+function execWithInput(conn, command, input, timeoutMs, signal) {
+  let timer, abort;
   return new Promise((resolve, reject) => {
+    // The channel open itself can stall even when SSH keepalives still work.
+    let channel;
+    let stopped = false;
+    const stop = (err) => {
+      stopped = true;
+      reject(err);
+      channel?.close();
+    };
+    abort = () => stop(signal.reason);
+    signal?.throwIfAborted();
+    signal?.addEventListener('abort', abort);
+    timer = setTimeout(() => stop(new Error(`${command} timed out`)), timeoutMs);
     conn.exec(command, (err, ch) => {
       if (err) {
-        reject(err);
+        reject(sshError(err));
         return;
       }
-      let out = '';
-      let code = null;
-      const timer = setTimeout(() => {
+      ch.on('error', (e) => reject(sshError(e)));
+      if (stopped) {
         ch.close();
-        reject(new Error(`${command} timed out`));
-      }, timeoutMs);
-      ch.on('data', (d) => { out += d; });
+        return;
+      }
+      channel = ch;
+      let out = '';
+      let stdout = '';
+      let code = null;
+      ch.on('data', (d) => {
+        stdout += d;
+        out += d;
+      });
       ch.stderr.on('data', (d) => { out += d; });
       ch.on('exit', (c) => { code = c; });
-      ch.on('close', () => {
-        clearTimeout(timer);
-        resolve({ code, out });
-      });
+      ch.on('close', () => resolve({ code, out, stdout }));
       ch.end(input);
     });
+  }).finally(() => {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', abort);
   });
+}
+
+// fc-netd (engine/vm/guest/fc-netd), put into the rented PCs by RenterRole.ensureNetd(): its text with Linux line endings
+// (whatever this checkout has: "#!/usr/bin/env python3\r" would not run) and that text's SHA-256.
+const NETD_FILE = path.join(__dirname, '..', 'vm', 'guest', 'fc-netd');
+const NETD_BIN = '/usr/local/sbin/fc-netd';
+function netdFile() {
+  const text = fs.readFileSync(NETD_FILE, 'utf8').replace(/\r\n/g, '\n');
+  return { text, sha: crypto.createHash('sha256').update(text).digest('hex') };
+}
+// As root in the rented PC (inside '...': no ' in it): the copy fc put in ~fc/.cache/fc-netd becomes NETD_BIN only if it
+// is exactly that text (nothing in the PC changed it on the way), then "fc-netd install" (--restart: a new version).
+function netdSetup(sha) {
+  const copy = `${NETD_BIN}.new`;
+  return ['set -e', 'umask 077',
+    `cat ~fc/.cache/fc-netd/fc-netd.new > ${copy}`,
+    'rm -f ~fc/.cache/fc-netd/fc-netd.new',
+    `echo "${sha}  ${copy}" | sha256sum -c >/dev/null 2>&1 || { rm -f ${copy}; echo "fc-netd: the copy changed on the way"; exit 3; }`,
+    `chmod 0755 ${copy}`,
+    `again=; cmp -s ${copy} ${NETD_BIN} || again=--restart`,
+    `mv -f ${copy} ${NETD_BIN}`,
+    `exec ${NETD_BIN} install $again`,
+  ].join('\n');
+}
+
+// A host may already have the original Desktop image. Run the current launcher as fc, not root, without
+// changing the host image or a running session. The light desktops have no GNOME helper.
+function desktopStart(system, size) {
+  const basic = `/usr/local/bin/fc-desktop start ${size}`;
+  if (!hasGnomeImage(system)) return { command: basic, input: '' };
+  const file = path.join(__dirname, '..', 'vm', 'guest-ubuntu-desktop', 'fc-desktop');
+  const input = fs.readFileSync(file, 'utf8').replace(/\r\n/g, '\n');
+  const sha = crypto.createHash('sha256').update(input).digest('hex');
+  const command = [
+    `if [ ! -x /usr/local/sbin/fc-gnome-session ]; then exec ${basic}; fi`,
+    'set -e; umask 077',
+    'dir="$HOME/.cache/fastcompute"; mkdir -p "$dir"',
+    'tmp=$(mktemp "$dir/fc-desktop.XXXXXX")',
+    'trap \'rm -f "$tmp"\' EXIT',
+    'cat >"$tmp"',
+    `[ "$(sha256sum <"$tmp" | cut -c1-64)" = ${sha} ] || exit 1`,
+    'chmod 700 "$tmp"; mv -fT "$tmp" "$dir/fc-desktop"',
+    `exec "$dir/fc-desktop" start ${size}`,
+  ].join('\n');
+  return { command, input };
 }
 
 // While a mini-PC's host has not been reached yet in private mode: a host's new private (Tor) address can take a few
@@ -248,10 +358,15 @@ class MiniPcSession extends EventEmitter {
       while (!this.closed) {
         try {
           await this.connectOnce();
-          return;
+          if (this.closed || this.conn) return;
+          // A drop during unlock belongs to this loop, not a second retry.
+          await sleep(2000);
         } catch (e) {
           if (this.closed) return;
-          this.role.log(`ssh ${this.id.slice(0, 8)}: ${e.message}`);
+          const conn = this.conn;
+          this.conn = null;
+          conn?.end();
+          this.role.log(`ssh ${this.id.slice(0, 8)}: ${e.message}${e.detail ? ` (the mini-PC said: ${e.detail})` : ''}`);
           if (e.fatal) {
             this.set('error', e.message);
             return;
@@ -276,57 +391,97 @@ class MiniPcSession extends EventEmitter {
     // progress bar moves; older hosts ignore it and answer once the mini-PC runs (or after about 100 s)
     if (this.privateWait() && this.state === 'connecting' && this.message !== PRIVATE_WAIT) this.set('connecting', PRIVATE_WAIT);
     const stream = await role.openTunnel(this.rental, { ...role.sshPurpose(this.rental), progress: true }, 150000);
+    if (this.closed) {
+      stream.destroy();
+      return;
+    }
     this.reached = true;
     const conn = new Client();
+    this.connectingStream = stream;
+    // A clean shutdown can half-close the tunnel without a 'close' from ssh2.
+    conn.on('end', () => stream.destroy());
     await new Promise((resolve, reject) => {
       const fail = (err) => {
         conn.removeAllListeners('ready');
         stream.destroy();
-        reject(err);
+        reject(sshError(err));
       };
+      const lost = () => fail(new Error('Connection closed while logging in.'));
+      conn.once('close', lost);
       conn.once('ready', () => {
         conn.off('error', fail);
+        conn.off('close', lost);
         resolve();
       });
-      conn.once('error', fail);
+      // on, not once: ssh2 can raise a second error (a broken tunnel while connecting), and an 'error' with no
+      // listener kills the engine
+      conn.on('error', fail);
       conn.connect({
         sock: stream,
         username: 'fc',
         privateKey: identity.renterSsh.private,
         hostVerifier: (key) => role.checkHostKey(this.rental, key),
         readyTimeout: 90000,
-        keepaliveInterval: 20000,
-        keepaliveCountMax: 6,
+        ...SSH_KEEPALIVE,
       });
-    });
+    }).finally(() => { this.connectingStream = null; });
     conn.on('error', (e) => role.log(`ssh ${this.id.slice(0, 8)}: ${e.message}`));
-    // A host that shuts down cleanly half-closes the tunnel: ssh2 then emits 'end' but never 'close' (and treats the
-    // connection as unusable), so close the tunnel to get 'close' and reconnect.
-    conn.on('end', () => stream.destroy());
     conn.on('close', () => {
-      if (this.conn === conn) this.conn = null;
+      if (this.conn !== conn) return;
+      this.conn = null;
+      role.closeDesktop({ rentalId: this.id });
       if (!this.closed) {
         this.set('connecting', 'Reconnecting…');
-        setTimeout(() => this.run(), 2000);
+        if (!this.running) setTimeout(() => this.run(), 2000);
       }
     });
+    if (this.closed) {
+      conn.end();
+      return;
+    }
     this.conn = conn;
+    this.via = stream.via;
     this.set('unlocking', 'Unlocking your private disk…');
     const pass = role.passphrase(this.rental);
-    const { code, out } = await execWithInput(conn, 'sudo -n /usr/local/sbin/fc-unlock', `${pass}\n`, 180000);
+    const { code, out, stdout } = await execWithInput(conn, 'sudo -n /usr/local/sbin/fc-unlock', `${pass}\n`, 180000);
+    if (this.closed || this.conn !== conn) return;
     if (code === 2) {
       const e = new Error('Your private disk did not accept the key saved on this PC.');
       e.fatal = true;
       throw e;
     }
-    if (code !== 0) throw new Error(`Could not unlock your private disk (${String(out).trim().slice(0, 160) || code})`);
-    role.afterUnlock(this.rental, String(out));
+    if (code !== 0) {
+      // (what the mini-PC printed only goes to the log: the host runs it)
+      const e = new Error(UNLOCK_FAILED[code] || 'Could not unlock your private disk. Trying again…');
+      e.detail = oneLine(out || `exit ${code}`, 200);
+      throw e;
+    }
+    role.afterUnlock(this.rental, stdout);
+    // On first boot the starting window opens the desktop as soon as login finishes. Overlap GDM with
+    // that login, never with the disk unlock. An early failure is retried by fc-desktop on open.
+    if (hasGnomeImage(role.osOf(this.rental)) && role.editionOf(this.rental) === 'desktop' && !role.startedOnce(this.rental)) {
+      const start = 'if [ -x /usr/local/sbin/fc-gnome-session ]; then sudo -n /usr/local/sbin/fc-gnome-session start; fi';
+      execWithInput(conn, start, '', 15000).then(({ code }) => {
+        if (code !== 0) role.log(`desktop ${this.id.slice(0, 8)}: early GNOME start exited ${code}`);
+      }, (err) => role.log(`desktop ${this.id.slice(0, 8)}: early GNOME start: ${oneLine(err.message, 200)}`));
+    }
     await role.setLoginPassword(this, conn);
+    if (this.closed || this.conn !== conn) return;
     this.attempt = 0;
     role.markStarted(this.rental);
     this.set('ready', 'Ready');
+    this.confirmReady();
     this.startInternet();
     this.startUseCheck();
+    role.ensureNetd(this, conn);
+  }
+
+  // Hub v15: the mini-PC costs nothing until we say it is ready (older hubs don't know this; the use check below
+  // says it too, a few minutes later).
+  confirmReady() {
+    this.role.engine.hub.rpc('rental_ready', { p_rental: this.id, p_epoch: this.rental.epoch }).catch((e) => {
+      if (!e.hubOld) this.role.log(`ready ${this.id.slice(0, 8)}: ${e.message}`);
+    });
   }
 
   // Hub v14 use check: every 5 minutes, how much CPU the mini-PC itself says it used (its own /proc/stat, read over this
@@ -371,12 +526,16 @@ class MiniPcSession extends EventEmitter {
   // The mini-PC's internet is MY internet: its only way out (127.0.0.1:3128 inside it) is a reverse forward over
   // a second SSH login (user fcnet: that forward and nothing else) to the filtering proxy on this PC. The host
   // only passes encrypted bytes along: its own internet is never used and it can't see where the traffic goes.
+  // Because it is my internet, each rental has limits (RentalNet: open connections, new ones a minute, data an hour)
+  // and a switch in My stuff ("Internet for this computer", rental.internet) that turns the pipe off.
   startInternet() {
-    if (this.inet || this.closed) return;
+    if (this.inet || this.closed || this.role.internetOff(this.rental)) return;
     const role = this.role;
     const identity = role.engine.identity;
     const inet = { client: null, timer: null, attempt: 0, sockets: new Set(), stopped: false };
     this.inet = inet;
+    if (!this.netUse) this.netUse = new RentalNet();
+    const netUse = this.netUse;
     const again = () => {
       if (inet.stopped || this.closed) return;
       const delay = Math.min(30000, 2000 * 2 ** Math.min(inet.attempt++, 4));
@@ -410,6 +569,7 @@ class MiniPcSession extends EventEmitter {
           }
           inet.attempt = 0;
           role.log(`internet ${this.id.slice(0, 8)}: on (through this PC)`);
+          if (this.conn) role.ensureNetd(this, this.conn); // (the Alpine PC gets nftables for it from the internet)
         });
       });
       client.on('tcp connection', (info, accept, reject) => {
@@ -417,7 +577,14 @@ class MiniPcSession extends EventEmitter {
           reject();
           return;
         }
+        const why = netUse.refuse();
+        if (why) {
+          reject();
+          this.netLimitNote(why);
+          return;
+        }
         const ch = accept();
+        netUse.opened();
         const sock = net.connect({ host: '127.0.0.1', port });
         // Which computer this connection comes from (gpu.fastcompute.internal answers for its graphics card).
         let localPort = null;
@@ -426,9 +593,18 @@ class MiniPcSession extends EventEmitter {
           role.vmPorts.set(localPort, this.id);
         });
         inet.sockets.add(sock);
+        const count = (d) => {
+          if (!netUse.count(d.length)) return;
+          // this hour's data is used up: every open connection ends (new ones are refused until the hour is over)
+          for (const s of inet.sockets) s.destroy();
+          this.netLimitNote('data');
+        };
+        ch.on('data', count);
+        sock.on('data', count);
         sock.on('error', () => ch.destroy());
         ch.on('error', () => sock.destroy());
         sock.on('close', () => {
+          netUse.closed();
           if (localPort !== null) role.vmPorts.delete(localPort);
           inet.sockets.delete(sock);
           ch.end();
@@ -457,8 +633,7 @@ class MiniPcSession extends EventEmitter {
         privateKey: identity.renterSsh.private,
         hostVerifier: (key) => role.checkHostKey(this.rental, key),
         readyTimeout: 60000,
-        keepaliveInterval: 20000,
-        keepaliveCountMax: 6,
+        ...SSH_KEEPALIVE,
       });
     };
     connect();
@@ -479,36 +654,58 @@ class MiniPcSession extends EventEmitter {
     }
   }
 
+  // A rental's internet hit a limit (RentalNet): the log says which; the data cap also tells the person, once an hour.
+  netLimitNote(why) {
+    const now = Date.now();
+    this.netNoted = this.netNoted || {};
+    if (now - (this.netNoted[why] || 0) < 3_600_000) return;
+    this.netNoted[why] = now;
+    const what = { data: 'used 10 GB in one hour', open: 'has 64 connections open', rate: 'opened 300 connections in one minute' };
+    this.role.log(`internet ${this.id.slice(0, 8)}: limit reached (the computer ${what[why] || why})`);
+    if (why === 'data') {
+      this.role.engine.toast?.('info', 'One of your computers used a lot of internet (10 GB in one hour), so its internet is '
+        + 'paused for a while. It comes back by itself within the hour.');
+    }
+    this.role.engine.emitState?.();
+  }
+
   shell(cols, rows) {
     return new Promise((resolve, reject) => {
       if (!this.conn) {
         reject(new Error('Your mini-PC is not connected yet.'));
         return;
       }
-      this.conn.shell({ term: 'xterm-256color', cols, rows }, (err, ch) => (err ? reject(err) : resolve(ch)));
+      this.conn.shell({ term: 'xterm-256color', cols, rows }, (err, ch) => (err ? reject(sshError(err)) : resolve(ch)));
     });
   }
 
-  waitReady(ms) {
-    if (this.state === 'ready') return Promise.resolve();
+  waitReady(ms, signal) {
     return new Promise((resolve, reject) => {
       const done = (err) => {
         clearTimeout(timer);
         this.off('state', onState);
+        signal?.removeEventListener('abort', onState);
         if (err) reject(err);
         else resolve();
       };
       const onState = () => {
-        if (this.state === 'ready') done();
+        if (signal?.aborted) done(signal.reason);
+        else if (this.closed) done(new Error('That PC is not running.'));
+        else if (this.state === 'ready') done();
         else if (this.state === 'error') done(new Error(this.message));
       };
       const timer = setTimeout(() => done(new Error(`Your mini-PC is not ready yet. ${this.message}`)), ms);
       this.on('state', onState);
+      signal?.addEventListener('abort', onState);
+      onState();
     });
   }
 
   close() {
     this.closed = true;
+    this.emit('state');
+    this.desktopRequest?.abort(new Error('That PC is not running.'));
+    this.connectingStream?.destroy();
     this.stopInternet();
     this.stopUseCheck();
     try {
@@ -530,8 +727,10 @@ class RenterRole extends EventEmitter {
     this.bridges = new Map(); // rentalId -> { server, port }
     this.desktops = new Map(); // rentalId -> { wss, token, port } (Ubuntu desktop screens)
     this.osCache = new Map(); // rentalId -> 'terminal' | 'alpine' | 'ubuntu' | 'ubuntu2604' | 'ubuntu2610'
+    this.editionCache = new Map(); // rentalId -> 'desktop' | 'server' (Ubuntu PCs, V0.0.2.1)
     this.loginState = new Map(); // rentalId -> 'ready' | 'unavailable' (its password, set when this PC connects)
     this.startedCache = new Map(); // rentalId -> true once its mini-PC was ready here (no start progress after that)
+    this.backupHistoryCache = new Map();
     this.consoles = new Map(); // rentalId -> a starting mini-PC's screen for the "Starting your computer" window
     this.consoleSweep = null;
     this.storage = null;
@@ -570,6 +769,7 @@ class RenterRole extends EventEmitter {
     this.terms.clear();
     for (const s of this.sessions.values()) s.close();
     this.sessions.clear();
+    this.backupHistoryCache.clear();
     for (const id of [...this.consoles.keys()]) this.dropConsole(id);
     for (const b of this.bridges.values()) b.server.close();
     this.bridges.clear();
@@ -621,13 +821,14 @@ class RenterRole extends EventEmitter {
     if (!this.proxyPort) {
       if (!this.proxyStart) {
         this.proxyStart = (async () => {
-          const { NetProxy } = require('../vm/netproxy');
+          const { NetProxy, publicAddresses } = require('../vm/netproxy');
           const { GPU_HOST } = require('../vm/gpu-api');
           const proxy = new NetProxy({
             allow: () => this.started && (this.engine.transportMode !== 'tor' || !!this.engine.tor?.socksPort),
             upstream: () => (this.engine.transportMode === 'tor'
               ? { type: 'socks5', host: '127.0.0.1', port: this.engine.tor?.socksPort }
               : { type: 'direct' }),
+            ownAddresses: publicAddresses, // (my public IPv4/IPv6 from STUN: no hairpin NAT to my router)
             log: (l) => this.log(`internet: ${l}`),
             local: { [GPU_HOST]: (client, req) => this.gpuApiHandler()(client, req) },
           });
@@ -657,17 +858,36 @@ class RenterRole extends EventEmitter {
     return this.osCache.get(id);
   }
 
-  setOs(rentalId, os) {
+  // V0.0.2.1 "Desktop or Server?": 'desktop' or 'server' for my Ubuntu PCs (null for the others). Kept on this PC with
+  // the os; else what the hub says (hub v15), else the desktop (rentals from before V0.0.2.1).
+  editionOf(rental) {
+    if (!isDesktop(this.osOf(rental))) return null;
+    const id = rental.rental_id;
+    if (!this.editionCache.has(id)) {
+      const mine = this.vaultRecord(rental).edition;
+      const said = mine === 'server' || mine === 'desktop' ? mine : rental.edition;
+      this.editionCache.set(id, said === 'server' ? 'server' : 'desktop');
+    }
+    return this.editionCache.get(id);
+  }
+
+  setOs(rentalId, os, edition = null) {
     const name = `rental-${rentalId}`;
     const rec = this.engine.profile.readSecret(name, {}) || {};
     rec.os = os;
+    rec.edition = isDesktop(os) && edition === 'server' ? 'server' : isDesktop(os) ? 'desktop' : null;
     this.engine.profile.writeSecret(name, rec);
     this.osCache.set(rentalId, os);
+    this.editionCache.delete(rentalId);
   }
 
   sshPurpose(rental) {
     const os = this.osOf(rental);
-    return { kind: 'ssh', sshKey: this.engine.identity.renterSsh.public, os: isDesktop(os) ? os : 'terminal' };
+    // edition only for a Server: hosts before V0.0.2.1 never get one (the hub makes sure), and say nothing else.
+    return {
+      kind: 'ssh', sshKey: this.engine.identity.renterSsh.public, os: isDesktop(os) ? os : 'terminal',
+      ...(this.editionOf(rental) === 'server' ? { edition: 'server' } : {}),
+    };
   }
 
   // A mini-PC that was ready once on this PC is not "starting" any more when it reconnects later.
@@ -684,6 +904,40 @@ class RenterRole extends EventEmitter {
     rec.started = true;
     this.engine.profile.writeSecret(name, rec);
     this.startedCache.set(rental.rental_id, true);
+  }
+
+  // "Internet for this computer" (My stuff): on unless I turned it off for that rental (kept on this PC only).
+  internetOff(rental) {
+    if (!rental?.rental_id) return false;
+    this.netOffCache = this.netOffCache || new Map();
+    const id = rental.rental_id;
+    if (!this.netOffCache.has(id)) this.netOffCache.set(id, !!this.vaultRecord(rental).internetOff);
+    return this.netOffCache.get(id);
+  }
+
+  setInternet(rentalId, on) {
+    const s = this.sessions.get(rentalId);
+    if (!s) throw new Error('That computer is not running here.');
+    const rec = this.vaultRecord(s.rental);
+    if (on) delete rec.internetOff;
+    else rec.internetOff = true;
+    this.engine.profile.writeSecret(`rental-${rentalId}`, rec);
+    this.netOffCache = this.netOffCache || new Map();
+    this.netOffCache.set(rentalId, !on);
+    if (!on) s.stopInternet();
+    else if (s.state === 'ready') s.startInternet();
+    this.engine.emitState?.();
+    return { on: !!on };
+  }
+
+  // The internet line of a mini-PC in My stuff: { on, usedBytes (since the app started), pausedUntil (the data cap) }.
+  internetOf(r) {
+    const s = this.sessions.get(r.rental_id);
+    return {
+      on: !this.internetOff(r),
+      usedBytes: s?.netUse?.used || 0,
+      pausedUntil: s?.netUse?.capUntil() || null,
+    };
   }
 
   // The mini-PC's own key is trusted the first time we see it (per host move) and must never change after.
@@ -742,6 +996,51 @@ class RenterRole extends EventEmitter {
     }
   }
 
+  /**
+   * fc-netd (engine/vm/guest/fc-netd): the internet for EVERY program in a rented PC (any TCP connection and DNS, through
+   * the same pipe to this PC's filtering proxy), not only for the ones that use the proxy settings. The images do not
+   * have it (V0.0.2.1), so after every login and whenever its internet comes on this checks (as fc, no sudo) that the
+   * same version runs, and else puts it in as root with the rental's password: so it works on every PC whose host has
+   * fc-setpass (V0.0.1.9 and newer, also the real Ubuntu Desktop) and a hotfix can update it. PCs without a password are
+   * skipped, and "sudo fc-netd off" inside the PC keeps it off. Never stops the connection; logs only when the result
+   * changes. 'later': the Alpine PC first needs nftables from the internet (asked again when its internet comes on).
+   */
+  async ensureNetd(session, conn) {
+    if (!conn || this.loginState.get(session.id) !== 'ready') return 'unavailable';
+    if (session.netdBusy) {
+      session.netdAgain = true;
+      return 'busy';
+    }
+    session.netdBusy = true;
+    session.netdAgain = false;
+    let result;
+    try {
+      const { text, sha } = netdFile();
+      const now = await execWithInput(conn, `[ "$(sha256sum ${NETD_BIN} 2>/dev/null | cut -c1-64)" = ${sha} ] && ${NETD_BIN} status || echo old`, '', 30000);
+      result = String(now.out).trim().split('\n').pop();
+      if (result !== 'running' && result !== 'off') {
+        await execWithInput(conn, 'umask 077 && mkdir -p .cache/fc-netd && cat > .cache/fc-netd/fc-netd.new', text, 60000);
+        const r = await execWithInput(conn, `sudo -S -k -p '' sh -c '${netdSetup(sha)}'`, `${this.loginPassword(session.rental)}\n`, 360000);
+        const line = (String(r.out).match(/^fc-netd: .*$/gm) || []).pop() || `exit ${r.code}`;
+        if (r.code === 0 && /^fc-netd: ok\b/.test(line)) result = 'running';
+        else if (/^fc-netd: off\b/.test(line)) result = 'off';
+        else if (/waiting for the internet/.test(line)) result = 'later';
+        else result = line.replace(/[^\x20-\x7e]/g, '?').slice(0, 200); // (the PC's own words: plain text, log only)
+      }
+    } catch (e) {
+      result = /timed out$/.test(e.message) ? 'no answer in time' : String(e.message).split('\n')[0].slice(0, 160);
+    } finally {
+      session.netdBusy = false;
+    }
+    if (result !== session.netdResult) {
+      const what = { running: 'on', off: 'turned off inside the PC (sudo fc-netd on)', later: 'waits for the internet (it needs nftables)' };
+      this.log(`rental ${session.id.slice(0, 8)}: internet for every program: ${what[result] || result}`);
+    }
+    session.netdResult = result;
+    if (session.netdAgain && result === 'later' && session.conn === conn) return this.ensureNetd(session, conn);
+    return result;
+  }
+
   // The rented PC's login for the app: { username, status: 'ready' | 'pending' | 'unavailable' } (no password).
   // pending: not connected yet (the password is set when it is ready); unavailable: an older host's PC (no fc-setpass).
   loginOf(r) {
@@ -763,19 +1062,33 @@ class RenterRole extends EventEmitter {
     return { username: LOGIN_USER, password: status === 'unavailable' ? null : this.loginPassword(r), status };
   }
 
-  // After a move to the backup host, tell the renter whether their files came along.
-  afterUnlock(rental, out) {
+  backupHistoryOf(rental) {
+    const id = rental.rental_id;
+    if (!this.backupHistoryCache.has(id)) {
+      const history = this.vaultRecord(rental).backupHistory || [];
+      this.backupHistoryCache.set(id, history.map(({ at, diskReset }) => ({ at, diskReset })));
+    }
+    return this.backupHistoryCache.get(id);
+  }
+
+  // Only the hub's standby promotion advances the epoch. Record it here, after the new VM unlocks, not when
+  // a disk is copied or when the hub first assigns the standby. The encrypted vault also deduplicates reconnects.
+  afterUnlock(rental, stdout) {
     const name = `rental-${rental.rental_id}`;
     const rec = this.vaultRecord(rental);
-    const moved = rec.lastEpoch !== undefined && rec.lastEpoch !== rental.epoch;
-    if (moved && /formatted/.test(out)) {
+    const epoch = rental.epoch;
+    if (!Number.isInteger(epoch) || epoch <= (rec.lastEpoch ?? 0)) return;
+    const moved = rec.lastEpoch > 0;
+    rec.lastEpoch = epoch;
+    const diskReset = stdout.trim() === 'formatted';
+    if (moved) rec.backupHistory = [{ at: new Date().toISOString(), diskReset }, ...(rec.backupHistory || [])];
+    this.engine.profile.writeSecret(name, rec);
+    if (!moved) return;
+    this.backupHistoryCache.delete(rental.rental_id);
+    if (diskReset) {
       this.engine.toast('warn', 'Your mini-PC moved to another PC, but your old files could not come along this time. Sorry!');
-    } else if (moved) {
+    } else {
       this.engine.toast('success', 'Your mini-PC moved to another PC. Your files came along!');
-    }
-    if (rec.lastEpoch !== rental.epoch) {
-      rec.lastEpoch = rental.epoch;
-      this.engine.profile.writeSecret(name, rec);
     }
   }
 
@@ -879,11 +1192,11 @@ class RenterRole extends EventEmitter {
     const waitingForUbuntu = isDesktop(ui.os) && ui.start?.step === 'image' && (ui.start.prep?.what || 'ubuntu') === 'ubuntu';
     const ubuntuFailed = isDesktop(ui.os) && /could not get Ubuntu ready/i.test(String(ui.message || ''));
     return {
-      found: true, state: ui.state, ready: ui.state === 'active' && !ui.start, start: ui.start, os: ui.os,
+      found: true, state: ui.state, ready: ui.state === 'active' && !ui.start, start: ui.start, os: ui.os, edition: ui.edition,
       host: ui.host, hostName: ui.hostName, message: ui.message, startedAt: ui.startedAt,
       screen: c && !c.unsupported ? (c.stream ? 'live' : 'waiting') : 'none',
       lines: c ? c.text.snapshot() : [],
-      spentCredits: ui.spentCredits,
+      spentCredits: ui.spentCredits, storageOnStop: ui.storageOnStop, payWith: ui.payWith,
       // "Use Alpine instead (starts now)": while its host is still getting Ubuntu ready, or could not
       canUseAlpine: waitingForUbuntu || ubuntuFailed,
       // the rented PC's login (username and status; the password only comes from rental.login)
@@ -1079,6 +1392,20 @@ class RenterRole extends EventEmitter {
     return toCredits((gpuSeconds / 60) * Number(rental.prices?.gpu_min || 0));
   }
 
+  // Hub v15: a GPU is charged at most for the time this app saw its jobs take, so tell the hub after every job
+  // (older hubs don't know this). Returns what the job cost.
+  gpuUsed(rental, gpuSeconds) {
+    const send = (tries) => this.engine.hub.rpc('report_gpu_use', {
+      p_rental: rental.rental_id, p_gpu_s: Math.round(gpuSeconds * 1000) / 1000,
+    }).catch((e) => {
+      if (e.hubOld) return;
+      if (tries > 1) setTimeout(() => send(tries - 1), 5000).unref();
+      else this.log(`gpu use ${String(rental.rental_id).slice(0, 8)}: ${e.message}`);
+    });
+    if (gpuSeconds > 0) send(3);
+    return this.gpuCredits(rental, gpuSeconds);
+  }
+
   async runGpuDemo(demo) {
     if (!['fractal', 'speedtest'].includes(demo)) throw new Error('Unknown GPU demo.');
     let rental = this.renting.find((r) => r.kind === 'gpu' && !ENDED.has(r.state) && r.host?.online !== false);
@@ -1088,17 +1415,27 @@ class RenterRole extends EventEmitter {
     }
     const res = await this.gpuClientFor().run(rental, demo);
     const gpuSeconds = Number(res.gpuSeconds) || 0;
-    return { image: res.image, text: res.text, gpuSeconds, credits: this.gpuCredits(rental, gpuSeconds) };
+    return { image: res.image, text: res.text, gpuSeconds, credits: this.gpuUsed(rental, gpuSeconds) };
   }
 
-  // The graphics card a computer of mine may use from inside (gpu.fastcompute.internal): the one assembled with it,
-  // else any graphics card I rent. Only my own computers' connections count (vmPorts).
+  // The graphics card a computer of mine may use from inside (gpu.fastcompute.internal): only one assembled with it,
+  // never another card I rent (the computer's host controls the computer and could run up a card I rent elsewhere).
+  // Only my own computers' connections count (vmPorts).
   gpuForComputer(pcRentalId) {
-    if (!pcRentalId) return null;
-    const gpus = this.renting.filter((r) => r.kind === 'gpu' && !ENDED.has(r.state) && r.state !== 'requested');
-    if (!gpus.length) return null;
-    const computer = this.engine.cart?.computerOf(pcRentalId) ?? null;
-    return (computer && gpus.find((r) => this.engine.cart.computerOf(r.rental_id) === computer)) || gpus[0];
+    const computer = pcRentalId ? this.engine.cart?.computerOf(pcRentalId) ?? null : null;
+    return (computer && this.gpusOf(computer)[0]) || null;
+  }
+
+  gpusOf(computer) {
+    return this.renting.filter((r) => r.kind === 'gpu' && !ENDED.has(r.state) && r.state !== 'requested'
+      && this.engine.cart?.computerOf(r.rental_id) === computer);
+  }
+
+  // A computer's GPU jobs may use at most one GPU-hour per hour for each graphics card built into it (all the time the
+  // cards can work, so all the renter can be billed for), one job at a time (gpu-api.js).
+  gpuBudget(gpu) {
+    const computer = this.engine.cart?.computerOf(gpu.rental_id) ?? null;
+    return { key: computer || gpu.rental_id, seconds: 3600 * Math.max(1, computer ? this.gpusOf(computer).length : 1) };
   }
 
   gpuApiHandler() {
@@ -1106,6 +1443,7 @@ class RenterRole extends EventEmitter {
       const { createGpuApi } = require('../vm/gpu-api');
       this.gpuApi = createGpuApi({
         find: (client) => this.gpuForComputer(this.vmPorts.get(client.remotePort)),
+        budget: (r) => this.gpuBudget(r),
         describe: (r) => ({
           name: r.gpu_name ? `${r.gpu_name} (Host #${r.host?.alias || '…'})` : `the graphics card of Host #${r.host?.alias || '…'}`,
           price: toCredits(Number(r.prices?.gpu_min || 0)),
@@ -1113,14 +1451,14 @@ class RenterRole extends EventEmitter {
         runDemo: async (r, demo) => {
           const res = await this.gpuClientFor().run(r, demo);
           const gpuSeconds = Number(res.gpuSeconds) || 0;
-          return { ...res, gpuSeconds, credits: this.gpuCredits(r, gpuSeconds) };
+          return { ...res, gpuSeconds, credits: this.gpuUsed(r, gpuSeconds) };
         },
         runJob: async (r, job) => {
           const client = this.gpuClientFor();
           if (typeof client.runJob !== 'function') throw new Error('This FastCompute can\'t run your own GPU programs yet.');
           const res = await client.runJob(r, job);
           const gpuSeconds = Number(res.gpuSeconds) || 0;
-          return { ...res, gpuSeconds, credits: this.gpuCredits(r, gpuSeconds) };
+          return { ...res, gpuSeconds, credits: this.gpuUsed(r, gpuSeconds) };
         },
         log: (l) => this.log(`gpu (in a computer): ${l}`),
       });
@@ -1231,12 +1569,29 @@ class RenterRole extends EventEmitter {
   async openDesktop({ rentalId, width, height } = {}) {
     const s = this.sessions.get(rentalId);
     if (!s) throw new Error('That PC is not running.');
-    if (!isDesktop(this.osOf(s.rental))) throw new Error('This PC has no desktop. Use its terminal instead.');
-    await s.waitReady(120000);
+    if (!isDesktop(this.osOf(s.rental)) || this.editionOf(s.rental) === 'server') throw new Error('This PC has no desktop. Use its terminal instead.');
+    // Closing, reconnecting or moving to a backup PC invalidates an in-flight start.
+    s.desktopRequest?.abort(new Error('The desktop connection changed.'));
+    const request = new AbortController();
+    s.desktopRequest = request;
+    await s.waitReady(120000, request.signal);
+    const conn = s.conn;
+    const current = () => !request.signal.aborted && this.sessions.get(rentalId) === s && conn && s.conn === conn;
+    if (!current()) throw new Error('The desktop connection changed.');
     const w = clamp(Math.round(Number(width) || 1600), 800, 3840);
     const h = clamp(Math.round(Number(height) || 900), 600, 2160);
-    const { code, out } = await execWithInput(s.conn, `/usr/local/bin/fc-desktop start ${w}x${h}`, '', 90000);
-    if (code !== 0 || !/ready 5901/.test(out)) throw new Error(`The desktop did not start (${String(out).trim().slice(-160) || code}).`);
+    const system = this.osOf(s.rental);
+    const { command, input } = desktopStart(system, `${w}x${h}`);
+    // A cold GNOME login can still be bringing up its monitor at 90s. Let its 2-minute
+    // startup check finish before abandoning the SSH channel and starting it all over.
+    const timeout = hasGnomeImage(system) ? 150000 : 90000;
+    const { code, out, stdout } = await execWithInput(conn, command, input, timeout, request.signal);
+    if (!current()) throw new Error('The desktop connection changed.');
+    if (code !== 0 || !/^ready 5901\r?$/m.test(stdout)) {
+      // (what the PC printed only goes to the log: the host runs it)
+      this.log(`desktop ${String(rentalId).slice(0, 8)}: fc-desktop said (exit ${code}): ${oneLine(out, 200)}`);
+      throw new Error('The desktop did not start. Try again in a moment.');
+    }
     let d = this.desktops.get(rentalId);
     if (!d) {
       const token = crypto.randomBytes(24).toString('base64url');
@@ -1247,36 +1602,54 @@ class RenterRole extends EventEmitter {
         wss.once('error', reject);
       });
       wss.on('error', (e) => this.log(`desktop: ${e.message}`));
+      if (!current()) {
+        wss.close();
+        throw new Error('The desktop connection changed.');
+      }
       wss.on('connection', (ws) => this.pipeDesktop(rentalId, ws));
       d = { wss, token, port: wss.address().port };
       this.desktops.set(rentalId, d);
     }
-    return { url: `ws://127.0.0.1:${d.port}/${d.token}`, width: w, height: h };
+    return { url: `ws://127.0.0.1:${d.port}/${d.token}`, width: w, height: h, fastInput: s.via === 'direct' || s.via === 'tcp' };
   }
 
   pipeDesktop(rentalId, ws) {
     const conn = this.sessions.get(rentalId)?.conn;
+    ws.on('error', () => ws.terminate());
     if (!conn) {
       ws.close(1011, 'not connected');
       return;
     }
-    conn.forwardOut('127.0.0.1', 0, '127.0.0.1', 5901, (err, ch) => {
+    const forwarded = (err, ch) => {
       if (err) {
+        this.log(`desktop: could not reach the screen: ${oneLine(err.message, 200)}`);
         ws.close(1011, 'no screen');
+        return;
+      }
+      ch.on('error', () => ws.close());
+      if (ws.readyState !== 1 || this.sessions.get(rentalId)?.conn !== conn) {
+        ch.close();
+        ws.close();
         return;
       }
       ch.on('data', (data) => {
         if (ws.readyState === 1) ws.send(data);
       });
+      ch.on('end', () => ws.close());
       ch.on('close', () => ws.close());
-      ch.on('error', () => ws.close());
       ws.on('message', (data) => ch.write(data));
       ws.on('close', () => ch.close());
-      ws.on('error', () => ch.close());
-    });
+    };
+    try {
+      conn.forwardOut('127.0.0.1', 0, '127.0.0.1', 5901, forwarded);
+    } catch (e) {
+      // ssh2 throws if the transport stopped accepting writes just before 'close'.
+      forwarded(e);
+    }
   }
 
   closeDesktop({ rentalId } = {}) {
+    this.sessions.get(rentalId)?.desktopRequest?.abort(new Error('The desktop connection changed.'));
     const d = this.desktops.get(rentalId);
     if (!d) return {};
     this.desktops.delete(rentalId);
@@ -1320,7 +1693,7 @@ class RenterRole extends EventEmitter {
         }
       } else if (r.kind === 'storage') {
         state = 'active';
-        message = r.host?.online === false ? 'Host offline (your other copy is safe)' : 'Keeping your locked files';
+        message = r.host?.online === false ? 'Host offline. Check your other copies.' : 'Keeping your locked files';
       } else if (r.kind === 'gpu') {
         state = 'active';
         message = r.host?.online === false ? 'Host offline' : 'Ready for GPU jobs';
@@ -1332,6 +1705,13 @@ class RenterRole extends EventEmitter {
         host: `Host #${r.host?.alias || '…'}`,
         spec: uiSpec(r.spec),
         backup: !!r.backup,
+        ...(r.kind === 'minipc' ? {
+          backupHistory: this.backupHistoryOf(r),
+          storageOnStop: this.engine.cart?.storageOnStop?.(r.rental_id) ?? null,
+        } : {}),
+        ...(r.kind === 'storage' && !ENDED.has(r.state) && r.storage_renews_at ? {
+          storageRenewsAt: r.storage_renews_at, storageCost: r.storage_period_micro / MICRO,
+        } : {}),
         usage: {},
         spentCredits: toCredits(r.charged_micro),
         ratePerHour: hours ? 0 : maxRatePerHour(r),
@@ -1343,6 +1723,8 @@ class RenterRole extends EventEmitter {
         hoursUsed: Number(r.hours_used) || 0,
         requestExpiresAt: r.state === 'requested' ? r.request_expires_at || null : null,
         os: r.kind === 'minipc' ? this.osOf(r) : null,
+        // V0.0.2.1: 'desktop' | 'server' for an Ubuntu PC (a Server has no desktop: Open terminal only), else null
+        edition: r.kind === 'minipc' ? this.editionOf(r) : null,
         // the rented PC's login: { username: 'fc', status: 'ready' | 'pending' | 'unavailable' } (password: rental.login)
         login: this.loginOf(r),
         // the host said it is leaving: at this time the mini-PC moves to another PC (moving) or the rental ends
@@ -1352,6 +1734,8 @@ class RenterRole extends EventEmitter {
         computerId: this.engine.cart?.computerOf(r.rental_id) ?? null, // parts assembled together share one id
         hostName: r.host_name || r.host?.host_name || null, // the host's username (hub v10+), else null
         start: this.startOf(r), // the start progress bar while a mini-PC starts (null when ready or stopped)
+        // mini-PCs: "Internet for this computer" (its internet is this PC's own): { on, usedBytes, pausedUntil }
+        internet: r.kind === 'minipc' && !ENDED.has(r.state) ? this.internetOf(r) : null,
       };
     });
   }
@@ -1398,7 +1782,7 @@ class RenterRole extends EventEmitter {
     try {
       stream = await this.openTunnel(row, { kind: 'system', os: 'terminal' }, 30000);
     } catch (e) {
-      if (/unknown request/i.test(e.message)) {
+      if (e.refusal === 'unknown request') {
         throw new Error('This host has an older FastCompute, so it can not switch. Cancel (it is free) and rent Alpine instead.');
       }
       throw new Error(friendly(e));
@@ -1413,4 +1797,4 @@ class RenterRole extends EventEmitter {
   }
 }
 
-module.exports = { RenterRole, startStep, cleanConsoleLine, ConsoleText, CONSOLE_LINES, newPassword, PASS_CHARS, busySeconds };
+module.exports = { RenterRole, startStep, cleanConsoleLine, ConsoleText, CONSOLE_LINES, newPassword, PASS_CHARS, busySeconds, sshError };

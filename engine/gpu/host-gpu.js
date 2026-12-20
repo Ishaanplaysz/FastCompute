@@ -5,17 +5,23 @@
 //
 //   const gpu = new GpuHost({ bridge, log });
 //   gpu.on('busy', (busy) => ...)       // fires when the GPU starts / stops working
-//   await gpu.handle(stream, { rentalId })   // never throws; ends the stream when done
+//   await gpu.handle(stream, { rentalId, renterId })   // never throws; ends the stream when done
 //   gpu.secondsFor(rentalId)            // cumulative billable GPU seconds
 //   gpu.forget(rentalId)                // drop the counter once the rental is settled
 //
 // A renter whose programs stop (freeze) the graphics card 3 times within 30 minutes can't run
 // custom jobs here for the next 30 minutes: Windows resets a GPU when one step runs about 2 s.
+// This is counted per renter (renterId), not per rental, so renting again does not start it over.
+// The whole PC is protected too, whoever the renters are (several accounts, new keys): Windows crashes
+// (blue screen 0x116) after 5 GPU resets within 60 seconds. So 3 stops within 60 s pause custom jobs
+// for everyone for 2 minutes, and 5 within 30 minutes pause them for 30 minutes. Demos still run.
+// These PC-wide stops are kept on disk (stateFile), so restarting the app does not start them over.
 const { EventEmitter } = require('node:events');
 const { performance } = require('node:perf_hooks');
 const {
   MAX_REQUEST_BYTES, GPU_STOPPED, fail, readLine, readBytes, writeLine, parseRequest, cleanResult, decodeCode, cleanJobResult,
 } = require('./protocol');
+const { readJson, writeJson } = require('../util');
 
 const REQUEST_TIMEOUT_MS = 30 * 1000;
 const UPLOAD_MAX_MS = 5 * 60 * 1000;
@@ -25,19 +31,31 @@ const MAX_JOBS = 3; // jobs accepted at once (the app runs them one after anothe
 const MAX_STOPS = 3;
 const STOP_WINDOW_MS = 30 * 60 * 1000;
 const BLOCK_MS = 30 * 60 * 1000;
+// PC-wide (all renters together)
+const HOST_BURST_STOPS = 3;
+const HOST_BURST_WINDOW_MS = 60 * 1000;
+const HOST_BURST_PAUSE_MS = 2 * 60 * 1000;
+const HOST_MAX_STOPS = 5;
+const HOST_STOP_WINDOW_MS = 30 * 60 * 1000;
+const HOST_PAUSE_MS = 30 * 60 * 1000;
 
 class GpuHost extends EventEmitter {
-  constructor({ bridge, log = () => {}, now = Date.now }) {
+  // stateFile: where the PC-wide stops are kept (optional; without it they live in memory only)
+  constructor({ bridge, log = () => {}, now = Date.now, stateFile = null }) {
     super();
     this.bridge = bridge;
     this.log = log;
     this.now = now;
+    this.stateFile = stateFile;
     this.seconds = new Map();
     this.running = new Set();
     this.jobs = 0;
     this.uploads = 0; // custom jobs whose bytes are still arriving
-    this.stops = new Map(); // rentalId -> times its programs stopped the graphics card
-    this.blocked = new Map(); // rentalId -> no custom jobs until this time
+    this.stops = new Map(); // renter -> times their programs stopped the graphics card
+    this.blocked = new Map(); // renter -> no custom jobs until this time
+    this.hostStops = []; // times any renter's program stopped the graphics card (PC-wide)
+    this.hostPausedUntil = 0; // no custom jobs for anyone until this time
+    this.loadHostState();
   }
 
   get busy() {
@@ -50,11 +68,14 @@ class GpuHost extends EventEmitter {
 
   forget(rentalId) {
     this.seconds.delete(rentalId);
-    this.stops.delete(rentalId);
-    this.blocked.delete(rentalId);
+    // Stops and locks belong to the renter and stay after a rental ends; only old ones go.
+    const now = this.now();
+    for (const [who, until] of this.blocked) if (until <= now) this.blocked.delete(who);
+    for (const [who, times] of this.stops) if (!times.some((t) => now - t < STOP_WINDOW_MS)) this.stops.delete(who);
   }
 
-  async handle(stream, { rentalId } = {}) {
+  // renterId: who rents (the renter's key the tunnel checked); without it the rental counts as the renter.
+  async handle(stream, { rentalId, renterId } = {}) {
     stream.on('error', (e) => this.log(`gpu tunnel (${rentalId}): ${e.message}`));
     let reply;
     let outputs = [];
@@ -65,7 +86,7 @@ class GpuHost extends EventEmitter {
       if (req.demo) {
         reply = { ok: true, result: await this.execute(rentalId, req.demo) };
       } else {
-        const result = await this.executeJob(stream, rentalId, req.job);
+        const result = await this.executeJob(stream, rentalId, req.job, renterId || rentalId);
         outputs = result.outputs;
         reply = { ok: true, result: { text: result.text, gpuSeconds: result.gpuSeconds, outputs: outputs.map((o) => o.length) } };
       }
@@ -107,9 +128,10 @@ class GpuHost extends EventEmitter {
   }
 
   // Runs a custom job: reads its bytes (the header in `head` is already checked), runs it, and
-  // returns { outputs: Buffer[], text, gpuSeconds }.
-  async executeJob(stream, rentalId, head) {
-    this.checkBlocked(rentalId);
+  // returns { outputs: Buffer[], text, gpuSeconds }. who: the renter (stops and locks are counted per renter).
+  async executeJob(stream, rentalId, head, who = rentalId) {
+    this.checkBlocked(who);
+    this.checkHostPaused();
     this.claim(rentalId);
     this.uploads++;
     let uploading = true;
@@ -134,7 +156,7 @@ class GpuHost extends EventEmitter {
         try {
           return await this.bridge.gpuRun(job);
         } catch (e) {
-          if (e && e.message === GPU_STOPPED) this.noteStop(rentalId);
+          if (e && e.message === GPU_STOPPED) this.noteStop(who, rentalId);
           throw e;
         }
       }, (r) => cleanJobResult(r, head.buffers));
@@ -160,29 +182,75 @@ class GpuHost extends EventEmitter {
     }
   }
 
-  noteStop(rentalId) {
+  noteStop(who, rentalId = who) {
     const now = this.now();
-    const recent = (this.stops.get(rentalId) || []).filter((t) => now - t < STOP_WINDOW_MS);
+    this.noteHostStop(now);
+    const recent = (this.stops.get(who) || []).filter((t) => now - t < STOP_WINDOW_MS);
     recent.push(now);
     if (recent.length >= MAX_STOPS) {
-      this.stops.delete(rentalId);
-      this.blocked.set(rentalId, now + BLOCK_MS);
-      this.log(`gpu: ${rentalId}'s programs stopped the graphics card ${MAX_STOPS} times; no custom jobs for 30 min`);
+      this.stops.delete(who);
+      this.blocked.set(who, now + BLOCK_MS);
+      this.log(`gpu: the renter of ${rentalId}'s programs stopped the graphics card ${MAX_STOPS} times; no custom jobs for 30 min`);
     } else {
-      this.stops.set(rentalId, recent);
+      this.stops.set(who, recent);
     }
   }
 
-  checkBlocked(rentalId) {
-    const until = this.blocked.get(rentalId);
+  checkBlocked(who) {
+    const until = this.blocked.get(who);
     if (until === undefined) return;
     const left = until - this.now();
     if (left <= 0) {
-      this.blocked.delete(rentalId);
+      this.blocked.delete(who);
       return;
     }
     const minutes = Math.ceil(left / 60000);
     throw fail(`Your programs stopped this graphics card ${MAX_STOPS} times, so it will not run them for ${minutes} more minute${minutes === 1 ? '' : 's'}. Use more passes with fewer workgroups.`);
+  }
+
+  // PC-wide: counts every stop, whoever caused it, and pauses custom jobs for everyone (see the top).
+  noteHostStop(now) {
+    this.hostStops = this.hostStops.filter((t) => now - t < HOST_STOP_WINDOW_MS);
+    this.hostStops.push(now);
+    const burst = this.hostStops.filter((t) => now - t < HOST_BURST_WINDOW_MS).length;
+    let pause = 0;
+    if (this.hostStops.length >= HOST_MAX_STOPS) pause = HOST_PAUSE_MS;
+    else if (burst >= HOST_BURST_STOPS) pause = HOST_BURST_PAUSE_MS;
+    if (pause && now + pause > this.hostPausedUntil) {
+      this.hostPausedUntil = now + pause;
+      this.log(`gpu: programs stopped the graphics card ${pause === HOST_PAUSE_MS ? `${this.hostStops.length} times in 30 min`
+        : `${burst} times in 1 min`}; no custom jobs for anyone for ${pause / 60000} min`);
+    }
+    this.saveHostState();
+  }
+
+  checkHostPaused() {
+    const left = this.hostPausedUntil - this.now();
+    if (left <= 0) return;
+    const minutes = Math.ceil(left / 60000);
+    throw fail(`This graphics card is resting after programs stopped it, so it will not run programs for ${minutes} more minute${minutes === 1 ? '' : 's'}.`);
+  }
+
+  loadHostState() {
+    if (!this.stateFile) return;
+    const now = this.now();
+    const saved = readJson(this.stateFile, null);
+    if (!saved || typeof saved !== 'object') return;
+    // times in the future (a clock that went back) count as now; never more than the longest pause
+    const stops = Array.isArray(saved.stops) ? saved.stops : [];
+    this.hostStops = stops.filter((t) => Number.isFinite(t)).map((t) => Math.min(t, now))
+      .filter((t) => now - t < HOST_STOP_WINDOW_MS).slice(-HOST_MAX_STOPS * 4);
+    const until = Number(saved.pausedUntil);
+    if (Number.isFinite(until) && until > now) this.hostPausedUntil = Math.min(until, now + HOST_PAUSE_MS);
+  }
+
+  saveHostState() {
+    if (!this.stateFile) return;
+    try {
+      writeJson(this.stateFile, { stops: this.hostStops, pausedUntil: this.hostPausedUntil });
+    } catch (e) {
+      this.log(`gpu: could not save the stops (${e.message})`);
+    }
   }
 }
 

@@ -5,7 +5,7 @@
 // restarts. The same file remembers which rentals were built together (computers) and storage that waits for a
 // storage host ("Keep my files" while none is online: state.rentals kind 'storage', state 'waiting').
 const crypto = require('node:crypto');
-const { readJson, writeJson, newId } = require('./util');
+const { MICRO, toMicro, readJson, writeJson, newId } = require('./util');
 const legal = require('./legal');
 
 const KINDS = { pc: 'minipc', gpu: 'gpu', storage: 'storage' };
@@ -14,12 +14,15 @@ const OS_CHOICES = ['terminal', 'alpine', 'ubuntu', 'ubuntu2604', 'ubuntu2610'];
 // The Ubuntu desktops (engine/roles/host.js DESKTOPS): 'ubuntu' = 24.04, 'ubuntu2604' = 26.04, 'ubuntu2610' = 26.10.
 const isDesktop = (os) => ['ubuntu', 'ubuntu2604', 'ubuntu2610'].includes(os);
 const UBUNTU_NOT_READY = 'This PC can not get Ubuntu ready right now. Pick Alpine, or another PC.';
-const WAIT_RETRY_MS = 3 * 60 * 1000;
-const WAIT_TEXT = 'Waiting for a storage host. Your files stay on this PC.';
+// V0.0.2.1: each Ubuntu as a Desktop (default) or a Server (no desktop, just the terminal; 1 GB of memory is enough).
+const SERVER_NOT_READY = "This PC can't get Ubuntu Server ready right now. Pick Desktop, or another PC.";
+// "Why are you renting this?" (V0.0.2.1): null = Skip.
+const USE_REASONS = ['ai', 'gaming', 'render', 'general'];
+const WAIT_TEXT = 'No storage rented or charged. Review storage to choose hosts and confirm the price.';
 // A rented computer sends GPU programs to its rented graphics card through gpu.fastcompute.internal (engine/vm/gpu-api.js).
 const GPU_NOTE = 'Your computer can send GPU programs to the graphics card: type curl gpu.fastcompute.internal in its terminal. '
   + "Games and normal apps can't use it.";
-const round2 = (n) => Math.round(Number(n || 0) * 100) / 100;
+const totalOf = (items, field) => items.reduce((s, i) => s + toMicro(i[field]), 0) / MICRO;
 const sentence = (msg) => {
   const t = String(msg || 'Something went wrong').trim();
   return /[.!?]$/.test(t) ? t : `${t}.`;
@@ -32,7 +35,7 @@ function warningsOf(items) {
   if (!pc) {
     out.push({ part: 'pc', level: 'block', text: 'Add a PC first. It is the brain of your computer.' });
   } else {
-    if (pc.ramGb < 2) out.push({ part: 'ram', level: 'warn', text: 'Ubuntu needs at least 2 GB of memory.' });
+    if (pc.ramGb < 2) out.push({ part: 'ram', level: 'warn', text: 'The Ubuntu desktop needs at least 2 GB of memory.' });
     if (pc.cores < 2) out.push({ part: 'cpu', level: 'warn', text: 'Your computer has only 1 brain core. It may be slow.' });
     if (pc.diskGb < 10) out.push({ part: 'disk', level: 'warn', text: 'Your disk is small. Ubuntu needs at least 10 GB.' });
   }
@@ -50,13 +53,8 @@ class Cart {
     this.userId = null;
     this.saved = null; // { items, computers, waiting } of this.userId
     this.busy = false;
-    this.retrying = null;
-    this.timer = setInterval(() => this.retryWaiting().catch(() => {}), WAIT_RETRY_MS);
-    this.timer.unref?.();
-  }
-
-  stop() {
-    clearInterval(this.timer);
+    this.confirming = new Set();
+    this.revision = 0;
   }
 
   file(userId) {
@@ -75,6 +73,7 @@ class Cart {
         waiting: Array.isArray(raw.waiting) ? raw.waiting.filter((w) => w && typeof w.id === 'string') : [],
       };
       this.userId = id;
+      this.revision += 1;
     }
     return this.saved;
   }
@@ -82,6 +81,7 @@ class Cart {
   save() {
     if (!this.userId || !this.saved) return;
     writeJson(this.file(this.userId), this.saved);
+    this.revision += 1;
     this.engine.emitState?.();
   }
 
@@ -89,29 +89,40 @@ class Cart {
     const items = this.data().items.map((i) => {
       const out = { id: i.id, kind: i.kind, offerId: i.offerId ?? null, host: i.host ?? null };
       for (const k of ['cores', 'ramGb', 'diskGb', 'gb']) if (i[k] !== undefined) out[k] = i[k];
-      out.perHour = round2(i.perHour);
-      out.oneTime = round2(i.oneTime);
+      out.perHour = i.perHour || 0;
+      out.oneTime = i.oneTime || 0;
+      if (i.kind === 'storage') out.copies = (i.copies || []).map((c) => ({ ...c }));
       return out;
     });
+    const perHour = totalOf(items, 'perHour');
+    const pc = items.find((i) => i.kind === 'pc');
     return {
-      items,
-      perHour: round2(items.reduce((s, i) => s + i.perHour, 0)),
-      oneTime: round2(items.reduce((s, i) => s + i.oneTime, 0)),
+      items, revision: this.revision, perHour,
+      withBackupPerHour: (toMicro(perHour) + Math.round(toMicro(pc?.perHour) / 4)) / MICRO,
+      oneTime: totalOf(items, 'oneTime'),
       warnings: warningsOf(items),
     };
   }
 
   // ------------------------------------------------------------------ cart.add / update / remove / clear
 
-  async add(p = {}) {
+  requireEditable() {
     this.engine.requireUser();
+    if (this.busy) throw new Error('Your computer is already being built. Please wait a moment.');
+  }
+
+  async add(p = {}) {
+    this.requireEditable();
+    this.engine.requireRentShare(); // view only (hub v15): nothing new to rent
     const kind = p.kind;
     if (!KINDS[kind]) throw new Error('Pick a PC, a graphics card or storage.');
     const item = { id: newId(), kind, offerId: p.offerId || null };
     if (kind !== 'storage' && !item.offerId) throw new Error('Pick an offer on the Rent page first.');
     Object.assign(item, this.amounts(kind, p, null));
-    await this.check(item, { defaults: p });
     const d = this.data();
+    await this.check(item, { defaults: p, copies: p.copies });
+    this.requireEditable();
+    if (this.data() !== d) throw new Error('Your account changed. Review the cart again.');
     // Only one PC: the brain (CPU) and the memory (RAM) of a computer have to be in the same PC.
     d.items = kind === 'pc' ? [...d.items.filter((i) => i.kind !== 'pc'), item] : [...d.items, item];
     this.save();
@@ -119,19 +130,21 @@ class Cart {
   }
 
   async update(p = {}) {
-    this.engine.requireUser();
+    this.requireEditable();
     const d = this.data();
     const cur = d.items.find((i) => i.id === p.id);
     if (!cur) throw new Error('That is not in your cart any more.');
     const next = { ...cur, ...this.amounts(cur.kind, p, cur) };
     await this.check(next);
+    this.requireEditable();
+    if (this.data() !== d || !d.items.includes(cur)) throw new Error('Your cart changed. Review the prices and try again.');
     d.items = d.items.map((i) => (i.id === cur.id ? next : i));
     this.save();
     return this.state();
   }
 
   remove(p = {}) {
-    this.engine.requireUser();
+    this.requireEditable();
     const d = this.data();
     d.items = d.items.filter((i) => i.id !== p.id);
     this.save();
@@ -139,7 +152,7 @@ class Cart {
   }
 
   clear() {
-    this.engine.requireUser();
+    this.requireEditable();
     this.data().items = [];
     this.save();
     return this.state();
@@ -166,25 +179,21 @@ class Cart {
 
   // Looks the item's offer up in the market (only online offers are listed), checks the amounts fit what that host
   // has free and sets its host name and prices. Missing amounts get small defaults that fit.
-  async check(item, { defaults = null } = {}) {
+  async check(item, { defaults = null, copies } = {}) {
     const e = this.engine;
-    const v10 = Number(e.hubInfo?.hub) >= 10;
-    if (item.kind === 'storage' && !item.offerId) {
-      if (item.gb === undefined) item.gb = 10;
-      const list = await e.marketList({ kind: 'storage', need: { gb: item.gb }, limit: 2 });
-      if (!list.length) throw new Error('No one is sharing that much storage right now. Try fewer GB.');
-      Object.assign(item, { host: null }, this.storageCost(item.gb, list.slice(0, 2), v10));
+    if (item.kind === 'storage') {
+      const q = await e.quoteStorage({ gb: item.gb, offerId: item.offerId, copies });
+      Object.assign(item, { gb: q.gb, host: q.copies[0].host, copies: q.copies, oneTime: q.total, perHour: 0 });
       return item;
     }
     const kind = KINDS[item.kind];
     const all = await e.marketList({ kind, limit: 50 });
     let offer = all.find((o) => o.offerId === item.offerId);
     if (!offer) {
-      const need = item.kind === 'pc' ? { cores: item.cores || 1, ramGb: item.ramGb || 1, diskGb: item.diskGb || 1 }
-        : item.kind === 'storage' ? { gb: item.gb || 1 } : undefined;
+      const need = item.kind === 'pc' ? { cores: item.cores || 1, ramGb: item.ramGb || 1, diskGb: item.diskGb || 1 } : undefined;
       offer = (await e.marketList({ kind, need, limit: 50 })).find((o) => o.offerId === item.offerId);
     }
-    const what = { pc: 'That PC', gpu: 'That graphics card', storage: 'That storage' }[item.kind];
+    const what = item.kind === 'pc' ? 'That PC' : 'That graphics card';
     if (!offer) throw new Error(`${what} is not shared right now. Pick another one on the Rent page.`);
     const cap = offer.cap || {};
     const free = (k) => Math.max(0, Math.floor(Number(cap[k]) || 0));
@@ -198,24 +207,14 @@ class Cart {
       if (item.ramGb > free('ramGb')) throw new Error(most(free('ramGb'), 'GB of memory'));
       if (item.diskGb > free('diskGb')) throw new Error(most(free('diskGb'), 'GB of disk'));
       const pr = offer.prices || {};
-      item.perHour = round2(item.cores * (pr.cpuCoreHour || 0) + item.ramGb * (pr.ramGbHour || 0) + (item.diskGb * (pr.diskGbDay || 0)) / 24);
-      item.oneTime = 0;
-    } else if (item.kind === 'gpu') {
-      item.perHour = round2((offer.prices?.gpuMinute || 0) * 60);
-      item.oneTime = 0;
+      item.perHour = toMicro(item.cores * pr.cpuCoreHour + item.ramGb * pr.ramGbHour + item.diskGb * pr.diskGbDay / 24) / MICRO;
     } else {
-      if (item.gb === undefined) item.gb = Math.max(1, Math.min(10, free('gb')));
-      if (item.gb > free('gb')) throw new Error(`That storage has only ${free('gb')} GB free.`);
-      Object.assign(item, this.storageCost(item.gb, [offer], v10));
+      item.perHour = toMicro(offer.prices.gpuMinute * 60) / MICRO;
     }
+    item.oneTime = 0;
+    item.prices = offer.prices;
     item.host = offer.hostName || offer.host || null;
     return item;
-  }
-
-  // Storage is paid once per GB on hubs v10+ (each copy on its own host); older hubs charge per GB-day.
-  storageCost(gb, offers, v10) {
-    const perGb = offers.reduce((s, o) => s + (Number(o.prices?.storageGb) || 0), 0);
-    return v10 ? { perHour: 0, oneTime: round2(gb * perGb) } : { perHour: round2((gb * perGb) / 10 / 24), oneTime: 0 };
   }
 
   // ------------------------------------------------------------------ cart.assemble
@@ -223,86 +222,120 @@ class Cart {
   async assemble(p = {}) {
     const e = this.engine;
     e.requireUser();
+    e.requireRentShare();
     const os = p.os === undefined || p.os === null || p.os === '' ? 'terminal' : p.os;
     if (!OS_CHOICES.includes(os)) throw new Error('Pick Terminal, Ubuntu Linux or Alpine Linux.');
+    // V0.0.2.1: "Desktop or Server?" (Ubuntu only) and "Why are you renting this?" (null = Skip).
+    let edition = null;
+    if (isDesktop(os)) {
+      if (p.edition !== undefined && p.edition !== null && p.edition !== '' && !['desktop', 'server'].includes(p.edition)) {
+        throw new Error('Pick Desktop or Server.');
+      }
+      edition = p.edition === 'server' ? 'server' : 'desktop';
+    }
+    const useReason = p.useReason === undefined || p.useReason === null || p.useReason === '' ? null : p.useReason;
+    if (useReason !== null && !USE_REASONS.includes(useReason)) throw new Error('Pick a reason, or Skip.');
     const keepFiles = p.keepFiles === undefined ? true : !!p.keepFiles;
     legal.checkRules(p.agreeRules);
-    if (this.busy) throw new Error('Your computer is already being built. Please wait a moment.');
     const d = this.data();
+    const revision = this.revision;
+    const changed = 'Your cart changed. Review the prices and try again.';
+    if ((p.revision != null || d.items.some((i) => i.kind === 'storage')) && p.revision !== revision) throw new Error(changed);
     const pc = d.items.find((i) => i.kind === 'pc');
     if (!pc) throw new Error('Add a PC first. It is the brain of your computer.');
-    if (isDesktop(os) && pc.ramGb < 2) throw new Error('The Ubuntu desktop needs at least 2 GB of RAM.');
+    if (edition === 'desktop' && pc.ramGb < 2) throw new Error('The Ubuntu desktop needs at least 2 GB of RAM.');
     if (isDesktop(os)) {
       // Ubuntu on a PC that has it ready or is getting it ready right now (hosts that don't say count as not ready).
       const offer = (await e.marketList({ kind: 'minipc', limit: 50 })).find((o) => o.offerId === pc.offerId);
-      const desk = !offer ? null : os === 'ubuntu' ? { state: offer.desktopReady === true ? 'ready' : offer.desktopState } : offer.desktops?.[os];
-      if (offer && desk?.state !== 'ready' && desk?.state !== 'building') throw new Error(UBUNTU_NOT_READY);
+      let sys;
+      if (edition === 'server') sys = offer?.servers?.[os];
+      else sys = !offer ? null : os === 'ubuntu' ? { state: offer.desktopReady === true ? 'ready' : offer.desktopState } : offer.desktops?.[os];
+      if (offer && sys?.state !== 'ready' && sys?.state !== 'building') throw new Error(edition === 'server' ? SERVER_NOT_READY : UBUNTU_NOT_READY);
     }
+    this.requireEditable();
+    if (this.data() !== d || this.revision !== revision) throw new Error(changed);
     this.busy = true;
     const started = [];
+    const computerId = crypto.randomUUID();
+    const computer = { pc: null, rentalIds: started, storageIds: [], keepFiles, os, edition, createdAt: new Date().toISOString() };
     let part = 'pc';
     try {
-      const items = [pc, ...d.items.filter((i) => i.kind === 'gpu'), ...d.items.filter((i) => i.kind === 'storage')];
-      for (const item of items) {
+      const compute = [pc, ...d.items.filter((i) => i.kind === 'gpu')];
+      const storage = d.items.filter((i) => i.kind === 'storage');
+      for (const item of compute) {
         part = item.kind;
-        if (item.kind === 'storage' && keepFiles) continue; // checked when rented: with no storage host it waits
-        await this.check({ ...item });
+        const current = await this.check({ ...item });
+        if (item.prices ? Object.keys(current.prices).some((k) => item.prices[k] !== current.prices[k])
+          : item.perHour !== current.perHour) throw new Error('The price changed. Refresh this part in My cart.');
+        item.prices = current.prices;
       }
-      const computerId = crypto.randomUUID();
-      const computer = { pc: null, rentalIds: [], keepFiles, os, createdAt: new Date().toISOString() };
-      const remember = (ids) => {
-        started.push(...ids);
-        computer.rentalIds.push(...ids);
-        d.computers[computerId] = computer;
-        this.save();
-      };
-      let waiting = null;
-      for (const item of items) {
-        part = item.kind;
-        if (item.kind === 'pc') {
-          const r = await e.rentMiniPC({
-            offerId: item.offerId, cores: item.cores, ramGb: item.ramGb, diskGb: item.diskGb, backup: keepFiles || !!p.backup,
-            payWith: p.payWith, purpose: 'minipc', os, agreeRules: p.agreeRules,
-          });
-          computer.pc = r.rentalId;
-          remember([r.rentalId]);
-        } else if (item.kind === 'gpu') {
-          const r = await e.rentGpu({ offerId: item.offerId, payWith: p.payWith });
-          remember([r.rentalId]);
-        } else {
-          try {
-            const r = await e.rentStorage({ gb: item.gb, agreeRules: p.agreeRules });
-            remember(r.rentalIds);
-          } catch (err) {
-            if (!keepFiles || waiting || !(await this.noStorageHost())) throw err;
-            // No storage host is online: the files wait safely on this PC, and storage is tried again later.
-            waiting = { id: `wait-${newId()}`, computerId, gb: item.gb, rules: p.agreeRules, createdAt: new Date().toISOString() };
-            d.waiting.push(waiting);
-            remember([waiting.id]);
-            started.pop(); // nothing to end at the hub for it
-            e.toast('info', WAIT_TEXT);
-          }
+      part = 'storage';
+      const wait = storage.length && keepFiles && !(await e.marketList({ kind: 'storage', limit: 50 })).length;
+      if (!wait) {
+        for (const item of storage) {
+          if (!item.copies?.length) throw new Error('Refresh storage in My cart to see the hosts and prices first.');
+          const current = await this.check({ ...item }, { copies: item.copies });
+          if (current.oneTime !== item.oneTime) throw new Error('Refresh storage in My cart to check the total.');
         }
+      }
+      if (this.data() !== d || this.revision !== revision) throw new Error(changed);
+      part = 'pc';
+      const rented = await e.rentMiniPC({
+        offerId: pc.offerId, cores: pc.cores, ramGb: pc.ramGb, diskGb: pc.diskGb, backup: keepFiles || !!p.backup,
+        payWith: p.payWith, os, edition, useReason, agreeRules: p.agreeRules,
+        expectedPrices: pc.prices,
+      });
+      computer.pc = rented.rentalId;
+      started.push(computer.pc);
+      d.computers[computerId] = computer;
+      this.save();
+      part = 'gpu';
+      for (const item of compute.slice(1)) {
+        const r = await e.rentGpu({ offerId: item.offerId, payWith: p.payWith, expectedPrices: item.prices });
+        started.push(r.rentalId);
+        this.save();
+      }
+      part = 'storage';
+      if (wait) {
+        for (const item of storage) {
+          const id = `wait-${newId()}`;
+          d.waiting.push({ id, computerId, gb: item.gb, createdAt: computer.createdAt });
+          started.push(id);
+        }
+        e.toast('info', WAIT_TEXT);
+      } else if (storage.length) {
+        const copies = storage.flatMap((i) => i.copies);
+        const r = await e.rentStorage({ copies, agreeRules: p.agreeRules }, computer.pc);
+        computer.storageIds = r.rentalIds;
+        started.push(...r.rentalIds);
       }
       d.items = [];
       this.save();
       e.syncNow();
       return { computerId, rentalIds: computer.rentalIds };
     } catch (err) {
-      for (const id of started) {
-        await e.hub.rpc('end_rental', { p_rental: id }).catch((x) => e.log(`cart: could not end ${String(id).slice(0, 8)}: ${x.message}`));
+      e.noteHubError(err); // (e.g. the hub says this version is view only now: the wrapped words below would hide it)
+      if (computer.storageIds.length) {
+        e.syncNow();
+        throw new Error(`Storage was rented, but this PC could not save the cart. Check My stuff before trying again. ${err.message}`);
+      }
+      let failed = false;
+      for (const id of started.filter((id) => !id.startsWith('wait-'))) {
+        await e.hub.rpc('end_rental', { p_rental: id }).catch((x) => {
+          failed = true;
+          e.log(`cart: could not end ${String(id).slice(0, 8)}: ${x.message}`);
+        });
+      }
+      if (started.length && !failed) {
+        delete d.computers[computerId];
+        this.save();
       }
       if (started.length) e.syncNow();
-      const kept = started.length ? ' The parts that had started were stopped.' : '';
+      const kept = failed ? ' Some parts may still be running. Check My stuff.' : started.length ? ' The parts that had started were stopped.' : '';
       throw new Error(`${PART_NAME[part]} could not be rented: ${sentence(err.message)}${kept} Your cart is still here.`);
     } finally {
       this.busy = false;
     }
-  }
-
-  async noStorageHost() {
-    const list = await this.engine.hub.rpc('list_offers', { p_kind: 'storage', p_need: null, p_limit: 5 }).catch(() => null);
-    return Array.isArray(list) && !list.some((o) => o.prices && this.engine.canReach(o));
   }
 
   // ------------------------------------------------------------------ computers and waiting storage
@@ -317,6 +350,24 @@ class Cart {
     return this.data().waiting.some((w) => w.id === rentalId);
   }
 
+  storageOnStop(pcId) {
+    const c = this.data().computers[this.computerOf(pcId)];
+    if (!c) return null;
+    const hasStorage = c.storageIds?.length || this.engine.renterRole?.renting.some((r) =>
+      r.kind === 'storage' && c.rentalIds.includes(r.rental_id) && ['starting', 'active', 'failover'].includes(r.state));
+    return hasStorage ? (c.keepFiles ? 'keep' : 'end') : null;
+  }
+
+  replaceWaiting(w, ids) {
+    if (!this.data().waiting.includes(w)) throw new Error('Storage was rented. Check My stuff before trying again.');
+    const c = this.data().computers[w.computerId];
+    if (c && c.rentalIds.includes(w.id)) {
+      c.rentalIds.push(...ids);
+      c.storageIds = [...(c.storageIds || []), ...ids];
+    }
+    this.dropWaiting(w.id);
+  }
+
   dropWaiting(rentalId) {
     const d = this.data();
     d.waiting = d.waiting.filter((w) => w.id !== rentalId);
@@ -329,11 +380,22 @@ class Cart {
   async afterEnd(rentalId) {
     const d = this.data();
     const entry = Object.entries(d.computers).find(([, c]) => c.pc === rentalId);
-    if (!entry) return;
+    if (!entry) {
+      const computer = d.computers[this.computerOf(rentalId)];
+      if (computer?.storageIds?.includes(rentalId)) {
+        computer.storageIds = computer.storageIds.filter((id) => id !== rentalId);
+        computer.rentalIds = computer.rentalIds.filter((id) => id !== rentalId);
+        this.save();
+      }
+      return;
+    }
     const [, c] = entry;
-    const storage = new Set((this.engine.renterRole?.renting || []).filter((r) => r.kind === 'storage').map((r) => r.rental_id));
+    // The very first sync after purchase may still be in flight when the renter cancels.
+    const storage = new Set(c.storageIds || []);
+    for (const r of this.engine.renterRole?.renting || []) if (r.kind === 'storage') storage.add(r.rental_id);
     for (const w of d.waiting) storage.add(w.id);
     const keep = [];
+    const failed = [];
     for (const id of c.rentalIds || []) {
       if (id === rentalId) continue;
       if (c.keepFiles && storage.has(id)) {
@@ -344,11 +406,13 @@ class Cart {
         d.waiting = d.waiting.filter((w) => w.id !== id);
         continue;
       }
-      await this.engine.hub.rpc('end_rental', { p_rental: id }).catch((x) => this.engine.log(`cart: end ${String(id).slice(0, 8)}: ${x.message}`));
+      await this.engine.hub.rpc('end_rental', { p_rental: id }).catch((x) => failed.push(x.message));
     }
     c.rentalIds = (c.rentalIds || []).filter((id) => !keep.includes(id));
+    c.storageIds = [];
     for (const w of d.waiting) if (keep.includes(w.id)) w.computerId = null;
     this.save();
+    if (failed.length) throw new Error(`The PC stopped, but some parts may still be running. Check My stuff. ${failed[0]}`);
   }
 
   waitingRentals() {
@@ -377,34 +441,6 @@ class Cart {
       computerId: this.computerOf(w.id),
       start: { pct: 0, step: 'asking', text: WAIT_TEXT },
     }));
-  }
-
-  // Tries the waiting storage again (every few minutes) until a storage host is online or it is removed.
-  retryWaiting() {
-    if (this.retrying) return this.retrying;
-    this.retrying = (async () => {
-      const e = this.engine;
-      if (!e.user || !e.identity?.deviceId) return 0;
-      let done = 0;
-      for (const w of [...this.data().waiting]) {
-        try {
-          const r = await e.rentStorage({ gb: w.gb, agreeRules: w.rules });
-          const d = this.data();
-          d.waiting = d.waiting.filter((x) => x.id !== w.id);
-          for (const c of Object.values(d.computers)) {
-            if (c.rentalIds?.includes(w.id)) c.rentalIds = [...c.rentalIds.filter((id) => id !== w.id), ...r.rentalIds];
-          }
-          this.save();
-          done += 1;
-        } catch (err) {
-          e.log(`cart: storage still waiting: ${err.message}`);
-        }
-      }
-      return done;
-    })().finally(() => {
-      this.retrying = null;
-    });
-    return this.retrying;
   }
 }
 

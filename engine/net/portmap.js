@@ -10,6 +10,7 @@
 //   * Only the direct line's own UDP port is opened, only while that line exists (leases of 2 hours, renewed while it
 //     is in use, closed when it ends). Whatever comes in on it still needs that line's keys (WebRTC's checks and DTLS),
 //     and FastCompute's end-to-end lock runs on top.
+//   * At start, UPnP ports an earlier run could not close (closed hard) are removed: only exactly ours (cleanup()).
 //   * Never with Private mode on (there are no direct lines then).
 //   * Only the router itself (the default gateway) is asked and believed: answers from any other address are ignored,
 //     and UPnP requests only go to the router's own address.
@@ -30,6 +31,7 @@ const PMP_PORT = 5351;             // PCP and NAT-PMP
 const SSDP_ADDRESS = ['239.255.255.250', 1900];
 const MAX_TEXT = 128 * 1024;
 const DESCRIPTION = 'FastCompute direct line';
+const MAX_LISTED = 128;            // router ports looked at when removing ones an earlier run left open
 const SEARCH = [
   'urn:schemas-upnp-org:device:InternetGatewayDevice:1',
   'urn:schemas-upnp-org:device:InternetGatewayDevice:2',
@@ -296,6 +298,26 @@ function wanServices(xml, location) {
 
 const xmlText = (v) => String(v).replace(/[<>&"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
+// Is this UDP port of this PC in use right now (e.g. a direct line of another FastCompute here)? Then a router port
+// that points at it is not a leftover.
+function udpInUse(ip, port) {
+  return new Promise((resolve) => {
+    const s = dgram.createSocket('udp4');
+    s.once('error', () => {
+      try {
+        s.close();
+      } catch {
+        // not open
+      }
+      resolve(true);
+    });
+    s.bind({ port, address: ip, exclusive: true }, () => {
+      s.close();
+      resolve(false);
+    });
+  });
+}
+
 async function soap(control, type, action, args = {}) {
   const inner = Object.entries(args).map(([k, v]) => `<${k}>${xmlText(v)}</${k}>`).join('');
   const body = '<?xml version="1.0"?>\r\n<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" '
@@ -355,6 +377,7 @@ class PortMapper {
     this.testIgd = typeof testIgd === 'string' && /^http:\/\/127\.0\.0\.1:\d+\//.test(testIgd) ? testIgd : null;
     this.routes = null;       // { at, promise }
     this.routers = new Map(); // home-network address -> { until, promise }
+    this.opened = new Set();  // UPnP outside ports this run opened (and has not closed yet)
     this.lastNote = '';
   }
 
@@ -487,6 +510,45 @@ class PortMapper {
     return null;
   }
 
+  /**
+   * At app start: removes router ports an earlier run opened for direct lines but could not close (FastCompute was
+   * closed hard, or the router keeps ports until they are closed). Only UPnP routers can list their ports (PCP and
+   * NAT-PMP ports end by themselves when their lease runs out). A port is removed only when it is exactly ours: UDP,
+   * our description, for any outside address, pointing at this PC's address toward the router, on a port of this PC
+   * that nothing uses now (a direct line of another FastCompute on this PC keeps its port). Best effort: resolves to
+   * the number removed and never throws.
+   */
+  async cleanup() {
+    try {
+      const r = await this.router(null).catch(() => null);
+      const way = r?.ways.find((w) => w.method === 'UPnP');
+      if (!way) return 0;
+      const field = (xml, name) => ((new RegExp(`<${name}>\\s*([^<]*?)\\s*</${name}>`, 'i').exec(xml) || [])[1] ?? null);
+      const stale = [];
+      for (let i = 0; i < MAX_LISTED; i++) {
+        const e = await soap(way.control, way.type, 'GetGenericPortMappingEntry', { NewPortMappingIndex: i });
+        if (!e.ok) break; // (713: the end of the list; any other answer: stop asking)
+        const ext = Number(field(e.text, 'NewExternalPort'));
+        const port = Number(field(e.text, 'NewInternalPort'));
+        if (field(e.text, 'NewPortMappingDescription') !== DESCRIPTION || field(e.text, 'NewProtocol') !== 'UDP') continue;
+        if (field(e.text, 'NewInternalClient') !== r.iface || (field(e.text, 'NewRemoteHost') || '') !== '') continue;
+        if (!(ext > 0 && ext < 65536 && port > 0 && port < 65536)) continue;
+        stale.push({ ext, port });
+      }
+      let removed = 0;
+      for (const { ext, port } of stale) {
+        if (this.opened.has(ext) || await udpInUse(r.iface, port) || await udpInUse('0.0.0.0', port)) continue;
+        const d = await soap(way.control, way.type, 'DeletePortMapping', { NewRemoteHost: '', NewExternalPort: ext, NewProtocol: 'UDP' });
+        if (d.ok) removed++;
+      }
+      if (removed) this.log(`removed ${removed} router port${removed === 1 ? '' : 's'} an earlier run left open`);
+      return removed;
+    } catch (e) {
+      this.note(`removing old router ports failed: ${e.message}`);
+      return 0;
+    }
+  }
+
   async pcpOpen(way, iface, port) {
     const nonce = crypto.randomBytes(12);
     const ask = async (lifetime, externalPort) => {
@@ -539,13 +601,17 @@ class PortMapper {
       if (r.ok) {
         const ext = externalPort;
         const time = lease;
+        this.opened.add(ext); // (cleanup() leaves the ports of this run alone)
         return new Mapping({
           method: 'UPnP', externalIp: way.externalIp, externalPort: ext, lifetime: time,
           renew: time ? async () => {
             const again = await add(ext, time);
             if (!again.ok) throw new Error(`the router said no (${again.code})`);
           } : null,
-          close: () => soap(way.control, way.type, 'DeletePortMapping', { NewRemoteHost: '', NewExternalPort: ext, NewProtocol: 'UDP' }),
+          close: () => {
+            this.opened.delete(ext);
+            return soap(way.control, way.type, 'DeletePortMapping', { NewRemoteHost: '', NewExternalPort: ext, NewProtocol: 'UDP' });
+          },
         });
       }
       if (r.code === 725 && lease) lease = 0; // OnlyPermanentLeasesSupported (closed with the line all the same)

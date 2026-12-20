@@ -1,10 +1,22 @@
 package com.fastcompute.app.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedContentTransitionScope
+import androidx.compose.animation.ContentTransform
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -37,6 +49,7 @@ import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -49,8 +62,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
@@ -69,6 +86,8 @@ import com.fastcompute.app.data.Account
 import com.fastcompute.app.ui.theme.Corners
 import com.fastcompute.app.ui.theme.Fc
 import com.fastcompute.app.ui.theme.Gap
+import com.fastcompute.app.ui.theme.LocalReduceMotion
+import com.fastcompute.app.ui.theme.Motion
 import kotlinx.coroutines.delay
 
 enum class Tab(val label: String, val icon: Int) {
@@ -76,6 +95,34 @@ enum class Tab(val label: String, val icon: Int) {
     History("History", R.drawable.ic_history),
     Wallet("Wallet", R.drawable.ic_wallet),
     Me("Me", R.drawable.ic_person),
+}
+
+/** What fills the screen. [depth] 1 or more: a page opened from another one (it slides in from the side, and back). */
+private enum class Page(val depth: Int) {
+    Developer(2), OutOfSupportHelp(1), OutOfSupport(0), Blocked(0), TermsFirst(0), SignIn(0), TermsNeeded(0),
+    TermsRead(1), Licenses(1), Help(1), Main(0),
+}
+
+/** The page on screen; a blocked notice goes with its page, so the page can still show it while it fades out. */
+private data class Shown(val page: Page, val block: BlockNotice?)
+
+/**
+ * Pages move like Material's "shared axis": a page opened from another one comes in from the right (30 dp) as the
+ * old one fades, and goes back the same way; other changes simply fade. The new page is always on top, and the old
+ * one ignores taps while it fades ([leaving]). Nothing moves with "Remove animations".
+ */
+private fun AnimatedContentTransitionScope<Shown>.pageTransition(shift: Int, still: Boolean): ContentTransform {
+    if (still) return EnterTransition.None togetherWith ExitTransition.None
+    val from = initialState.page.depth
+    val to = targetState.page.depth
+    val move = tween<androidx.compose.ui.unit.IntOffset>(Motion.PAGE, easing = Motion.Ease)
+    val fadeInLater = fadeIn(tween(Motion.NORMAL, delayMillis = 80))
+    val fadeOutSoon = fadeOut(tween(Motion.QUICK))
+    return when {
+        to > from -> (slideInHorizontally(move) { shift } + fadeInLater) togetherWith (slideOutHorizontally(move) { -shift } + fadeOutSoon)
+        to < from -> (slideInHorizontally(move) { -shift } + fadeInLater) togetherWith (slideOutHorizontally(move) { shift } + fadeOutSoon)
+        else -> fadeInLater togetherWith fadeOutSoon
+    }
 }
 
 @OptIn(ExperimentalComposeUiApi::class)
@@ -94,6 +141,25 @@ fun AppRoot(vm: AppViewModel) {
     val outOfSupport = vm.outOfSupport != null
     val termsShown = vm.termsBeforeSignIn || (vm.signedIn && (vm.termsNeeded || readingTerms || readingLicenses || readingHelp)) ||
         blocked != null || outOfSupport
+    val page = when {
+        showDeveloper -> Page.Developer
+        // This app version is out of support: "Please update FastCompute" (Update now, Help) and nothing else.
+        outOfSupport && readingHelp -> Page.OutOfSupportHelp
+        outOfSupport -> Page.OutOfSupport
+        // The hub refuses this account or this internet connection: its words, and the way out.
+        blocked != null -> Page.Blocked
+        // Before Google opens (first sign-in and "Add another account"): read and agree first.
+        vm.termsBeforeSignIn -> Page.TermsFirst
+        !vm.signedIn -> Page.SignIn
+        // Signed in, but not agreed to these Terms yet (or they changed): agree, or sign out.
+        vm.termsNeeded -> Page.TermsNeeded
+        readingTerms -> Page.TermsRead
+        readingLicenses -> Page.Licenses
+        readingHelp -> Page.Help
+        else -> Page.Main
+    }
+    val still = LocalReduceMotion.current
+    val shift = with(LocalDensity.current) { 30.dp.roundToPx() }
 
     Box(
         Modifier
@@ -101,48 +167,56 @@ fun AppRoot(vm: AppViewModel) {
             .background(Fc.Background)
             .semantics { testTagsAsResourceId = true },
     ) {
-        when {
-            showDeveloper -> {
-                BackHandler { showDeveloper = false }
-                DeveloperScreen(vm, onClose = { showDeveloper = false })
+        AnimatedContent(
+            targetState = Shown(page, if (page == Page.Blocked) blocked else null),
+            contentKey = { it.page },
+            transitionSpec = { pageTransition(shift, still) },
+            label = "page",
+            modifier = Modifier.fillMaxSize(),
+        ) { shown ->
+            Box(Modifier.fillMaxSize().leaving(shown.page != page)) {
+                when (shown.page) {
+                    Page.Developer -> {
+                        BackHandler { showDeveloper = false }
+                        DeveloperScreen(vm, onClose = { showDeveloper = false })
+                    }
+                    Page.OutOfSupportHelp -> HelpScreen(vm, canReport = false, onClose = { readingHelp = false })
+                    Page.OutOfSupport -> OutOfSupportScreen(vm, onHelp = { readingHelp = true }, onLongPressTitle = openDeveloper)
+                    Page.Blocked -> shown.block?.let { notice ->
+                        BlockedScreen(notice, onTryAgain = { vm.closeBlocked(tryAgain = true) }, onClose = { vm.closeBlocked(tryAgain = false) }, onSignOut = { vm.signOut() })
+                    }
+                    Page.TermsFirst -> TermsScreen(
+                        vm.terms,
+                        TermsMode.BeforeSignIn,
+                        onCancel = { vm.cancelTermsBeforeGoogle() },
+                        onAgree = { age -> vm.agreeAndSignInWithGoogle(age) { url -> openCustomTab(context, url) } },
+                    )
+                    Page.SignIn -> SignInScreen(vm, openDeveloper)
+                    Page.TermsNeeded -> TermsScreen(
+                        vm.terms,
+                        TermsMode.Blocking,
+                        onCancel = { vm.signOut() },
+                        onAgree = { vm.acceptTerms(it) },
+                        busy = vm.acceptingTerms || vm.actions.signingOut,
+                        error = vm.termsError,
+                    )
+                    Page.TermsRead -> TermsScreen(
+                        vm.terms,
+                        TermsMode.Read,
+                        onCancel = { readingTerms = false },
+                        agreedAt = vm.account.profile?.termsAcceptedAt,
+                    )
+                    Page.Licenses -> LicensesScreen(onClose = { readingLicenses = false })
+                    Page.Help -> HelpScreen(vm, canReport = true, onClose = {
+                        readingHelp = false
+                        vm.clearTicket()
+                    })
+                    Page.Main -> MainScreen(
+                        vm, tab, onTab = { tab = it }, openDeveloper,
+                        openTerms = { readingTerms = true }, openLicenses = { readingLicenses = true }, openHelp = { readingHelp = true },
+                    )
+                }
             }
-            // This app version is out of support: "Please update FastCompute" (Update now, Help) and nothing else.
-            outOfSupport && readingHelp -> HelpScreen(vm, canReport = false, onClose = { readingHelp = false })
-            outOfSupport -> OutOfSupportScreen(vm, onHelp = { readingHelp = true }, onLongPressTitle = openDeveloper)
-            // The hub refuses this account or this internet connection: its words, and the way out.
-            blocked != null -> BlockedScreen(blocked, onTryAgain = { vm.closeBlocked(tryAgain = true) }, onClose = { vm.closeBlocked(tryAgain = false) }, onSignOut = { vm.signOut() })
-            // Before Google opens (first sign-in and "Add another account"): read and agree first.
-            vm.termsBeforeSignIn -> TermsScreen(
-                vm.terms,
-                TermsMode.BeforeSignIn,
-                onCancel = { vm.cancelTermsBeforeGoogle() },
-                onAgree = { age -> vm.agreeAndSignInWithGoogle(age) { url -> openCustomTab(context, url) } },
-            )
-            !vm.signedIn -> SignInScreen(vm, openDeveloper)
-            // Signed in, but not agreed to these Terms yet (or they changed): agree, or sign out.
-            vm.termsNeeded -> TermsScreen(
-                vm.terms,
-                TermsMode.Blocking,
-                onCancel = { vm.signOut() },
-                onAgree = { vm.acceptTerms(it) },
-                busy = vm.acceptingTerms || vm.actions.signingOut,
-                error = vm.termsError,
-            )
-            readingTerms -> TermsScreen(
-                vm.terms,
-                TermsMode.Read,
-                onCancel = { readingTerms = false },
-                agreedAt = vm.account.profile?.termsAcceptedAt,
-            )
-            readingLicenses -> LicensesScreen(onClose = { readingLicenses = false })
-            readingHelp -> HelpScreen(vm, canReport = true, onClose = {
-                readingHelp = false
-                vm.clearTicket()
-            })
-            else -> MainScreen(
-                vm, tab, onTab = { tab = it }, openDeveloper,
-                openTerms = { readingTerms = true }, openLicenses = { readingLicenses = true }, openHelp = { readingHelp = true },
-            )
         }
         if (!outOfSupport && !showDeveloper) UpdateDialog(vm)
         WhatsNewDialog(vm)
@@ -154,7 +228,13 @@ fun AppRoot(vm: AppViewModel) {
                 .widthIn(max = 600.dp)
                 .padding(start = Gap.Medium, end = Gap.Medium, bottom = if (vm.signedIn && !showDeveloper && !termsShown) 88.dp else Gap.Normal),
         ) { data ->
-            Snackbar(data, containerColor = Fc.Control, contentColor = Fc.Text, shape = Corners.Control, modifier = Modifier.testTag("message"))
+            Snackbar(
+                data,
+                containerColor = Fc.Control,
+                contentColor = Fc.Text,
+                shape = Corners.Control,
+                modifier = Modifier.border(1.dp, Fc.LitEdge, Corners.Control).testTag("message"),
+            )
         }
     }
 }
@@ -185,22 +265,36 @@ private fun MainScreen(
         bottomBar = { BottomTabs(tab, onTab, waiting) },
     ) { padding ->
         Column(Modifier.padding(padding).fillMaxSize()) {
+            // View only: this version can't rent, share or earn from ads any more (everything else still works).
+            TooOldToRentShareBanner(vm)
             // Known problems from the FastCompute team (plain text; each can be closed).
             NoticeBanners(vm.notices, onDismiss = { vm.dismissNotice(it) })
             // The light in every screen title: Working / Offline / Updating.
             CompositionLocalProvider(LocalHubStatus provides vm.hubStatus) {
-                Box(Modifier.weight(1f).fillMaxWidth()) {
-                    when (tab) {
-                        Tab.Market -> MarketScreen(vm, openDeveloper)
-                        Tab.History -> HistoryScreen(vm, openDeveloper)
-                        Tab.Wallet -> WalletScreen(vm, openDeveloper, onOpenCredits = {
-                            vm.historySegment = HistorySegment.Credits
-                            onTab(Tab.History)
-                        })
-                        Tab.Me -> MeScreen(vm, openDeveloper, openHistory = {
-                            vm.historySegment = HistorySegment.Mine
-                            onTab(Tab.History)
-                        }, openTerms = openTerms, openLicenses = openLicenses, openHelp = openHelp)
+                val still = LocalReduceMotion.current
+                // A quick cross-fade between tabs (nothing moves, so taps always land where they look).
+                AnimatedContent(
+                    targetState = tab,
+                    transitionSpec = {
+                        if (still) EnterTransition.None togetherWith ExitTransition.None
+                        else fadeIn(tween(Motion.NORMAL, delayMillis = 60)) togetherWith fadeOut(tween(Motion.QUICK))
+                    },
+                    label = "tab",
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                ) { shownTab ->
+                    Box(Modifier.fillMaxSize().leaving(shownTab != tab)) {
+                        when (shownTab) {
+                            Tab.Market -> MarketScreen(vm, openDeveloper)
+                            Tab.History -> HistoryScreen(vm, openDeveloper)
+                            Tab.Wallet -> WalletScreen(vm, openDeveloper, onOpenCredits = {
+                                vm.historySegment = HistorySegment.Credits
+                                onTab(Tab.History)
+                            })
+                            Tab.Me -> MeScreen(vm, openDeveloper, openHistory = {
+                                vm.historySegment = HistorySegment.Mine
+                                onTab(Tab.History)
+                            }, openTerms = openTerms, openLicenses = openLicenses, openHelp = openHelp)
+                        }
                     }
                 }
             }
@@ -213,7 +307,7 @@ private fun MainScreen(
 private fun BottomTabs(tab: Tab, onTab: (Tab) -> Unit, waiting: Int) {
     Column {
         HorizontalDivider(color = Fc.Border, thickness = 1.dp)
-        NavigationBar(containerColor = Fc.Surface, tonalElevation = 0.dp) {
+        NavigationBar(containerColor = Fc.Raised, tonalElevation = 0.dp) {
             Tab.entries.forEach { t ->
                 val selected = tab == t
                 NavigationBarItem(
@@ -261,7 +355,17 @@ private fun BottomTabs(tab: Tab, onTab: (Tab) -> Unit, waiting: Int) {
 @Composable
 private fun SignInScreen(vm: AppViewModel, openDeveloper: (() -> Unit)?) {
     val saved = vm.accounts
-    BoxWithConstraints(Modifier.fillMaxSize().systemBarsPadding()) {
+    BoxWithConstraints(
+        Modifier
+            .fillMaxSize()
+            // A faint blue light behind the logo (it fades out long before the edges, so no line shows).
+            .drawBehind {
+                val center = Offset(size.width / 2f, size.height * 0.2f)
+                val radius = size.maxDimension * 0.6f
+                drawCircle(Brush.radialGradient(listOf(Fc.Accent.copy(alpha = 0.1f), Color.Transparent), center, radius), radius, center)
+            }
+            .systemBarsPadding(),
+    ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -285,25 +389,29 @@ private fun SignInScreen(vm: AppViewModel, openDeveloper: (() -> Unit)?) {
                     style = MaterialTheme.typography.bodyLarge,
                     color = Fc.Muted,
                     textAlign = TextAlign.Center,
+                    modifier = Modifier.appear(delayMillis = 200),
                 )
                 Spacer(Modifier.height(Gap.Large))
-                FeatureList()
+                FeatureList(Modifier.appear(delayMillis = 300))
                 Spacer(Modifier.height(Gap.Large))
-                if (saved.isNotEmpty()) {
-                    // Accounts that are still saved on this phone: one tap to use them again.
-                    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        saved.forEach { a -> ContinueAsButton(a, enabled = !vm.signInBusy, onClick = { vm.switchAccount(a.key) }) }
+                // The ways in come together, so every account and the Google button show at the same time.
+                Column(Modifier.fillMaxWidth().appear(delayMillis = 400), horizontalAlignment = Alignment.CenterHorizontally) {
+                    if (saved.isNotEmpty()) {
+                        // Accounts that are still saved on this phone: one tap to use them again.
+                        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            saved.forEach { a -> ContinueAsButton(a, enabled = !vm.signInBusy, onClick = { vm.switchAccount(a.key) }) }
+                        }
+                        Spacer(Modifier.height(Gap.Medium))
                     }
-                    Spacer(Modifier.height(Gap.Medium))
-                }
-                GoogleButton(
-                    text = if (saved.isEmpty()) "Sign in with Google" else "Continue with Google",
-                    enabled = vm.googleConfigured && !vm.signInBusy,
-                    onClick = { vm.askTermsBeforeGoogle() },
-                )
-                if (!vm.googleConfigured) {
-                    Spacer(Modifier.height(Gap.Medium))
-                    Muted("Google sign-in is not set up on this build", Modifier.testTag("google_not_set_up"), textAlign = TextAlign.Center)
+                    GoogleButton(
+                        text = if (saved.isEmpty()) "Sign in with Google" else "Continue with Google",
+                        enabled = vm.googleConfigured && !vm.signInBusy,
+                        onClick = { vm.askTermsBeforeGoogle() },
+                    )
+                    if (!vm.googleConfigured) {
+                        Spacer(Modifier.height(Gap.Medium))
+                        Muted("Google sign-in is not set up on this build", Modifier.testTag("google_not_set_up"), textAlign = TextAlign.Center)
+                    }
                 }
                 val status = vm.signInStatus
                 if (vm.signInBusy && status != null) {
@@ -346,10 +454,18 @@ private fun SignInScreen(vm: AppViewModel, openDeveloper: (() -> Unit)?) {
     }
 }
 
-/** Three short lines about what the app does, each with a picture. */
+/** Three short lines about what the app does, each with a picture, together on one card. */
 @Composable
-private fun FeatureList() {
-    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(Gap.Medium)) {
+private fun FeatureList(modifier: Modifier = Modifier) {
+    Column(
+        modifier
+            .fillMaxWidth()
+            .clip(Corners.Card)
+            .background(Fc.Surface)
+            .border(1.dp, Fc.LitEdge, Corners.Card)
+            .padding(horizontal = Gap.Normal, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(Gap.Medium),
+    ) {
         Feature(R.drawable.ic_computer, Fc.AccentText, "Sharing and renting, live")
         Feature(R.drawable.ic_gift, Fc.Success, "Free credits for short ads")
         Feature(R.drawable.ic_shield, Fc.Warning, "Your rentals and your Trust Score")
@@ -367,14 +483,16 @@ private fun Feature(icon: Int, color: Color, text: String) {
 
 @Composable
 private fun ContinueAsButton(account: Account, enabled: Boolean, onClick: () -> Unit) {
+    val interaction = remember { MutableInteractionSource() }
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = 64.dp)
+            .pressScale(interaction, enabled = enabled, pressed = 0.985f)
             .clip(Corners.Card)
             .background(Fc.Surface)
-            .border(1.dp, Fc.Border, Corners.Card)
-            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .border(1.dp, Fc.LitEdge, Corners.Card)
+            .clickable(interactionSource = interaction, indication = ripple(), enabled = enabled, role = Role.Button, onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 10.dp)
             .testTag("continue_as"),
         verticalAlignment = Alignment.CenterVertically,
@@ -403,14 +521,16 @@ private fun ContinueAsButton(account: Account, enabled: Boolean, onClick: () -> 
 /** Google's own dark button style: a dark fill, a grey border, the "G" and light words. */
 @Composable
 private fun GoogleButton(text: String, enabled: Boolean, onClick: () -> Unit) {
+    val interaction = remember { MutableInteractionSource() }
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = 56.dp)
+            .pressScale(interaction, enabled = enabled)
             .clip(Corners.Pill)
             .background(GoogleFill)
             .border(1.dp, if (enabled) GoogleBorder else Fc.Border, Corners.Pill)
-            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .clickable(interactionSource = interaction, indication = ripple(), enabled = enabled, role = Role.Button, onClick = onClick)
             .padding(horizontal = Gap.Normal)
             .testTag("signin_google"),
         verticalAlignment = Alignment.CenterVertically,

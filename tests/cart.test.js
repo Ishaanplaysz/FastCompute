@@ -110,7 +110,7 @@ test('the cart: one PC only, amounts must fit the host, warnings, and it is kept
   cart = await rita.call('cart.add', { kind: 'pc', offerId: offers.pc, cores: 1, ramGb: 1, diskGb: 5 });
   assert.equal(cart.items.length, 1);
   assert.deepEqual(cart.warnings.map((w) => w.part), ['ram', 'cpu', 'disk', 'gpu', 'storage']);
-  assert.equal(cart.warnings.find((w) => w.part === 'ram').text, 'Ubuntu needs at least 2 GB of memory.');
+  assert.equal(cart.warnings.find((w) => w.part === 'ram').text, 'The Ubuntu desktop needs at least 2 GB of memory.');
   assert.ok(cart.items[0].host.startsWith('Host #'));
 
   // A second PC replaces the first (the UI asks first).
@@ -191,20 +191,32 @@ test('assembling rents every part as one computer, and "Keep my files" storage w
   await rita.call('cart.add', { kind: 'pc', offerId: offers.pc, cores: 1, ramGb: 2, diskGb: 5 });
   const noStorage = await rita.call('cart.add', { kind: 'storage', offerId: null, gb: 5 }).catch((e) => e);
   assert.equal(noStorage.message, 'No one is sharing that much storage right now. Try fewer GB.');
-  const cart = rita.cart.data();
-  cart.items.push({ id: 'st1', kind: 'storage', offerId: null, host: null, gb: 5, perHour: 0, oneTime: 0 });
-  const r2 = await rita.call('cart.assemble', { os: 'terminal', keepFiles: true, agreeRules: RULES });
+  const storage = (active, price) => share('storage', { gb: 50 }, { gb: price * 1_000_000 }, active);
+  const offer = await storage(true, 2);
+  const cart = await rita.call('cart.add', { kind: 'storage', offerId: offer.id, gb: 5 });
+  await storage(false, 2);
+  const r2 = await rita.call('cart.assemble', { revision: cart.revision, os: 'terminal', keepFiles: true, agreeRules: RULES });
   const waiting = rita.state().rentals.find((x) => x.state === 'waiting');
   assert.ok(waiting, 'a waiting storage entry');
   assert.equal(waiting.kind, 'storage');
   assert.equal(waiting.computerId, r2.computerId);
-  assert.equal(waiting.start.text, 'Waiting for a storage host. Your files stay on this PC.');
+  assert.match(waiting.start.text, /No storage rented or charged/);
   assert.ok(r2.rentalIds.includes(waiting.id));
 
-  // A storage host comes online: the next try rents it, for the same computer.
-  await share('storage', { gb: 50 }, { gb_day: 200_000, gb: 2_000_000 });
-  assert.equal(await rita.cart.retryWaiting(), 1);
+  // A host returns at a different price. Syncing and reading a new quote are not consent to buy it.
+  await storage(true, 3);
   await rita.freshSync();
+  assert.equal(rita.state().user.credits, 200);
+  const { copies, total } = await rita.call('rent.quoteStorage', { gb: waiting.spec.gb });
+  assert.equal(total, 15);
+  assert.equal(rita.state().rentals.filter((x) => x.kind === 'storage' && x.state !== 'waiting').length, 0);
+  const approve = () => rita.call('rent.storage', { copies, waitingId: waiting.id, agreeRules: RULES });
+  const buying = approve();
+  await assert.rejects(approve(), /already being confirmed/);
+  await buying;
+  await assert.rejects(approve(), /waiting storage/);
+  await rita.freshSync();
+  assert.equal(rita.state().user.credits, 185);
   const stored = rita.state().rentals.filter((x) => x.kind === 'storage' && x.state !== 'waiting' && x.computerId === r2.computerId);
   assert.equal(stored.length, 1);
   assert.ok(!rita.state().rentals.some((x) => x.state === 'waiting'));
@@ -214,11 +226,102 @@ test('assembling rents every part as one computer, and "Keep my files" storage w
   assert.equal((await rentalRow(stored[0].id)).state !== 'ended', true, 'the files stay');
   await rita.freshSync();
   assert.equal(rita.state().rentals.find((x) => x.id === stored[0].id).computerId, null, 'now its own rental ("Your files")');
+  await rita.call('rental.end', { rentalId: stored[0].id });
+  assert.equal((await rentalRow(stored[0].id)).state, 'ended');
+  await storage(false, 3);
 
   // A waiting storage can be removed with rental.end.
   rita.cart.data().waiting.push({ id: 'wait-x', computerId: null, gb: 1, rules: RULES, createdAt: new Date().toISOString() });
   await rita.call('rental.end', { rentalId: 'wait-x' });
   assert.ok(!rita.state().rentals.some((x) => x.id === 'wait-x'));
+});
+
+test('storage: the reviewed copies and exact total reach the ledger, or there is no purchase', async () => {
+  const renter = await mk('storage-renter');
+  await renter.signInDev('storage-renter', AGREE);
+  const device = await dbDevice(host, 'other-storage-pc');
+  const second = (price) => hub.db.call(host, 'upsert_offer', {
+    p_device: device, p_kind: 'storage', p_active: true, p_cap: { gb: 100 }, p_prices: { gb: price }, p_agreed_host: HOST,
+  });
+  const first = await share('storage', { gb: 100 }, { gb: 2_000_000 });
+  const chosen = await second(3_000_000);
+  const q = await renter.call('rent.quoteStorage', { gb: 10, offerId: chosen.id });
+  assert.deepEqual(q.copies.map((c) => [c.offerId, c.cost]), [[chosen.id, 30], [first.id, 20]]);
+  assert.equal(q.total, 50);
+  await renter.call('cart.add', { kind: 'pc', offerId: offers.pc, cores: 2, ramGb: 2, diskGb: 10 });
+  const cart = await renter.call('cart.add', { kind: 'storage', offerId: chosen.id, gb: 10, copies: q.copies });
+  assert.deepEqual([cart.perHour, cart.withBackupPerHour, cart.oneTime], [3.1, 3.875, 50]);
+  const id = cart.items.find((i) => i.kind === 'storage').id;
+  const build = (revision) => renter.call('cart.assemble', { revision, keepFiles: false, agreeRules: RULES });
+  const buy = (copies) => renter.call('rent.storage', { copies, agreeRules: RULES });
+  await assert.rejects(build(), /cart changed/);
+  await assert.rejects(buy(), /Review the storage/);
+  await second(3_000_001);
+  await assert.rejects(build(cart.revision), /price changed/);
+  await assert.rejects(buy(q.copies), /price changed/);
+  const refreshed = await renter.call('cart.update', { id });
+  assert.equal(refreshed.oneTime, 50.00001);
+  assert.equal((await renter.call('cart.update', { id, gb: 5 })).oneTime, 25.000005);
+  await second(3_000_000);
+  const final = await renter.call('cart.update', { id, gb: 10 });
+  await assert.rejects(build(cart.revision), /cart changed/);
+  assert.equal((await hub.db.query('select id from rentals where renter = $1', [renter.user.id])).rows.length, 0);
+  const { rentalIds: [pc, a, b] } = await build(final.revision);
+  const charges = await hub.db.query(`select r.host_offer, l.delta_micro::int as amount from rentals r
+    join ledger l on l.rental_id = r.id where l.user_id = $1 and l.reason = 'rent' order by amount`, [renter.user.id]);
+  assert.deepEqual(charges.rows, [{ host_offer: chosen.id, amount: -30_000_000 }, { host_offer: first.id, amount: -20_000_000 }]);
+  await renter.freshSync();
+  const state = renter.state();
+  assert.equal(state.user.credits, 200 - final.oneTime);
+  assert.equal(state.rentals.find((r) => r.id === pc).storageOnStop, 'end');
+  for (const [index, rid] of [a, b].entries()) {
+    const copy = state.rentals.find((r) => r.id === rid);
+    assert.equal(copy.storageCost, q.copies[index].cost);
+    assert.ok(Date.parse(copy.storageRenewsAt) > Date.now() + 29 * 86400000);
+  }
+  await renter.call('rental.end', { rentalId: pc });
+  for (const rid of [a, b]) assert.equal((await rentalRow(rid)).state, 'ended');
+  const other = await dbDevice(host, 'third-storage-pc');
+  const third = await hub.db.call(host, 'upsert_offer', {
+    p_device: other, p_kind: 'storage', p_active: true, p_cap: { gb: 100 }, p_prices: { gb: 4_000_000 }, p_agreed_host: HOST,
+  });
+  const direct = await renter.call('rent.quoteStorage', { gb: 10, offerId: third.id });
+  const { rentalIds } = await buy(direct.copies);
+  const rows = (await hub.db.query('select host_offer, charged_micro from rentals where id = any($1::uuid[])', [rentalIds])).rows;
+  assert.ok(rows.some((row) => row.host_offer === third.id), 'keep the selected host, even if it is not the cheapest');
+  assert.equal(rows.reduce((sum, row) => sum + Number(row.charged_micro), 0), direct.total * 1_000_000);
+  for (const rentalId of rentalIds) await renter.call('rental.end', { rentalId });
+});
+
+test('V0.0.2.1: assembling an Ubuntu Server (no desktop, 1 GB is enough) with why it is rented', async () => {
+  await rita.call('cart.add', { kind: 'pc', offerId: offers.pc, cores: 1, ramGb: 1, diskGb: 5 });
+  const go = (p) => rita.call('cart.assemble', { os: 'ubuntu2604', keepFiles: false, agreeRules: RULES, ...p });
+  await assert.rejects(go({ edition: 'laptop' }), { message: 'Pick Desktop or Server.' });
+  await assert.rejects(go({ edition: 'server', useReason: 'mining' }), { message: 'Pick a reason, or Skip.' });
+  await assert.rejects(go({ edition: 'desktop' }), { message: 'The Ubuntu desktop needs at least 2 GB of RAM.' });
+  // The host says nothing about Servers (an older app): no Server there.
+  await assert.rejects(go({ edition: 'server', useReason: 'ai' }), { message: "This PC can't get Ubuntu Server ready right now. Pick Desktop, or another PC." });
+  await hub.db.call(host, 'device_sync', { p_device: hostDev, p_info: { accel: 'tcg', ubuntu2604_server_state: 'building', ubuntu2604_server_pct: 30 } });
+  const r = await go({ edition: 'server', useReason: 'ai' });
+  const row = (await hub.db.query('select edition, use_reason from rentals where id = $1', [r.rentalIds[0]])).rows[0];
+  assert.deepEqual(row, { edition: 'server', use_reason: 'ai' }, 'the hub keeps both');
+  await rita.freshSync();
+  const pc = rita.state().rentals.find((x) => x.id === r.rentalIds[0]);
+  assert.equal(pc.os, 'ubuntu2604');
+  assert.equal(pc.edition, 'server');
+  assert.deepEqual(rita.renterRole.sshPurpose({ rental_id: pc.id }), {
+    kind: 'ssh', sshKey: rita.identity.renterSsh.public, os: 'ubuntu2604', edition: 'server',
+  }, 'the host learns it is a Server');
+  await assert.rejects(rita.call('desktop.open', { rentalId: pc.id }), /not running|no desktop/);
+  await rita.call('rental.end', { rentalId: pc.id });
+
+  // Skip: no reason; Terminal has no edition.
+  await rita.call('cart.add', { kind: 'pc', offerId: offers.pc, cores: 1, ramGb: 1, diskGb: 5 });
+  const t = await rita.call('cart.assemble', { os: 'terminal', edition: 'server', useReason: null, keepFiles: false, agreeRules: RULES });
+  assert.deepEqual((await hub.db.query('select edition, use_reason from rentals where id = $1', [t.rentalIds[0]])).rows[0], { edition: null, use_reason: null });
+  await rita.freshSync();
+  assert.equal(rita.state().rentals.find((x) => x.id === t.rentalIds[0]).edition, null);
+  await rita.call('rental.end', { rentalId: t.rentalIds[0] });
 });
 
 test('the start progress bar follows what the host says', () => {

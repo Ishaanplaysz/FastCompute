@@ -37,6 +37,7 @@ import com.fastcompute.app.data.HelpDoc
 import com.fastcompute.app.data.HubInfo
 import com.fastcompute.app.data.HubStatus
 import com.fastcompute.app.data.Notice
+import com.fastcompute.app.data.OutOfSupportException
 import com.fastcompute.app.data.UpdateManifest
 import com.fastcompute.app.data.Updates
 import com.fastcompute.app.data.Format
@@ -54,6 +55,7 @@ import com.fastcompute.app.data.PublicName
 import com.fastcompute.app.data.SignedOutException
 import com.fastcompute.app.data.TermsDoc
 import com.fastcompute.app.data.Times
+import com.fastcompute.app.data.TooOldToRentShareException
 import com.fastcompute.app.data.TrustEvent
 import com.fastcompute.app.data.bool
 import com.fastcompute.app.data.long
@@ -250,8 +252,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var hubInfo by mutableStateOf<HubInfo?>(null)
         private set
-    /** This app version is out of support: the hub's words (or ours). Nothing else of the app can be used. */
+    /** This phone's compatibility version is no longer served. Nothing else of the app can be used. */
     var outOfSupport by mutableStateOf<String?>(null)
+        private set
+    /**
+     * View only (hub v15): this app version is older than the hub's active_min, so it can't rent, share or earn credits
+     * from ads any more. Everything else still works (wallet, history, saying no to requests, updates); a banner asks
+     * to update.
+     */
+    var tooOldToRentShare by mutableStateOf(false)
         private set
     /** A signed, checked update that is newer than this app (and already known to the hub). */
     var updateOffer by mutableStateOf<UpdateManifest?>(null)
@@ -277,7 +286,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     init {
         hub.onBlocked = { e -> viewModelScope.launch(Dispatchers.Main.immediate) { showBlocked(e) } }
-        hub.onOutOfSupport = { e -> viewModelScope.launch(Dispatchers.Main.immediate) { showOutOfSupport(e.message) } }
+        hub.onOutOfSupport = { viewModelScope.launch(Dispatchers.Main.immediate) { showOutOfSupport() } }
+        hub.onTooOldToRentShare = { viewModelScope.launch(Dispatchers.Main.immediate) { showTooOldToRentShare() } }
         hub.onStatus = { s -> viewModelScope.launch(Dispatchers.Main.immediate) { applyHubStatus(s) } }
         noteUpdateDone()
         if (signedIn) startAccount()
@@ -324,13 +334,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     // ------------------------------------------------------------------ hub version, updates, known problems, help
 
 
-    private fun showOutOfSupport(message: String?) {
+    private fun showOutOfSupport() {
         if (outOfSupport == null) debug("this app version is out of support")
-        // Shown once, the sentence stays (hub_info and a refused call can both say it, in either order). The hub's words
-        // end with the download link: the screen has its own Update button, so the link is left out.
-        outOfSupport = outOfSupport
-            ?: message?.replace(Regex(""":\s*https?://\S+\s*$"""), ".")?.takeIf { it.isNotBlank() }
-            ?: outOfSupportText(hubInfo?.latest)
+        outOfSupport = OutOfSupportException.phoneMessage
+    }
+
+    private fun showTooOldToRentShare() {
+        if (!tooOldToRentShare) debug("this app version can't rent or share any more (view only)")
+        tooOldToRentShare = true
     }
 
     /** "Updating" stays for 30 seconds after the hub last said a function is missing (other answers may still work). */
@@ -344,18 +355,22 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         hubStatus = shown
     }
 
-    private fun outOfSupportText(latest: String?): String =
-        "This version of FastCompute (V${BuildConfig.VERSION_NAME}) is out of support. Please update" +
-            (latest?.let { " to the newest version (V$it)" } ?: "") + " to keep using FastCompute."
-
     /** hub_info works signed out: is this app version still served? (Also lights the status light.) */
     private suspend fun checkHub() {
         try {
             val info = hub.hubInfo()
             hubInfo = info
-            if (info.outOfSupport(BuildConfig.VERSION_NAME)) showOutOfSupport(null)
+            if (info.outOfSupport()) showOutOfSupport()
             // A hub that serves this version again (its minimum went down) opens the app again.
             else if (outOfSupport != null && hubStatus == HubStatus.Working) outOfSupport = null
+            // Older than the hub's active_min: view only. A hub that lets this version rent and share again ends it.
+            if (info.tooOldToRentShare()) {
+                showTooOldToRentShare()
+            } else if (tooOldToRentShare) {
+                debug("this app version may rent and share again")
+                tooOldToRentShare = false
+            }
+            offerUpdateIfReady()
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -370,7 +385,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             val cfg = hubConfig
             val steps = try {
-                withContext(Dispatchers.IO) { ConnectionCheck.run(cfg.url, cfg.apiKey, BuildConfig.VERSION_NAME) }
+                withContext(Dispatchers.IO) { ConnectionCheck.run(cfg.url, cfg.apiKey) }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -405,7 +420,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
         } ?: return
         latestManifest = m
-        debug("verified latest.json: V${m.version} (code ${m.androidVersionCode})")
+        debug("verified latest.json: Android V${m.androidVersion} (code ${m.androidVersionCode})")
         offerUpdateIfReady()
         noteUpdateDone()
     }
@@ -413,9 +428,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private fun offerUpdateIfReady() {
         val m = latestManifest ?: return
         if (UpdateManifest.shouldOffer(m, BuildConfig.VERSION_CODE, hubInfo?.latest)) {
-            if (updateOffer?.version != m.version) updateDismissed = false
+            if (updateOffer?.androidVersionCode != m.androidVersionCode) updateDismissed = false
             updateOffer = m
-        }
+        } else updateOffer = null
     }
 
     fun dismissUpdate() {
@@ -437,7 +452,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }.apply()
         }
         if (updatePrefs.getString("whats_new_due", null) != now) return
-        val notes = updatePrefs.getString("notes_$now", null) ?: latestManifest?.takeIf { it.version == now }?.notes
+        val notes = updatePrefs.getString("notes_$now", null) ?: latestManifest?.takeIf { it.androidVersion == now }?.notes
         if (!notes.isNullOrBlank()) whatsNew = now to notes
     }
 
@@ -466,7 +481,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 update = UpdateState(error = problem)
                 return@launch
             }
-            m.notes?.takeIf { it.isNotBlank() }?.let { updatePrefs.edit().putString("notes_${m.version}", it).apply() }
+            m.notes?.takeIf { it.isNotBlank() }?.let { updatePrefs.edit().putString("notes_${m.androidVersion}", it).apply() }
             update = UpdateState()
             try {
                 val uri = androidx.core.content.FileProvider.getUriForFile(context, "${context.packageName}.files", target)
@@ -491,7 +506,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val list = withContext(Dispatchers.IO) {
             try {
                 val (status, body) = Updates.get(Updates.NOTICES, 64 * 1024)
-                if (status == 200) Notice.parseList(String(body, Charsets.UTF_8), BuildConfig.VERSION_NAME) else emptyList()
+                if (status == 200) Notice.parseList(String(body, Charsets.UTF_8)) else emptyList()
             } catch (e: Exception) {
                 null
             }
@@ -951,12 +966,22 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             return false
         }
         onAccountChanged()
+        hubChanged()
         return true
     }
 
     fun useProductionHub() {
         fc.settings.useProduction()
         onAccountChanged()
+        hubChanged()
+    }
+
+    /** Another hub: what the old one said about this app version does not count there, so it is asked again. */
+    private fun hubChanged() {
+        hubInfo = null
+        updateOffer = null
+        tooOldToRentShare = false
+        viewModelScope.launch { checkHub() }
     }
 
     // ------------------------------------------------------------------ market
@@ -1168,6 +1193,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun answerRequest(rentalId: String, accept: Boolean) {
         val acct = current ?: return
         if (actions.answering != null) return
+        // View only: this version can't take a new rental (the Yes button is off too). Saying no still works.
+        if (accept && tooOldToRentShare) {
+            say(TOO_OLD_TO_ANSWER)
+            return
+        }
         val gen = generation
         actions = actions.copy(answering = rentalId)
         viewModelScope.launch {
@@ -1188,8 +1218,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 if (gen == generation) handleSignedOut(e)
                 return@launch
             } catch (e: Exception) {
-                // e.g. already answered or ran out of time: the refresh below shows what is true now.
-                answered = e !is HubOfflineException
+                // e.g. already answered or ran out of time: the refresh below shows what is true now. A version that
+                // can't share any more did not answer: its request stays on screen.
+                answered = e !is HubOfflineException && e !is TooOldToRentShareException
                 say(if (e is HubNeedsUpdateException) "The hub needs an update before you can answer requests." else friendly(e))
             } finally {
                 if (gen == generation) actions = actions.copy(answering = null)
@@ -1264,6 +1295,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun keepGoing() {
         val acct = current ?: return
         if (adAskJob?.isActive == true || actions.claiming) return
+        // View only: more ads would pay nothing (the button is off too).
+        if (tooOldToRentShare) {
+            say(TOO_OLD_FOR_ADS)
+            return
+        }
         val gen = generation
         adAskJob = viewModelScope.launch {
             try {
@@ -1306,6 +1342,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val acct = current ?: return
         val profile = account.profile ?: return
         if (actions.claiming || adChecking || adAskJob?.isActive == true) return
+        // View only: the hub pays nothing for ads from this version, so none is shown (the button is off too).
+        if (tooOldToRentShare) {
+            say(TOO_OLD_FOR_ADS)
+            return
+        }
         if (!adSafety) {
             // Hubs before v9: the profile says when the next ad is allowed.
             if (adWaitMs() > 0) return
@@ -1473,6 +1514,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     override fun onCleared() {
         hub.onBlocked = null
         hub.onOutOfSupport = null
+        hub.onTooOldToRentShare = null
         hub.onStatus = null
         loopback?.close()
         super.onCleared()
@@ -1482,6 +1524,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         private const val TAG = "FastCompute"
         /** After a sign-in, how long the app stays awake at most while the browser is still in front. */
         private const val KEEP_AWAKE_AFTER_SIGN_IN_MS = 90_000L
+
+        /**
+         * View only (older than the hub's active_min): the banner at the top, why a Bonus-hours request can't be
+         * accepted (the hub still takes a no), and why the Wallet's ad button is off (the hub pays nothing for it).
+         */
+        const val TOO_OLD_TEXT = "This version can't rent, share or earn from ads any more. Update to use them again."
+        const val TOO_OLD_TO_ANSWER = "Update FastCompute to say yes. You can still say no."
+        const val TOO_OLD_FOR_ADS = "Update FastCompute to earn credits from ads."
 
         /** What the market shows: whole PCs, graphics cards and storage ("Share a part" is gone from the PC app). */
         private val SHARE_TYPES = listOf(Kinds.MINIPC to "pc", Kinds.GPU to "pc", Kinds.STORAGE to "pc")
@@ -1496,6 +1546,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
         /** The hub's own words for a refused username ("That username is taken..."), unless they are database words. */
         fun publicNameError(e: Throwable): String {
+            if (e is OutOfSupportException || e is TooOldToRentShareException) return friendly(e)
             val said = (e as? HubException)?.takeIf { it.status in 400..499 && it.code?.startsWith("PGRST") != true }?.detail?.trim()
             val technical = Regex("violates|constraint|function|permission denied|relation|column|syntax|null value|duplicate key", RegexOption.IGNORE_CASE)
             return said?.takeIf { it.isNotEmpty() && it.length <= 200 && !technical.containsMatchIn(it) } ?: friendly(e)
@@ -1505,6 +1556,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             if (BuildConfig.DEBUG) (e as? HubException)?.detail?.let { Log.d(TAG, "the hub said: $it") }
             return when (e) {
                 is HubNeedsUpdateException -> "The hub needs an update."
+                is TooOldToRentShareException -> TOO_OLD_TEXT
                 is HubException, is SignInException -> e.message ?: "Something went wrong. Please try again."
                 is IOException -> "Can't reach the FastCompute hub. Check your internet connection."
                 else -> "Something went wrong. Please try again."

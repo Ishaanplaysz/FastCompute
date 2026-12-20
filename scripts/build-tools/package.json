@@ -1,0 +1,9 @@
+{
+  "name": "fastcompute-build-tools",
+  "private": true,
+  "description": "Tools only the installer build uses (scripts/build-installer.js): the tamper lock archive and FastCompute.exe settings.",
+  "dependencies": {
+    "@electron/asar": "4.3.4",
+    "resedit": "3.1.1"
+  }
+}

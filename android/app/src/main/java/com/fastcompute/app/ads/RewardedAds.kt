@@ -38,6 +38,21 @@ class RewardedAds(private val app: Application) {
     private var ad: RewardedAd? = null
     private var loadedAt = 0L
     private var initialized = false
+
+    /** Google's privacy question (EEA, UK, Switzerland): no ad loads, and the ad SDK doesn't start, before it. */
+    val consent = ConsentManager(app).also { c ->
+        c.onChange = { ok ->
+            if (ok) {
+                // A new privacy choice: an ad loaded with the old answer is thrown away.
+                dropReadyAd()
+                preload()
+            } else if (status != Status.Showing) {
+                dropReadyAd()
+                status = Status.Failed
+                problem = c.problem
+            }
+        }
+    }
     /** Null until the account's profile says who it is for: no ad loads before that. */
     private var audience: Audience? = null
     /** +1 when the audience changes: an ad that was loading for the old settings is thrown away. */
@@ -50,24 +65,28 @@ class RewardedAds(private val app: Application) {
     fun setAudience(next: Audience?) {
         if (next == audience) return
         audience = next
-        loadGen++
-        if (status != Status.Showing) {
-            ad = null
-            status = Status.Idle
+        dropReadyAd()
+        if (next != null) {
+            MobileAds.setRequestConfiguration(requestConfiguration(next))
+            val cfg = MobileAds.getRequestConfiguration()
+            debug("ad settings: $next (under-age tag ${cfg.tagForUnderAgeOfConsent}, max rating '${cfg.maxAdContentRating}')")
         }
-        if (next == null) return
-        MobileAds.setRequestConfiguration(requestConfiguration(next))
-        val cfg = MobileAds.getRequestConfiguration()
-        debug("ad settings: $next (under-age tag ${cfg.tagForUnderAgeOfConsent}, max rating '${cfg.maxAdContentRating}')")
+        consent.setUnderAge(next?.let { it == Audience.UnderAge })
     }
 
     fun preload() {
+        if (audience == null) return
+        if (!consent.canRequestAds) {
+            // Asks Google's privacy question if there is no answer yet; ads load when it is answered (onChange).
+            consent.request()
+            return
+        }
         if (!initialized) {
             initialized = true
             // Google recommends initializing on a background thread.
             Thread { MobileAds.initialize(app) {} }.start()
         }
-        if (audience == null || ad != null || status == Status.Loading || status == Status.Showing) return
+        if (ad != null || status == Status.Loading || status == Status.Showing) return
         status = Status.Loading
         problem = null
         val gen = loadGen
@@ -102,6 +121,7 @@ class RewardedAds(private val app: Application) {
      * no ad is ready.
      */
     fun show(activity: Activity, userId: String?, onReward: () -> Unit, onClosed: () -> Unit): Boolean {
+        if (!consent.canRequestAds) return false
         val current = ad ?: return false
         ad = null
         if (System.currentTimeMillis() - loadedAt > MAX_AGE_MS) {
@@ -139,6 +159,15 @@ class RewardedAds(private val app: Application) {
             onReward()
         }
         return true
+    }
+
+    /** Throws away a ready ad (or one still loading) so the next one is asked for with the new settings. */
+    private fun dropReadyAd() {
+        loadGen++
+        if (status != Status.Showing) {
+            ad = null
+            status = Status.Idle
+        }
     }
 
     /** Debug builds only, for automated tests (no ids or personal data). */

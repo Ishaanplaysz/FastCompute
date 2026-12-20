@@ -50,8 +50,12 @@ async function offerUsed(offerId) {
   return rows[0].used;
 }
 
+// (v15: a mini-PC costs nothing before the renter's app says it is ready; the rewound time counts as ready time,
+// like a running mini-PC)
 async function rewind(rentalId, seconds) {
-  await db.query(`update rentals set last_report = now() - make_interval(secs => $2) where id = $1`, [rentalId, seconds]);
+  await db.query(`update rentals set last_report = now() - make_interval(secs => $2),
+                    ready_at = least(coalesce(ready_at, now()), now() - make_interval(secs => $2)) where id = $1`,
+                 [rentalId, seconds]);
 }
 
 test.before(async () => {
@@ -196,6 +200,8 @@ test('backup host earns 25% and takes over when the main host disappears', async
   const third = await user('third-c');
   const thirdDev = await device(third, 'pc-third');
   await share(third, thirdDev, { cores: 4, ram_gb: 8, disk_gb: 50 }, cheap);
+  // v15: backup hosts are picked by Trust Score and account age, not price
+  await db.query('update profiles set trust_minipc = 90 where id = any($1)', [[backup, third]]);
   const renter = await user('renter-c');
   const renterDev = await device(renter, 'pc-rc');
 
@@ -207,6 +213,8 @@ test('backup host earns 25% and takes over when the main host disappears', async
   assert.notEqual(row.standby_device, mainDev);
   const standbyDev = row.standby_device;
   const standbyOwner = standbyDev === backupDev ? backup : third;
+  // v15: the main host's app (V0.0.2.1+) says when its backup host saved the copy; the +25% starts only then
+  await db.call(main, 'backup_received', { p_rental: r.rental_id });
 
   // usage: 3600 core-seconds at 1 micro per core-hour is tiny, so use prices from the rental snapshot
   await db.query(`update rentals set prices = '{"cpu_core_h": 1000000, "ram_gb_h": 0, "disk_gb_day": 0, "net_gb": 0}' where id = $1`, [r.rental_id]);
@@ -355,7 +363,7 @@ test('credits: hosts keep half of what renters pay, and every 500 credits earned
   const p = await db.call(host, 'ensure_profile');
   assert.equal(p.credits_micro, 900 * CREDIT, '200 to start + 700 earned (half of 1400)');
   assert.equal(p.earned_today_micro, 700 * CREDIT);
-  assert.deepEqual(p.fees, { platform: 0.5 });
+  assert.deepEqual(p.fees, { platform: 0.5, gpu_pro: 0.4 }, 'v15: gpu_pro is the release value (Windows 11 Pro-class GPU hosts)');
   assert.equal(p.cash_hours, 1, '700 credits earned = 1 Cash hour ...');
   assert.equal(p.cash_progress_micro, 200 * CREDIT, '... and 200 toward the next one');
   assert.equal(p.cash_hour_micro, 500 * CREDIT);
@@ -416,6 +424,8 @@ test('Cash hours: the host says yes or no, they pay for time, and the host earns
   assert.equal(left - after, 17, `1 minute = 17 thousandths of an hour (charged ${left - after})`);
 
   // Served for 10+ minutes: +1 for staying online, +2 more for serving Cash hours.
+  // (v15: only from a renter account that is at least 7 days old)
+  await db.query(`update profiles set created_at = now() - interval '8 days' where id = $1`, [renter]);
   await db.query(`update rentals set started_at = now() - interval '30 minutes' where id = $1`, [r.rental_id]);
   await db.call(renter, 'end_rental', { p_rental: r.rental_id });
   assert.equal((await profile(host)).trust_minipc, 3);
@@ -524,7 +534,7 @@ test('upgrading a hub that had Cash credits (v2/v3) keeps accounts, credits and 
       where n.nspname = 'public' and proname in ('wallet_test_buy', 'answer_rental_request', '_fee', 'upsert_offer', 'create_rental', '_pay')
       order by proname`);
     assert.deepEqual(fns.map((f) => `${f.proname}/${f.pronargs}`),
-      ['_fee/0', '_pay/4', 'answer_rental_request/2', 'create_rental/7', 'upsert_offer/10']);
+      ['_fee/0', '_pay/4', 'answer_rental_request/2', 'create_rental/10', 'upsert_offer/10']);
 
     const state = async (id) => (await old.query('select state, end_reason from rentals where id = $1', [id])).rows[0];
     assert.deepEqual(await state(keep.rental_id), { state: 'starting', end_reason: null });
@@ -800,6 +810,7 @@ test('a host gives notice: the mini-PC moves to another PC by itself, Trust Scor
   assert.equal(n.trust_change, -2, '30 minutes of notice costs 2');
   let row = await rental(r.rental_id);
   assert.equal(row.standby_device, moverDev, 'a PC to move to was found');
+  await db.call(host, 'backup_received', { p_rental: r.rental_id }); // (V0.0.2.1+: the copy reached that PC)
   assert.deepEqual(await offerUsed(moverOffer.id), spec, 'that PC keeps room for it');
   const { rows: [o] } = await db.query('select active from offers where id = $1', [offer.id]);
   assert.equal(o.active, false, 'the share takes no new renters');
@@ -907,6 +918,7 @@ test('backup hosts earn 0.25 Bonus hour for every full hour on standby', async (
   const renterDev = await device(renter, 'pc-bonus-renter');
   const r = await db.call(renter, 'create_rental', { p_offer: offer.id, p_renter_device: renterDev, p_spec: spec, p_backup: true });
   assert.equal((await rental(r.rental_id)).standby_device, sbDev);
+  await db.call(host, 'backup_received', { p_rental: r.rental_id }); // (V0.0.2.1+: the backup PC saved its copy)
 
   await rewind(r.rental_id, 2400);
   await db.call(host, 'report_usage', { p_rental: r.rental_id, p_device: hostDev, p_usage: { cpu_core_s: 2400 } });
@@ -925,6 +937,7 @@ test('backup hosts earn 0.25 Bonus hour for every full hour on standby', async (
   // Being the backup for two rentals at once counts the real time only once.
   const r2 = await db.call(renter, 'create_rental', { p_offer: offer.id, p_renter_device: renterDev, p_spec: spec, p_backup: true });
   assert.equal((await rental(r2.rental_id)).standby_device, sbDev);
+  await db.call(host, 'backup_received', { p_rental: r2.rental_id });
   await db.query(`update profiles set standby_counted_at = now() - interval '600 seconds' where id = $1`, [sb]);
   for (const id of [r.rental_id, r2.rental_id]) {
     await rewind(id, 3600);
@@ -1144,40 +1157,38 @@ test('ad farming: claims keep the IP, a ban blocks the account, the 2nd banned a
 
 // ---------------------------------------------------------------------------- v8: app versions, Help
 
-test('app versions: the current big Alpha series works, older apps are out of support', async () => {
+test('app versions (V0.0.2.1 release): V0.0.1.7 and newer can sign in, older apps are out of support', async () => {
   const info = await db.call(null, 'hub_info');
-  assert.equal(info.hub, 14);
-  assert.equal(info.latest, '0.0.2.0');
-  assert.equal(info.min, '0.0.2.0');
+  assert.equal(info.hub, 15);
+  assert.equal(info.latest, APP_VERSION);
+  assert.equal(info.min, '0.0.1.7');
+  assert.equal(info.active_min, '0.0.2.0', 'V0.0.1.7 to V0.0.1.9 are view only');
   assert.match(info.download, /^https:\/\/github\.com\/Ishaanplaysz\/FastCompute\/releases\/latest$/);
   assert.equal(info.support, 'Support.FastCompute@gmail.com');
   await assert.rejects(db.call(null, 'ensure_profile'), /not signed in/, 'only hub_info works signed out');
 
   const u = await user('versions');
   const as = (v) => db.call(u, 'ensure_profile', {}, { 'x-fastcompute-version': v === undefined ? null : v });
-  // V0.0.2.0 starts a big Alpha series: it serves V0.0.2.0 and newer. V0.0.1.9 can't reach PCs on the direct line.
-  for (const ok of ['0.0.2.0', 'V0.0.2.0', '0.0.2', '0.0.2.1']) assert.ok(await as(ok), `${ok} works`);
-  await assert.rejects(as('0.0.1.9'), /\(V0\.0\.1\.9\) is out of support\. Please update to the newest version \(V0\.0\.2\.0\)/);
-  await assert.rejects(as('0.0.1.2'), /This version of FastCompute \(V0\.0\.1\.2\) is out of support\. Please update to the newest version \(V0\.0\.2\.0\)/);
-  await assert.rejects(as('0.0.1.8'), /\(V0\.0\.1\.8\) is out of support/);
-  await assert.rejects(as('0.0.1.7'), /\(V0\.0\.1\.7\) is out of support/);
+  for (const ok of ['0.0.1.7', '0.0.1.8', '0.0.1.9', '0.0.2.0', 'V0.0.2.0', '0.0.2', '0.0.2.1']) assert.ok(await as(ok), `${ok} works`);
+  await assert.rejects(as('0.0.1.6'), /\(V0\.0\.1\.6\) is out of support\. Please update to the newest version \(V0\.0\.2\.1\)/);
+  await assert.rejects(as('0.0.1.2'), /This version of FastCompute \(V0\.0\.1\.2\) is out of support\. Please update to the newest version \(V0\.0\.2\.1\)/);
   await assert.rejects(as('0.0.0.9'), /out of support/);
   // Apps that don't say their version (or say nonsense) count as 0.0.1.3: out of support since V0.0.1.6.
   await assert.rejects(as(undefined), /\(V0\.0\.1\.3\) is out of support.*releases\/latest/);
   await assert.rejects(as('0.0.1.3'), /out of support/);
   await assert.rejects(as('not-a-version'), /out of support/);
 
-  // A later release of the same series (0.0.2.1) keeps serving the whole series (min_app stays 0.0.2.0).
-  await db.query(`update hub_meta set latest_app = '0.0.2.1', min_app = '0.0.2.0'`);
+  // A hub that serves only one series (min_app 0.0.2.0) puts V0.0.1.9 out of support.
+  const { rows: [m] } = await db.query('select min_app from hub_meta where id = 1');
+  await db.query(`update hub_meta set min_app = '0.0.2.0'`);
   try {
     await assert.rejects(as('0.0.1.9'), /\(V0\.0\.1\.9\) is out of support\. Please update to the newest version \(V0\.0\.2\.1\)/);
     assert.ok(await as('0.0.2.0'));
     assert.ok(await as('0.0.2.1'));
   } finally {
-    await db.query(`update hub_meta set latest_app = '0.0.2.0', min_app = '0.0.2.0'`);
+    await db.query('update hub_meta set min_app = $1', [m.min_app]);
   }
 });
-
 test('Help: problem reports and user reports get a ticket number; the reporter never learns who it was', async () => {
   const host = await user('help-host');
   const hostDev = await device(host, 'pc-help-host');
@@ -1486,15 +1497,15 @@ test('ad safety: admin tools list strikes, clear them, and unbanning lifts a 90-
 
 // Apps from V0.0.1.7 know the price limits and storage paid per GB; older apps (friends' V0.0.1.6 test builds, V0.0.1.4)
 // don't. (V0.0.2.0 knows them too.)
-const NEW_APP = { 'x-fastcompute-version': '0.0.2.0' };
+const NEW_APP = { 'x-fastcompute-version': APP_VERSION };
 const OLD_APP = { 'x-fastcompute-version': '0.0.1.6' };
 
 // Apps older than V0.0.1.7 are out of support since V0.0.1.8. The hub still has their rules, so these tests let them
-// in again for the length of the test.
+// in again for the length of the test (v15: and let them rent, share and earn from ads: no active_min_app).
 async function allowOldApps(t) {
-  const { rows: [m] } = await db.query('select min_app from hub_meta where id = 1');
-  await db.query(`update hub_meta set min_app = '0.0.1.4' where id = 1`);
-  t.after(() => db.query('update hub_meta set min_app = $1 where id = 1', [m.min_app]));
+  const { rows: [m] } = await db.query('select min_app, active_min_app from hub_meta where id = 1');
+  await db.query(`update hub_meta set min_app = '0.0.1.4', active_min_app = null where id = 1`);
+  t.after(() => db.query('update hub_meta set min_app = $1, active_min_app = $2 where id = 1', [m.min_app, m.active_min_app]));
 }
 
 test('v10 prices: 100 credits is the most; more is refused in plain words, older apps are lowered to it', async (t) => {
@@ -1552,17 +1563,18 @@ test('v10 storage: priced per GB and paid once when it starts, never per day; ol
   await assert.rejects(rent(), /not enough credits \(storing 10 GB costs 30 credits\)/);
   assert.deepEqual(await offerUsed(offer.id), { gb: 0 }, 'nothing is held when it fails');
 
-  // 10 GB at 3 credits per GB: 30 credits, paid right away, and the host gets its half right away.
+  // 10 GB at 3 credits per GB: 30 credits, paid right away. v15: that pays for 30 days and the host gets its half day
+  // by day while it keeps the copy (tests/hub-abuse-rentals.test.js), so nothing yet.
   await db.query('update profiles set credits_micro = $2 where id = $1', [renter, 200 * CREDIT]);
   const r = await rent();
   assert.equal(r.charged_micro, 30 * CREDIT);
   assert.deepEqual(r.prices, { gb: 3 * CREDIT, gb_day: 300000 });
   assert.equal(await credits(renter), 170 * CREDIT);
-  assert.equal(await credits(host), 215 * CREDIT);
+  assert.equal(await credits(host), 200 * CREDIT);
   assert.deepEqual((await db.call(renter, 'list_ledger', { p_limit: 1 })).map((l) => [l.reason, l.delta_micro, l.rental_id]),
     [['rent', -30 * CREDIT, r.rental_id]]);
   const hosted = (await db.call(host, 'device_sync', { p_device: hostDev })).hosting.find((h) => h.rental_id === r.rental_id);
-  assert.equal(hosted.earned_micro, 15 * CREDIT);
+  assert.equal(hosted.earned_micro, 0);
   assert.deepEqual(hosted.prices, { gb: 3 * CREDIT, gb_day: 300000 });
 
   // Keeping the files costs nothing more, even with no credits left: the rental keeps going.
@@ -1573,7 +1585,7 @@ test('v10 storage: priced per GB and paid once when it starts, never per day; ol
     assert.deepEqual([rep.state, rep.earned_micro], ['active', 0]);
   }
   assert.equal(await credits(renter), 0);
-  assert.equal(await credits(host), 215 * CREDIT);
+  assert.equal(await credits(host), 200 * CREDIT);
   assert.equal(Number((await rental(r.rental_id)).charged_micro), 30 * CREDIT);
 });
 
@@ -1932,7 +1944,7 @@ test('v10 upgrade: prices above the limits are lowered, storage gets a price per
     assert.deepEqual(await prices('offers', store.id), { gb: 2.5 * CREDIT, gb_day: 250000 }, 'storage: 10 days of the old price');
     assert.deepEqual(await prices('rentals', s.rental_id), { gb: 2.5 * CREDIT, gb_day: 250000 });
   }
-  assert.equal((await db.call(null, 'hub_info')).hub, 14);
+  assert.equal((await db.call(null, 'hub_info')).hub, 15);
 });
 // ---------------------------------------------------------------------------- v12: Ubuntu getting ready
 
@@ -2019,14 +2031,16 @@ test('v12: a host before V0.0.1.9 rents out at most 15 cores (its mini-PCs crash
 // ---------------------------------------------------------------------------
 // v14: credit safety
 
-const NEW_ADS_APP = { 'x-fastcompute-version': '0.0.2.0' };
+const NEW_ADS_APP = { 'x-fastcompute-version': '0.0.2.1' };
 
 test('v14 free credits: 200 once per PC or phone; more accounts on it get none; old apps get it after updating', async () => {
   const a = await user('gift-a', { pc: 'gift-pc' });
   const b = await user('gift-b', { pc: 'gift-pc' });
   assert.equal(await credits(a), 200 * CREDIT);
   assert.equal(await credits(b), 0, 'the 2nd account on that PC gets nothing');
-  assert.deepEqual((await db.call(b, 'ensure_profile', { p_pc_code: pcCode('gift-pc') })).gift, { given: false, at: null, note: 'pc_used' });
+  const { text, ...gift } = (await db.call(b, 'ensure_profile', { p_pc_code: pcCode('gift-pc') })).gift;
+  assert.deepEqual(gift, { given: false, at: null, note: 'pc_used' });
+  assert.match(text, /already gave its free 200 credits/, 'v15: why, in simple words');
   const pa = await db.call(a, 'ensure_profile', { p_pc_code: pcCode('gift-pc') });
   assert.equal(pa.gift.given, true);
   assert.equal(pa.credits_micro, 200 * CREDIT, 'exactly once');
@@ -2110,12 +2124,18 @@ test('v14 new accounts: what they earn waits 24 hours, then counts; after 7 diff
   assert.deepEqual([p.held_micro, p.held_until], [0, null]);
   assert.equal((await db.call(host, 'list_ledger', { p_limit: 1 }))[0].hold_state, 'released');
 
-  // Days of use count once a day; after 7 different days the account is not new and earnings count at once.
+  // Days of use count once a day, and (v15) only with real use: a sync or opening the app is not one, earning is.
   await db.call(host, 'device_sync', { p_device: hostDev });
   assert.equal((await profile(host)).use_days, 1, 'the same day counts once');
+  await db.query('update profiles set last_use_day = current_date - 1 where id = $1', [host]);
+  await db.call(host, 'device_sync', { p_device: hostDev });
+  await db.call(host, 'ensure_profile', { p_pc_code: pcCode('hold-host') });
+  await db.call(host, 'account_overview');
+  assert.equal((await profile(host)).use_days, 1, 'v15: just opening the app is not a day of use');
   for (let i = 0; i < 6; i++) {
     await db.query('update profiles set last_use_day = current_date - 1 where id = $1', [host]);
-    await db.call(host, 'device_sync', { p_device: hostDev });
+    await rewind(r.rental_id, 60);
+    await db.call(host, 'report_usage', { p_rental: r.rental_id, p_device: hostDev, p_usage: { cpu_core_s: 60 } });
   }
   p = await db.call(host, 'ensure_profile', { p_pc_code: pcCode('hold-host') });
   assert.deepEqual([p.use_days, p.new_account], [7, false]);
@@ -2233,6 +2253,7 @@ test('v14 upgrade: accounts from before v14 keep their credits, count as having 
     // An account made by hub v13: the 200 in its credit history, no v14 fields.
     await old.query("insert into profiles (id, display_name, alias, credits_micro) values ($1, 'pre14', 'P14A', 200000000)", [uid]);
     await old.query("insert into ledger (user_id, delta_micro, reason) values ($1, 200000000, 'signup_bonus')", [uid]);
+    await old.query('update hub_meta set hub_version = 13 where id = 1'); // (v15: that upgrade step runs only from before v14)
     const setupSql = fs.readFileSync(path.join(__dirname, '..', 'supabase', 'setup.sql'), 'utf8');
     await old.db.exec(setupSql);
     await old.db.exec(setupSql);

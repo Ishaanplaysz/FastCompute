@@ -4,11 +4,18 @@ AdMob server-side verification (SSV) for FastCompute
 What it does
 ------------
 After someone watches a rewarded ad in the phone app, Google's AdMob servers call this function. The
-function checks Google's signature. Then the hub (ssv_ad_reward in supabase/setup.sql) pays 50 credits,
-once per ad, using the same rules as the app's own claims:
+function checks Google's signature, and that the ad is OURS: our ad unit (3943036744, the number after
+the "/" in ca-app-pub-5413014537901773/3943036744) and our reward (50 "credits"). Google signs the
+callbacks of every app, so without this check anyone could point their own ad unit here. Wrong ones get
+HTTP 400 and pay nothing. If you change the ad unit or its reward in AdMob, change AD_UNITS / REWARD at
+the top of ssv.mjs too (and deploy again), or nobody gets paid.
+Then the hub (ssv_ad_reward in supabase/setup.sql) pays 50 credits, once per ad, using the same rules as
+the app's own claims:
   - 5 minutes between ads;
-  - at most 35 ads in 3 hours;
+  - at most 48 paid ads in 24 hours per account, and 96 per internet address (hub v15);
+  - "Still here?" after 3 hours of ads without a break, or after 25 ads in a row as steady as a script;
   - bot/auto-clicker strikes.
+(Old apps before V0.0.2.0 had "at most 35 ads in 3 hours" instead of the 24-hour limits.)
 Nobody can fake a reward by calling the hub directly, because the payment comes from Google.
 
 Until you turn SSV on, the app's own claim (claim_ad_reward) pays as before, and the safety rules still

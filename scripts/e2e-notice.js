@@ -91,8 +91,8 @@ async function main() {
       bob.on('terminal.data', (d) => { out += d.data; });
       const { termId } = await bob.call('terminal.open', { rentalId });
       await sleep(1500);
-      await bob.call('terminal.write', { termId, data: 'echo "the cake is in the fridge" > ~/data/note.txt && sync && echo WROTE-OK\r' });
-      await waitFor(() => /WROTE-OK/.test(out), 30000, 'the note to be written');
+      await bob.call('terminal.write', { termId, data: 'echo "the cake is in the fridge" > ~/data/note.txt && sync && printf "WROTE-%s\\n" OK\r' });
+      await waitFor(() => /WROTE-OK\r?\n/.test(out), 30000, 'the note to be written');
       await bob.call('terminal.close', { termId });
     }
 
@@ -114,6 +114,7 @@ async function main() {
     await carol.freshSync();
     check(!alice.state().sharing.minipc.stoppingAt, 'alice is sharing again');
     check(!rental().quitAt, 'bob\'s rental stays');
+    check(rental().backupHistory.length === 0, 'cancelled notice is not a host change');
     check(!carol.sync.hosting.some((h) => h.rental_id === rentalId && h.state !== 'ended'), 'carol is let go');
     check((await bob.call('market.list', { kind: 'minipc' })).some((o) => o.offerId === aliceOffer), 'alice\'s share is back on the market');
     check(toasts.some((t) => t.name === 'bob' && /host is staying/.test(t.text)), 'bob is told the host is staying');
@@ -144,6 +145,7 @@ async function main() {
     check(toasts.some((t) => t.name === 'bob' && /files came along/.test(t.text)), 'bob\'s files came along');
     check(toasts.some((t) => t.name === 'bob' && /Moving your mini-PC to its new PC/.test(t.text)), 'bob is told it is moving');
     check(!rental().quitAt, 'no notice on the new PC');
+    check(rental().backupHistory.length === 1 && !rental().backupHistory[0].diskReset, 'one completed move with the original disk');
     await carol.freshSync();
     check(carol.sync.hosting.find((h) => h.rental_id === rentalId)?.role === 'main', 'carol is the host now');
     check(!alice.hostRole.vms.has(rentalId), 'alice stopped her copy of the mini-PC');

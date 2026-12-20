@@ -19,10 +19,14 @@ const write = (file, data) => {
 };
 test.after(() => fs.rmSync(ROOT, { recursive: true, force: true }));
 
-test('help.txt: version and the 30 questions', () => {
+test('help.txt: version and the 35 questions', () => {
   const help = S.loadHelp();
-  assert.equal(help.version, 7);
-  assert.equal(help.faq.length, 30);
+  assert.equal(help.version, 11);
+  assert.equal(help.faq.length, 35);
+  assert.match(help.faq.find(({ q }) => q === 'How much does storage cost?')?.a, /every 30 days.*all copies due soon.*stop each copy/);
+  assert.match(help.faq.find(({ q }) => q === 'Which system should I pick?')?.a, /Server needs 1 GB.*light desktop needs 2 GB.*full Ubuntu Desktop needs at least 4 GB/);
+  assert.match(help.faq.find(({ q }) => q === 'What if my desktop disconnects?')?.a, /press Reconnect/);
+  assert.match(help.faq.find(({ q }) => q === 'How do I know if my mini-PC switched to its backup?')?.a, /VM Backup History/);
   assert.equal(help.faq[0].q, 'What is FastCompute?');
   assert.match(help.faq[0].a, /^FastCompute lets people share/);
   for (const { q, a } of help.faq) {

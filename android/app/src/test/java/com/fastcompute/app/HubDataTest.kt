@@ -112,18 +112,22 @@ class HubDataTest {
         )!!
         assertEquals("GPU: RTX 4090", Describe.whatItIs(gpu))
         assertEquals("1.2 credits per hour", Describe.price(gpu))
-        // Older hubs only send a daily storage price: the phone shows the once-per-GB price (10 times it).
+        // A daily price is billed differently on hubs before v10.
         val disk = offer("""{"offer_id":"o5","kind":"storage","available":{"gb":500},"prices":{"gb_day":200000}}""", Kinds.STORAGE)!!
         assertEquals("Storage: 500 GB", Describe.whatItIs(disk))
-        assertEquals("2 credits per GB (paid once)", Describe.price(disk))
+        assertEquals("0.2 credits per GB per day", Describe.price(disk, 9))
+        assertEquals("2 credits per GB per copy (paid once)", Describe.price(disk, 10))
     }
 
     @Test
-    fun storageIsPaidOncePerGbNeverPerHour() {
+    fun storageUsesTheConnectedHubsBillingPeriod() {
         val v10 = offer("""{"offer_id":"s1","kind":"storage","available":{"gb":100},"prices":{"gb":2500000,"gb_day":250000},"est_per_hour":99}""", Kinds.STORAGE)!!
-        assertEquals("2.5 credits per GB (paid once)", Describe.price(v10))
+        assertEquals("2.5 credits per GB per copy (paid once)", Describe.price(v10, 14))
+        assertEquals("2.5 credits per GB per copy now and every 30 days", Describe.price(v10, 15))
+        assertEquals(Describe.price(v10, 15), Describe.price(v10, 16))
+        assertEquals("Check the storage price and renewal terms on your PC", Describe.price(v10))
         val noPrice = offer("""{"offer_id":"s2","kind":"storage","available":{"gb":100},"prices":{},"est_per_hour":99}""", Kinds.STORAGE)!!
-        assertNull(Describe.price(noPrice))
+        assertNull(Describe.price(noPrice, 15))
     }
 
     @Test

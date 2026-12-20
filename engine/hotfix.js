@@ -237,7 +237,7 @@ class HotfixUpdater extends EventEmitter {
       this._log(`hotfix ${hf.number} for ${tag} is out: downloading ${hf.files.length} file(s)`);
       this._set('downloading');
       try {
-        await this._stage(hf, tag);
+        await this._stage(hf, tag, { json: bytes, sig });
       } catch (err) {
         this._log(`hotfix ${hf.number}: download failed: ${err.message}`);
         this._set(this._ready ? 'waiting' : 'none');
@@ -272,8 +272,10 @@ class HotfixUpdater extends EventEmitter {
     }
   }
 
-  // Every file into staged\<n>\files (size and SHA-256 checked); manifest.json last, so a half download is never used.
-  async _stage(hf, tag) {
+  // Every file into staged\<n>\files (size and SHA-256 checked), then the signed hotfix.json and its signature (the
+  // installed app's tamper lock only accepts hotfix files that a signed list names, app/guard/check.js);
+  // manifest.json last, so a half download is never used.
+  async _stage(hf, tag, signed) {
     const dir = path.join(this.dir, 'staged', String(hf.number));
     if (await this._stagedOk(dir, hf)) return;
     fs.rmSync(dir, { recursive: true, force: true });
@@ -306,6 +308,8 @@ class HotfixUpdater extends EventEmitter {
         version: hf.version, number: hf.number, critical: hf.critical, notes: hf.notes,
         files: hf.files.map(({ path: p, size, sha256 }) => ({ path: p, size, sha256 })),
       };
+      fs.writeFileSync(path.join(dir, 'hotfix.json'), signed.json);
+      fs.writeFileSync(path.join(dir, 'hotfix.json.sig'), signed.sig);
       fs.writeFileSync(path.join(dir, 'manifest.json.tmp'), `${JSON.stringify(manifest, null, 2)}\n`);
       fs.renameSync(path.join(dir, 'manifest.json.tmp'), path.join(dir, 'manifest.json'));
     } catch (err) {
@@ -319,6 +323,8 @@ class HotfixUpdater extends EventEmitter {
   async _stagedOk(dir, hf) {
     const man = readJson(path.join(dir, 'manifest.json'));
     if (!man || man.number !== hf.number || man.version !== hf.version || !Array.isArray(man.files) || man.files.length !== hf.files.length) return false;
+    // (downloaded by an older FastCompute, without the signed list the tamper lock needs: download it again)
+    if (!fs.existsSync(path.join(dir, 'hotfix.json')) || !fs.existsSync(path.join(dir, 'hotfix.json.sig'))) return false;
     for (const f of hf.files) {
       const file = path.join(dir, 'files', ...f.path.split('/'));
       try {

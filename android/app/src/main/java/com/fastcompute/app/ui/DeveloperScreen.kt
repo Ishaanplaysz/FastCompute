@@ -34,11 +34,11 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.unit.dp
 import com.fastcompute.app.BuildConfig
 import com.fastcompute.app.R
 import com.fastcompute.app.data.HubSettings
 import com.fastcompute.app.ui.theme.Fc
+import com.fastcompute.app.ui.theme.Gap
 
 /** Debug builds only: switch to the local test hub and sign in with just a name (for automated tests). */
 @Composable
@@ -66,11 +66,11 @@ fun DeveloperScreen(vm: AppViewModel, onClose: () -> Unit) {
 
             FcCard {
                 Text("Hub", style = MaterialTheme.typography.titleMedium, color = Fc.Text)
-                Spacer(Modifier.height(4.dp))
+                Spacer(Modifier.height(Gap.Tiny))
                 val now = if (vm.hubConfig.isLocal) "Local test hub" else "FastCompute hub (Supabase)"
                 Muted("Now: $now", Modifier.testTag("dev_hub_now"))
                 Muted(vm.hubConfig.url, small = true)
-                Spacer(Modifier.height(12.dp))
+                Spacer(Modifier.height(Gap.Medium))
                 OutlinedTextField(
                     value = url,
                     onValueChange = { url = it },
@@ -83,9 +83,9 @@ fun DeveloperScreen(vm: AppViewModel, onClose: () -> Unit) {
                     }),
                     modifier = Modifier.fillMaxWidth().testTag("dev_hub_url"),
                 )
-                Spacer(Modifier.height(4.dp))
+                Spacer(Modifier.height(Gap.Tiny))
                 Muted("From the emulator, your PC is 10.0.2.2. On a USB phone, run \"adb reverse tcp:8799 tcp:8799\" and use http://127.0.0.1:8799.", small = true)
-                Spacer(Modifier.height(12.dp))
+                Spacer(Modifier.height(Gap.Medium))
                 PrimaryButton(
                     "Use local test hub",
                     onClick = {
@@ -94,7 +94,7 @@ fun DeveloperScreen(vm: AppViewModel, onClose: () -> Unit) {
                     },
                     modifier = Modifier.fillMaxWidth().testTag("dev_use_local"),
                 )
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.height(Gap.Small))
                 SecondaryButton(
                     "Use FastCompute hub",
                     onClick = { vm.useProductionHub() },
@@ -104,9 +104,9 @@ fun DeveloperScreen(vm: AppViewModel, onClose: () -> Unit) {
 
             FcCard {
                 Text("Test login (local hub)", style = MaterialTheme.typography.titleMedium, color = Fc.Text)
-                Spacer(Modifier.height(4.dp))
+                Spacer(Modifier.height(Gap.Tiny))
                 Muted("Signs in with just a name. Works only with the local test hub. If you are signed in already, the test account is added and used.")
-                Spacer(Modifier.height(12.dp))
+                Spacer(Modifier.height(Gap.Medium))
                 OutlinedTextField(
                     value = name,
                     onValueChange = { name = it },
@@ -120,7 +120,7 @@ fun DeveloperScreen(vm: AppViewModel, onClose: () -> Unit) {
                     keyboardActions = KeyboardActions(onDone = { if (vm.hubConfig.isLocal) login() }),
                     modifier = Modifier.fillMaxWidth().testTag("dev_name"),
                 )
-                Spacer(Modifier.height(12.dp))
+                Spacer(Modifier.height(Gap.Medium))
                 PrimaryButton(
                     "Test login",
                     onClick = { login() },
@@ -129,20 +129,20 @@ fun DeveloperScreen(vm: AppViewModel, onClose: () -> Unit) {
                 )
                 val error = vm.signInError
                 if (error != null) {
-                    Spacer(Modifier.height(8.dp))
+                    Spacer(Modifier.height(Gap.Small))
                     Banner(error, Fc.Danger)
                 }
                 vm.current?.let {
-                    Spacer(Modifier.height(8.dp))
+                    Spacer(Modifier.height(Gap.Small))
                     Muted("Signed in as ${it.displayName}.", Modifier.testTag("dev_signed_in"))
                 }
             }
 
             FcCard {
                 Text("Sign-in page", style = MaterialTheme.typography.titleMedium, color = Fc.Text)
-                Spacer(Modifier.height(4.dp))
+                Spacer(Modifier.height(Gap.Tiny))
                 Muted("Shows the page people see in the browser after Google sign-in.")
-                Spacer(Modifier.height(12.dp))
+                Spacer(Modifier.height(Gap.Medium))
                 SecondaryButton(
                     "Preview the signed-in page",
                     onClick = { vm.previewSignInPage { url -> openCustomTab(context, url) } },
@@ -152,7 +152,7 @@ fun DeveloperScreen(vm: AppViewModel, onClose: () -> Unit) {
 
             FcCard {
                 Text("About this build", style = MaterialTheme.typography.titleMedium, color = Fc.Text)
-                Spacer(Modifier.height(4.dp))
+                Spacer(Modifier.height(Gap.Tiny))
                 Muted("Version ${BuildConfig.VERSION_NAME} (${BuildConfig.BUILD_TYPE})")
                 Muted(if (vm.googleConfigured) "Google sign-in: set up" else "Google sign-in: not set up on this build")
                 Muted(if (BuildConfig.DEBUG) "Ads: Google test ads" else "Ads: real ads (AdMob)")

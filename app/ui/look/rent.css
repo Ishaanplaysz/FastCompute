@@ -22,6 +22,10 @@
 
 /* Categories: All, CPU, RAM, GPU, Storage. The picked one gets a soft blue tint and outline. */
 #rent-pane-market .market-cats { justify-content: flex-start; flex-wrap: wrap; }
+/* The search, the categories and the filters work together, so they sit a little closer; the hosts get a little more
+   room above them (the page keeps about the same length). */
+#rent-pane-market > .market-cats, #rent-pane-market > #rent-filters { margin-top: -4px; }
+#rent-pane-market > #rent-recommended, #rent-pane-market > .market-box { margin-top: 4px; }
 #rent-cat.segmented { flex-wrap: wrap; gap: 2px; padding: 3px; }
 #rent-cat .segmented-item { display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 12px; transition: background-color .15s var(--ease), color .15s var(--ease), box-shadow .15s var(--ease); }
 #rent-cat .segmented-item[aria-selected="true"] { background: rgba(56, 139, 253, 0.16); color: var(--fg); box-shadow: inset 0 0 0 1px var(--accent-muted); }
@@ -51,8 +55,8 @@
 #rent-recommended .recommended-icon { display: flex; color: var(--accent); }
 #rent-recommended .recommended-title { font: 600 var(--text-lg)/1.4 var(--font-display); }
 #rent-recommended .recommended-list { display: flex; flex-wrap: wrap; gap: var(--space-3); }
-#rent-recommended .rec-card { flex: 1 1 220px; min-width: 0; max-width: 360px; gap: var(--space-2); padding: 14px 16px; border-color: var(--accent-muted); background: linear-gradient(180deg, rgba(56, 139, 253, 0.1), rgba(56, 139, 253, 0.04)), var(--surface); box-shadow: var(--shadow-sm); transition: border-color .15s var(--ease), box-shadow .15s var(--ease); }
-#rent-recommended .rec-card:hover { border-color: rgba(56, 139, 253, 0.7); box-shadow: var(--shadow-md); }
+#rent-recommended .rec-card { flex: 1 1 220px; min-width: 0; max-width: 360px; gap: var(--space-2); padding: 14px 16px; border-color: rgba(56, 139, 253, 0.32); background: linear-gradient(180deg, rgba(56, 139, 253, 0.1), rgba(56, 139, 253, 0.03)), var(--surface); box-shadow: var(--shadow-card); transition: border-color .15s var(--ease), box-shadow .15s var(--ease), transform .15s var(--ease); }
+#rent-recommended .rec-card:hover { border-color: rgba(56, 139, 253, 0.6); box-shadow: var(--shadow-card), var(--shadow-md); transform: translateY(-1px); }
 #rent-recommended .rec-card-top { align-items: center; gap: 10px; }
 #rent-recommended .rec-card-host { flex: 1; }
 #rent-recommended .rec-card-spec { font-size: var(--text-sm); line-height: 1.45; overflow-wrap: anywhere; }
@@ -61,7 +65,7 @@
 #rent-recommended .rec-card-bottom .btn { width: 100%; height: 32px; }
 
 /* The host list: roomy rows, a soft hover, the price easy to spot. Long names and numbers wrap inside their column. */
-#rent-pane-market .market-box { box-shadow: var(--shadow-sm); }
+#rent-pane-market .market-box { box-shadow: var(--shadow-card); }
 #rent-pane-market .market-head { padding-top: 10px; padding-bottom: 10px; letter-spacing: .01em; }
 #rent-pane-market .market-row { padding-top: 12px; padding-bottom: 12px; transition: background-color .12s var(--ease); }
 #rent-pane-market .market-row:hover { background: var(--surface-2); }
@@ -86,3 +90,8 @@
 .dialog-rent .os-choice { padding: 10px 12px; }
 .dialog-rent .os-choice:has(.os-input:checked) { box-shadow: inset 0 0 0 1px var(--accent-emphasis); }
 .dialog-rent .estimate { display: flex; align-items: center; min-height: 44px; padding: 10px 14px; border-color: var(--accent-muted); background: var(--accent-subtle); color: var(--fg); font-size: var(--text-lg); line-height: 1.35; box-shadow: inset 3px 0 0 var(--accent); overflow-wrap: anywhere; }
+
+/* Reduce motion: a recommended card does not lift under the mouse */
+@media (prefers-reduced-motion: reduce) {
+  #rent-recommended .rec-card:hover { transform: none; }
+}

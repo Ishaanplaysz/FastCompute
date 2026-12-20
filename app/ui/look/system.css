@@ -27,16 +27,18 @@
 .notices { gap: var(--space-2); }
 .notice-bar {
   min-height: 38px;
-  padding: 4px 5px 4px 10px;
-  border-left: 3px solid var(--accent);
+  padding: 4px 5px 4px 12px;
+  border-left-color: var(--accent);
   color: var(--fg);
-  box-shadow: var(--shadow-sm);
+  box-shadow: inset 2px 0 0 var(--accent), var(--shadow-sm);
 }
-.notice-bar[data-level="warn"] { border-left-color: var(--warning); }
+.notice-bar[data-level="warn"] { border-left-color: var(--warning); box-shadow: inset 2px 0 0 var(--warning), var(--shadow-sm); }
 .notice-bar .notice-icon { flex: none; }
 .notice-bar .notice-text { color: var(--fg); line-height: 1.45; }
 .notice-x { width: 28px; height: 28px; color: var(--muted); transition: background-color .12s ease, color .12s ease; }
 .notice-x:hover { color: var(--fg); }
+/* "View only" (this version can't rent or share any more): the same calm blue banner, with its own Update button. */
+.view-only-bar .btn { flex: none; }
 
 /* ---------------------------------------------------------------- update popup and its progress */
 /* Wide enough for "Later", "Update now" and "Update when they're done" on one row; they wrap if not. */

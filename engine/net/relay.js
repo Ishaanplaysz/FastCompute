@@ -22,9 +22,12 @@
 // open the direct line's port for the other PC (net/portmap.js: UPnP, NAT-PMP or PCP, like torrent apps) and adds
 // that outside address to its setup text. One PC with an open port is enough. The port closes with the line.
 const crypto = require('node:crypto');
+const dgram = require('node:dgram');
+const os = require('node:os');
 const { Duplex } = require('node:stream');
 const { EventEmitter } = require('node:events');
 const { isPrivateV4 } = require('./portmap');
+const { noteOwnAddress } = require('../vm/netproxy');
 
 // Tunnels that go through the relay. Storage and backups (big files) stay on Tor, so the free relay GB last.
 const RELAY_KINDS = new Set(['ssh', 'console', 'system', 'gpu']);
@@ -258,19 +261,80 @@ const hasCandidate = (sdp) => /(^|\n)a=candidate:/.test(String(sdp || ''));
 /**
  * Our setup text for a direct line: every UDP address stays (that is the point), TCP ones go (a home router never lets
  * them in), and at most P2P_MAX_CANDIDATES, so the message fits through the hub even on a PC with many network adapters.
+ * allowed (security fix, Dec 2026): this PC's addresses on the adapter the internet goes through (routeIps). Then only
+ * those of the home addresses are shown to the other PC (not VPNs or virtual adapters); outside (srflx) ones all stay.
  */
-function p2pSdp(sdp) {
+function p2pSdp(sdp, allowed = null) {
   const out = [];
   let kept = 0;
-  for (const line of String(sdp || '').split(/\r?\n/)) {
+  const only = allowed && allowed.size ? allowed : null;
+  for (const raw of String(sdp || '').split(/\r?\n/)) {
+    let line = raw;
     if (!line) continue;
     if (line.startsWith('a=candidate:')) {
       if (/ tcptype /.test(line) || kept >= P2P_MAX_CANDIDATES) continue;
+      const m = /^a=candidate:\S+ \d+ \S+ \d+ (\S+) \d+ typ (\S+)/.exec(line);
+      if (only && m && m[2] === 'host' && !only.has(m[1].toLowerCase())) continue;
+      // the local address behind an outside one (raddr) is not needed by the other PC
+      if (only && m && m[2] === 'srflx') line = line.replace(/ raddr (\S+) rport (\d+)/, (all, ip) => (only.has(ip.toLowerCase()) ? all : ' raddr 0.0.0.0 rport 0'));
+      if (m && m[2] === 'srflx') noteOwnAddress(m[1]);
       kept++;
     }
     out.push(line);
   }
   return `${out.join('\r\n')}\r\n`;
+}
+
+// This PC's address for reaching the internet in one family (a UDP "connect" picks the adapter; nothing is sent).
+function routeIp(type, target) {
+  return new Promise((resolve) => {
+    let s;
+    try {
+      s = dgram.createSocket(type);
+    } catch {
+      resolve(null);
+      return;
+    }
+    const done = (ip) => {
+      try {
+        s.close();
+      } catch {
+        // closed
+      }
+      resolve(ip);
+    };
+    s.on('error', () => done(null));
+    try {
+      s.connect(53, target, (err) => {
+        if (err) return done(null);
+        try {
+          return done(s.address().address);
+        } catch {
+          return done(null);
+        }
+      });
+    } catch {
+      done(null);
+    }
+  });
+}
+
+/** Every address of the network adapter(s) this PC reaches the internet through (an empty Set when offline). */
+async function routeIps() {
+  const picked = (await Promise.all([routeIp('udp4', '8.8.8.8'), routeIp('udp6', '2001:4860:4860::8888')]))
+    .filter((ip) => ip && ip !== '0.0.0.0' && ip !== '::');
+  const ips = new Set(picked.map((ip) => ip.toLowerCase()));
+  let ifaces = {};
+  try {
+    ifaces = os.networkInterfaces();
+  } catch {
+    // only the picked ones
+  }
+  for (const list of Object.values(ifaces)) {
+    if (!(list || []).some((a) => ips.has(String(a.address).toLowerCase()))) continue;
+    for (const a of list) if (!a.internal) ips.add(String(a.address).replace(/%.*$/, '').toLowerCase());
+  }
+  return ips;
 }
 
 /**
@@ -468,12 +532,15 @@ class Link {
  * net/portmap.js PortMapper that asks this PC's router to open ports for direct lines (null: never).
  */
 class Relay extends EventEmitter {
-  constructor({ engine, backend = null, linkMs = LINK_MS, portmap = null, routerPortMs = ROUTER_PORT_MS }) {
+  // onlyRoute: direct lines show only the addresses of the adapter the internet goes through (p2pSdp). Tests that bring
+  // their own backend (made-up addresses) keep every address.
+  constructor({ engine, backend = null, linkMs = LINK_MS, portmap = null, routerPortMs = ROUTER_PORT_MS, onlyRoute = !backend }) {
     super();
     this.engine = engine;
     this.linkMs = linkMs;
     this.portmap = portmap;
     this.routerPortMs = routerPortMs;
+    this.onlyRoute = onlyRoute;
     this.backend = null;
     this.enabled = false;          // the hub says the relay is on
     this.fast = false;             // Private mode is off on this PC: it makes and answers direct lines (setFast)
@@ -691,7 +758,7 @@ class Relay extends EventEmitter {
       const backend = await this.ensureBackend();
       const servers = p2p ? STUN_SERVERS : await this.servers(rental);
       const raw = await backend.peer(link.pc, { servers, offer: null, policy: p2p ? 'all' : 'relay' });
-      const sdp = p2p ? routerBlocksForTest(await this.openRouterPort(link, p2pSdp(raw))) : cleanSdp(raw);
+      const sdp = p2p ? routerBlocksForTest(await this.openRouterPort(link, p2pSdp(raw, this.onlyRoute ? await routeIps() : null))) : cleanSdp(raw);
       if (p2p && !hasCandidate(sdp)) throw new Error('this PC has no network for a direct line');
       if (!p2p && !hasRelayCandidate(sdp)) throw new Error('the relay could not be reached from this PC');
       await this.signal(rental, peer, link.pc, p2p ? { t: 'offer', sdp, via: 'p2p' } : { t: 'offer', sdp });
@@ -757,7 +824,7 @@ class Relay extends EventEmitter {
       const backend = await this.ensureBackend();
       const servers = p2p ? STUN_SERVERS : await this.servers(link.rental);
       const raw = await backend.peer(link.pc, { servers, offer: p2p ? m.payload.sdp : onlyRelay(m.payload.sdp), policy: p2p ? 'all' : 'relay' });
-      const sdp = p2p ? await this.openRouterPort(link, p2pSdp(raw)) : cleanSdp(raw);
+      const sdp = p2p ? await this.openRouterPort(link, p2pSdp(raw, this.onlyRoute ? await routeIps() : null)) : cleanSdp(raw);
       if (p2p && !hasCandidate(sdp)) throw new Error('this PC has no network for a direct line');
       if (!p2p && !hasRelayCandidate(sdp)) throw new Error('the relay could not be reached from this PC');
       await this.signal(link.rental, link.peer, link.pc, { t: 'answer', sdp });
@@ -811,16 +878,18 @@ class Relay extends EventEmitter {
       link.renewTimer.unref?.();
     }
     this.log(`direct line: the router opened port ${mapping.externalPort} for ${link.peer.slice(0, 8)} (${mapping.method})`);
+    noteOwnAddress(mapping.externalIp); // (this PC's outside address: mini-PCs may not reach it, vm/netproxy.js)
     return withRouterPort(sdp, mapping, home);
   }
 
+  // Closes the port a router opened for this line. Resolves once the router answered (or failed: it never rejects).
   closeRouterPort(link) {
     const mapping = link.routerPort;
-    if (!mapping) return;
+    if (!mapping) return Promise.resolve();
     link.routerPort = null;
     clearInterval(link.renewTimer);
     link.renewTimer = null;
-    mapping.close().then(
+    return mapping.close().then(
       () => this.log(`direct line: the router closed port ${mapping.externalPort} again`),
       (e) => this.log(`router port ${mapping.externalPort}: closing failed (${e.message}); the router closes it by itself later`),
     );
@@ -937,10 +1006,22 @@ class Relay extends EventEmitter {
     this.received = 0;
   }
 
-  stop() {
+  // FastCompute is closing: every link ends, and every port a router opened for a direct line is closed again. The
+  // promise waits for the routers' answers (at most waitMs), so the app does not quit before it asked them.
+  stop(waitMs = 2500) {
     this.stopped = true;
     clearInterval(this.timer);
-    for (const link of [...this.links.values()]) this.dropLink(link, 'FastCompute is closing', false);
+    const closing = [];
+    for (const link of [...this.links.values()]) {
+      if (link.routerPort) closing.push(this.closeRouterPort(link));
+      this.dropLink(link, 'FastCompute is closing', false);
+    }
+    if (!closing.length) return Promise.resolve();
+    let timer;
+    const late = new Promise((resolve) => {
+      timer = setTimeout(resolve, waitMs);
+    });
+    return Promise.race([Promise.all(closing), late]).then(() => clearTimeout(timer));
   }
 }
 

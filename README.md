@@ -27,7 +27,7 @@ or share your PC and earn credits. Free for Windows and Android.
 ## Alpha and safety
 
 > [!IMPORTANT]
-> **Alpha (V0.0.2.0):** FastCompute is an early test version. Things may break, and credits may be reset before
+> **Alpha (V0.0.2.1):** FastCompute is an early test version. Things may break, and credits may be reset before
 > the official release. We will make the official release once at least **1,000 people** use FastCompute.
 
 > [!WARNING]
@@ -80,7 +80,9 @@ Want a short tour first? See [the website](https://ishaanplaysz.github.io/FastCo
   **Assemble** to build one computer.
 * **Pick a system:** Terminal, Alpine Linux, or an Ubuntu desktop (24.04, 26.04 LTS or 26.10). You are the admin
   of your rented PC: the user `fc` gets a new password every time.
-* **Share your PC:** pick how much to share and your prices, and earn credits when people use it.
+* **Ubuntu Full Screen:** the desktop resizes to fit the viewer. Move to the top center to show the controls.
+* **Share your PC:** pick how much to share and your prices. Hosting a mini-PC requires Windows Hypervisor Platform.
+* **Storage:** new copies renew every 30 days. Download your files before stopping each copy in My stuff.
 * **Credits:** 200 free (once per PC or phone). Earn more by sharing, or watch an ad in the phone app for 50.
 * **Bonus hours:** free rental hours that you earn by sharing.
 * **Backup host:** pay 25% more, and your rented PC moves to another PC if its host goes offline.

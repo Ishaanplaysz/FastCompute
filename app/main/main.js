@@ -1,7 +1,8 @@
 'use strict';
 // Dev runs keep dependencies outside the repo (see scripts/dev.mjs). Electron processes ignore NODE_PATH
 // at startup, so load it explicitly (and find the dev folder by itself when started from a shortcut).
-{
+// The installed app has its own packages and never loads anything from elsewhere (app/guard/check.js).
+if (!require('electron').app.isPackaged) {
   const devModules = require('node:path').join(process.env.LOCALAPPDATA || '', 'FastCompute', 'dev', 'node_modules');
   if (!process.env.NODE_PATH && require('node:fs').existsSync(devModules)) process.env.NODE_PATH = devModules;
   if (process.env.NODE_PATH) require('node:module').Module._initPaths();
@@ -17,7 +18,7 @@ const path = require('node:path');
 const {
   app, BrowserWindow, Menu, Tray, dialog, ipcMain, nativeImage, nativeTheme, net: electronNet, protocol, safeStorage, session, shell, utilityProcess,
 } = require('electron');
-const { registerSchemes, handleProtocol } = require('./protocol');
+const { registerSchemes, handleProtocol, setUiPermissions } = require('./protocol');
 const hotfix = require('./hotfix-boot').get(); // set up by app/main/boot.js before anything else was loaded
 const { METHOD_NAMES } = require('../shared/contract');
 const { mergeConfig } = require('../../engine/defaults');
@@ -113,7 +114,7 @@ function trialProgress(what) {
   }
 }
 function trialFailed(reason, { now = false } = {}) {
-  if (trialDone) return false;
+  if (trialDone || globalThis.__fcGuard?.stopping) return false; // (a changed file is not the hotfix's fault)
   trialFailures += 1;
   log(`hotfix ${trial.number}: ${reason} (${trialFailures})`);
   if (now || trialFailures >= 2) {
@@ -196,7 +197,7 @@ async function ensureLocalHub(config) {
     }
   }
   log(`starting the local test hub on port ${port}`);
-  hubProc = utilityProcess.fork(path.join(ROOT, 'hub-local', 'server.js'), args, {
+  hubProc = forkChecked(path.join(ROOT, 'hub-local', 'server.js'), args, {
     serviceName: 'FastCompute test hub', stdio: 'pipe',
   });
   hubProc.stdout?.on('data', (d) => log(`hub: ${String(d).trim()}`));
@@ -204,17 +205,26 @@ async function ensureLocalHub(config) {
   hubProc.on('exit', (code) => {
     log(`hub exited (${code})`);
     hubProc = null;
+    if (globalThis.__fcGuard && code === globalThis.__fcGuard.exitCode) globalThis.__fcGuard.childStopped('the local test hub');
   });
   for (let i = 0; i < 60 && !(await portOpen(port)); i += 1) await new Promise((r) => setTimeout(r, 250));
 }
 
 // ---------------------------------------------------------------------------- engine process
 
+// The installed app starts the engine and the local hub behind its tamper lock (app/guard/child.js), which checks every
+// file they load. A dev copy has no lock (globalThis.__fcGuard is set by app/guard/guard.js only).
+function forkChecked(file, args, options) {
+  const guard = globalThis.__fcGuard;
+  if (!guard) return utilityProcess.fork(file, args, options);
+  return utilityProcess.fork(guard.childModule, guard.childArgs(file, args), options);
+}
+
 function startEngine() {
   engineStarted = new Promise((resolve) => { markStarted = resolve; });
   const overrides = engineOverrides(); // before fork: readConfig also sets the vendor/images env the engine inherits
   log(`engine overrides: ${Object.keys(overrides).join(', ') || 'none'}`);
-  engineProc = utilityProcess.fork(path.join(ROOT, 'engine', 'main.js'), [], { serviceName: 'FastCompute engine', stdio: 'pipe' });
+  engineProc = forkChecked(path.join(ROOT, 'engine', 'main.js'), [], { serviceName: 'FastCompute engine', stdio: 'pipe' });
   engineProc.stdout?.on('data', (d) => log(`engine: ${String(d).trim()}`));
   engineProc.stderr?.on('data', (d) => log(`engine: ${String(d).trim()}`));
   engineProc.on('message', onEngineMessage);
@@ -223,6 +233,12 @@ function startEngine() {
     engineProc = null;
     for (const p of pending.values()) p.reject(new Error('FastCompute restarted. Please try again.'));
     pending.clear();
+    const guard = globalThis.__fcGuard;
+    if (guard && (code === guard.exitCode || guard.stopping)) {
+      // one of the engine's files was changed: FastCompute says so and closes (never started again)
+      if (code === guard.exitCode) guard.childStopped('the engine');
+      return;
+    }
     if (!quitting && trialFailed(`the engine stopped (${code})`)) return;
     if (!quitting) setTimeout(startEngine, 2000);
   });
@@ -726,7 +742,7 @@ if (!app.hasSingleInstanceLock() && !app.requestSingleInstanceLock()) {
     log(`FastCompute starting (profile ${PROFILE})`);
     nativeTheme.themeSource = 'dark';
     handleProtocol(protocol, electronNet);
-    session.defaultSession.setPermissionRequestHandler((_wc, permission, cb) => cb(permission === 'clipboard-sanitized-write'));
+    setUiPermissions(session.defaultSession, () => win?.webContents);
     await ensureLocalHub(readConfig()).catch((e) => log(`local hub: ${e.message}`));
     startEngine();
     createTray();

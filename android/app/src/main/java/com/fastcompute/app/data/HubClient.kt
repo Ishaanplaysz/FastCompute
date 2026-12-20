@@ -17,11 +17,34 @@ open class HubException(message: String, val status: Int = 0, val code: String? 
 class HubNeedsUpdateException(val function: String) :
     HubException("The hub needs an update for this part of the app.", 404, "PGRST202")
 
-/** The hub no longer serves this app version ("... is out of support. Please update ..."). [message]: the hub's words. */
-class OutOfSupportException(message: String) : HubException(message, 403, "out_of_support", message) {
+/** Keep the hub's PC version numbers in the log, not in the phone's update instructions. */
+class OutOfSupportException(detail: String?) : HubException(phoneMessage, 403, "out_of_support", detail) {
     companion object {
+        val phoneMessage = "FastCompute for Android V${BuildConfig.VERSION_NAME} is out of support. Please update the phone app to keep using FastCompute."
+
         fun from(text: String?, hint: String?): OutOfSupportException? =
-            if (hint == "out_of_support" || text?.contains("out of support") == true) OutOfSupportException(text ?: "Please update FastCompute.") else null
+            if (hint == "out_of_support" || text?.contains("out of support") == true) OutOfSupportException(text) else null
+    }
+}
+
+/**
+ * Hub v15: this app version can't rent, share or earn credits from ads any more (it is older than the hub's active_min),
+ * but everything else still works. [message]: the hub's words ("This version of FastCompute (V0.0.2.0) can't rent,
+ * share or earn credits from ads any more. ...").
+ */
+class TooOldToRentShareException(message: String, status: Int = 403) : HubException(message, status, HINT, message) {
+    companion object {
+        const val HINT = "too_old_to_rent_share"
+
+        // The local test hub may not pass hints on, so the hub's words count too ("can't rent ... any more").
+        private val WORDS = Regex("""can['\u2019]?t rent\b[^.]*?\bany ?more""", RegexOption.IGNORE_CASE)
+
+        fun from(text: String?, hint: String?, status: Int = 403): TooOldToRentShareException? =
+            if (hint == HINT || (text != null && WORDS.containsMatchIn(text))) {
+                TooOldToRentShareException(text ?: "This version of FastCompute can't rent, share or earn credits from ads any more. Please update to use them again.", status)
+            } else {
+                null
+            }
     }
 }
 
@@ -68,6 +91,10 @@ class HubClient(private val configProvider: () -> HubConfig, val store: AccountS
     /** Told when the hub says this app version is out of support (on the calling thread). */
     @Volatile
     var onOutOfSupport: ((OutOfSupportException) -> Unit)? = null
+
+    /** Told when the hub says this app version can't rent or share any more (hub v15; on the calling thread). */
+    @Volatile
+    var onTooOldToRentShare: ((TooOldToRentShareException) -> Unit)? = null
 
     /** Told after every hub answer (or failure to reach it): Working, Offline or Updating. */
     @Volatile
@@ -185,6 +212,12 @@ class HubClient(private val configProvider: () -> HubConfig, val store: AccountS
             onOutOfSupport?.invoke(it)
             throw it
         }
+        // Old enough to be "view only": no renting or sharing, but the rest of the app keeps working.
+        TooOldToRentShareException.from(errorMessage(err), err?.str("hint"), res.status)?.let {
+            onStatus?.invoke(HubStatus.Working) // the hub answered (it just said no)
+            onTooOldToRentShare?.invoke(it)
+            throw it
+        }
         // Banned account or blocked connection: the app shows the hub's words on a screen of their own.
         BlockedException.from(errorMessage(err), a.key)?.let {
             onBlocked?.invoke(it)
@@ -269,7 +302,7 @@ class HubClient(private val configProvider: () -> HubConfig, val store: AccountS
         val h = linkedMapOf("apikey" to if (hubUrl == cfg.url) cfg.apiKey else HubSettings.keyFor(hubUrl))
         if (accessToken != null) h["Authorization"] = "Bearer $accessToken"
         // Every hub request says which app it is: the hub refuses app versions it no longer serves.
-        h["x-fastcompute-version"] = BuildConfig.VERSION_NAME
+        h["x-fastcompute-version"] = BuildConfig.HUB_VERSION
         h["x-fastcompute-platform"] = "phone"
         return h
     }

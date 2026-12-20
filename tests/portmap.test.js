@@ -81,8 +81,9 @@ async function upnpWorld(t, routerOptions, routes = HERE) {
     silent.close();
   });
   const logs = [];
-  const pm = new PortMapper({ routes: async () => routes, pmpPort: silent.address().port, ssdpTargets: [['127.0.0.1', ssdp.address().port]], log: (l) => logs.push(l) });
-  return { router, pm, logs };
+  const make = () => new PortMapper({ routes: async () => routes, pmpPort: silent.address().port, ssdpTargets: [['127.0.0.1', ssdp.address().port]], log: (l) => logs.push(l) });
+  const pm = make();
+  return { router, pm, logs, make };
 }
 
 test('the router\'s address comes from Windows\' default routes ("route print"), best first', () => {
@@ -213,4 +214,25 @@ test('UPnP: an answer from another device on the home network (not the router) i
   const notRouter = await upnpWorld(t, { externalIp: '1.2.3.8' }, [{ gateway: '127.0.0.9', iface: '127.0.0.1', metric: 1 }]);
   assert.equal(await notRouter.pm.open('127.0.0.1', 5559), null);
   assert.deepEqual(notRouter.router.stats.actions, [], 'nothing was asked of it');
+});
+
+test('at start, router ports an earlier run left open go; ports that are not ours, this run\'s, or still in use stay', async (t) => {
+  const { router, pm, logs, make } = await upnpWorld(t, { externalIp: '1.2.3.9' });
+  const old = await pm.open('127.0.0.1', 5561); // an earlier run that was closed hard: nothing uses port 5561 now
+  assert.ok(old, logs.join('\n'));
+  const live = await udp(null); // a direct line of another FastCompute on this PC, still in use
+  t.after(() => live.close());
+  const inUse = await pm.open('127.0.0.1', live.address().port);
+  assert.ok(inUse);
+  await router.add({ ext: 40100, client: '127.0.0.1', port: 5562, description: 'Some game' });
+  await router.add({ ext: 40101, client: '127.0.0.2', port: 5563, description: 'FastCompute direct line' }); // another PC
+  const next = make(); // FastCompute starts again
+  const mine = await next.open('127.0.0.1', 5564); // (a line of this run, opened before the cleanup ran)
+  assert.ok(mine);
+  assert.equal(await next.cleanup(), 1, logs.join('\n'));
+  assert.deepEqual(router.stats.deleted, [old.externalPort]);
+  assert.deepEqual(router.open().sort(), [inUse.externalPort, 40100, 40101, mine.externalPort].sort());
+  assert.ok(logs.some((l) => /removed 1 router port an earlier run left open/.test(l)), logs.join('\n'));
+  // no router, or a router that can't list its ports: nothing happens and nothing throws
+  assert.equal(await new PortMapper({ routes: async () => [], ssdpTargets: [] }).cleanup(), 0);
 });

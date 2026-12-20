@@ -75,12 +75,51 @@ async function qemuImg(args, opts = {}) {
   return r.stdout;
 }
 
-/** qemu-img info as JSON. `shared` allows reading an image that a running VM holds open. */
-async function imageInfo(file, { shared = false } = {}) {
+/**
+ * qemu-img info as JSON. `shared` allows reading an image that a running VM holds open. `format` (e.g. 'qcow2') tells
+ * qemu-img the format instead of letting it guess: always for a file from another PC (after checkStandaloneQcow2) and
+ * for a disk a mini-PC writes (with low rights, someone who broke into QEMU could rewrite it).
+ */
+async function imageInfo(file, { shared = false, format = null } = {}) {
   const args = ['info', '--output=json'];
+  if (format) args.push('-f', format);
   if (shared) args.push('-U');
   args.push(file);
   return JSON.parse(await qemuImg(args, { timeoutMs: 30_000 }));
+}
+
+const QCOW2_MAGIC = 0x514649fb; // "QFI\xfb"; the header layout is QEMU's docs/interop/qcow2.txt (big-endian)
+
+/**
+ * For a disk file from ANOTHER PC (a backup): checks here, before qemu-img reads it, that it is a plain qcow2 (version
+ * 2 or 3) that names no other file and is not encrypted. Left to guess the format, qemu-img reads every format it
+ * knows, and some name other files: a VMDK text file naming \\server\share\x.vmdk makes it connect to that server. A
+ * qcow2 can name a backing file or an external data file. Throws an Error that says what is wrong. Then give qemu-img
+ * the format too (-f qcow2, imageInfo's `format`).
+ */
+function checkStandaloneQcow2(file) {
+  const head = Buffer.alloc(112);
+  const fd = fs.openSync(file, 'r');
+  let n;
+  try {
+    n = fs.readSync(fd, head, 0, head.length, 0);
+  } finally {
+    fs.closeSync(fd);
+  }
+  const bad = (why) => new Error(`${path.basename(file)} ${why}`);
+  if (n < 72 || head.readUInt32BE(0) !== QCOW2_MAGIC) throw bad('is not a qcow2 image');
+  const version = head.readUInt32BE(4);
+  if (version !== 2 && version !== 3) throw bad(`is a qcow2 version ${version} image (only 2 and 3 are accepted)`);
+  const clusterBits = head.readUInt32BE(20);
+  if (clusterBits < 9 || clusterBits > 21) throw bad('has a damaged qcow2 header');
+  if (head.readBigUInt64BE(8) !== 0n || head.readUInt32BE(16) !== 0) throw bad('must be a standalone qcow2 (it names a backing file)');
+  if (head.readUInt32BE(32) !== 0) throw bad('is an encrypted qcow2 (not accepted)');
+  if (version === 3) {
+    const headerLength = n >= 104 ? head.readUInt32BE(100) : 0;
+    if (headerLength < 104 || headerLength % 8 !== 0 || headerLength > 2 ** clusterBits) throw bad('has a damaged qcow2 header');
+    // incompatible feature bit 2: the disk's data is in another file, named in the header
+    if (head.readBigUInt64BE(72) & 4n) throw bad('must be a standalone qcow2 (it names an external data file)');
+  }
 }
 
 /** QEMU option values are comma-separated; a literal comma is written as ",,". */
@@ -194,4 +233,9 @@ function accelArgs(accel) {
   return ['-accel', 'tcg,thread=multi', '-cpu', 'max'];
 }
 
-module.exports = { run, qemuImg, imageInfo, optValue, freePort, resolveAccel, accelArgs, tryAccel };
+// Renters' mini-PCs need WHPX: QEMU's software emulation (tcg) keeps a mini-PC apart from the host PC less well. Only
+// tests on PCs without the Windows Hypervisor Platform may still use it, with FASTCOMPUTE_ALLOW_TCG=1.
+const WHPX_NEEDED = 'To share mini-PCs, this PC needs Windows Hypervisor Platform. Use the button on the Share page to turn it on, then restart your PC.';
+const tcgAllowed = () => process.env.FASTCOMPUTE_ALLOW_TCG === '1';
+
+module.exports = { run, qemuImg, imageInfo, checkStandaloneQcow2, optValue, freePort, resolveAccel, accelArgs, tryAccel, tcgAllowed, WHPX_NEEDED };

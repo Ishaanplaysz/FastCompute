@@ -64,11 +64,27 @@
   const GB = 1024 * 1024 * 1024;
 
   const fmt = {
-    // Credits always show 2 decimals.
+    // Balances are short, but a quote or spending allowance must not hide fractions of a credit.
     credits(v) {
       let r = Math.round(num(v) * 100) / 100;
       if (Object.is(r, -0)) r = 0;
       return r.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    },
+    price(v) {
+      return num(v).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 6 });
+    },
+    copies(copies) {
+      return copies.map((c) => `${c.host}: ${fmt.price(c.cost)} credits`).join(' + ');
+    },
+    storagePrice(total) {
+      return `${fmt.price(total)} credits now and every 30 days`;
+    },
+    computePrice(rate, withBackup) {
+      const base = `About ${fmt.price(rate)} credits per hour at full use`;
+      return withBackup == null ? base : `${base}, ${fmt.price(withBackup)} with a confirmed backup (+25% on the PC)`;
+    },
+    renewal(r) {
+      return r.storageRenewsAt ? `Renews ${fmt.date(r.storageRenewsAt)} at ${fmt.time(r.storageRenewsAt)} for ${fmt.price(r.storageCost)} credits` : '';
     },
     bytes(b) {
       const n = Math.max(0, num(b));
@@ -170,8 +186,14 @@
   const OS_NAMES = { terminal: 'Terminal', alpine: 'Alpine Linux' };
   for (const u of UBUNTUS) OS_NAMES[u.os] = u.name;
   const isDesktopOs = (os) => typeof os === 'string' && os.startsWith('ubuntu');
-  // 'ubuntu2604' -> 'Ubuntu 26.04'; another (newer) Ubuntu id is still "Ubuntu".
-  const osName = (os) => OS_NAMES[os] || (isDesktopOs(os) ? 'Ubuntu' : '');
+  // 'ubuntu2604' -> 'Ubuntu 26.04'; another (newer) Ubuntu id is still "Ubuntu". V0.0.2.1: edition 'server' (Ubuntu
+  // without a desktop) -> 'Ubuntu 26.04 Server'.
+  const osName = (os, edition) => {
+    const name = OS_NAMES[os] || (isDesktopOs(os) ? 'Ubuntu' : '');
+    return name && edition === 'server' && isDesktopOs(os) ? `${name} Server` : name;
+  };
+  // Does this rented PC have a desktop (Open desktop)? Every Ubuntu does, except a Server (rentals[].edition).
+  const hasDesktop = (r) => !!r && isDesktopOs(r.os) && r.edition !== 'server';
 
   // Can a market offer start this Ubuntu? { ready, soon, pct, state }. ready: it is ready there. soon: that PC is
   // getting it ready right now (the renter watches it get ready, free until it starts). 'ubuntu' (24.04) comes from
@@ -198,5 +220,34 @@
     return { ready, soon: !ready && state === 'building', pct: known ? clamp(Number(pct), 0, 100) : null, state };
   }
 
-  Object.assign(FC, { h, setText, show, num, clamp, debounce, fmt, syncList, loadScript, GB, UBUNTUS, isDesktopOs, osName, deskOf });
+  // Can a market offer start this Ubuntu as a Server (V0.0.2.1, offer.servers[os] = { state, pct })? Like deskOf, plus
+  // offered: false when that PC says nothing about Servers at all (an older app: then don't ask "Desktop or Server?").
+  function serverOf(o, os) {
+    const none = { ready: false, soon: false, pct: null, state: '', offered: false };
+    if (!o || typeof o !== 'object' || (o.kind && o.kind !== 'minipc') || !isDesktopOs(os)) return none;
+    const all = o.servers && typeof o.servers === 'object' ? o.servers : null;
+    if (!all || !Object.keys(all).length) return none;
+    const d = all[os] && typeof all[os] === 'object' ? all[os] : null;
+    if (!d) return Object.assign({}, none, { offered: true });
+    const state = String(d.state || '');
+    const ready = state === 'ready';
+    const known = d.pct !== null && d.pct !== undefined && d.pct !== '' && Number.isFinite(Number(d.pct));
+    return { ready, soon: !ready && state === 'building', pct: known ? clamp(Number(d.pct), 0, 100) : null, state, offered: true };
+  }
+
+  Object.assign(FC, { h, setText, show, num, clamp, debounce, fmt, syncList, loadScript, GB, UBUNTUS, isDesktopOs, osName, hasDesktop, deskOf, serverOf });
+
+  FC.pcBilling = 'PC billing starts when it is ready or 15 minutes after the host first reports it running, whichever comes first.';
+  FC.backupBilling = 'The extra charge starts after the first confirmed backup. Older hosts can charge as soon as a backup host is assigned.';
+  FC.storageBilling = 'Each copy renews automatically. To stop paying, download your files and stop each copy in My stuff.';
+  FC.storageStopText = (action) => {
+    if (action === 'keep') return 'Keep my files is on. Paid storage stays on and can renew every 30 days. Stop each copy in My stuff.';
+    if (action === 'end') return 'Storage stops too. Download your files first. Stopping does not refund an online copy.';
+    return '';
+  };
+
+  // V0.0.2.1: the REAL Ubuntu Desktop (from Ubuntu's own ISO; 26.04 and 26.10 only, at least 4 GB of memory). Is it
+  // ready on that PC (offer.realDesktops)? Until it is, Desktop there is the light desktop ("Light desktop for now").
+  FC.REAL_DESKTOP_OSES = ['ubuntu2604', 'ubuntu2610'];
+  FC.realDeskReady = (o, os) => !!(o && o.realDesktops && o.realDesktops[os] && o.realDesktops[os].state === 'ready');
 })();

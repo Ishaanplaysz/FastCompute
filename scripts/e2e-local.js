@@ -269,7 +269,8 @@ async function main() {
       bob.syncNow();
       return (await bob.call('market.list', { kind: 'storage' })).length;
     }, 30000, 'a storage offer');
-    const { rentalIds } = await bob.call('rent.storage', { agreeRules: RULES, gb: 1 });
+    const { copies } = await bob.call('rent.quoteStorage', { gb: 1 });
+    const { rentalIds } = await bob.call('rent.storage', { agreeRules: RULES, copies });
     await waitFor(async () => {
       await bob.freshSync();
       return bob.renterRole.renting.some((r) => r.kind === 'storage' && r.host?.address);
@@ -316,13 +317,13 @@ async function main() {
     await bob.call('cart.add', { kind: 'pc', offerId: pcOffer.offerId, cores: 1, ramGb: 1, diskGb: 2 });
     await bob.call('cart.add', { kind: 'gpu', offerId: gpuOffer.offerId });
     let cart = await bob.call('cart.add', { kind: 'storage', gb: 1 });
-    console.log(`  cart: ${cart.items.map((i) => i.kind).join(' + ')}; ${cart.perHour} credits per hour, ${cart.oneTime} once; warnings: ${cart.warnings.map((w) => w.part).join(', ')}`);
+    console.log(`  cart: ${cart.items.map((i) => i.kind).join(' + ')}; ${cart.perHour} credits per hour, ${cart.oneTime} per 30 days; warnings: ${cart.warnings.map((w) => w.part).join(', ')}`);
     if (cart.items.length !== 3 || !cart.warnings.some((w) => w.part === 'ram' && w.level === 'warn')) throw new Error('bad cart');
-    if (!(cart.oneTime > 0)) throw new Error('storage should be paid once on hub v10');
+    if (!(cart.oneTime > 0)) throw new Error('expected a 30-day storage payment');
     cart = await bob.call('cart.add', { kind: 'pc', offerId: pcOffer.offerId, cores: 1, ramGb: 1, diskGb: 3 });
     if (cart.items.filter((i) => i.kind === 'pc').length !== 1 || cart.items.find((i) => i.kind === 'pc').diskGb !== 3) throw new Error('a second PC must replace the first');
-    await assertRejects(bob.call('cart.assemble', { os: 'ubuntu', keepFiles: true, agreeRules: RULES }), /at least 2 GB/, 'Ubuntu with 1 GB of memory');
-    const built = await bob.call('cart.assemble', { os: 'alpine', keepFiles: true, agreeRules: RULES });
+    await assertRejects(bob.call('cart.assemble', { revision: cart.revision, os: 'ubuntu', keepFiles: true, agreeRules: RULES }), /at least 2 GB/, 'Ubuntu with 1 GB of memory');
+    const built = await bob.call('cart.assemble', { revision: cart.revision, os: 'alpine', keepFiles: true, agreeRules: RULES });
     const parts = () => bob.state().rentals.filter((r) => r.computerId === built.computerId);
     const steps = new Set();
     const pcPart = await waitFor(() => {

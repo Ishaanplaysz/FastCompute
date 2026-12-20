@@ -19,8 +19,7 @@ const { startHub } = require(path.join(ROOT, 'hub-local', 'server.js'));
 const [OLD_SETUP, NEW_SETUP] = process.argv.slice(2);
 const OLD_VERSION = /V([\d.]+)\.exe$/.exec(OLD_SETUP)[1];
 const NEW_VERSION = /V([\d.]+)\.exe$/.exec(NEW_SETUP)[1];
-// %TEMP% can be an 8.3 short path (C:\Users\DNANDA~1\...) while Windows names running programs by their long path
-// (C:\Users\dnandargi\...): the test folder is the long one, so the test copy's processes can be found.
+// Resolve short %TEMP% paths to match the long paths Windows reports for running processes.
 const TMP = os.tmpdir();
 const LONG_TMP = fs.realpathSync.native(TMP);
 const BASE = path.join(LONG_TMP, 'fc-update-test');
@@ -111,12 +110,34 @@ async function control(after = 0, timeoutMs = 120_000) {
     if (f && fs.statSync(f).mtimeMs > after) {
       try {
         const c = JSON.parse(fs.readFileSync(f, 'utf8'));
-        const call = async (method, params = {}) => {
-          const res = await fetch(`http://127.0.0.1:${c.port}/call`, {
-            method: 'POST', headers: { authorization: `Bearer ${c.token}`, 'content-type': 'application/json' },
-            body: JSON.stringify({ method, params }), signal: AbortSignal.timeout(30_000),
+        // A named pipe (current apps) or a 127.0.0.1 port (older apps).
+        const post = (body) => new Promise((resolve, reject) => {
+          const data = Buffer.from(JSON.stringify(body));
+          const req = http.request({
+            ...(c.pipe ? { socketPath: c.pipe } : { host: '127.0.0.1', port: c.port }),
+            path: '/call', method: 'POST', timeout: 30_000,
+            headers: {
+              host: c.pipe ? 'localhost' : `127.0.0.1:${c.port}`, authorization: `Bearer ${c.token}`,
+              'content-type': 'application/json', 'content-length': data.length,
+            },
+          }, (res) => {
+            let text = '';
+            res.setEncoding('utf8');
+            res.on('data', (x) => { text += x; });
+            res.on('end', () => {
+              try {
+                resolve(JSON.parse(text));
+              } catch {
+                reject(new Error(`the app said ${res.statusCode}`));
+              }
+            });
           });
-          const j = await res.json();
+          req.on('timeout', () => req.destroy(new Error('the app did not answer in 30 seconds')));
+          req.on('error', reject);
+          req.end(data);
+        });
+        const call = async (method, params = {}) => {
+          const j = await post({ method, params });
           if (j.error) throw new Error(typeof j.error === 'string' ? j.error : JSON.stringify(j.error));
           return j.result;
         };
@@ -199,7 +220,7 @@ async function main() {
     notes: `FastCompute V${NEW_VERSION}\n\nWhat is new:\n\n- This is a test update.`,
     windows: { file: path.basename(NEW_SETUP), size: setupBytes, sha256 },
   }, null, 2));
-  const sig = crypto.sign('sha256', manifest, fs.readFileSync(PRIVATE_KEY, 'utf8')).toString('base64');
+  const sig = crypto.sign('sha256', manifest, require('./signing-key.js').loadSigningKey(PRIVATE_KEY)).toString('base64');
   const rel = await releaseServer(manifest, sig, NEW_SETUP);
   const relUrl = `http://127.0.0.1:${rel.address().port}`;
   log(`test hub ${hub.url} says latest V${NEW_VERSION}; test GitHub ${relUrl}`);
@@ -215,7 +236,8 @@ async function main() {
 
   try {
     log(`installing ${path.basename(OLD_SETUP)} into ${APP}`);
-    const inst = spawnSync(OLD_SETUP, ['/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', '/MERGETASKS="!desktopicon"', `/DIR=${APP}`], { env, stdio: 'ignore' });
+    // (no quotes around the task: see hotfix-e2e.js INSTALL_ARGS)
+    const inst = spawnSync(OLD_SETUP, ['/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', '/MERGETASKS=!desktopicon', `/DIR=${APP}`], { env, stdio: 'ignore' });
     realShortcutBack();
     check('old version installed', inst.status === 0 && fs.existsSync(path.join(APP, 'FastCompute.exe')), `exit ${inst.status}`);
 
@@ -267,6 +289,20 @@ async function main() {
       `${s.user.name}, ${s.user.credits} credits`);
     check("\"What's new\" is shown once", !!(s.whatsNew && String(s.whatsNew.version) === NEW_VERSION), JSON.stringify(s.whatsNew || null).slice(0, 80));
     check('no more update offered', !s.update || s.update.state === 'none', s.update ? s.update.state : '');
+    // V0.0.2.1+: the tamper lock checks every file after the update too (an old file left behind would stop the app).
+    if (fs.existsSync(path.join(APP, 'resources', 'app.asar'))) {
+      const lockLog = () => {
+        try {
+          return fs.readFileSync(path.join(LAD, 'FastCompute', 'logs', 'tamper-lock.log'), 'utf8');
+        } catch {
+          return '';
+        }
+      };
+      await waitFor('the tamper lock\'s background check', () => /background check: all \d+ files are fine|stopped \(/.test(lockLog()), 8 * 60_000, 2000).catch(() => null);
+      const text = lockLog();
+      check('the tamper lock is happy with the updated app (every file as shipped, nothing left over)',
+        /background check: all \d+ files are fine/.test(text) && !/stopped \(/.test(text), text.trim().split('\n').slice(-2).join(' | ').slice(0, 300));
+    }
     const exe = path.join(APP, 'FastCompute.exe');
     const fileVersion = execFileSync('powershell.exe', ['-NoProfile', '-Command', `(Get-Item '${exe}').VersionInfo.ProductVersion`], { encoding: 'utf8' }).trim();
     log(`  program file version now: ${fileVersion}`);

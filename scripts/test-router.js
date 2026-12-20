@@ -94,8 +94,18 @@ async function startTestRouter({ lanIp = '127.0.0.1', externalIp = lanIp, takenS
           return fault(res, 718);
         }
       }
+      forwards.get(ext).description = arg(body, 'NewPortMappingDescription');
       stats.added.push({ ext, client, port, lease, description: arg(body, 'NewPortMappingDescription'), renew: !!old });
       return ok(res, action);
+    }
+    if (action === 'GetGenericPortMappingEntry') {
+      const list = [...forwards.entries()];
+      const i = Number(arg(body, 'NewPortMappingIndex'));
+      if (!(i >= 0 && i < list.length)) return fault(res, 713); // SpecifiedArrayIndexInvalid: the end of the list
+      const [ext, f] = list[i];
+      return ok(res, action, `<NewRemoteHost></NewRemoteHost><NewExternalPort>${ext}</NewExternalPort><NewProtocol>UDP</NewProtocol>`
+        + `<NewInternalPort>${f.port}</NewInternalPort><NewInternalClient>${f.client}</NewInternalClient><NewEnabled>1</NewEnabled>`
+        + `<NewPortMappingDescription>${f.description || ''}</NewPortMappingDescription><NewLeaseDuration>0</NewLeaseDuration>`);
     }
     if (action === 'DeletePortMapping') {
       const ext = Number(arg(body, 'NewExternalPort'));
@@ -132,6 +142,11 @@ async function startTestRouter({ lanIp = '127.0.0.1', externalIp = lanIp, takenS
     url: `http://127.0.0.1:${server.address().port}/rootDesc.xml`,
     stats,
     open: () => [...forwards.keys()],
+    // A port another app (or another PC) already has open on this router.
+    async add({ ext, client, port, description }) {
+      await forward(ext, client, port);
+      forwards.get(ext).description = description;
+    },
     stop() {
       for (const ext of [...forwards.keys()]) unforward(ext);
       server.close();

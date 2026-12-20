@@ -2,6 +2,8 @@
 # FastCompute Ubuntu desktop image provisioning: Ubuntu 24.04 (fc-ubuntu-v4), 26.04 (fc-ubuntu2604-v2) and 26.10
 # (fc-ubuntu2610-v2). The file "fc-variant" on the build disk says which ("ubuntu2604 newlook"). Every version gets
 # Ubuntu's own look (Yaru, the Ubuntu font and wallpaper, a top bar and a dock on the left).
+# V0.0.2.1: the same script makes the Ubuntu Servers (fc-ubuntu-srv-v1, fc-ubuntu2604-srv-v1, fc-ubuntu2610-srv-v1;
+# fc-variant "ubuntu2604 server"): everything except the desktop, Firefox and the private screen.
 # Runs once as root inside the builder VM: cloud-init (NoCloud) runs it as user-data. The other files are on the
 # same "cidata" disk; fc-unlock, fc-lock, fc-setpass, fc-seed-apply, sshd_config, proxy.sh and sudoers-fc are shared
 # with the Alpine image (engine/vm/guest). Progress goes to the serial console as "FCB:<percent>:<text>"; the host
@@ -128,6 +130,9 @@ VARIANT=$(head -n 1 "$SRC/fc-variant" 2>/dev/null | tr -cd 'a-z0-9 ')
 [ -n "$VARIANT" ] || VARIANT=ubuntu
 NEWLOOK=0
 case " $VARIANT " in *" newlook "*) NEWLOOK=1 ;; esac
+# Ubuntu Server (V0.0.2.1, "ubuntu2604 server"): everything below except the desktop, Firefox and the private screen.
+SERVER=0
+case " $VARIANT " in *" server "*) SERVER=1 ;; esac
 echo "building: $VARIANT ($(. /etc/os-release; echo "$PRETTY_NAME"))"
 
 step 14 "stopping automatic updates"
@@ -159,8 +164,11 @@ step 15 "updating the package index"
 apt_try apt-get -o Acquire::Retries=3 update -q
 
 step 20 "installing the base packages"
+# (dbus-x11: only the desktop needs it)
+X11=dbus-x11
+[ "$SERVER" = 0 ] || X11=
 apt_try $APT install --no-install-recommends openssh-server sudo cryptsetup cryptsetup-bin e2fsprogs util-linux psmisc \
-	bash curl ca-certificates gnupg python3 python3-pip python3-venv git nano htop zip unzip iproute2 dbus-x11
+	bash curl ca-certificates gnupg python3 python3-pip python3-venv git nano htop zip unzip iproute2 $X11
 # Ubuntu 25.10 and newer use sudo-rs; the classic sudo (sudo.ws) is still there. The mini-PC's sudo rules
 # (sudoers-fc) are made and checked for the classic one, so use it where both exist.
 if [ -x /usr/bin/sudo.ws ]; then
@@ -171,6 +179,9 @@ if [ -x /usr/bin/sudo.ws ]; then
 fi
 echo "sudo: $(sudo -V 2>/dev/null | head -n 1)"
 
+if [ "$SERVER" = 1 ]; then
+	step 35 "no desktop: this is Ubuntu Server"
+else
 step 35 "installing the desktop"
 # Ubuntu's own look on every version: the Yaru theme, icons and mouse pointer, the Ubuntu font and wallpaper, a black
 # top bar with the clock in the middle and a dock on the left (only what this Ubuntu has; the rest falls back).
@@ -431,6 +442,7 @@ cat > /etc/firefox/policies/policies.json <<'EOF'
   }
 }
 EOF
+fi
 
 step 58 "removing what a mini-PC does not need"
 $APT purge snapd lxd-installer unattended-upgrades 2>/dev/null || true
@@ -454,7 +466,7 @@ install -m 0755 "$SRC/fc-lock" /usr/local/sbin/fc-lock
 install -m 0755 "$SRC/fc-setpass" /usr/local/sbin/fc-setpass
 install -m 0755 "$SRC/fc-seed-apply" /usr/local/sbin/fc-seed-apply
 install -m 0755 "$SRC/fc-swap" /usr/local/sbin/fc-swap
-install -m 0755 "$SRC/fc-desktop" /usr/local/bin/fc-desktop
+[ "$SERVER" = 1 ] || install -m 0755 "$SRC/fc-desktop" /usr/local/bin/fc-desktop
 install -m 0644 "$SRC/fc-init.service" /etc/systemd/system/fc-init.service
 install -m 0644 "$SRC/fc-swap.service" /etc/systemd/system/fc-swap.service
 install -m 0644 "$SRC/sshd_config" /etc/ssh/sshd_config
@@ -486,6 +498,9 @@ The internet comes from YOUR computer (the FastCompute app), not the host's.
 
 EOF
 chmod -x /etc/update-motd.d/* 2>/dev/null || true
+if [ "$SERVER" = 1 ]; then
+	sed -i 's/(Ubuntu)\./(Ubuntu Server: no desktop, just this terminal)./' /etc/motd
+fi
 
 step 70 "configuring services"
 systemctl disable ssh.socket 2>/dev/null || true
@@ -524,11 +539,18 @@ printf 'fc-check-12345\n' | /usr/local/sbin/fc-setpass >/dev/null
 printf 'fc-check-12345\n' | su -s /bin/sh fc -c 'sudo -S -k -p "" true' >/dev/null 2>&1 || { echo "sudo did not take the renter's password"; exit 1; }
 echo 'fc:*' | chpasswd -e
 modprobe dm_crypt
+if [ "$SERVER" = 1 ]; then
+	# A Server has no desktop at all.
+	for c in Xvnc startxfce4 firefox fc-desktop; do
+		if command -v "$c" >/dev/null; then echo "Ubuntu Server must have no desktop, but $c is there"; exit 1; fi
+	done
+else
 command -v Xvnc >/dev/null
 command -v startxfce4 >/dev/null
 command -v firefox >/dev/null
 command -v exo-open >/dev/null
 [ -s /etc/xdg/xfce4/xfconf/xfce-perchannel-xml/xfce4-panel.xml ]
+fi
 
 step 85 "cleaning up"
 # Every mini-PC generates its own SSH host key on first boot.

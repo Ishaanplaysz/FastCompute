@@ -1,0 +1,50 @@
+# FastCompute Ubuntu Desktop (engine/vm/guest-ubuntu-desktop): GNOME's defaults for a rented PC. Ubuntu's look stays
+# as it is; the renter can change all of these in Settings. (":ubuntu" = the same for Ubuntu's own session, whose
+# settings come first there.)
+
+# No screen lock (it would ask for a password the renter may not have set yet) and no blank screen or sleep.
+[org.gnome.desktop.screensaver]
+lock-enabled=false
+idle-activation-enabled=false
+
+[org.gnome.desktop.screensaver:ubuntu]
+lock-enabled=false
+idle-activation-enabled=false
+
+[org.gnome.desktop.session]
+idle-delay=uint32 0
+
+[org.gnome.desktop.session:ubuntu]
+idle-delay=uint32 0
+
+[org.gnome.settings-daemon.plugins.power]
+sleep-inactive-ac-type='nothing'
+sleep-inactive-battery-type='nothing'
+idle-dim=false
+
+# No animations or blinking cursor: less to redraw, so the remote screen feels quicker.
+[org.gnome.desktop.interface]
+enable-animations=false
+cursor-blink=false
+
+[org.gnome.desktop.interface:ubuntu]
+enable-animations=false
+cursor-blink=false
+
+# No crash or usage reports.
+[org.gnome.desktop.privacy]
+report-technical-problems=false
+send-software-usage-stats=false
+
+# The mini-PC reaches the internet only through the renter's own connection (127.0.0.1:3128, engine/vm/guest/proxy.sh).
+[org.gnome.system.proxy]
+mode='manual'
+ignore-hosts=['localhost', '127.0.0.0/8', '::1']
+
+[org.gnome.system.proxy.http]
+host='127.0.0.1'
+port=3128
+
+[org.gnome.system.proxy.https]
+host='127.0.0.1'
+port=3128

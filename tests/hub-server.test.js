@@ -102,6 +102,12 @@ const until = async (fn, ms, what) => {
   }
 };
 
+// hub v15: the free 200 credits come once the Terms are agreed.
+async function agreeTerms(token) {
+  const r = await post('/rest/v1/rpc/accept_terms', { p_version: '0.1.4', p_age_group: 'adult' }, bearer(token));
+  assert.equal(r.status, 200, r.text);
+}
+
 test('dev sign-in over HTTP gives a Supabase-style session for 30 days; the same name is the same person', async () => {
   const before = Math.floor(Date.now() / 1000);
   const s = await devLogin('Hana');
@@ -115,8 +121,10 @@ test('dev sign-in over HTTP gives a Supabase-style session for 30 days; the same
   const again = await devLogin('  hana ');
   assert.equal(again.user.id, s.user.id);
   assert.notEqual(again.access_token, s.access_token, 'every sign-in is its own session');
-  // hub v14: the free 200 credits come with the PC's scrambled code (once per PC)
+  // hub v14: the free 200 credits come with the PC's scrambled code (once per PC); v15: once the Terms are agreed
   const pc = { p_pc_code: crypto.createHash('sha256').update('hub-server-test-pc:hana').digest('hex') };
+  assert.equal((await post('/rest/v1/rpc/ensure_profile', pc, bearer(s.access_token))).status, 200);
+  await agreeTerms(s.access_token);
   for (const token of [s.access_token, again.access_token]) {
     const p = await post('/rest/v1/rpc/ensure_profile', pc, bearer(token));
     assert.equal(p.status, 200, p.text);
@@ -242,6 +250,7 @@ test('signed-in functions need a live session, and a wrong token is never treate
 test('unknown functions, internal helpers, admin tools and unknown argument names are a 404 PGRST202, like PostgREST', async () => {
   const s = await devLogin('Pat');
   await post('/rest/v1/rpc/ensure_profile', { p_pc_code: crypto.createHash('sha256').update('hub-server-test-pc:pat').digest('hex') }, bearer(s.access_token));
+  await agreeTerms(s.access_token);
   for (const fn of ['no_such_function', '_me', '_pay', 'admin_ban_account', 'admin_unban_ip']) {
     const r = await post(`/rest/v1/rpc/${fn}`, {}, bearer(s.access_token));
     assert.equal(r.status, 404, fn);

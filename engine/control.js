@@ -1,23 +1,36 @@
 'use strict';
 // Local control server: lets the `fc` command line and tests drive a running engine.
-// HTTP on 127.0.0.1 only, with a random bearer token saved in the profile folder (only this Windows
-// user can read it). Same methods as the app window (contract allowlist); events come as Server-Sent Events.
+// On Windows it is HTTP over a named pipe (\\.\pipe\fastcompute-<profile>-<random>), not a TCP port: a program running
+// with low rights (QEMU runs a mini-PC with low rights, engine/vm/lowrights.js) can still READ control.json and open
+// 127.0.0.1 ports, but Windows does not let it write to a pipe a normal program made, so it can not call this server.
+// Elsewhere (developer machines) HTTP on 127.0.0.1 with a Host check against DNS-rebinding pages.
+// A random bearer token is saved with it in control.json in the profile folder ({ pipe, token, pid }; older apps wrote
+// { port, token, pid } and clients still understand that). Same methods as the app window (contract allowlist); events
+// come as Server-Sent Events.
 const crypto = require('node:crypto');
 const http = require('node:http');
+const path = require('node:path');
 const { METHOD_NAMES, EVENT_NAMES } = require('../app/shared/contract');
 const { writeJson } = require('./util');
 
 const MAX_BODY = 8 << 20;
 const ALLOWED = new Set(METHOD_NAMES);
 
-function startControlServer({ engine, file, log = () => {} }) {
+// A new name every start; the profile name only makes it easier to recognise.
+function pipeName(file) {
+  const profile = path.basename(path.dirname(file)).replace(/[^A-Za-z0-9_-]/g, '').slice(0, 40) || 'app';
+  return `\\\\.\\pipe\\fastcompute-${profile}-${crypto.randomBytes(16).toString('hex')}`;
+}
+
+function startControlServer({ engine, file, log = () => {}, usePipe = process.platform === 'win32' }) {
   const token = crypto.randomBytes(24).toString('base64url');
   const clients = new Set();
+  const pipe = usePipe ? pipeName(file) : null;
   let port = 0;
 
   const server = http.createServer((req, res) => {
-    // Host check stops DNS-rebinding pages; the token stops everything else.
-    if (req.headers.host !== `127.0.0.1:${port}` || req.headers.authorization !== `Bearer ${token}`) {
+    // Host check (TCP only) stops DNS-rebinding pages; the token stops everything else. Web pages can't open a pipe.
+    if ((!pipe && req.headers.host !== `127.0.0.1:${port}`) || req.headers.authorization !== `Bearer ${token}`) {
       res.writeHead(403).end();
       return;
     }
@@ -72,12 +85,21 @@ function startControlServer({ engine, file, log = () => {} }) {
 
   const ready = new Promise((resolve, reject) => {
     server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      port = server.address().port;
-      writeJson(file, { port, token, pid: process.pid });
-      log(`control server on 127.0.0.1:${port}`);
-      resolve({ port, token });
-    });
+    const listening = () => {
+      let where;
+      if (pipe) {
+        where = { pipe };
+        log(`control server on ${pipe}`);
+      } else {
+        port = server.address().port;
+        where = { port };
+        log(`control server on 127.0.0.1:${port}`);
+      }
+      writeJson(file, { ...where, token, pid: process.pid });
+      resolve({ ...where, token });
+    };
+    if (pipe) server.listen(pipe, listening);
+    else server.listen(0, '127.0.0.1', listening);
   });
 
   return {

@@ -16,9 +16,10 @@ test.before(async () => {
 });
 
 // A callback like Google sends it: parameters in alphabetical order, then signature and key_id.
-function callback({ user = crypto.randomUUID(), tx = crypto.randomBytes(16).toString('hex'), keyId = KEY_ID, key = privateKey, extra = '' } = {}) {
-  const query = `ad_network=5450213213286189855&ad_unit=1234567890&custom_data=hello%20there&reward_amount=50&reward_item=credits`
-    + `&timestamp=1765100000000&transaction_id=${tx}${user ? `&user_id=${user}` : ''}${extra}`;
+function callback({ user = crypto.randomUUID(), tx = crypto.randomBytes(16).toString('hex'), keyId = KEY_ID, key = privateKey, extra = '',
+  unit = '3943036744', amount = 50, item = 'credits' } = {}) {
+  const query = `ad_network=5450213213286189855&ad_unit=${encodeURIComponent(unit)}&custom_data=hello%20there&reward_amount=${amount}`
+    + `&reward_item=${item}&timestamp=1765100000000&transaction_id=${tx}${user ? `&user_id=${user}` : ''}${extra}`;
   const sig = b64url(crypto.sign('sha256', Buffer.from(query), key));
   return { url: `https://hub.example/functions/v1/admob-ssv?${query}&signature=${sig}&key_id=${keyId}`, query, sig, user, tx };
 }
@@ -51,7 +52,20 @@ test('a Google-signed callback is passed to the hub once, with the transaction a
   const res = await ssv.handle(get(cb.url), { keys: ssv.keyStore(fetchFn), rpc });
   assert.equal(res.status, 200);
   assert.deepEqual(await res.json(), { status: 'allowed' });
-  assert.deepEqual(calls, [{ fn: 'ssv_ad_reward', args: { p_transaction: cb.tx, p_user: cb.user, p_ad_unit: '1234567890' } }]);
+  assert.deepEqual(calls, [{ fn: 'ssv_ad_reward', args: { p_transaction: cb.tx, p_user: cb.user, p_ad_unit: '3943036744' } }]);
+});
+
+test("Google-signed callbacks for someone else's ad unit or another reward are refused and pay nothing", async () => {
+  const keys = ssv.keyStore(fakeKeys().fetchFn);
+  const { rpc, calls } = fakeRpc();
+  const status = async (opts) => (await ssv.handle(get(callback(opts).url), { keys, rpc })).status;
+  assert.equal(await status({ unit: '1234567890' }), 400, 'another ad unit (anyone can point theirs here)');
+  assert.equal(await status({ unit: 'ca-app-pub-1111111111111111/3943036744x' }), 400);
+  assert.equal(await status({ amount: 5000 }), 400, 'another reward amount');
+  assert.equal(await status({ item: 'coins' }), 400, 'another reward item');
+  assert.equal(calls.length, 0);
+  assert.equal(await status({ unit: 'ca-app-pub-5413014537901773/3943036744', item: 'Credits' }), 200, 'our full ad unit id');
+  assert.equal(calls.length, 1);
 });
 
 test('changed, unsigned or wrongly signed callbacks are refused and pay nothing', async () => {
@@ -84,7 +98,7 @@ test("AdMob's console test callback (no FastCompute user) is answered OK but pay
   const { fetchFn } = fakeKeys();
   const { rpc, calls } = fakeRpc();
   const keys = ssv.keyStore(fetchFn);
-  const noUser = await ssv.handle(get(callback({ user: null }).url), { keys, rpc });
+  const noUser = await ssv.handle(get(callback({ user: null, unit: '1234567890', amount: 1, item: 'Reward' }).url), { keys, rpc });
   assert.equal(noUser.status, 200);
   assert.deepEqual(await noUser.json(), { status: 'ignored' });
   assert.equal((await ssv.handle(get(callback({ user: '1234567' }).url), { keys, rpc })).status, 200);
@@ -136,16 +150,19 @@ test('end to end on the local hub: a verified callback pays 50 credits once, a r
   const db = await HubDb.open();
   try {
     const uid = await db.upsertUser({ provider: 'dev', sub: 'ssv-e2e', email: 'ssv-e2e@local.test', meta: { full_name: 'ssv' } });
-    await db.call(uid, 'ensure_profile', { p_pc_code: crypto.createHash('sha256').update('ssv-e2e-pc').digest('hex') }); // 200 free credits
+    await db.call(uid, 'ensure_profile', { p_pc_code: crypto.createHash('sha256').update('ssv-e2e-pc').digest('hex') });
     await db.call(uid, 'accept_terms', { p_version: '0.1.0', p_age_group: 'adult' });
+    // (the phone app asks ad_status before every ad: that says its version and internet address for the callback)
+    await db.call(uid, 'ad_status', {}, { 'x-forwarded-for': '203.0.113.9' });
     const rpc = async (fn, args) => (await db.query(`select ${fn}($1, $2::uuid, $3) as j`, [args.p_transaction, args.p_user, args.p_ad_unit])).rows[0].j;
     const keys = ssv.keyStore(fakeKeys().fetchFn);
     const credits = async () => Number((await db.query('select credits_micro from profiles where id = $1', [uid])).rows[0].credits_micro) / 1e6;
+    const before = await credits();  // the free 200 depends on the gift rules, not on ads
     const cb = callback({ user: uid });
     assert.deepEqual(await (await ssv.handle(get(cb.url), { keys, rpc })).json(), { status: 'allowed' });
-    assert.equal(await credits(), 250);
+    assert.equal(await credits(), before + 50);
     assert.deepEqual(await (await ssv.handle(get(cb.url), { keys, rpc })).json(), { status: 'duplicate' });
-    assert.equal(await credits(), 250);
+    assert.equal(await credits(), before + 50);
   } finally {
     await db.close();
   }

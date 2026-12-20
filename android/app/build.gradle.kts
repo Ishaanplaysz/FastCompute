@@ -41,12 +41,14 @@ val googleClient = if (providers.gradleProperty("fastcompute.noGoogleClient").is
 // -Pfastcompute.store=play builds the phone app for an app store (Google Play, Samsung, Xiaomi). App stores install the updates,
 // so the app's own updater and its permission to install apps are left out (src/store/AndroidManifest.xml), and
 // "Update now" opens the store. Without it, this is the GitHub build, which updates itself.
+val consentTest: String? = providers.gradleProperty("fastcompute.consentTest").orNull
+    ?.also { require(it in setOf("eea", "us", "other")) { "fastcompute.consentTest must be eea, us or other" } }
 val storeName: String? = providers.gradleProperty("fastcompute.store").orNull
     ?.also { require(Regex("^[a-z]{2,20}$").matches(it)) { "fastcompute.store must be a short lowercase name, for example getapps" } }
 
-// The app version: a.b.c.d -> versionCode a*1000000 + b*10000 + c*100 + d (0.0.1.7 -> 107).
-val appVersion = "0.0.2.0"
-fun versionCodeOf(v: String): Int = v.split('.').map { it.toInt() }.let { (a, b, c, d) -> a * 1_000_000 + b * 10_000 + c * 100 + d }
+// Shared with scripts/release.js. A desktop patch must not change any of these values.
+val mobileRelease = JsonSlurper().parse(rootProject.file("release.json")) as Map<*, *>
+val hubVersion = mobileRelease["hubVersion"] as String
 
 // Release signing: only when %LOCALAPPDATA%\FastCompute\release-keys\android-signing.properties exists (keys
 // storeFile, storePassword, keyAlias, keyPassword). That file is never committed, and the passwords are never printed.
@@ -64,8 +66,10 @@ android {
         applicationId = "com.fastcompute.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = versionCodeOf(appVersion)
-        versionName = appVersion
+        versionCode = mobileRelease["versionCode"] as Int
+        versionName = mobileRelease["version"] as String
+        buildConfigField("String", "HUB_VERSION", javaString(hubVersion))
+        manifestPlaceholders["hubVersion"] = hubVersion
 
         buildConfigField("String", "GOOGLE_CLIENT_ID", javaString(googleClient?.first ?: ""))
         buildConfigField("String", "GOOGLE_CLIENT_SECRET", javaString(googleClient?.second ?: ""))
@@ -74,6 +78,11 @@ android {
         // Google's official AdMob TEST ids: debug builds (emulator, tests) never show real ads.
         manifestPlaceholders["admobAppId"] = "ca-app-pub-3940256099942544~3347511713"
         buildConfigField("String", "ADMOB_REWARDED_UNIT_ID", javaString("ca-app-pub-3940256099942544/5224354917"))
+        // Debug builds only: -Pfastcompute.consentTest=eea (or us, other) makes Google's consent form act as if the
+        // phone were there. Emulators are test devices already; a real phone also needs
+        // -Pfastcompute.consentTestDevice=<hashed id from logcat>. Release builds ignore both (ConsentManager.kt).
+        buildConfigField("String", "CONSENT_TEST_GEOGRAPHY", javaString(consentTest ?: ""))
+        buildConfigField("String", "CONSENT_TEST_DEVICE", javaString(providers.gradleProperty("fastcompute.consentTestDevice").orNull ?: ""))
     }
 
     signingConfigs {
@@ -96,6 +105,9 @@ android {
             // The real AdMob app and its rewarded ad unit "Get credits" (50 credits); see ADMOB.md.
             manifestPlaceholders["admobAppId"] = "ca-app-pub-5413014537901773~6555602698"
             buildConfigField("String", "ADMOB_REWARDED_UNIT_ID", javaString("ca-app-pub-5413014537901773/3943036744"))
+            // Never test the consent form in a release build.
+            buildConfigField("String", "CONSENT_TEST_GEOGRAPHY", javaString(""))
+            buildConfigField("String", "CONSENT_TEST_DEVICE", javaString(""))
         }
     }
 
@@ -156,6 +168,8 @@ dependencies {
     implementation(libs.lifecycle.viewmodel.compose)
     implementation(libs.browser)
     implementation(libs.play.services.ads)
+    // Google's consent form (EEA, UK, Switzerland) before any ad: see ads/ConsentManager.kt and ADMOB.md.
+    implementation(libs.user.messaging.platform)
     implementation(libs.coroutines.android)
     debugImplementation(libs.compose.ui.tooling)
 

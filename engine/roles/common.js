@@ -32,7 +32,88 @@ function friendly(err) {
   if (/ECONNREFUSED|ECONNRESET|EPIPE|connection closed|socket hang up/i.test(msg)) return 'The host is not reachable right now. Trying again…';
   if (/timed out|did not answer|ETIMEDOUT|TTL expired|host unreachable/i.test(msg)) return 'The host is taking a while to answer. Trying again…';
   if (/wrong computer|identity check/i.test(msg)) return 'Safety check failed: that is not the right host.';
-  return msg;
+  return oneLine(msg);
+}
+
+// One line of plain text (no control or direction characters), at most `max` characters: for the log and the screen.
+const oneLine = (s, max = 300) => String(s).replace(/[\x00-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069]+/g, ' ')
+  .replace(/ {2,}/g, ' ').trim().slice(0, max);
+
+// A host is not trusted, so what it answers is shown in the app's own words: a known text (from host.js, this and
+// older versions; tests/secure-channel.test.js checks host.js against this list) stays, anything else becomes one of
+// these two. The host's own words only go to the log, so a bad host can't put its own message in front of the renter.
+const HOST_SAID_NO = "The host's PC said no. Try another PC.";
+const HOST_NOT_READY = "Still getting ready on the host's PC…"; // (it said "try again soon")
+const HOST_TEXTS = new Set([
+  // engine/roles/host.js serve() and switchToSmallLinux()
+  'This PC is closing FastCompute. Try again in a moment.',
+  'The mini-PC needs your key first.',
+  'This mini-PC is being removed.',
+  'Your mini-PC is still starting…',
+  'Your mini-PC is not started yet.',
+  'This host can only switch to the small Linux.',
+  'Your mini-PC is not made yet. Try again in a moment.',
+  'Ubuntu is already starting, so it can not switch now.',
+  'Storage is not available on this host right now.',
+  'The GPU is not available on this host right now.',
+  // vmEntry()
+  'That is not a valid key.',
+  'This host does not know that kind of PC.',
+  // what the mini-PC is doing (setVm(), and the systems the host gets ready)
+  'Getting the mini-PC ready…',
+  'Preparing mini-PCs (one time, a few minutes)…',
+  'Starting the mini-PC…',
+  'Starting the mini-PC from its backup…',
+  'Restarting the mini-PC…',
+  'Running',
+  'The mini-PC keeps stopping.',
+  'The mini-PC program on this PC stopped while starting. It tries again by itself, or pick another PC.',
+  'This PC could not get Ubuntu ready. Use Alpine instead, or pick another PC.',
+  'Mini-PCs need a 64-bit Intel or AMD processor. This PC can still rent computers and share storage.',
+]);
+// ...and the ones with numbers or an Ubuntu's name in them (nothing else can be in these).
+const UBUNTU_WORDS = String.raw`(?:the Ubuntu(?: \d{2}\.\d{2})? desktop|Ubuntu \d{2}\.\d{2}(?: Server| Desktop)?)`;
+const HOST_PATTERNS = [
+  new RegExp(String.raw`^Getting ${UBUNTU_WORDS} ready \(one time(?:, \d{1,3}%)?\)…$`),
+  new RegExp(String.raw`^Not enough free disk space for ${UBUNTU_WORDS} \(needs \d{1,4}(?:\.\d{1,3})? GB\)\.$`),
+  /^The Ubuntu desktop needs at least \d{1,3} GB of RAM\.$/,
+];
+
+/** A host's answer (its "no", or what its mini-PC is doing) in the app's words. retry: it said "try again soon". */
+function hostText(words, retry = false) {
+  const t = typeof words === 'string' ? words : '';
+  if (HOST_TEXTS.has(t) || HOST_PATTERNS.some((re) => re.test(t))) return t;
+  // "Could not get ready: <why its setup failed>. FastCompute tries again by itself later.": without the why
+  if (/^Could not get ready: [^]+\. FastCompute tries again by itself later\.$/.test(t)) return 'Could not get ready. FastCompute tries again by itself later.';
+  return retry ? HOST_NOT_READY : HOST_SAID_NO;
+}
+
+// The host's "no" in the tunnel's first step (host.js authorize(); net/secure-channel.js "host refused: <why>").
+const REFUSED = {
+  'unknown request': 'This host has an older FastCompute.',
+  'unknown rental': "The host doesn't know this rental yet.",
+  'not your rental': 'This rental is not yours.',
+  'this computer is only the backup for that rental': 'This PC is only the backup for this rental.',
+  'the host has not said yes yet': 'The host has not said yes yet.',
+  'this rental has ended': 'This rental has ended.',
+  'wrong kind of rental': 'This host has a different kind of rental for you.',
+  'this rental moved to another host': 'This rental moved to another PC.',
+  // a backup host's "no" (host to host)
+  'this computer is not the backup host for that rental': 'This PC is not the backup for this rental.',
+  'only the main host can send backups': 'Only the main PC can send backups.',
+  'this backup is out of date': 'This backup is out of date.',
+};
+const refusedText = (why) => (Object.prototype.hasOwnProperty.call(REFUSED, why) ? REFUSED[why] : null);
+
+// "host refused: <why>" in the app's words; err.refusal: which "no" it was (e.g. 'unknown request': an older host).
+function refusal(engine, e) {
+  const m = /^host refused: ([^]*)$/.exec(String(e?.message || ''));
+  if (!m) return e;
+  const text = refusedText(m[1]);
+  if (!text) engine.log(`the host said no: ${oneLine(m[1])}`);
+  const err = new Error(text || HOST_SAID_NO);
+  if (text) err.refusal = m[1];
+  return err;
 }
 
 // What a renter sees when the only way to a host (no Tor address yet) can't be used.
@@ -92,7 +173,7 @@ async function openTunnel(engine, contact, purpose, statusTimeoutMs = 120000) {
     });
   } catch (e) {
     socket.destroy();
-    throw e;
+    throw refusal(engine, e);
   }
   stream.on('error', (e) => engine.log(`tunnel: ${e.message}`));
   let status;
@@ -104,7 +185,8 @@ async function openTunnel(engine, contact, purpose, statusTimeoutMs = 120000) {
   }
   if (!status.ok) {
     stream.destroy();
-    const err = new Error(status.message || 'The host said no.');
+    const err = new Error(hostText(status.message, !!status.retry));
+    if (status.message && err.message !== status.message) engine.log(`the host said: ${oneLine(status.message)}`);
     err.retry = !!status.retry;
     throw err;
   }
@@ -130,4 +212,6 @@ async function openTunnel(engine, contact, purpose, statusTimeoutMs = 120000) {
   return stream;
 }
 
-module.exports = { ENDED, PART_KINDS, shareOfRental, round2, uiSpec, friendly, openTunnel };
+module.exports = {
+  ENDED, PART_KINDS, shareOfRental, round2, uiSpec, friendly, openTunnel, oneLine, hostText, refusedText, HOST_SAID_NO, HOST_NOT_READY,
+};

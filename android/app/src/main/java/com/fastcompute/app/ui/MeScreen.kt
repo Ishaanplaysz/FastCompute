@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -154,9 +155,10 @@ fun MeScreen(vm: AppViewModel, openDeveloper: (() -> Unit)?, openHistory: () -> 
             item {
                 NavGroup {
                     TermsRow(vm.termsVersion, profile?.termsAcceptedAt, openTerms)
+                    PrivacyChoicesRow(vm)
                     NavRow("Help", "Questions and answers, report a problem, write to us", R.drawable.ic_help, "open_help", openHelp)
                     NavRow("Open-source licenses", "The programs FastCompute is built with", R.drawable.ic_code, "open_licenses", openLicenses)
-                    NavRow("Delete my account", "How to delete your account and its data", R.drawable.ic_delete, "open_delete_account", { openDeleteAccount(context, vm.supportEmail) })
+                    NavRow("Delete my account", "How to delete your account and its data", R.drawable.ic_delete, "open_delete_account", { openDeleteAccount(context, vm.supportEmail) }, iconColor = Fc.Danger)
                 }
             }
             item {
@@ -175,7 +177,7 @@ fun MeScreen(vm: AppViewModel, openDeveloper: (() -> Unit)?, openHistory: () -> 
         AlertDialog(
             modifier = DialogTags,
             onDismissRequest = { confirmSignOut = null },
-            containerColor = Fc.Surface,
+            containerColor = Fc.Raised,
             titleContentColor = Fc.Text,
             textContentColor = Fc.Muted,
             shape = Corners.Dialog,
@@ -188,7 +190,7 @@ fun MeScreen(vm: AppViewModel, openDeveloper: (() -> Unit)?, openHistory: () -> 
                         if (vm.current?.key == signingOut.key) vm.signOut()
                     },
                     modifier = Modifier.heightIn(min = 48.dp).semantics { testTagsAsResourceId = true }.testTag("confirm_sign_out"),
-                ) { Text("Sign out", color = Fc.Danger, style = MaterialTheme.typography.labelLarge) }
+                ) { Text("Sign out", color = Fc.DangerText, style = MaterialTheme.typography.labelLarge) }
             },
             dismissButton = {
                 TextButton(
@@ -206,7 +208,7 @@ fun MeScreen(vm: AppViewModel, openDeveloper: (() -> Unit)?, openHistory: () -> 
         AlertDialog(
             modifier = DialogTags,
             onDismissRequest = { confirmRemove = null },
-            containerColor = Fc.Surface,
+            containerColor = Fc.Raised,
             titleContentColor = Fc.Text,
             textContentColor = Fc.Muted,
             shape = Corners.Dialog,
@@ -220,7 +222,7 @@ fun MeScreen(vm: AppViewModel, openDeveloper: (() -> Unit)?, openHistory: () -> 
                     },
                     // A dialog is its own window: its test tags need their own switch.
                     modifier = Modifier.heightIn(min = 48.dp).semantics { testTagsAsResourceId = true }.testTag("confirm_remove"),
-                ) { Text("Remove", color = Fc.Danger, style = MaterialTheme.typography.labelLarge) }
+                ) { Text("Remove", color = Fc.DangerText, style = MaterialTheme.typography.labelLarge) }
             },
             dismissButton = {
                 TextButton(
@@ -236,7 +238,7 @@ fun MeScreen(vm: AppViewModel, openDeveloper: (() -> Unit)?, openHistory: () -> 
 private fun ProfileCard(current: Account?, profile: Profile?) {
     val name = profile?.name?.takeIf { it.isNotBlank() } ?: current?.displayName
     val email = profile?.email ?: current?.email
-    FcCard(Modifier.testTag("profile_card")) {
+    FcCard(Modifier.testTag("profile_card"), wash = Fc.Accent) {
         Row(Modifier.semantics(mergeDescendants = true) {}, verticalAlignment = Alignment.CenterVertically) {
             Avatar(profile?.avatarUrl ?: current?.avatarUrl, name)
             Spacer(Modifier.width(14.dp))
@@ -464,6 +466,7 @@ private fun AccountRow(account: Account, usingNow: Boolean, enabled: Boolean, on
             .heightIn(min = 60.dp)
             .clip(Corners.Control)
             .background(if (usingNow) Fc.Control else Fc.Background)
+            .border(1.dp, if (usingNow) Fc.Accent.copy(alpha = 0.5f) else Fc.Border.copy(alpha = 0.7f), Corners.Control)
             .clickable(enabled = enabled && !usingNow, role = Role.Button, onClick = onClick)
             .padding(start = 10.dp, end = 4.dp, top = Gap.Small, bottom = Gap.Small)
             .testTag(if (usingNow) "account_current" else "account_row"),

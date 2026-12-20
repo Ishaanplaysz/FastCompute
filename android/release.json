@@ -1,0 +1,6 @@
+{
+  "version": "0.2.0",
+  "versionCode": 20000,
+  "hubVersion": "0.0.2.1",
+  "notes": "Phone updates now follow major PC releases. Smaller PC updates do not need a new phone app."
+}

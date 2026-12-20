@@ -29,7 +29,8 @@ flowchart LR
 * **Hub**: only a bank and a notice board: accounts, credits, offers and rentals (and the short setup messages that
   start a direct line). Your files and your work never go through it. Billing is by actual usage: the host reports
   what the mini-PC really used every minute and the hub moves the credits (+25% to the backup host when you pick a
-  backup). Storage is the exception: it is paid once per GB when you store.
+  backup). Billing starts at Ready or 15 minutes after the host first reports the PC running, whichever is earlier.
+  Storage is prepaid per copy for 30 days (hub v15+).
 * **Mini-PC**: when you assemble a computer, the host's app starts a small Linux virtual machine (QEMU + Windows
   Hypervisor Platform) just for you. It can't see the host's files or home network. Its internet is **yours**:
   it goes out through a filtering proxy on YOUR PC (and through Tor in private mode, so websites never learn your
@@ -51,6 +52,15 @@ flowchart LR
   ready (24.04: hub v12 `desktop_state` "building"; 26.04 and 26.10: hub v13 `desktops`): they watch it, free until
   it starts, and can switch to Alpine (`system` request) or cancel.
   `node scripts\dev.mjs node scripts\build-ubuntu-image.js [--os ubuntu|ubuntu2604|ubuntu2610]` builds one by hand.
+  Full Ubuntu 26.04 and 26.10 use GNOME over FreeRDP inside Xvnc. The renter sends the current `fc-desktop`
+  to the guest's user cache over SSH so existing images follow screen changes too. In Full Screen the controls
+  slide down from the top center without resizing Ubuntu. For a local regression, point `FASTCOMPUTE_IMAGES`
+  at an isolated copy of the verified base, light and full images, then run
+  `node scripts\dev.mjs node scripts\desktop-fullscreen-smoke.js --out <shots> --restart` (optionally
+  `--app <installed resources\app>` or `--os ubuntu2610`). This checks GNOME, Xvnc, FreeRDP and the clock
+  and wallpaper in three consecutive captures of the window, including the edges. Leave `--scale` unset
+  to check the native monitor bounds; forcing a scale tests the viewport only. `--app` runs the installed
+  files under the development Electron runner, not the locked Windows executable.
   Windows is not offered (its license does not allow renting it out).
 * **Renter login (sudo)**: the renter is the admin of their own mini-PC. Every rental gets a new password for the
   user `fc`: the renter's app makes it and sets it over SSH (inside the encrypted tunnel) with the guest helper
@@ -70,27 +80,40 @@ flowchart LR
   the mini-PC's own folder (or an image build's folder) are labelled Low, so even if someone broke out of a mini-PC
   into QEMU, it could not change files outside that folder, Windows settings or the host's other programs. Finished
   images are packed straight into the normal images folder (a file moved out of a Low folder keeps its label).
-  If labelling fails, QEMU runs as before (logged); `FASTCOMPUTE_QEMU_LOWRIGHTS=0` turns it off.
+  If a label can't be set, that mini-PC does not start (the host and the renter see a short reason, the log has the
+  details): never back to normal rights, and the folders QEMU writes are never relabelled with `/T` (only a folder's
+  own label, set while it has none; the disks one by one). The installed app also starts only the QEMU it shipped
+  (its SHA-256 in the tamper lock's list, checked before every start and once QEMU runs). Only a dev copy can turn
+  low rights off (`FASTCOMPUTE_QEMU_LOWRIGHTS=0`).
+* **Tamper lock** (V0.0.2.1, `app/guard`): the installed app won't open when its files were changed. FastCompute.exe
+  checks `resources\app.asar` (the start file and the list of every shipped file) before it runs it; the lock then
+  checks every file the app loads or shows, and every file in the background, and only accepts changed files that a
+  signed hotfix names. See [RELEASING.md](RELEASING.md#tamper-lock).
 * **Private disk**: your files live on a LUKS-encrypted disk inside the mini-PC. The key is made on your PC and
   never leaves it, so the host only ever stores scrambled data.
-* **Storage**: files are cut into chunks, encrypted on your PC (AES-256-GCM) and kept on 2 hosts. Hosts only see
-  random-looking blobs, never names or contents, and never run them. With **Keep my files**, your computer's
-  files stay in your storage while the computer is off; if no storage host is online, they wait on your own PC.
+* **Storage**: uploaded files are cut into chunks, encrypted on your PC (AES-256-GCM) and stored on the available
+  hosts. `rent.quoteStorage` shows one or two offers, selected host first. `create_storage_rentals` buys those
+  exact copies in one transaction or none. Waiting requests require a fresh review. **Keep my files** keeps rented
+  storage, not the PC disk, after stopping the PC. Download files before stopping each copy in My stuff.
 * **GPU**: hosts run WebGPU jobs in a locked-down GPU window with no internet, with limits on size and time: the
   built-in fractal and speed test (**Try a GPU** in My stuff) and, since V0.0.2.0, your own programs from inside your
   rented computer. A rented computer (the mini-PC) has no graphics card of its own. Inside it, the address
   `gpu.fastcompute.internal` reaches your own FastCompute app through the computer's private link (the same one it
   uses for internet), and the app sends the job, encrypted, to the PC with the rented graphics card.
-  `curl gpu.fastcompute.internal` shows which graphics card the computer can use and how,
-  `curl gpu.fastcompute.internal/speedtest` runs the speed test and
-  `curl gpu.fastcompute.internal/fractal -o fractal.png` draws a fractal. For your own programs:
+  `curl gpu.fastcompute.internal` shows which graphics card the computer can use and how. Jobs that cost credits are
+  POSTs with the headers `X-FastCompute-GPU: 1` and `Content-Type: application/json` and no `Origin`, so a web page in
+  the computer's browser can't start them:
+  `curl -X POST -H 'X-FastCompute-GPU: 1' -H 'Content-Type: application/json' gpu.fastcompute.internal/speedtest` runs
+  the speed test, and the same with `/fractal -o fractal.png` draws a fractal. For your own programs:
   `curl -O gpu.fastcompute.internal/fcgpu.py`, then `python3 fcgpu.py --help`, or in Python
   `import fcgpu; out = fcgpu.run(code, workgroups=..., buffers=[...])`. It runs WGSL compute programs (WGSL is the
   WebGPU shader language): up to 8 buffers, 32 MB in total and 60 seconds per job. It is for maths-type GPU jobs:
   games, Blender, CUDA, PyTorch and other normal apps don't see a graphics card. You pay only for the GPU-seconds
-  your jobs use (like the **Try a GPU** demos), at the host's price per GPU minute. The graphics card must be rented
-  (in the cart with the PC, then **Assemble**, or on the Rent page); without one, the address says so. If one
-  renter's jobs freeze the graphics card 3 times in 30 minutes, that renter's jobs are refused for 30 minutes.
+  your jobs use (like the **Try a GPU** demos), at the host's price per GPU minute. A computer only uses a graphics
+  card built into it (in the cart with the PC, then **Assemble**); without one, the address says so. The mini-PC's host
+  controls the computer, so the app also runs one job at a time per computer and at most one GPU-hour per hour for each
+  of its graphics cards (engine/vm/gpu-api.js). If one renter's jobs freeze the graphics card 3 times in 30 minutes,
+  that renter's jobs are refused for 30 minutes.
 * **Backup host**: the host copies your (still locked) private disk to a standby host every 10 minutes. If the
   host disappears for 2.5 minutes, the standby boots your mini-PC from that copy and your app reconnects by itself.
   The standby rotates every 30 minutes. Backup hosts earn +25% (in credits) and +0.25 Bonus hour for every full
@@ -165,7 +188,8 @@ you pay (the platform fee is 50%). Ads go straight to you, with no fee. (Cash cr
 
 * **Prices:** hosts pick their own prices. Every price is at most **100 credits** per unit (per core per hour,
   per GB of memory per hour, per GB of disk per day, per GB of internet, per GPU minute and per GB of storage).
-  Storage is paid **once** per GB when you store (2 credits per GB at first), not every day.
+  Storage (default 2 credits/GB) is prepaid at purchase and renews every 30 days per copy. The hub checks the
+  combined cost of upcoming renewals in the last three days. Existing v10-v14 purchases never renew.
 * **Ad safety (hub v9, v14):** only the hub decides when an ad pays. 12 ads in a row with almost exactly the same
   time between them, or answering "Still here?" faster than a person can (0.7 seconds), looks like a bot or
   auto-clicker. The 1st strike pauses ads for 6 hours, the 2nd blocks the account for 90 days, the 3rd for good. A

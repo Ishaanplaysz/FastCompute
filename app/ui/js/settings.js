@@ -8,6 +8,15 @@
   // A username: 3-20 letters, numbers or _ (the engine and the hub check it too, and that it is free).
   const NAME_RULE = /^[A-Za-z0-9_]{3,20}$/;
 
+  // A long folder path wraps after a \ or / (between two folder names) instead of in the middle of a name. <wbr> adds
+  // no characters, so the path still reads and copies exactly as it is.
+  function setPathText(el, text) {
+    const t = String(text || '');
+    if (el.textContent === t) return;
+    const parts = t.split(/(?<=[\\/])/);
+    el.replaceChildren(...parts.flatMap((p, i) => (i ? [document.createElement('wbr'), p] : [p])));
+  }
+
   // A card: its heading (with a small icon), then the controls.
   function section(title, icon, ...children) {
     return h('section', { class: 'settings-section' },
@@ -304,7 +313,7 @@
       speedBox.dataset.mode = !known ? 'unknown' : fast ? 'fast' : rebootNeeded ? 'reboot' : 'slow';
 
       const folder = (s.sharing && s.sharing.storage && s.sharing.storage.folder) || '';
-      setText(folderPath, folder || 'Not chosen yet');
+      setPathText(folderPath, folder || 'Not chosen yet');
       folderPath.title = folder;
 
       const version = s.app && s.app.version ? String(s.app.version).replace(/^v/i, '') : '';

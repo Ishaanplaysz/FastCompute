@@ -1,0 +1,3 @@
+# FastCompute Ubuntu Desktop: fc-desktop starts and stops the renter's GNOME session without a password.
+# (sudoers: the last matching line wins, and this file comes after /etc/sudoers.d/fc.)
+fc ALL=(root) NOPASSWD: /usr/local/sbin/fc-gnome-session

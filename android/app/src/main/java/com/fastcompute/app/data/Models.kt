@@ -187,7 +187,7 @@ data class Offer(
     val host: String?,
     val online: Boolean?,
     val available: Map<String, Double>,
-    /** Prices in micro-credits per unit, e.g. {cpu_core_h, ram_gb_h, disk_gb_day} | {gb} (paid once; older hubs {gb_day}) | {gpu_min}. */
+    /** Prices in micro-credits per unit: {cpu_core_h, ram_gb_h, disk_gb_day} | {gb} (30 days on hub v15+) | {gpu_min}. */
     val prices: Map<String, Double>,
     /** Micro-credits per hour for the smallest rental (minipc) or the whole offer. */
     val estPerHour: Long?,

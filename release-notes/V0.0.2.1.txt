@@ -1,0 +1,80 @@
+FastCompute V0.0.2.1 (Alpha)
+
+This is an early test version. If something goes wrong, choose
+Help > Report a problem.
+
+What is new:
+
+- Pick Ubuntu Desktop or Server on supported hosts. Server gives you
+  a terminal with just 1 GB of memory. The light desktop needs 2 GB.
+  The full Ubuntu Desktop needs 4 GB and a host with the 26.04 or 26.10
+  image ready.
+- "Why are you renting this?": when you rent a whole PC, the app asks what
+  it is for: AI, gaming, video or 3D, or general. You can skip it. We only
+  use the answers to count what people use FastCompute for, and the host
+  never sees yours.
+- My stuff > VM Backup History shows when your computer moved to a
+  backup PC and whether it kept its disk. Copies aren't listed as moves.
+- Phone version 0.2.0 follows major PC updates, not every PC patch.
+
+Safer and fairer:
+
+- FastCompute now checks its own files. If someone changed them, it does
+  not open: download it again from the FastCompute website.
+- You only pay for a rented computer once it is ready, or at the latest
+  15 minutes after the host first reports it running. A PC not ready
+  stops after 45 minutes. After 2 in a day, wait 24 hours for a new one.
+- Backups cost 25% extra on the PC after the first confirmed backup.
+  Older hosts may charge from the time a backup host is assigned.
+- Rented graphics cards: your app now also counts the GPU-seconds your
+  jobs used, and you pay for the smaller of the two counts. If the
+  host's count is over 3 minutes higher, the rental stops.
+- Storage shows each host and the total due now and every 30 days.
+  Low-credit warnings count copies due together. With Keep my files on,
+  cancelling the PC does not stop renewals. Download files first, then
+  stop each copy in My stuff. Older one-time purchases do not renew.
+- Windows 11 Pro bonus: share your graphics card from Windows 11 Pro and
+  you keep 60% of what renters pay for it (others keep 50%).
+- At most 3 computers starting and 8 running at the same time per
+  account.
+- The free 200 credits now come right after you agree to the Terms. If
+  many new accounts get them on the same internet connection in one day,
+  the next ones get them a day later.
+- The Trust Score only goes up from renters whose accounts are at least 7
+  days old and are not your own other accounts.
+- Usernames that look official (like "FastCompute", "admin" or "support")
+  can't be used any more.
+- Phone ads: up to 48 a day per account, and "Still here?" may come
+  sooner.
+- Private mode ("Hide my IP") never falls back to a direct line any more.
+- More programs in a rented PC can get online, including git and pip.
+  Some traffic is blocked. In My stuff you can turn internet off for a
+  computer and see how much data it used.
+- Sharing a mini-PC now needs Windows Hypervisor Platform: the Share page
+  shows how to turn it on.
+- Better protection for local app controls.
+- New Terms (version 0.1.5): FastCompute is for people who are 13 or
+  older. In some countries the phone app first asks for your consent for
+  ads; you can change your answer in Me, then Privacy choices. The app
+  asks you to agree when you sign in.
+
+Fixed:
+
+- Full Screen resizes Ubuntu itself. Move to the top center to
+  exit. The viewer loads while Ubuntu starts.
+- The desktop retries dropped connections. Direct connections send
+  mouse movements sooner.
+- The first backup waits for the disk to finish unlocking.
+- Loading bars no longer flicker with "reduce motion" on.
+
+V0.0.2.0 keeps working. From now on the newest two versions can rent and
+share; older ones can still open, show your wallet and update.
+
+A safety note:
+
+We built in as much safety as we could: locked mini-PCs, encrypted
+connections and rules against cheating. But no app can promise to be 100%
+safe, and FastCompute can not guarantee it either. Only share what you are
+okay with sharing, and never keep important or secret files on a rented PC.
+
+Your sign-in, settings and mini-PCs stay safe when you update.

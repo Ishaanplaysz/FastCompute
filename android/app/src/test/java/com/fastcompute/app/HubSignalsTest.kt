@@ -4,6 +4,7 @@ import com.fastcompute.app.data.Account
 import com.fastcompute.app.data.AccountStore
 import com.fastcompute.app.data.AdState
 import com.fastcompute.app.data.BlockedException
+import com.fastcompute.app.data.ConnectionCheck
 import com.fastcompute.app.data.HubClient
 import com.fastcompute.app.data.HubConfig
 import com.fastcompute.app.data.HubException
@@ -11,6 +12,7 @@ import com.fastcompute.app.data.HubNeedsUpdateException
 import com.fastcompute.app.data.HubOfflineException
 import com.fastcompute.app.data.HubStatus
 import com.fastcompute.app.data.OutOfSupportException
+import com.fastcompute.app.data.TooOldToRentShareException
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.After
@@ -92,12 +94,14 @@ class HubSignalsTest {
     private val client = HubClient({ HubConfig(hub.url, "test-key", true) }, store)
     private val statuses = CopyOnWriteArrayList<HubStatus>()
     private val outOfSupport = CopyOnWriteArrayList<OutOfSupportException>()
+    private val tooOld = CopyOnWriteArrayList<TooOldToRentShareException>()
     private val blocked = CopyOnWriteArrayList<BlockedException>()
     private val alice = store.upsert(Account(hub.url, "alice", "acc-alice", "ref-alice", System.currentTimeMillis() + 3_600_000, name = "Alice"), makeCurrent = true)
 
     init {
         client.onStatus = { statuses.add(it) }
         client.onOutOfSupport = { outOfSupport.add(it) }
+        client.onTooOldToRentShare = { tooOld.add(it) }
         client.onBlocked = { blocked.add(it) }
     }
 
@@ -121,7 +125,7 @@ class HubSignalsTest {
         assertEquals("0.0.1.3", info.min)
         val (signedIn, signedOut) = hub.requests.toList()
         for (r in listOf(signedIn, signedOut)) {
-            assertEquals(BuildConfig.VERSION_NAME, r.headers["x-fastcompute-version"])
+            assertEquals(BuildConfig.HUB_VERSION, r.headers["x-fastcompute-version"])
             assertEquals("phone", r.headers["x-fastcompute-platform"])
             assertEquals("test-key", r.headers["apikey"])
         }
@@ -130,6 +134,31 @@ class HubSignalsTest {
         assertEquals("/rest/v1/rpc/hub_info", signedOut.path)
         assertNull(signedOut.headers["authorization"])
         assertEquals("{}", signedOut.body)
+    }
+
+    @Test
+    fun connectionCheckUsesCompatibilityForBothMinimumsAndDoesNotAdvertiseAPcPatch() {
+        val parts = BuildConfig.HUB_VERSION.split('.')
+        val next = (parts.dropLast(1) + (parts.last().toInt() + 1).toString()).joinToString(".")
+        fun checkHub(min: String, active: String): ConnectionCheck.Step {
+            hub.answers["/rest/v1/rpc/hub_info"] = 200 to """{"hub":15,"latest":"$next","min":"$min","active_min":"$active"}"""
+            return ConnectionCheck.hub(hub.url, "test-key")
+        }
+        val normal = checkHub(BuildConfig.HUB_VERSION, BuildConfig.HUB_VERSION)
+        val request = hub.requests.single()
+        assertEquals(BuildConfig.HUB_VERSION, request.headers["x-fastcompute-version"])
+        assertEquals("phone", request.headers["x-fastcompute-platform"])
+        assertTrue(normal.ok)
+        assertFalse(normal.detail.contains(next))
+        assertFalse(normal.detail.contains("view only"))
+        val viewOnly = checkHub(BuildConfig.HUB_VERSION, next)
+        assertTrue(viewOnly.ok)
+        assertTrue(viewOnly.detail.contains("view only"))
+        assertFalse(viewOnly.detail.contains(next))
+        val unsupported = checkHub(next, next)
+        assertFalse(unsupported.ok)
+        assertTrue(unsupported.detail.contains("Android V${BuildConfig.VERSION_NAME}"))
+        assertFalse(unsupported.detail.contains(next))
     }
 
     @Test
@@ -156,14 +185,42 @@ class HubSignalsTest {
     }
 
     @Test
-    fun outOfSupportStopsTheAppWithTheHubsWords() = runBlocking {
+    fun outOfSupportKeepsTheHubsWordsForDiagnosticsOnly() = runBlocking {
         val words = "This version of FastCompute (V0.0.1.2) is out of support. Please update to the newest version (V0.0.1.4) to keep using FastCompute."
         hub.answers["/rest/v1/rpc/account_overview"] = 403 to JSONObject().put("code", "42501").put("message", words).put("hint", "out_of_support").toString()
         val e = failure("account_overview")
         assertTrue(e is OutOfSupportException)
-        assertEquals(words, e.message)
-        assertEquals(listOf(words), outOfSupport.map { it.message })
+        assertEquals(words, (e as OutOfSupportException).detail)
+        assertEquals(OutOfSupportException.phoneMessage, e.message)
+        assertEquals(listOf(e), outOfSupport.toList())
         assertTrue(blocked.isEmpty())
+    }
+
+    @Test
+    fun tooOldToRentShareIsToldButTheRestKeepsWorking() = runBlocking {
+        val words = "This version of FastCompute (V0.0.2.0) can't rent or share any more. Please update to V0.0.2.1 to rent and share again."
+        val adWords = "This version of FastCompute (V0.0.2.0) can't rent, share or earn credits from ads any more. Please update to V0.0.2.1 to use them again."
+        // The real hub (PostgREST) passes the hint on; a hub that drops hints still says the words.
+        hub.answers["/rest/v1/rpc/answer_rental_request"] = 403 to
+            JSONObject().put("code", "42501").put("message", words).put("hint", "too_old_to_rent_share").toString()
+        hub.answers["/rest/v1/rpc/create_rental"] = 400 to JSONObject().put("code", "P0001").put("message", words).put("hint", JSONObject.NULL).toString()
+        hub.answers["/rest/v1/rpc/claim_ad_reward"] = 400 to
+            JSONObject().put("code", "P0001").put("message", adWords).put("hint", "too_old_to_rent_share").toString()
+        hub.answers["/rest/v1/rpc/ad_keep_going"] = 400 to JSONObject().put("code", "P0001").put("message", adWords).toString()
+        val said = mapOf("answer_rental_request" to words, "create_rental" to words, "claim_ad_reward" to adWords, "ad_keep_going" to adWords)
+        for ((fn, text) in said) {
+            val e = failure(fn)
+            assertTrue("$fn: ${e.javaClass.simpleName}", e is TooOldToRentShareException)
+            assertEquals(text, e.message)
+        }
+        assertEquals(said.values.toList(), tooOld.map { it.message })
+        assertEquals(HubStatus.Working, statuses.last())
+        // Not out of support, not a ban, not a sign-out: the account stays and the other calls still work.
+        assertTrue(outOfSupport.isEmpty())
+        assertTrue(blocked.isEmpty())
+        assertEquals(alice.key, store.current(hub.url)?.key)
+        hub.answers["/rest/v1/rpc/account_overview"] = 200 to """{"profile":{"id":"alice"}}"""
+        assertTrue(client.rpc("account_overview") is JSONObject)
     }
 
     @Test

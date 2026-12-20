@@ -93,17 +93,25 @@
   const rulesBody = (legal) => promiseBody(legal.rulesTitle, legal.rulesText, 'rules-text', 'The FastCompute rules');
   const hostBody = (legal) => promiseBody(legal.hostTitle, legal.hostText, 'host-text', 'Rules for sharing this PC');
 
-  // The two age choices (none picked at first).
+  // The age choices (none picked at first). "I am under 13" can't agree: FastCompute is for 13 and older, and the
+  // hub only knows the two other answers. onPick(null) then.
   function ageChoices(onPick) {
+    const note = h('p', { class: 'dialog-text terms-under13', id: 'terms-age-under13-note', text: 'Sorry, FastCompute is only for people who are 13 or older. You can\'t make an account yet.' });
+    note.hidden = true;
     const make = (value, id, text) => {
       const input = h('input', { class: 'os-input', type: 'radio', name: 'terms-age', id, value });
-      input.addEventListener('change', () => onPick(value));
+      input.addEventListener('change', () => {
+        note.hidden = value !== 'under13';
+        onPick(value === 'under13' ? null : value);
+      });
       return h('label', { class: 'os-choice terms-choice', htmlFor: id }, input, h('span', { class: 'os-texts' }, h('span', { class: 'terms-choice-text', text })));
     };
     return h('fieldset', { class: 'os-row terms-choices', id: 'terms-age' },
       h('legend', { class: 'sr-only', text: 'Your age' }),
       make('adult', 'terms-age-adult', 'I am 18 or older. I agree to the Terms and the Privacy Notice.'),
-      make('minor_with_parent', 'terms-age-minor', 'I am under 18. My parent or guardian read this with me and agrees for me.'));
+      make('minor_with_parent', 'terms-age-minor', 'I am 13 to 17. My parent or guardian read this with me and agrees for me.'),
+      make('under13', 'terms-age-under13', 'I am under 13.'),
+      note);
   }
 
   function termsBody(legal, version, intro, choices) {
@@ -126,7 +134,7 @@
       let agree = null;
       const choices = ageChoices((v) => {
         age = v;
-        if (agree) agree.disabled = false;
+        if (agree) agree.disabled = !v;
       });
       const d = FC.dialog({
         title: 'Terms and Privacy',
@@ -165,7 +173,7 @@
     let agree = null;
     const choices = ageChoices((v) => {
       age = v;
-      if (agree) agree.disabled = false;
+      if (agree) agree.disabled = !v;
     });
     const d = FC.dialog({
       title: 'Terms and Privacy',
@@ -239,13 +247,14 @@
   };
 
   // Before every PC start. Resolves the rules version, or null for Cancel.
-  FC.askRules = async function () {
+  FC.askRules = async function (charges = []) {
     const legal = await loadOrSay();
     if (!legal) return null;
     const version = String(legal.rulesVersion || legalState().rulesVersion || '');
     const d = FC.dialog({
       title: legal.rulesTitle || 'Before you start: the FastCompute rules',
-      body: rulesBody(legal),
+      body: [charges.length ? h('div', { class: 'estimate', id: 'checkout-summary' },
+        ...charges.map((text) => h('div', { text }))) : null, rulesBody(legal)],
       className: 'dialog-small dialog-rules',
       actions: [
         { label: 'Cancel', kind: 'soft', value: false, id: 'btn-rules-cancel' },

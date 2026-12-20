@@ -1,0 +1,56 @@
+#cloud-config
+# FastCompute Ubuntu Desktop 26.04 image, step 1 of 2 (engine/vm/ubuntu-desktop-iso.js): the official desktop ISO is
+# booted with "autoinstall" on its kernel command line; its live system's cloud-init reads this file from the
+# "cidata" disk and Ubuntu's own desktop installer installs the default selection ("Ubuntu Desktop", the one the
+# installer offers first) on the empty disk, then powers off. Step 2 is provision-desktop.sh (fc-build.service).
+# The host shows the installer's progress from the "FCI:<step>:<bytes on the new disk>" lines on the serial console.
+bootcmd:
+  # No login prompt on the console: it would hang up the console the progress lines are written to.
+  - [systemctl, mask, --now, serial-getty@ttyS0.service]
+  # Every 2 seconds: the installer's current step and how many bytes the new disk holds ("live" until the installer
+  # starts; it is a snap, so it waits for the live system's snaps to be ready).
+  - [systemd-run, --unit=fc-install-report, --no-block, --collect, /bin/sh, -c, 'while :; do s=$(grep -oE "start: subiquity/Install/install/[^ :]+" /var/log/installer/subiquity-server-debug.log 2>/dev/null | tail -n 1 | sed -E "s#.*/(stage-[a-z]+).*#\1#; s#^start: subiquity/Install/install/([a-z_]+(/[a-z_]+)?).*#\1#"); u=$(df -B1 --output=used /target 2>/dev/null | tail -n 1 | tr -dc 0-9); echo "FCI:${s:-live}:${u:-0}" > /dev/ttyS0; sleep 2; done']
+autoinstall:
+  version: 1
+  interactive-sections: []
+  source:
+    # The installer's default ("Default selection"). "ubuntu-desktop" is the "Extended selection" (Office, more apps).
+    id: ubuntu-desktop-minimal
+    search_drivers: false
+  locale: en_US.UTF-8
+  keyboard:
+    layout: us
+  timezone: Etc/UTC
+  identity:
+    hostname: minipc
+    realname: FastCompute
+    username: fc
+    # A random password nobody knows (it was thrown away). Step 2 removes it: the renter's password is set for each
+    # rental by fc-setpass, and SSH never takes passwords.
+    password: '$6$QmvSeUNk3BspJHoj$EBGshY1V2KTqb8g5Wgp7vgcD9FozPjbuLTbFWYSgh3mkBU5I9rVHIzkJuwUGsic1Fu2LSw44H/eRtlefJwzQ50'
+  ssh:
+    install-server: true
+    allow-pw: false
+  storage:
+    layout:
+      name: direct
+    swap:
+      size: 0
+  codecs:
+    install: false
+  drivers:
+    install: false
+  updates: security
+  shutdown: poweroff
+  late-commands:
+    - sh -c 'systemctl stop fc-install-report; echo FCI:late:0 > /dev/ttyS0'
+    # Step 2 runs at the first start (fc-build.service, from the "fcbuild" disk the host attaches then).
+    - sh -c 'mkdir -p /run/fcsrc && { mount -o ro LABEL=cidata /run/fcsrc || mount -o ro LABEL=CIDATA /run/fcsrc; } && install -m 0644 /run/fcsrc/fc-build.service /target/etc/systemd/system/fc-build.service && install -m 0644 /run/fcsrc/grub-fastcompute.cfg /target/etc/default/grub.d/zz-fastcompute.cfg; rc=$?; umount /run/fcsrc; exit $rc'
+    - curtin in-target --target=/target -- systemctl enable fc-build.service
+    # A mini-PC has no screen: no login screen at start (GNOME starts when the renter opens the desktop).
+    - curtin in-target --target=/target -- systemctl set-default multi-user.target
+    - curtin in-target --target=/target -- systemctl mask serial-getty@ttyS0.service
+    - curtin in-target --target=/target -- update-grub
+    - echo FCI-DONE > /dev/ttyS0
+  error-commands:
+    - sh -c '{ echo "FCI-ERROR:the Ubuntu installer stopped with an error"; tail -n 60 /var/log/installer/subiquity-server-debug.log; tail -n 40 /var/log/curtin/install.log; } > /dev/ttyS0 2>&1'

@@ -36,8 +36,10 @@ sends Cash-credit arguments), and with a v4 hub without Bonus hours (it hides th
 
 **Terms and Privacy**: the first sign-in (and **Add another account**) shows the Terms first: the full text of
 `legal/terms.txt` (the same file the PC shows, bundled as `assets/terms.txt`; the version comes from its
-`Version 0.1.0` line) and two choices, none picked at first: "I am 18 or older. I agree to the Terms and the
-Privacy Notice." or "I am under 18. My parent or guardian read this with me and agrees for me." **Agree and
+`Version ...` line) and three choices, none picked at first, the same as the PC app: "I am 18 or older. I agree to
+the Terms and the Privacy Notice.", "I am 13 to 17. My parent or guardian read this with me and agrees for me." or
+"I am under 13." "I am under 13" shows "Sorry, FastCompute is only for people who are 13 or older. You can't make an
+account yet." and **Agree** stays off (the hub only knows the other two answers). **Agree and
 continue** opens Google; right after the sign-in the app calls `accept_terms` (version, `adult` or
 `minor_with_parent`, `phone`). A signed-in account that has not agreed to this version (`terms_version` in its
 profile) sees the Terms in front of everything, with **Agree** and **Sign out**. Me > **Terms and Privacy** shows
@@ -78,7 +80,7 @@ $env:JAVA_HOME = 'C:\Program Files\Android\Android Studio\jbr'
 The SDK location comes from `android/local.properties` (`sdk.dir=...`, not committed; Android Studio
 writes it) or the `ANDROID_HOME` environment variable.
 
-Because this repository lives in OneDrive, the build writes its output to
+When building from OneDrive, Gradle writes its output to
 `%LOCALAPPDATA%\FastCompute\android-build` instead of `android\app\build` (OneDrive should not sync
 hundreds of MB of build files). The APK is then:
 
@@ -89,9 +91,10 @@ hundreds of MB of build files). The APK is then:
 Versions: Gradle 8.12.1 (wrapper, checksum pinned), Android Gradle Plugin 8.10.1, Kotlin 2.2.21,
 Compose BOM 2025.10.01, Google Mobile Ads 24.7.0, androidx.browser 1.9.0.
 
-App version: `appVersion` in `app/build.gradle.kts` (now 0.0.1.4). versionCode follows
-a.b.c.d -> a*1000000 + b*10000 + c*100 + d (0.0.1.4 = 104). Every hub call sends
-`x-fastcompute-version` and `x-fastcompute-platform: phone`.
+Outside OneDrive the output is under `android\app\build`. [release.json](release.json) supplies the phone version
+**0.2.0**, `versionCode` **20000**, phone release notes and separate hub compatibility version **0.0.2.1**.
+Every hub call, including Help's connection check, sends that four-part compatibility number as
+`x-fastcompute-version` and `x-fastcompute-platform: phone`. Notice ranges use that same compatibility number.
 
 ### Release build
 
@@ -101,6 +104,27 @@ a.b.c.d -> a*1000000 + b*10000 + c*100 + d (0.0.1.4 = 104). Every hub call sends
 unsigned. Output: `%LOCALAPPDATA%\FastCompute\android-build\app\outputs\apk\release\FastCompute-V<version>.apk`.
 Check it with `apksigner verify --print-certs <apk>` (Android SDK build-tools). Debug and release APKs
 use different keys, so one cannot update over the other.
+
+Phone updates follow major PC releases. On a PC-only patch, leave `release.json` alone and **do not rebuild or
+re-sign the APK**. The release packer verifies and reuses the last signed phone APK under the new PC tag so
+people who missed a phone release can still get it. See [the release steps](../RELEASING.md#android).
+
+### Free distribution: phones vs Amazon Fire
+
+- **Android phones — direct GitHub download.** Use the signed `assembleRelease` build above, **without**
+  `-Pfastcompute.store`. Once published, open [FastCompute Releases](https://github.com/Ishaanplaysz/FastCompute/releases/latest)
+  on the phone, choose the `FastCompute-V<phone version>.apk` asset, not the Windows installer, and open it.
+  If Android asks, allow installs for that browser or file manager just for this installation, then turn the
+  permission off again. GitHub distribution doesn't require an app-store account or listing fee.
+- **Amazon Appstore — Fire devices only, not an Android phone store.** Amazon ended its Android phone
+  Appstore in 2025. For a possible free Fire tablet listing, use the [Amazon Developer Console](https://developer.amazon.com/)
+  (free registration) and build `.\gradlew.bat :app:assembleRelease "-Pfastcompute.store=amazon"` from `android`.
+  This produces `FastCompute-V0.2.0-amazon.apk` under
+  `%LOCALAPPDATA%\FastCompute\android-build-amazon\app\outputs\apk\release` in OneDrive checkouts. Amazon,
+  not the app, would handle updates. **Fire support is unverified.** Test on the intended Fire OS hardware
+  first, especially browser sign-in, consent, rewarded ads and the update link without Google Play services.
+  Only after those checks, create a free listing for tested devices, complete Amazon's privacy, ads and
+  content disclosures and submit the store APK for review. A store build is not proof of compatibility or approval.
 
 ### Store build (Google Play and other stores)
 
@@ -119,21 +143,27 @@ provider, and "Update now" on the "Please update FastCompute" screen opens the s
 (`market://details?id=com.fastcompute.app`, or the website if no store app can open it). It uses its
 own build folder, `%LOCALAPPDATA%\FastCompute\android-build-<store>`, and makes
 `FastCompute-V<version>-<store>.apk` (in `app\outputs\apk\release`) or `app-release.aab` (in
-`app\outputs\bundle\release`). It is signed with the same release key, has the same package
-name and version, and shows the same (real) ads. Upload it to the store; the GitHub release keeps the
-normal build. Check the permissions with `aapt2 dump permissions <apk>`. Google Play: when it asks how to
-sign the app, upload our own app signing key (Play's "export and upload a key" tool), so the Play version and
-the GitHub APK have the same signature and can update each other.
+`app\outputs\bundle\release`). When signing is configured it uses the same local release key, package name,
+version and ad configuration. Check the permissions with `aapt2 dump permissions <apk>`. A store may re-sign
+the app; only builds with compatible signing certificates can update each other in place.
 
 ### Updates, notices and help
 
-- At start the app asks the hub (`hub_info`, works signed out). If this version is older than the hub's
+- At start the app asks the hub (`hub_info`, works signed out). If its compatibility version is older than the hub's
   `min` (or any call says "out of support"), only the "Please update FastCompute" screen is shown.
+- View only (hub v15): if the compatibility version is at least `min` but older than `active_min` (or a call is
+  refused with hint `too_old_to_rent_share`), everything still works except renting, sharing and ad credits. A
+  calm banner at the top of every tab says "This version can't rent, share or earn from ads any more. Update to
+  use them again." with an Update button (the checked update, the store page or the release page). Bonus-hours
+  requests can't be accepted (Yes is off; No still works, as on the hub), and "Watch an ad" and "Keep going" are
+  off (the hub pays nothing for ads from these versions). When the hub lowers `active_min` again, it all comes back.
 - The header shows a status light with a word: Working, Offline, or Updating (the hub is being updated).
-- Every 6 hours the app downloads `latest.json` and `latest.json.sig` from the GitHub release
+- Every 6 hours the direct GitHub build downloads `latest.json` and `latest.json.sig` from the GitHub release
   (`Ishaanplaysz/FastCompute`). The signature (ECDSA P-256, SHA-256) must match the public key in
   `data/Updates.kt`, or nothing is offered. The APK is offered only if its versionCode is newer and the
-  hub already knows that version; the download is checked (size and SHA-256) before Android installs it.
+  hub already knows the APK's `android.hubVersion`. The phone shows `android.version` and `android.notes`,
+  not a PC patch's version or notes. Older manifests used a shared version and notes. The signed size and
+  SHA-256 are checked before handing the APK to Android's installer; installation still needs user approval.
 - Known problems: `status/notices.json` on the main branch, checked every hour, shown as plain text
   banners that can be closed.
 - Me -> Help: questions and answers from `support/help.txt` (bundled at build time), Report a problem
@@ -191,6 +221,14 @@ asks AdMob for non-personalized ads (`npa=1` through `AdMobAdapter`), as the Ter
 "under 18 with a parent" (`age_group` `minor_with_parent`) also get `tagForUnderAgeOfConsent` and the G content
 rating; the settings follow the account in use (an ad loaded for another account is thrown away).
 
+Consent (Google UMP 4.0.0, `ads/ConsentManager.kt`): once the account is known, every app start asks Google's
+User Messaging Platform (`requestConsentInfoUpdate`, then `loadAndShowConsentFormIfRequired`), with
+`setTagForUnderAgeOfConsent` for under-18 accounts. No ad loads or shows, and `MobileAds.initialize` does not run,
+until `canRequestAds()` is true. When Google says privacy options are `REQUIRED`, Me shows a "Privacy choices" row
+(`showPrivacyOptionsForm`). The form only appears after the GDPR message is published in AdMob (`ADMOB.md`, step 6).
+To see it in a debug build: `.\gradlew.bat assembleDebug '-Pfastcompute.consentTest=eea'` (also `us` or `other`;
+a real phone also needs `'-Pfastcompute.consentTestDevice=<hashed id from logcat>'`). Release builds ignore both.
+
 Ad safety (hub v9): before an ad is shown the app asks the hub (`ad_status`) and shows the ad only when it says
 `allowed`. The Wallet shows the hub's answer in simple words: a "take a break" hint above the button, "Next ad in
 4:59", the 35-ads-in-3-hours limit with an H:MM:SS countdown, an orange warning, a red 6-hour pause ("Ads come
@@ -204,11 +242,21 @@ until the credits arrive. Without SSV the app claims with `claim_ad_reward` afte
 ## Look and feel
 
 One theme (`ui/theme/Theme.kt`): GitHub Primer dark colours, one spacing scale (4 dp steps, 16 dp page sides),
-one shape scale, one type scale with same-width digits for numbers. Every text colour was measured against its
-backgrounds (WCAG AA, 4.5:1 or more). Each tab has a top bar (title, a "Working / Offline / Updating" chip and
-Refresh) that stays put while the list scrolls; lists show grey loading cards first and friendly empty states with
-a picture and one line; buttons are at least 48 dp high and show a spinner while they work; content is at most
-640 dp wide and centered on tablets. Pictures are plain line icons drawn for FastCompute (`res/drawable/ic_*.xml`).
+one shape scale (soft 12 dp buttons, 16 dp cards, 20 dp dialogs), one type scale with same-width digits for numbers.
+Every text colour was measured against its backgrounds, soft colour washes included (WCAG AA, 4.5:1 or more). Cards
+have a thin border that is a little lighter along the top; the main card of a screen (credits, Bonus hours, the
+profile, a request) has a soft wash of its colour in one corner; main buttons are gently shaded with a faint light
+rim. Each tab has a top bar (a bold title, a "Working / Offline / Updating" chip and a round Refresh button) that stays
+put while the list scrolls; lists show grey loading cards first and friendly empty states with a picture in a soft
+blue circle and one line; buttons are at least 48 dp high (main ones 52 dp) and show a spinner while they work;
+content is at most 640 dp wide and centered on tablets. Pictures are plain line icons drawn for FastCompute
+(`res/drawable/ic_*.xml`), the tab icons too.
+
+Motion is short and calm (`Motion` in the theme): a page opened from another one slides in a little from the side
+and goes back the same way, tabs cross-fade, the History choice slides to the tapped one, bars and colours change
+smoothly, pressed buttons and cards sink in a little, and an answered request fades away. The page on its way out
+ignores taps and TalkBack. With Android's **Remove animations** setting (Accessibility) nothing moves
+(`LocalReduceMotion`); the screens simply change.
 Help > **Check my connection** tests the internet, the hub's address, the hub, Google sign-in and the sign-in
 helper on this phone, and says in simple words which part does not work (also offered under a sign-in error).
 
@@ -267,7 +315,8 @@ as"), no internet (plain message, comes back by itself), the "You're signed in!"
 page, "Add another account" with Back, and the Google sign-in plumbing up to Google's own page (wrong
 state refused, a refused code ending on "Something went wrong", Back cancels, the one-time 127.0.0.1
 listener closed afterwards), the Terms (before Google sign-in and "Add another account": version, full text,
-nothing picked, Cancel; a new account blocked until it agrees, "Sign out" there, the choice saved on the hub,
+three age choices with nothing picked, "I am under 13" with its note and Agree off, Cancel; a new account blocked until
+it agrees, "I am under 13" there only lets it sign out and sends nothing to the hub, the choice saved on the hub,
 reading them again from Me), non-personalized ads, and a small phone (360 x 640 dp) with nothing cut off. It
 also checks that no screen shows emojis or the word "Cash".
 

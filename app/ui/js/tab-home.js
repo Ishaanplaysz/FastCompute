@@ -112,7 +112,7 @@
       } catch (_) {
         // toast already shown
       } finally {
-        other.disabled = false;
+        other.disabled = other.dataset.locked === 'true'; // (Yes stays off in view only)
       }
     };
     yes.addEventListener('click', () => answer(true, yes));
@@ -124,6 +124,14 @@
   function updateRequest(el, x) {
     el.fcItem = x;
     el.dataset.rental = x.id;
+    // View only (hub v15): this version can't share any more, so Yes is off (No still works).
+    const locked = !!(FC.state && FC.state.rentShareBlocked);
+    const yes = el.fcRefs.yes;
+    if (locked || yes.dataset.locked === 'true') {
+      yes.dataset.locked = String(locked);
+      yes.disabled = locked;
+      yes.title = locked ? 'Update FastCompute to share again.' : '';
+    }
     const what = KIND_NAME[x.kind] || 'your PC';
     setText(el.fcRefs.title, `${x.renter || 'Someone'} wants to use ${what}`);
     setText(el.fcRefs.sub, [specLine(x), `Their Trust Score: ${num(x.renterTrust)}`, fmt.timeLeft(x.requestExpiresAt)]

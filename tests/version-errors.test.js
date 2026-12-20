@@ -70,6 +70,19 @@ test('an app that is too old is out of support, by the hint or by the words', ()
   assert.equal(hubError(null, words).outOfSupport, true, 'the local hub sends no hint');
   assert.equal(hubError('P0001', 'something else', 'out_of_support').outOfSupport, true);
   assert.equal(hubError('P0001', 'something else').outOfSupport, undefined);
+  assert.equal(byHint.tooOldToRentShare, undefined, 'out of support is not "view only"');
+});
+
+test('an app too old to rent or share is "view only" (hub v15), by the hint or by the words, and not out of support', () => {
+  const words = "This version of FastCompute (V0.0.2.0) can't rent or share any more. Please update to V0.0.2.1 to rent and share again.";
+  const byHint = hubError('P0001', words, 'too_old_to_rent_share');
+  assert.equal(byHint.tooOldToRentShare, true);
+  assert.equal(byHint.outOfSupport, undefined, 'no update popup: only renting and sharing stop');
+  assert.equal(byHint.message, words, "the hub's own words");
+  assert.equal(hubError(null, words).tooOldToRentShare, true, 'the words alone (no hint) say it too');
+  assert.equal(hubError(null, words.replace("can't", 'can’t')).tooOldToRentShare, true);
+  assert.equal(hubError('P0001', 'Nope.', 'too_old_to_rent_share').tooOldToRentShare, true, 'the hint alone');
+  assert.equal(hubError('P0001', 'You cannot rent from yourself.').tooOldToRentShare, undefined);
 });
 
 test('bans: a banned account and a blocked internet connection are told apart', () => {
@@ -84,7 +97,7 @@ test('bans: a banned account and a blocked internet connection are told apart', 
   const plain = hubError('P0001', 'No host has that much free right now.');
   assert.equal(plain.message, 'No host has that much free right now.');
   assert.equal(plain.code, 'P0001');
-  for (const flag of ['blocked', 'outOfSupport', 'hubOld']) assert.equal(plain[flag], undefined, flag);
+  for (const flag of ['blocked', 'outOfSupport', 'hubOld', 'tooOldToRentShare']) assert.equal(plain[flag], undefined, flag);
   assert.equal(hubError().message, 'The FastCompute hub had a problem.');
   assert.equal(hubError('P0001', '').message, 'The FastCompute hub had a problem.');
 });
@@ -96,15 +109,17 @@ test('prices go to the hub in micro-credits, between 0 and 100 credits', () => {
     { cpu_core_h: 100_000_000, ram_gb_h: 0, disk_gb_day: 0, net_gb: 0 });
   assert.deepEqual(pricesToMicro('minipc', { cpuCoreHour: 2 }), { cpu_core_h: 2_000_000 }, 'prices not given are not sent');
   assert.deepEqual(pricesToMicro('minipc', { gpuMinute: 1, storageGb: 1 }), {}, 'another kind\'s prices are ignored');
-  // storage: per GB, paid once (hub v10 'gb'), plus a per-GB-day price (a tenth) for hubs older than v10
+  // Per GB per 30 days (once on v10-v14), plus a daily price for hubs older than v10.
   assert.deepEqual(pricesToMicro('storage', { storageGb: 2 }), { gb: 2_000_000, gb_day: 200_000 });
   assert.deepEqual(pricesToMicro('gpu', { gpuMinute: 0.1 }), { gpu_min: 100_000 });
   assert.deepEqual(pricesToMicro('gpu', undefined), {});
 });
 
-test('prices and sizes from the hub are shown in credits (to the cent) and camelCase', () => {
+test('hub prices preserve microcredits for checkout and sizes use camelCase', () => {
   assert.deepEqual(pricesFromMicro('minipc', { cpu_core_h: 1_234_567, ram_gb_h: 500_000, disk_gb_day: 200_000, net_gb: 5_000 }),
-    { cpuCoreHour: 1.23, ramGbHour: 0.5, diskGbDay: 0.2, netGb: 0.01 });
+    { cpuCoreHour: 1.234567, ramGbHour: 0.5, diskGbDay: 0.2, netGb: 0.005 });
+  assert.equal(pricesFromMicro('storage', { gb: 5_000 }).storageGb * 1000, 5, 'rounding the unit rate to a cent would double this quote');
+  assert.deepEqual(pricesToMicro('gpu', pricesFromMicro('gpu', { gpu_min: 1_234 })), { gpu_min: 1_234 });
   assert.deepEqual(pricesFromMicro('gpu', { gpu_min: 100_000 }), { gpuMinute: 0.1 });
   assert.deepEqual(pricesFromMicro('storage', {}), { storageGb: 0 });
   assert.deepEqual(pricesFromMicro('storage', { gb: 3_000_000, gb_day: 300_000 }), { storageGb: 3 });

@@ -5,12 +5,13 @@
 // Closing this window never stops the computer.
 // While the host is still getting Ubuntu ready (one time), the window shows THAT first: "Getting Ubuntu ready" with the
 // host's real progress (it moves every second: MB downloaded, parts installed), its screen, and two ways out:
-// "Use Alpine instead (starts now)" and "Cancel (free)".
+// "Use Alpine instead (starts now)" and "Cancel computer".
 (function () {
   const { h, setText, show, num, ui } = FC;
   const rentalId = new URLSearchParams(location.search).get('id') || '';
-  // 'ubuntu' = Ubuntu 24.04, 'ubuntu2604' = Ubuntu 26.04, 'ubuntu2610' = Ubuntu 26.10 (FC.osName); every Ubuntu is a desktop.
-  const osNameOf = (os) => FC.osName(os) || '';
+  // 'ubuntu' = Ubuntu 24.04, 'ubuntu2604' = Ubuntu 26.04, 'ubuntu2610' = Ubuntu 26.10 (FC.osName); every Ubuntu is a
+  // desktop, except a Server (edition 'server', V0.0.2.1: "Ubuntu 26.04 Server").
+  const osNameOf = (os, edition) => FC.osName(os, edition) || '';
   // Rough seconds left when each step starts (not used while Ubuntu gets ready: that shows the real numbers).
   const TYPICAL = {
     small: { asking: 45, disk: 40, booting: 25, connecting: 5 },
@@ -36,6 +37,7 @@
   let opening = false;
   let callFailures = 0;
   let cancelled = false;
+  let storageOnStop = null;
 
   function build() {
     const root = document.getElementById('boot');
@@ -52,7 +54,7 @@
     }, r.fill);
     r.eta = h('p', { class: 'boot-eta', id: 'boot-eta', aria: { live: 'polite' } });
     r.detail = h('p', { class: 'boot-detail', id: 'boot-detail', hidden: true });
-    r.free = h('p', { class: 'boot-free', id: 'boot-free', text: "Free until it's ready: your credits only start when your computer is on." });
+    r.free = h('p', { class: 'boot-free', id: 'boot-free', text: FC.pcBilling });
     // When it is ready: username fc and this computer's own password (for sudo inside it).
     r.login = ui.loginRow({ id: 'boot-login', onUse: () => stopAuto() });
     r.login.el.classList.add('boot-login');
@@ -63,7 +65,7 @@
     r.note = h('p', { class: 'boot-note', id: 'boot-note', text: 'Closing this window does not stop your computer. It keeps starting. You can open it from My stuff.' });
     r.alpine = ui.button('Use Alpine instead (starts now)', { kind: 'soft', id: 'boot-alpine', icon: 'terminal', onClick: useAlpine });
     r.alpine.hidden = true;
-    r.cancel = ui.button('Cancel (free)', { kind: 'ghost', id: 'boot-cancel', onClick: cancelComputer });
+    r.cancel = ui.button('Cancel computer', { kind: 'ghost', id: 'boot-cancel', onClick: cancelComputer });
     r.cancel.hidden = true;
     r.choices = h('div', { class: 'boot-choices', id: 'boot-choices', hidden: true }, r.alpine, r.cancel);
     r.close = ui.button('Close', { kind: 'soft', id: 'boot-close', onClick: closeWindow });
@@ -158,18 +160,18 @@
   }
 
   // The two ways out while it is not on yet: "Use Alpine instead" (only while the host gets Ubuntu ready, or could
-  // not) and "Cancel (free)" (nothing used yet).
+  // not) and "Cancel computer".
   function setActions(info) {
     show(refs.alpine, !finished && !!info.canUseAlpine);
-    show(refs.cancel, !finished && !cancelled && info.found !== false && num(info.spentCredits) === 0);
+    show(refs.cancel, !finished && !cancelled && info.found !== false);
     show(refs.choices, !refs.alpine.hidden || !refs.cancel.hidden);
   }
 
   function render(info) {
-    const osName = osNameOf(info.os);
+    const osName = osNameOf(info.os, info.edition);
     const host = info.hostName || info.host || '';
     setText(refs.sub, [osName, host ? `Runs on ${host}` : ''].filter(Boolean).join(' · '));
-    const wantIcon = FC.isDesktopOs(info.os) ? 'desktop' : 'cpu';
+    const wantIcon = FC.hasDesktop(info) ? 'desktop' : FC.isDesktopOs(info.os) ? 'server' : 'cpu';
     if (refs.icon.dataset.icon !== wantIcon) {
       refs.icon.dataset.icon = wantIcon;
       refs.icon.replaceChildren(FC.icon(wantIcon));
@@ -186,8 +188,10 @@
       renderScreen(info);
       return;
     }
+    storageOnStop = info.storageOnStop;
+    setText(refs.free, FC.pcBilling + (storageOnStop ? ' Storage is billed separately.' : ''));
     if (FAILED[info.state]) {
-      if (cancelled) done('Cancelled', 'No credits were used.');
+      if (cancelled) done('Cancelled', 'Check My stuff for any remaining rentals.');
       else fail(FAILED[info.state], info.message || 'It stopped before it was ready.');
       renderScreen(info);
       return;
@@ -231,14 +235,14 @@
       stepKey = '';
       show(refs.alpine, false);
     } catch (_) {
-      // the toast says why (an older host can't switch: Cancel is free)
+      // the toast says why
     }
   }
 
   async function cancelComputer() {
     const ok = await FC.confirm({
       title: 'Cancel this computer?',
-      text: "It's free: it is not on yet, so no credits are used.",
+      text: `The PC and its GPUs will stop. Any use so far still counts. ${FC.storageStopText(storageOnStop)}`.trim(),
       yes: 'Cancel it',
       no: 'Keep waiting',
       danger: true,
@@ -247,7 +251,7 @@
     try {
       await ui.busy(refs.cancel, () => FC.call('rental.end', { rentalId }), 'Cancelling…');
       cancelled = true;
-      done('Cancelled', 'No credits were used.');
+      done('Cancelled', storageOnStop === 'keep' ? 'Storage is still on. Stop copies in My stuff.' : 'Check Wallet for any charges.');
     } catch (_) {
       // toast already shown
     }
@@ -262,6 +266,7 @@
     setText(refs.step, title);
     setText(refs.eta, message);
     setDetail('');
+    show(refs.free, false);
     show(refs.problem, false);
     show(refs.alpine, false);
     show(refs.cancel, false);
@@ -282,8 +287,8 @@
     show(refs.alpine, false);
     show(refs.cancel, false);
     show(refs.choices, false);
-    setText(refs.free, "It's on now, so it uses your credits. Stop it in My stuff when you're done.");
-    setText(refs.note, FC.isDesktopOs(info.os) ? 'It opens as a desktop in the FastCompute window.' : 'It opens as a terminal in the FastCompute window.');
+    setText(refs.free, `It's on now, so it uses your ${info.payWith === 'cash_hours' ? 'Bonus hours' : 'credits'}. Stop it in My stuff when you're done.`);
+    setText(refs.note, FC.hasDesktop(info) ? 'It opens as a desktop in the FastCompute window.' : 'It opens as a terminal in the FastCompute window.');
     show(refs.open, true);
     const login = info.login && typeof info.login === 'object' ? info.login : null;
     refs.login.set(login, rentalId);

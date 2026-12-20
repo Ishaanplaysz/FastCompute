@@ -535,7 +535,8 @@ async function gpuParts(bob, alice) {
 async function gpuCurl(w, gpuName) {
   console.log(`=== [${stamp()}] Bob uses the graphics card from inside the mini-PC (curl gpu.fastcompute.internal)`);
   const squash = (s) => String(s).replace(/\s+/g, '').toLowerCase();
-  const speed = await termRun(w, 'curl -s gpu.fastcompute.internal/speedtest', 8, SLOW ? 300000 : 120000, 'billion\\s*math\\s*steps');
+  const speed = await termRun(w, "curl -s -X POST -H 'X-FastCompute-GPU: 1' -H 'Content-Type: application/json' gpu.fastcompute.internal/speedtest",
+    8, SLOW ? 300000 : 120000, 'billion\\s*math\\s*steps');
   if (!/billion\s*math\s*steps/i.test(speed.join(''))) throw new Error(`the speed test did not say "billion math steps": ${JSON.stringify(speed)}`);
   const info = await termRun(w, 'curl -s gpu.fastcompute.internal', 9, SLOW ? 120000 : 60000, null);
   const said = info.join('\n');

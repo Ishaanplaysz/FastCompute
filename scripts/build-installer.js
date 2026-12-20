@@ -17,10 +17,14 @@
 // Icons: assets\logos (fastcompute.ico, wizard-*.bmp) when they exist. Code signing: scripts\sign-windows.js when a
 // certificate is set up (see RELEASING.md).
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const signing = require('./sign-windows.js');
 const qemuDeps = require('./qemu-deps.js');
+const tamperLock = require('./tamper-lock.js');
+const guardCheck = require('../app/guard/check.js');
+const { UPDATE_PUBLIC_KEY_PEM } = require('../engine/update-key.js');
 
 const ROOT = path.join(__dirname, '..');
 const LOCAL = path.join(process.env.LOCALAPPDATA, 'FastCompute');
@@ -163,7 +167,7 @@ OutputBaseFilename=FastCompute-Setup-V${v}
 Compression=lzma2/fast
 SolidCompression=yes
 LZMAUseSeparateProcess=yes
-LZMANumBlockThreads=8
+LZMANumBlockThreads=1
 WizardStyle=modern
 UninstallDisplayIcon={app}\\${brand.ico ? 'FastCompute.ico' : 'FastCompute.exe'}
 UninstallDisplayName=FastCompute
@@ -273,7 +277,7 @@ function writeIss(brand, sign) {
   fs.writeFileSync(ISS, innoScript(brand, sign), 'utf8');
 }
 
-function main() {
+async function main() {
   const brand = branding();
   if (!brand.ico) console.log(`note: ${path.join(LOGOS, 'fastcompute.ico')} not found, so setup and the shortcuts use the default icons`);
   if (!brand.large.length || !brand.small.length) console.log(`note: wizard pictures missing in ${LOGOS}, so setup uses the default pictures`);
@@ -298,7 +302,10 @@ function main() {
   fs.renameSync(path.join(APP, 'electron.exe'), path.join(APP, 'FastCompute.exe'));
 
   step('app code');
-  for (const dir of ['app', 'engine', 'bin', 'hub-local', 'legal', 'support']) copyDir(path.join(ROOT, dir), path.join(RES_APP, dir), (s) => !JUNK.test(s));
+  // (app/guard is the tamper lock: it goes into resources\app.asar, not into the loose files, see "tamper lock" below)
+  const GUARD_SRC = path.join(ROOT, 'app', 'guard');
+  const notGuard = (s) => !(path.resolve(s).toLowerCase() + path.sep).startsWith(GUARD_SRC.toLowerCase() + path.sep);
+  for (const dir of ['app', 'engine', 'bin', 'hub-local', 'legal', 'support']) copyDir(path.join(ROOT, dir), path.join(RES_APP, dir), (s) => !JUNK.test(s) && notGuard(s));
   fs.mkdirSync(path.join(RES_APP, 'supabase'), { recursive: true });
   fs.copyFileSync(path.join(ROOT, 'supabase', 'setup.sql'), path.join(RES_APP, 'supabase', 'setup.sql'));
   const { devDependencies, scripts, allowScripts, ...runtimePkg } = pkg;
@@ -354,6 +361,37 @@ function main() {
   if (clientFile && fs.existsSync(clientFile)) fs.copyFileSync(clientFile, path.join(APP, 'google-client.json'));
   else console.log('  WARNING: no googleClientFile in config.json, so "Continue with Google" will not work in this build');
 
+  // Every file is in place now (only FastCompute.exe, app.asar and fc-files.txt still change, and those are not listed).
+  step('tamper lock (resources\\app.asar and FastCompute.exe)');
+  const appExe = path.join(APP, 'FastCompute.exe');
+  const manifest = { version: pkg.version, built: new Date().toISOString(), key: UPDATE_PUBLIC_KEY_PEM, files: guardCheck.hashTree(APP) };
+  const lockSrc = path.join(WORK, 'tamper-lock');
+  fs.rmSync(lockSrc, { recursive: true, force: true });
+  fs.mkdirSync(lockSrc, { recursive: true });
+  for (const f of ['guard.js', 'check.js', 'child.js']) fs.copyFileSync(path.join(GUARD_SRC, f), path.join(lockSrc, f));
+  const { name, productName, description } = pkg;
+  fs.writeFileSync(path.join(lockSrc, 'package.json'), `${JSON.stringify({ name, productName, version: pkg.version, description, main: 'guard.js' }, null, 2)}\n`);
+  fs.writeFileSync(path.join(lockSrc, 'manifest.json'), JSON.stringify(manifest));
+  const locked = await tamperLock.lockApp({ exe: appExe, srcDir: lockSrc, asarFile: path.join(APP, 'resources', 'app.asar') });
+  console.log(`  ${Object.keys(manifest.files).length} files listed; app.asar header ${locked.hash.slice(0, 16)}...; fuses ${locked.fuses.before} -> ${locked.fuses.after}`);
+  // The lock checks itself on this build: every listed file, no extra files, and FastCompute.exe starts app.asar.
+  const selfTestDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fc-self-test-'));
+  const resultFile = path.join(selfTestDir, 'result.json');
+  const env = { ...process.env, LOCALAPPDATA: selfTestDir };
+  for (const k of ['NODE_OPTIONS', 'NODE_PATH', 'ELECTRON_RUN_AS_NODE']) delete env[k];
+  const t = spawnSync(appExe, [`--fc-self-test=${resultFile}`], { env, timeout: 10 * 60_000, windowsHide: true });
+  let result = null;
+  try {
+    result = JSON.parse(fs.readFileSync(resultFile, 'utf8'));
+  } catch {
+    // checked below
+  }
+  fs.rmSync(selfTestDir, { recursive: true, force: true });
+  if (t.status !== 0 || !result || !result.ok) {
+    throw new Error(`the tamper lock self-test failed (exit ${t.status}): ${result ? guardCheck.describe(result.problems).slice(0, 2000) : 'no result'}`);
+  }
+  console.log(`  self-test: FastCompute.exe started app.asar and all ${result.files} files are as shipped (${(result.ms / 1000).toFixed(1)} s)`);
+
   step('code signing');
   if (sign) {
     signing.signFile(path.join(APP, 'FastCompute.exe'));
@@ -375,10 +413,8 @@ function main() {
 module.exports = { branding, innoScript, writeFileList, MIN_KEEP };
 
 if (require.main === module) {
-  try {
-    main();
-  } catch (e) {
+  main().catch((e) => {
     console.error(`\nFAILED: ${e.message}`);
     process.exit(1);
-  }
+  });
 }

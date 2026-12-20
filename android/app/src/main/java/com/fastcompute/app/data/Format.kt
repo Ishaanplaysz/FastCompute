@@ -151,17 +151,18 @@ object Describe {
         else -> null
     }
 
-    /** Storage: micro-credits per GB, paid once (hub v10 "gb"; older hubs only send "gb_day": 10 times that). */
+    /** The v10+ per-GB price; old offers may only have the equivalent daily price. */
     fun storagePerGbMicro(prices: Map<String, Double>): Long? =
         prices["gb"]?.toLong() ?: prices["gb_day"]?.let { (it * 10).toLong() }
 
-    /** "2 credits per GB (paid once)". */
-    fun storagePrice(perGbMicro: Long): String = "${Format.price(perGbMicro)} credits per GB (paid once)"
-
-    /** The price in credits, e.g. "from 1.5 credits per hour" or "2 credits per GB (paid once)". */
-    fun price(offer: Offer): String? {
-        // Storage is paid once per GB, never per hour.
-        if (offer.kind == Kinds.STORAGE) return storagePerGbMicro(offer.prices)?.let { storagePrice(it) }
+    fun price(offer: Offer, hubVersion: Int? = null): String? {
+        if (offer.kind == Kinds.STORAGE) {
+            if (hubVersion == null) return "Check the storage price and renewal terms on your PC"
+            if (hubVersion < 10) return offer.prices["gb_day"]?.let { "${Format.price(it.toLong())} credits per GB per day" }
+            val price = storagePerGbMicro(offer.prices) ?: return null
+            val period = if (hubVersion >= 15) "now and every 30 days" else "(paid once)"
+            return "${Format.price(price)} credits per GB per copy $period"
+        }
         val hourly = offer.estPerHour ?: perHour(offer.kind, offer.prices) ?: return null
         val from = if (offer.kind == Kinds.MINIPC) "from " else ""
         return "$from${Format.price(hourly)} credits per hour"

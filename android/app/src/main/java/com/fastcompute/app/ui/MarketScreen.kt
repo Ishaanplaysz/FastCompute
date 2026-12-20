@@ -83,15 +83,23 @@ fun MarketScreen(vm: AppViewModel, openDeveloper: (() -> Unit)?) {
 
             // Seen first: people asking to use my computer with Bonus hours (I have 10 minutes to say yes or no).
             if (requests.isNotEmpty()) {
+                val canAccept = !vm.tooOldToRentShare
                 item { SectionTitle("Requests for you (${requests.size})", Modifier.testTag("requests_title")) }
-                item { Muted("Someone wants to use your computer with Bonus hours. Say yes or no.") }
+                item {
+                    Muted(
+                        if (canAccept) "Someone wants to use your computer with Bonus hours. Say yes or no."
+                        else "Someone wants to use your computer with Bonus hours.",
+                    )
+                }
                 items(requests, key = { "req-" + it.rentalId }) { r ->
                     RequestCard(
                         r,
                         hubNow = now + vm.clockSkewMs,
                         busy = vm.actions.answering != null,
                         answeringThis = vm.actions.answering == r.rentalId,
+                        canAccept = canAccept,
                         onAnswer = { accept -> vm.answerRequest(r.rentalId, accept) },
+                        modifier = smoothItem(),
                     )
                 }
             }
@@ -99,7 +107,9 @@ fun MarketScreen(vm: AppViewModel, openDeveloper: (() -> Unit)?) {
             item { SectionTitle("Sharing now", Modifier.testTag("sharing_title")) }
             if (state.offersNeedUpdate) item { Banner("The hub needs an update to show this.", modifier = Modifier.testTag("hub_needs_update")) }
             when {
-                state.offers.isNotEmpty() -> items(state.offers, key = { "offer-" + it.offerId }) { OfferRow(it, recommended = it.offerId in recommended) }
+                state.offers.isNotEmpty() -> items(state.offers, key = { "offer-" + it.offerId }) {
+                    OfferRow(it, hubVersion = vm.hubInfo?.hub, recommended = it.offerId in recommended, modifier = smoothItem())
+                }
                 !loaded -> if (state.error == null) item { LoadingCards(count = 3) }
                 !state.offersNeedUpdate -> item {
                     EmptyState(
@@ -136,10 +146,10 @@ fun MarketScreen(vm: AppViewModel, openDeveloper: (() -> Unit)?) {
 }
 
 @Composable
-private fun OfferRow(offer: Offer, recommended: Boolean) {
+private fun OfferRow(offer: Offer, hubVersion: Int?, recommended: Boolean, modifier: Modifier = Modifier) {
     val online = offer.online != false
     // One item for TalkBack: the host, how much it is trusted, what it shares and the price.
-    FcCard(Modifier.semantics(mergeDescendants = true) {}.testTag("sharing_row")) {
+    FcCard(modifier.semantics(mergeDescendants = true) {}.testTag("sharing_row")) {
         Row(verticalAlignment = Alignment.Top) {
             IconTile(kindIcon(offer.kind), if (online) Fc.AccentText else Fc.Muted)
             Spacer(Modifier.width(Gap.Medium))
@@ -168,7 +178,7 @@ private fun OfferRow(offer: Offer, recommended: Boolean) {
                 }
                 Spacer(Modifier.height(6.dp))
                 Text(Describe.whatItIs(offer), style = MaterialTheme.typography.bodyLarge, color = Fc.Text, modifier = Modifier.testTag("sharing_what"))
-                Describe.price(offer)?.let {
+                Describe.price(offer, hubVersion)?.let {
                     Spacer(Modifier.height(2.dp))
                     Text(it, style = MaterialTheme.typography.bodyMedium, color = Fc.Muted, modifier = Modifier.testTag("sharing_price"))
                 }
@@ -182,10 +192,21 @@ private fun OfferRow(offer: Offer, recommended: Boolean) {
     }
 }
 
-/** "Renter #9C2B wants to use your computer (Host #A7F3)" with Yes / No and the time left to answer. */
+/**
+ * "Renter #9C2B wants to use your computer (Host #A7F3)" with Yes / No and the time left to answer. [canAccept] false:
+ * this app version can't share any more (view only), so Yes is off and the card says why; No still works.
+ */
 @Composable
-private fun RequestCard(r: RentalRequest, hubNow: Long, busy: Boolean, answeringThis: Boolean, onAnswer: (Boolean) -> Unit) {
-    FcCard(Modifier.testTag("request_card"), border = Fc.Warning.copy(alpha = 0.6f)) {
+private fun RequestCard(
+    r: RentalRequest,
+    hubNow: Long,
+    busy: Boolean,
+    answeringThis: Boolean,
+    canAccept: Boolean,
+    onAnswer: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    FcCard(modifier.testTag("request_card"), border = Fc.Warning.copy(alpha = 0.6f), wash = Fc.Warning) {
         Row(verticalAlignment = Alignment.Top) {
             IconTile(kindIcon(r.kind), Fc.Warning)
             Spacer(Modifier.width(Gap.Medium))
@@ -212,12 +233,16 @@ private fun RequestCard(r: RentalRequest, hubNow: Long, busy: Boolean, answering
         }
         Spacer(Modifier.height(Gap.Tiny))
         Muted("You get Trust Score, not credits.", small = true)
+        if (!canAccept) {
+            Spacer(Modifier.height(Gap.Small))
+            Text(AppViewModel.TOO_OLD_TO_ANSWER, style = MaterialTheme.typography.bodyMedium, color = Fc.AccentText, modifier = Modifier.testTag("request_too_old"))
+        }
         Spacer(Modifier.height(Gap.Medium))
         Row(horizontalArrangement = Arrangement.spacedBy(Gap.Small)) {
             PrimaryButton(
                 "Yes",
                 onClick = { onAnswer(true) },
-                enabled = !busy,
+                enabled = !busy && canAccept,
                 busy = answeringThis,
                 color = Fc.SuccessEmphasis,
                 icon = R.drawable.ic_check,

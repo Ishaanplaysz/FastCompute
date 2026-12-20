@@ -74,7 +74,7 @@ async function hostWith(bridge, options = {}) {
   const gpu = new GpuHost({ bridge, log: (m) => logs.push(m), ...options });
   const busy = [];
   gpu.on('busy', (b) => busy.push(b));
-  const { openTunnel, purposes } = await startHost((stream, purpose) => gpu.handle(stream, { rentalId: purpose.rental }));
+  const { openTunnel, purposes } = await startHost((stream, purpose) => gpu.handle(stream, { rentalId: purpose.rental, renterId: options.renterOf?.(purpose.rental) }));
   const clientLogs = [];
   return { gpu, busy, purposes, logs, clientLogs, client: new GpuClient({ openTunnel, log: (m) => clientLogs.push(m) }), openTunnel };
 }
@@ -364,6 +364,73 @@ test('three graphics card stops lock a rental out of custom jobs for 30 minutes'
   await assert.rejects(client.runJob(rental, job), (e) => e.message === GPU_STOPPED);
   stop = false;
   assert.equal((await client.runJob(rental, job)).outputs.length, 1);
+});
+
+test('the 30-minute lock follows the renter: a new rental does not start it over', async () => {
+  let now = 1000000;
+  const bridge = fakeBridge(async (job) => {
+    if (job.type !== 'custom') return { text: 'demo ok', gpuSeconds: 0.01 };
+    throw new Error(GPU_STOPPED);
+  });
+  const renters = { 'r-1': 'mia-key', 'r-3': 'mia-key', 'r-2': 'ben-key' };
+  const { gpu, client } = await hostWith(bridge, { now: () => now, renterOf: (id) => renters[id] });
+  const job = { code: WGSL, workgroups: [1], buffers: [{ size: 4 }] };
+  await assert.rejects(client.runJob(rental, job), (e) => e.message === GPU_STOPPED);
+  await assert.rejects(client.runJob(rental, job), (e) => e.message === GPU_STOPPED);
+  gpu.forget('r-1'); // her first rental ended and was settled
+  const again = { rental_id: 'r-3', epoch: 1 };
+  await assert.rejects(client.runJob(again, job), (e) => e.message === GPU_STOPPED);
+  await assert.rejects(client.runJob(again, job), /stopped this graphics card 3 times, so it will not run them for 30 more minutes/);
+  gpu.forget('r-3');
+  await assert.rejects(client.runJob(rental, job), /3 times/);
+  // another renter is not locked out for 30 minutes, only for the PC-wide 2-minute rest after 3 stops in a minute
+  const ben = { rental_id: 'r-2', epoch: 1 };
+  await assert.rejects(client.runJob(ben, job), /resting after programs stopped it, so it will not run programs for 2 more minutes/);
+  now += 2 * 60 * 1000;
+  await assert.rejects(client.runJob(ben, job), (e) => e.message === GPU_STOPPED);
+  assert.equal(bridge.jobs.length, 4);
+});
+
+test('PC-wide: stops by many renters pause custom jobs for everyone (2 min after 3 in a minute, 30 min after 5), kept on disk', async (t) => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fc-gpu-stops-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const stateFile = path.join(dir, 'gpu-stops.json');
+  let now = 5000000;
+  const bridge = fakeBridge(async (job) => {
+    if (job.type !== 'custom') return { text: 'demo ok', gpuSeconds: 0.01 };
+    throw new Error(GPU_STOPPED);
+  });
+  const job = { code: WGSL, workgroups: [1], buffers: [{ size: 4 }] };
+  const r = (name) => ({ rental_id: `r-${name}`, epoch: 1 });
+  const options = { now: () => now, renterOf: (id) => `key-${id}`, stateFile };
+  const first = await hostWith(bridge, options);
+  // three different renters (one stop each, so none of them is locked out on their own)
+  for (const name of ['a', 'b', 'c']) await assert.rejects(first.client.runJob(r(name), job), (e) => e.message === GPU_STOPPED);
+  await assert.rejects(first.client.runJob(r('d'), job), /resting after programs stopped it, so it will not run programs for 2 more minutes\./);
+  assert.equal(bridge.jobs.length, 3);
+  assert.equal((await first.client.run(r('d'), 'speedtest')).text, 'demo ok'); // demos still run
+
+  // the app restarts: the rest is still on
+  const second = await hostWith(bridge, options);
+  await assert.rejects(second.client.runJob(r('d'), job), /resting/);
+  now += 2 * 60 * 1000;
+  await assert.rejects(second.client.runJob(r('d'), job), (e) => e.message === GPU_STOPPED); // 4th stop in 30 min
+  now += 5 * 60 * 1000;
+  await assert.rejects(second.client.runJob(r('e'), job), (e) => e.message === GPU_STOPPED); // 5th: 30 minutes
+  await assert.rejects(second.client.runJob(r('f'), job), /will not run programs for 30 more minutes/);
+  now += 30 * 60 * 1000;
+  await assert.rejects(second.client.runJob(r('f'), job), (e) => e.message === GPU_STOPPED);
+  assert.equal(bridge.jobs.length, 7); // the demo + 6 custom jobs that reached the graphics card
+
+  // a broken or far-future file can't pause the GPU for longer than 30 minutes
+  fs.writeFileSync(stateFile, JSON.stringify({ stops: ['x', null, now + 1e12], pausedUntil: now + 1e12 }));
+  const third = new GpuHost({ bridge, now: () => now, stateFile });
+  assert.equal(third.hostPausedUntil, now + 30 * 60 * 1000);
+  fs.writeFileSync(stateFile, '{not json');
+  assert.equal(new GpuHost({ bridge, now: () => now, stateFile }).hostPausedUntil, 0);
 });
 
 test('the renter checks custom job answers', async () => {

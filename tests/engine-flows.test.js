@@ -11,7 +11,8 @@ const path = require('node:path');
 const { spawn } = require('node:child_process');
 
 // A fixed, made-up PC, so sharing limits are the same on every machine (and no PowerShell/QEMU probing).
-const MACHINE = { cpuModel: 'Test CPU', cores: 8, ramGb: 16, gpuName: null, gpuSupported: false, accel: 'tcg', diskFreeGb: 200 };
+const MACHINE = { cpuModel: 'Test CPU', cores: 8, ramGb: 16, gpuName: null, gpuSupported: false, accel: 'tcg', diskFreeGb: 200,
+  windowsEdition: null, windowsBuild: null, win11Pro: false };
 const machineModule = require.resolve('../engine/machine');
 require.cache[machineModule] = { id: machineModule, filename: machineModule, loaded: true, exports: {
   detectMachine: async () => ({ ...MACHINE }),
@@ -250,8 +251,8 @@ test('renting, paying and ending: the wallet adds up and no credits appear or va
   assert.equal(rental.spentCredits, 0);
   assert.equal(rita.state().user.credits, 200, 'nothing is paid up front');
 
-  // Ten minutes of use: 2 cores and 2 GB.
-  await hub.db.query("update rentals set last_report = now() - interval '600 seconds' where id = $1", [r.rentalId]);
+  // Ten minutes of use: 2 cores and 2 GB (v15: the renter's app said the mini-PC is ready ten minutes ago).
+  await hub.db.query("update rentals set last_report = now() - interval '600 seconds', ready_at = now() - interval '600 seconds' where id = $1", [r.rentalId]);
   await hub.db.call(host, 'report_usage', { p_rental: r.rentalId, p_device: hostDev, p_usage: { cpu_core_s: 1200, ram_gb_s: 1200 } });
   await rita.call('rental.end', { rentalId: r.rentalId });
   await rita.call('rental.end', { rentalId: r.rentalId }); // a double click is harmless
@@ -287,9 +288,10 @@ test('a mini-PC that moves to its backup host: every credit the renter pays reac
   const mona = await dbUser('mona');
   const monaDev = await dbDevice(mona, 'mona-pc');
   const monaOffer = await offer(mona, monaDev, { cpu_core_h: 1_000_000, ram_gb_h: 0, disk_gb_day: 0, net_gb: 0 });
-  const bart = await dbUser('bart'); // the cheapest PC online: picked as the backup host
+  const bart = await dbUser('bart'); // the most trusted PC online: picked as the backup host (v15: not by price)
   const bartDev = await dbDevice(bart, 'bart-pc');
   await offer(bart, bartDev, { cpu_core_h: 1, ram_gb_h: 1, disk_gb_day: 1, net_gb: 1 });
+  await hub.db.query('update profiles set trust_minipc = 90 where id = $1', [bart]);
   const all = async () => new Map((await hub.db.query('select id, credits_micro from profiles')).rows.map((p) => [p.id, Number(p.credits_micro)]));
   const before = await all();
   const { rows: [{ last }] } = await hub.db.query('select coalesce(max(id), 0)::bigint as last from ledger');
@@ -297,7 +299,8 @@ test('a mini-PC that moves to its backup host: every credit the renter pays reac
   const ownerOf = async (dev) => (await hub.db.query('select owner from devices where id = $1', [dev])).rows[0].owner;
   const report = async (id, seconds) => {
     const r = await row(id);
-    await hub.db.query('update rentals set last_report = now() - make_interval(secs => $2) where id = $1', [id, seconds]);
+    await hub.db.query(`update rentals set last_report = now() - make_interval(secs => $2),
+                          ready_at = least(coalesce(ready_at, now()), now() - make_interval(secs => $2)) where id = $1`, [id, seconds]);
     return hub.db.call(await ownerOf(r.host_device), 'report_usage', { p_rental: id, p_device: r.host_device, p_usage: { cpu_core_s: seconds } });
   };
 
@@ -306,6 +309,8 @@ test('a mini-PC that moves to its backup host: every credit the renter pays reac
   assert.ok(first.standby_device, 'a backup host was reserved');
   const backupOwner = await ownerOf(first.standby_device);
   assert.equal(backupOwner, bart);
+  // v15: mona's app (V0.0.2.1+) says when bart's PC saved its copy; the +25% starts only then
+  await hub.db.call(mona, 'backup_received', { p_rental: rentalId });
   await report(rentalId, 3600); // 1 core for an hour at 1 credit: 1 credit + 25% for the backup host
   assert.equal(before.get(rita.user.id) - await micro(rita.user.id), 1_250_000);
   assert.equal(await micro(mona) - before.get(mona), 500_000, 'the host keeps half');
@@ -409,7 +414,7 @@ test('a new account\'s earnings from sharing wait 24 hours: "on hold" in the wal
   const before = { state: hank.state().user, micro: await micro(hank.user.id) };
   assert.equal(before.state.newAccount, true);
 
-  await hub.db.query("update rentals set last_report = now() - interval '600 seconds' where id = $1", [rental.rental_id]);
+  await hub.db.query("update rentals set last_report = now() - interval '600 seconds', ready_at = now() - interval '600 seconds' where id = $1", [rental.rental_id]);
   await hub.db.call(hank.user.id, 'report_usage', { p_rental: rental.rental_id, p_device: hank.identity.deviceId, p_usage: { cpu_core_s: 600 } });
   await hank.freshSync();
   const held = hank.state().user;
@@ -557,6 +562,86 @@ test('an app the hub no longer serves is out of support; a hub older than the ap
   await rita.checkHub();
   assert.equal(rita.state().hub.status, 'ok');
   assert.ok((await rita.call('wallet.history')).ledger.length >= 1);
+});
+
+test('an app older than the hub\'s active_min is view only: no new rentals or shares, the rest works and running rentals go on', async (t) => {
+  const { rows: [meta] } = await hub.db.query('select active_min_app, latest_app from hub_meta where id = 1');
+  const restore = async () => {
+    await hub.db.query('update hub_meta set active_min_app = $1, latest_app = $2 where id = 1', [meta.active_min_app, meta.latest_app]);
+    await Promise.all([hank.checkHub(), rita.checkHub()]);
+  };
+  t.after(async () => {
+    await restore().catch(() => {});
+    await hank.call('sharing.update', { kind: 'minipc', enabled: false }).catch(() => {});
+  });
+  const stateOf = async (id) => (await hub.db.query('select state from rentals where id = $1', [id])).rows[0].state;
+
+  // Before: vic uses hank's shared PC, and rita rents a mini-PC from vic's PC.
+  await hank.call('sharing.update', { kind: 'minipc', enabled: true, agreeHost: HOST, cores: 2, ramGb: 2, diskGb: 10 });
+  const offer = await waitFor(async () => {
+    const o = await offerOf(hank);
+    return o?.active ? o : null;
+  }, 20000, "hank's share");
+  const vic = await dbUser('vic');
+  const vicDev = await dbDevice(vic, 'vic-pc');
+  const hosted = await hub.db.call(vic, 'create_rental', {
+    p_offer: offer.id, p_renter_device: vicDev, p_spec: { cores: 1, ram_gb: 1, disk_gb: 1 }, p_backup: false, p_agreed_rules: RULES,
+  });
+  t.after(() => hub.db.call(vic, 'end_rental', { p_rental: hosted.rental_id }).catch(() => {}));
+  const vicOffer = await hub.db.call(vic, 'upsert_offer', {
+    p_device: vicDev, p_kind: 'minipc', p_active: true, p_cap: { cores: 4, ram_gb: 8, disk_gb: 50 },
+    p_prices: { cpu_core_h: 1_000_000, ram_gb_h: 0, disk_gb_day: 0, net_gb: 0 }, p_internet: true, p_agreed_host: HOST,
+  });
+  const rent = { offerId: vicOffer.id, cores: 1, ramGb: 1, diskGb: 1, backup: false, agreeRules: RULES };
+  const { rentalId } = await rita.call('rent.minipc', rent);
+  t.after(() => rita.call('rental.end', { rentalId }).catch(() => {}));
+
+  // The hub now serves this version as view only (hub_info active_min).
+  await hub.db.query("update hub_meta set active_min_app = '99.0.0.0', latest_app = '99.0.0.1' where id = 1");
+  await Promise.all([hank.checkHub(), rita.checkHub()]);
+  const words = `This version of FastCompute (V${APP_VERSION}) can't rent or share any more. Please update to V99.0.0.1 to rent and share again.`;
+  for (const e of [hank, rita]) {
+    assert.deepEqual(e.state().rentShareBlocked, { message: words, latest: '99.0.0.1' });
+    assert.equal(e.state().support.state, 'ok', 'not out of support: no update popup, the app keeps working');
+  }
+  // hank's share takes nobody new at once; it stays on (so it shares again after the update) and says it is paused.
+  await waitFor(async () => (await offerOf(hank)).active === false, 10000, "hank's share to stop taking renters");
+  assert.equal(hank.state().sharing.minipc.enabled, true);
+  const paused = { kind: 'warn', text: "Paused. This version can't share any more. Update to share again." };
+  assert.deepEqual(hank.state().sharing.minipc.status, paused);
+
+  // Nothing new can be rented or shared (the same words).
+  const refused = { message: words };
+  await assert.rejects(rita.call('rent.minipc', rent), refused);
+  await assert.rejects(rita.call('rent.gpu', {}), refused);
+  await assert.rejects(rita.call('rent.storage', { gb: 1, agreeRules: RULES }), refused);
+  await assert.rejects(rita.call('cart.add', { kind: 'pc', offerId: vicOffer.id, cores: 1, ramGb: 1, diskGb: 1 }), refused);
+  await assert.rejects(rita.call('cart.assemble', { os: 'terminal', agreeRules: RULES }), refused);
+  await assert.rejects(hank.call('sharing.update', { kind: 'storage', enabled: true, agreeHost: HOST }), refused);
+  await assert.rejects(hank.call('rental.answer', { rentalId: hosted.rental_id, accept: true }), refused);
+
+  // The rest works: the market, the wallet, changing the paused share; the rentals that run go on.
+  assert.ok(!(await rita.call('market.list', { kind: 'all' })).some((o) => o.offerId === offer.id), "hank's paused share is not in the market");
+  assert.ok((await rita.call('wallet.history')).ledger.length >= 1);
+  await hank.call('sharing.update', { kind: 'minipc', prices: { cpuCoreHour: 1.5 } });
+  assert.equal((await offerOf(hank)).active, false, 'a change does not open it again');
+  await Promise.all([hank.freshSync(), rita.freshSync()]);
+  for (const id of [hosted.rental_id, rentalId]) assert.ok(!['ended', 'out_of_credit'].includes(await stateOf(id)), 'rentals that run go on');
+  assert.ok(hank.state().hosting.some((h) => h.id === hosted.rental_id));
+  assert.ok(rita.state().rentals.some((r) => r.id === rentalId));
+
+  // A hub that changed since the last check: its own refusal turns view only on, with its words.
+  rita.rentShareBlocked = null;
+  await assert.rejects(rita.call('rent.minipc', rent), (e) => e.tooOldToRentShare === true && !e.outOfSupport && e.message === words);
+  assert.deepEqual(rita.state().rentShareBlocked, { message: words, latest: '99.0.0.1' });
+  await rita.call('rental.end', { rentalId });
+  assert.equal(await stateOf(rentalId), 'ended', 'ending a rental still works');
+
+  // The hub serves this version fully again: hank's share takes renters again.
+  await restore();
+  for (const e of [hank, rita]) assert.equal(e.state().rentShareBlocked, null);
+  await waitFor(async () => (await offerOf(hank)).active === true, 10000, "hank's share to take renters again");
+  assert.notDeepEqual(hank.state().sharing.minipc.status, paused);
 });
 
 test('links: only https web pages open, and "Email us" only puts a real ticket number in the subject', async () => {

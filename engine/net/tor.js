@@ -4,6 +4,7 @@
 //  * renters reach those onion addresses through Tor's SOCKS port
 const { EventEmitter } = require('node:events');
 const { spawn } = require('node:child_process');
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const net = require('node:net');
 const path = require('node:path');
@@ -25,6 +26,15 @@ function torPaths(vendorDir) {
     geoip: path.join(root, 'data', 'geoip'),
     geoip6: path.join(root, 'data', 'geoip6'),
   };
+}
+
+// Tor's HashedControlPassword value for a password, as `tor --hash-password` makes it: "16:" + hex of an 8-byte
+// salt, the count byte 0x60 (65536) and SHA-1 over salt+password repeated to that many bytes (RFC 2440 S2K).
+function hashControlPassword(password, salt = crypto.randomBytes(8)) {
+  const c = 0x60;
+  const count = (16 + (c & 15)) << ((c >> 4) + 6);
+  const digest = crypto.createHash('sha1').update(Buffer.alloc(count, Buffer.concat([salt, Buffer.from(password)]))).digest();
+  return `16:${Buffer.concat([salt, Buffer.from([c]), digest]).toString('hex').toUpperCase()}`;
 }
 
 // SOCKS5 reply codes; 0xF0+ are Tor's ExtendedErrors for onion services.
@@ -166,10 +176,13 @@ class Tor extends EventEmitter {
     }
     fs.mkdirSync(this.dataDir, { recursive: true });
     const portFile = path.join(this.dataDir, 'control-port.txt');
-    const cookieFile = path.join(this.dataDir, 'control_auth_cookie');
-    // stale files from the last run would be read before Tor rewrites them
+    // a stale port file from the last run would be read before Tor rewrites it
     fs.rmSync(portFile, { force: true });
-    fs.rmSync(cookieFile, { force: true });
+    // Password, not cookie, auth: low-rights code (an escaped mini-PC) can read this folder, and the control port can
+    // make Tor start programs. The password is new for every start and kept only in this process (Tor gets its salted
+    // hash); the cookie file is from versions before V0.0.2.1.
+    fs.rmSync(path.join(this.dataDir, 'control_auth_cookie'), { force: true });
+    const password = crypto.randomBytes(32).toString('hex');
     // empty config files of our own, so a torrc elsewhere on this computer is never picked up
     const torrc = path.join(this.dataDir, 'torrc');
     const torrcDefaults = path.join(this.dataDir, 'torrc-defaults');
@@ -183,7 +196,8 @@ class Tor extends EventEmitter {
       '--SocksPort', '127.0.0.1:auto ExtendedErrors',
       '--ControlPort', '127.0.0.1:auto',
       '--ControlPortWriteToFile', portFile,
-      '--CookieAuthentication', '1',
+      '--CookieAuthentication', '0',
+      '--HashedControlPassword', hashControlPassword(password),
       '--GeoIPFile', this.paths.geoip,
       '--GeoIPv6File', this.paths.geoip6,
       '--__OwningControllerProcess', String(process.pid),
@@ -213,7 +227,7 @@ class Tor extends EventEmitter {
     });
     proc.on('exit', gone);
 
-    this.ready = this.connectControl(portFile, cookieFile).catch((e) => {
+    this.ready = this.connectControl(portFile, password).catch((e) => {
       if (this.proc === proc) {
         // failed by itself (not stopped by the user meanwhile)
         this.shutdown();
@@ -224,10 +238,9 @@ class Tor extends EventEmitter {
     return this.ready;
   }
 
-  async connectControl(portFile, cookieFile) {
+  async connectControl(portFile, password) {
     const deadline = Date.now() + 30000;
-    const cookieReady = () => fs.existsSync(cookieFile) && fs.statSync(cookieFile).size === 32;
-    while (!fs.existsSync(portFile) || !cookieReady()) {
+    while (!fs.existsSync(portFile)) {
       if (!this.proc) throw new Error('Tor failed to start');
       if (Date.now() > deadline) throw new Error('Tor did not start');
       await sleep(200);
@@ -241,8 +254,7 @@ class Tor extends EventEmitter {
     });
     this.control = new TorControl(socket);
     this.control.onEvent = (line) => this.onEvent(line);
-    const cookie = fs.readFileSync(cookieFile).toString('hex');
-    await this.control.send(`AUTHENTICATE ${cookie}`);
+    await this.control.send(`AUTHENTICATE "${password}"`);
     await this.control.send('TAKEOWNERSHIP');
     await this.control.send('SETEVENTS HS_DESC');
     const socks = await this.control.send('GETINFO net/listeners/socks');
@@ -467,4 +479,4 @@ class Tor extends EventEmitter {
   }
 }
 
-module.exports = { Tor, torPaths };
+module.exports = { Tor, torPaths, hashControlPassword };

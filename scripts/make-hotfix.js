@@ -14,11 +14,14 @@
 // like latest.json) and one file per changed file. It prints the two gh commands that put them on the release: the
 // files first, hotfix.json and its signature last (an app never sees a list whose files are not there yet).
 // A hotfix can change or add files, not delete them, and never touches app/main, vendor, images or package.json.
+// If the signing key has a passphrase (scripts\protect-signing-key.js), it is asked for, or read from
+// FASTCOMPUTE_SIGNING_PASSPHRASE.
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { parseHotfix, safeHotfixPath, ALLOWED_ROOTS } = require('../engine/hotfix');
 const { UPDATE_PUBLIC_KEY_PEM } = require('../engine/update-key');
+const { loadSigningKey } = require('./signing-key');
 
 const ROOT = path.join(__dirname, '..');
 const LOCAL = path.join(process.env.LOCALAPPDATA, 'FastCompute');
@@ -109,7 +112,7 @@ function main() {
   fs.writeFileSync(path.join(out, 'hotfix.json'), json);
   const privateFile = path.join(KEYS, 'update-signing-private.pem');
   if (!fs.existsSync(privateFile)) throw new Error(`${privateFile} is missing (restore release-keys from your backup)`);
-  const sig = crypto.sign('sha256', json, crypto.createPrivateKey(fs.readFileSync(privateFile))).toString('base64');
+  const sig = crypto.sign('sha256', json, loadSigningKey(privateFile)).toString('base64');
   fs.writeFileSync(path.join(out, 'hotfix.json.sig'), sig);
   // Checked with the key built into the app, exactly as the app checks it.
   if (!crypto.verify('sha256', fs.readFileSync(path.join(out, 'hotfix.json')), UPDATE_PUBLIC_KEY_PEM, Buffer.from(sig, 'base64'))) {

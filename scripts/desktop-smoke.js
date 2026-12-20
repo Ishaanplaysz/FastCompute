@@ -247,6 +247,7 @@ async function main() {
 
     step('bob opens the desktop screen');
     const screen = await bob.call('desktop.open', { rentalId, width: 1280, height: 800 });
+    if (screen.fastInput !== true) throw new Error('the local TCP desktop did not enable fast pointer input');
     console.log(`  screen address: ${screen.url.replace(/[^/]+$/, '<secret>')} (${screen.width}x${screen.height})`);
     await assertRejects(rfbScreenshot(screen.url.replace(/[^/]+$/, 'wrong-secret'), 10000), /./, 'the screen without its secret');
     // The desktop is ready when the panel (top bar) is drawn: wait up to a minute for it.
