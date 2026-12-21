@@ -1,4 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 660 520" fill="none">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 660 520" fill="none" font-family="Segoe UI, system-ui, sans-serif" font-size="26" font-weight="600">
+  <title>Share CPU, RAM, GPU and storage</title>
   <defs>
     <linearGradient id="face" x2=".75" y2="1">
       <stop stop-color="#304961"/><stop offset=".5" stop-color="#112539"/><stop offset="1" stop-color="#172a49"/>
@@ -30,14 +31,20 @@
     <path id="side" d="M146 164V192Q146 196 154 200L316 281Q330 288 344 281L506 200Q514 196 514 192V164"/>
     <g id="vents" stroke-linecap="round">
       <path d="M0 0h76m8 0h24" stroke="#020c18" stroke-width="11"/>
-      <path d="M0 0h76m8 0h26" stroke="#3b586d" stroke-width="6" stroke-dasharray="1 5"/>
+      <path d="M0 0h76m8 0h26" stroke="#4e708a" stroke-width="6" stroke-dasharray="2 4" stroke-linecap="butt"/>
       <path d="M127 0h11m8 0h2" stroke="currentColor" stroke-width="4"/>
     </g>
-    <g id="layer" stroke-linejoin="round">
+    <g id="layer" stroke-linejoin="round" stroke-linecap="butt" stroke-width="1">
       <use href="#side" fill="url(#metal)" stroke="#3b5873"/>
       <use href="#plate" fill="url(#face)" stroke="#6c8da6"/>
       <use href="#plate" fill="currentColor" opacity=".18"/>
       <use href="#plate" transform="translate(33 16.4) scale(.9)" fill="#061329" stroke="currentColor" stroke-opacity=".65"/>
+      <g stroke="currentColor">
+        <path d="M184 165l132 66q14 7 28 0l132-66" opacity=".43" stroke-width="1.5"/>
+        <path d="M193 158l114 57m46 0 114-57" opacity=".68" stroke-width="9" stroke-dasharray="2 5"/>
+        <path d="M206 152l76 38h16l32 16 32-16h16l76-38" opacity=".6"/>
+        <circle cx="330" cy="218" r="3" fill="currentColor"/>
+      </g>
       <use href="#vents" transform="matrix(1 .5 0 1 166 192)"/>
       <use href="#vents" transform="matrix(-1 .5 0 1 494 192)"/>
       <use href="#front" y="25" stroke="#030e20" stroke-width="2"/>
@@ -63,61 +70,91 @@
     <g id="light" fill="currentColor">
       <circle r="8" opacity=".16"/><circle r="3.2"/><circle r="1.4" fill="#fff"/>
     </g>
+    <g id="pulse">
+      <path d="M213 102l-38-19h-37M18 258h68l47-23h44m85 186-44 22h-42l-53 27" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+      <use href="#light" x="138" y="83"/>
+      <use href="#light" x="86" y="258"/>
+      <use href="#light" x="176" y="443"/>
+    </g>
   </defs>
-  <ellipse cx="330" cy="282" rx="315" ry="237" fill="url(#halo)"/>
-  <g opacity=".32">
-    <use href="#traces"/><use href="#traces" transform="matrix(-1 0 0 1 660 0)"/>
-    <path d="M330 27v467M76 283l508-254M76 29l508 254M77 340l253 127 253-127-253-126Z" stroke="#61acda" stroke-dasharray="2 7"/>
+  <g id="wiring">
+    <ellipse cx="330" cy="282" rx="315" ry="237" fill="url(#halo)"/>
+    <g opacity=".3">
+      <use href="#traces"/><use href="#traces" transform="matrix(-1 0 0 1 660 0)"/>
+      <path d="M330 27v467M76 283l508-254M76 29l508 254M77 340l253 127 253-127-253-126Z" stroke="#61acda" stroke-dasharray="2 7"/>
+    </g>
+    <use href="#light" x="92" y="42" color="#407bb2"/>
+    <use href="#light" x="121" y="441" color="#407bb2"/>
+    <use href="#light" x="568" y="42" color="#407bb2"/>
+    <use href="#light" x="597" y="277" color="#407bb2"/>
   </g>
-  <g stroke-linecap="round" stroke-width="1.5">
-    <path d="M202 147h-24l-35 17H61" stroke="#53efdb"/>
-    <path d="M490 221h57l30-15h42" stroke="#49caff"/>
-    <path d="M200 296h-53l-52 26H37" stroke="#7396ff"/>
-    <path d="M475 368h40l48 24h61" stroke="#a391ff"/>
+  <g id="accents" opacity=".75">
+    <use href="#pulse" color="#32ead2"/>
+    <use href="#pulse" transform="matrix(-1 0 0 1 660 0)" color="#7aaaff"/>
   </g>
-  <use href="#light" x="61" y="164" color="#53efdb"/>
-  <use href="#light" x="619" y="206" color="#49caff"/>
-  <use href="#light" x="37" y="322" color="#7396ff"/>
-  <use href="#light" x="624" y="392" color="#a391ff"/>
-  <use href="#light" x="91" y="42" color="#407bb2"/>
-  <use href="#light" x="121" y="441" color="#407bb2"/>
-  <use href="#light" x="523" y="83" color="#407bb2"/>
-  <use href="#light" x="597" y="277" color="#407bb2"/>
-  <use href="#plate" y="210" fill="#060821" stroke="#4265cd" stroke-opacity=".7"/>
-  <use href="#plate" y="198" fill="#4933e2" filter="url(#bloom)" opacity=".6"/>
-  <use href="#layer" y="180" color="#9477ff"/>
-  <use href="#layer" y="120" color="#497cff"/>
-  <use href="#layer" y="60" color="#16bdfb"/>
-  <use href="#layer" color="#32eed9"/>
-  <use href="#plate" fill="url(#lid)" stroke="url(#rim)" stroke-width="2"/>
-  <use href="#plate" transform="translate(16.5 8.2) scale(.95)" stroke="#9cfff6" stroke-opacity=".55"/>
-  <g opacity=".47">
-    <use href="#board"/>
-    <use href="#board" transform="matrix(-1 0 0 1 660 0)"/>
-    <use href="#board" transform="matrix(1 0 0 -1 0 328)"/>
-    <use href="#board" transform="matrix(-1 0 0 -1 660 328)"/>
+  <g id="storage-unit" stroke-linecap="round" stroke-linejoin="round" stroke-width="2">
+    <path d="M475 354h63l34 17h46" stroke="#b29cff"/>
+    <use href="#light" x="618" y="371" color="#b29cff"/>
+    <use href="#plate" y="210" fill="#060821" stroke="#4265cd" stroke-opacity=".7"/>
+    <use href="#plate" y="198" fill="#4933e2" filter="url(#bloom)" opacity=".6"/>
+    <use href="#layer" y="180" color="#9477ff"/>
+    <g transform="translate(514 385) scale(1.15)" stroke="#b8a2ff">
+      <ellipse cx="11" cy="5" rx="10" ry="4"/><path d="M1 5v14c0 5 20 5 20 0V5M1 12c0 5 20 5 20 0"/>
+    </g>
+    <text x="550" y="408" textLength="93" lengthAdjust="spacingAndGlyphs" fill="#ecf4ff" stroke="#0b1425" stroke-width="5" paint-order="stroke">Storage</text>
   </g>
-  <use href="#plate" transform="translate(135.3 67.24) scale(.59)" stroke="#59f6e5" stroke-width="2.5" fill="#102d47"/>
-  <use href="#side" transform="translate(152 75) scale(.54 .53)" fill="#071b30" stroke="#61cdc8"/>
-  <use href="#plate" transform="translate(152 75) scale(.54 .53)" fill="url(#glass)" stroke="url(#rim)" stroke-width="3"/>
-  <path d="M186 154l64-32m-8 90 24 12m133-117 40 20" stroke="#d4fff7" stroke-width="2" stroke-linecap="round"/>
-  <g font-family="Segoe UI, system-ui, sans-serif" font-size="20" font-weight="600" fill="#dcf2ff">
-    <text x="84" y="146">CPU</text><text x="564" y="188">RAM</text>
-    <text x="61" y="353">GPU</text><text x="542" y="424">Storage</text>
+  <g id="gpu-unit" stroke-linecap="round" stroke-linejoin="round" stroke-width="2">
+    <path d="M200 292h-78l-34 17H42" stroke="#7396ff"/>
+    <use href="#light" x="42" y="309" color="#7396ff"/>
+    <use href="#layer" y="120" color="#497cff"/>
+    <g transform="translate(26 323) scale(1.15)" stroke="#84a7ff">
+      <rect x="2" y="3" width="24" height="16" rx="2"/><circle cx="11" cy="11" r="4.5"/><path d="M19 9h3m-3 4h3M0 0h2v22m5 0h10"/>
+    </g>
+    <text x="67" y="346" fill="#ecf4ff" stroke="#0b1425" stroke-width="5" paint-order="stroke">GPU</text>
   </g>
-  <g stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8">
-    <g transform="translate(50 128)" stroke="#65efdb">
+  <g id="ram-unit" stroke-linecap="round" stroke-linejoin="round" stroke-width="2">
+    <path d="M490 225h48l34-17h46" stroke="#49caff"/>
+    <use href="#light" x="618" y="208" color="#49caff"/>
+    <use href="#layer" y="60" color="#16bdfb"/>
+    <g transform="translate(530 165) scale(1.15)" stroke="#65d8ff">
+      <rect x="0" y="3" width="26" height="14" rx="2"/><path d="M5 8v4m5-4v4m6-4v4m5-4v4m-17 5v3m6-3v3m6-3v3m6-3v3"/>
+    </g>
+    <text x="570" y="188" fill="#ecf4ff" stroke="#0b1425" stroke-width="5" paint-order="stroke">RAM</text>
+  </g>
+  <g id="cpu-unit" stroke-linecap="round" stroke-linejoin="round" stroke-width="2">
+    <path d="M170 164H42" stroke="#53efdb"/>
+    <use href="#light" x="42" y="164" color="#53efdb"/>
+    <use href="#layer" color="#32eed9"/>
+    <use href="#plate" fill="url(#lid)" stroke="url(#rim)"/>
+    <use href="#plate" transform="translate(16.5 8.2) scale(.95)" stroke="#9cfff6" stroke-opacity=".55" stroke-width="1"/>
+    <g opacity=".47">
+      <use href="#board"/>
+      <use href="#board" transform="matrix(-1 0 0 1 660 0)"/>
+      <use href="#board" transform="matrix(1 0 0 -1 0 328)"/>
+      <use href="#board" transform="matrix(-1 0 0 -1 660 328)"/>
+    </g>
+    <use href="#plate" transform="translate(135.3 67.24) scale(.59)" stroke="#59f6e5" stroke-width="2.5" fill="#102d47"/>
+    <use href="#side" transform="translate(152 75) scale(.54 .53)" fill="#071b30" stroke="#61cdc8"/>
+    <use href="#plate" transform="translate(152 75) scale(.54 .53)" fill="url(#glass)" stroke="url(#rim)" stroke-width="3"/>
+    <path d="M186 154l64-32m-8 90 24 12m133-117 40 20" stroke="#d4fff7"/>
+    <g transform="translate(29 120) scale(1.15)" stroke="#65efdb">
       <rect x="3" y="3" width="17" height="17" rx="3"/><rect x="7" y="7" width="9" height="9" rx="1"/>
       <path d="M8 0v3m7-3v3m-7 17v3m7-3v3M0 8h3m-3 7h3m17-7h3m-3 7h3"/>
     </g>
-    <g transform="translate(528 171)" stroke="#65d8ff">
-      <rect x="0" y="3" width="26" height="14" rx="2"/><path d="M5 8v4m5-4v4m6-4v4m5-4v4m-17 5v3m6-3v3m6-3v3m6-3v3"/>
-    </g>
-    <g transform="translate(25 335)" stroke="#84a7ff">
-      <rect x="2" y="3" width="24" height="16" rx="2"/><circle cx="11" cy="11" r="4.5"/><path d="M19 9h3m-3 4h3M0 0h2v22m5 0h10"/>
-    </g>
-    <g transform="translate(510 405)" stroke="#b8a2ff">
-      <ellipse cx="11" cy="5" rx="10" ry="4"/><path d="M1 5v14c0 5 20 5 20 0V5M1 12c0 5 20 5 20 0"/>
-    </g>
+    <text x="67" y="143" fill="#ecf4ff" stroke="#0b1425" stroke-width="5" paint-order="stroke">CPU</text>
   </g>
+
+  <!-- Local fragment views share the assembled drawing, including each plate's callout. -->
+  <view id="circuit" viewBox="700 0 660 520"/>
+  <use href="#wiring" x="700"/>
+  <view id="signals" viewBox="1400 0 660 520"/>
+  <use href="#accents" x="1400"/>
+  <view id="storage" viewBox="2100 0 660 520"/>
+  <use href="#storage-unit" x="2100"/>
+  <view id="gpu" viewBox="2800 0 660 520"/>
+  <use href="#gpu-unit" x="2800"/>
+  <view id="ram" viewBox="3500 0 660 520"/>
+  <use href="#ram-unit" x="3500"/>
+  <view id="cpu" viewBox="4200 0 660 520"/>
+  <use href="#cpu-unit" x="4200"/>
 </svg>

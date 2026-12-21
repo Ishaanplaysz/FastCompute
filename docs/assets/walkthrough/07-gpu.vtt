@@ -1,0 +1,193 @@
+WEBVTT
+
+00:00:00.165 --> 00:00:01.265
+Remember that picture?
+
+00:00:01.265 --> 00:00:02.765
+Let's rent just a graphics card.
+
+00:00:02.765 --> 00:00:03.605
+Separate example.
+
+00:00:03.605 --> 00:00:05.305
+Under Rent, choose GPU.
+
+00:00:05.305 --> 00:00:06.425
+Compare prices per minute,
+
+00:00:06.425 --> 00:00:08.005
+click Rent now and check the quote.
+
+00:00:08.370 --> 00:00:10.750
+On eligible credit rentals,
+this box is checked.
+
+00:00:10.750 --> 00:00:11.670
+If the host leaves,
+
+00:00:11.670 --> 00:00:12.870
+the app looks for a similar GPU
+
+00:00:12.870 --> 00:00:14.310
+at the same rate or less.
+
+00:00:14.310 --> 00:00:15.530
+Interrupted jobs won't restart.
+
+00:00:15.530 --> 00:00:17.130
+Uncheck to opt out, then confirm.
+
+00:00:17.574 --> 00:00:20.194
+In My stuff, scroll to Try a GPU.
+
+00:00:20.194 --> 00:00:21.354
+Check the card and rate.
+
+00:00:21.354 --> 00:00:23.154
+If either changes, choose the card again.
+
+00:00:23.154 --> 00:00:23.974
+You can run a speed test,
+
+00:00:23.974 --> 00:00:25.914
+or click Draw a fractal.
+
+00:00:26.660 --> 00:00:27.720
+Look at the edges.
+
+00:00:27.720 --> 00:00:28.980
+Tiny copies of the same shape.
+
+00:00:28.980 --> 00:00:29.780
+Below the picture,
+
+00:00:29.780 --> 00:00:31.480
+the GPU time and cost are simulated.
+
+00:00:31.480 --> 00:00:33.020
+You pay for measured job time.
+
+00:00:33.020 --> 00:00:34.531
+Cancelling can still cost credits.
+
+00:00:34.531 --> 00:00:35.791
+Using a rented terminal?
+
+00:00:35.791 --> 00:00:37.591
+Add the PC and GPU to the same cart.
+
+00:00:37.591 --> 00:00:38.371
+Hit Assemble.
+
+00:00:38.371 --> 00:00:40.211
+This command gives you
+the speed test instructions.
+
+00:00:41.038 --> 00:00:42.778
+Each job gets up to sixty seconds.
+
+00:00:42.778 --> 00:00:44.858
+The buffers can total
+thirty-two megabytes.
+
+00:00:44.858 --> 00:00:46.538
+It won't speed up your desktop or games.
+
+00:00:46.538 --> 00:00:47.418
+Keep secrets out.
+
+00:00:47.418 --> 00:00:49.018
+The host processes your code and data.
+
+00:00:49.018 --> 00:00:49.878
+When you're done, click Stop
+
+00:00:49.878 --> 00:00:51.118
+on the GPU and confirm.
+
+00:00:51.786 --> 00:00:53.706
+FastCompute tries
+a direct connection first.
+
+00:00:53.706 --> 00:00:54.786
+That's usually faster.
+
+00:00:54.786 --> 00:00:56.046
+If your router blocks it,
+
+00:00:56.046 --> 00:00:57.226
+the app can try Tor.
+
+00:00:57.226 --> 00:00:59.147
+That fallback doesn't
+turn on private mode.
+
+00:00:59.147 --> 00:01:00.427
+Even a failed connection can reveal
+
+00:01:00.427 --> 00:01:02.247
+your IP to the other PC.
+
+00:01:02.247 --> 00:01:03.547
+In Settings, turn on Hide
+
+00:01:03.547 --> 00:01:05.487
+my IP before renting or sharing.
+
+00:01:05.487 --> 00:01:07.847
+Private mode uses
+an available private relay or Tor.
+
+00:01:07.847 --> 00:01:08.732
+It can be slower.
+
+00:01:08.732 --> 00:01:10.432
+Also in Settings: start with Windows,
+
+00:01:10.432 --> 00:01:12.472
+and show a username instead of your ID.
+
+00:01:12.472 --> 00:01:13.452
+To switch accounts,
+
+00:01:13.452 --> 00:01:14.759
+click your name at the bottom left.
+
+00:01:14.759 --> 00:01:17.959
+In Settings, under About,
+click Check for updates.
+
+00:01:17.959 --> 00:01:19.559
+If your version's too old
+to rent or share,
+
+00:01:19.559 --> 00:01:21.054
+update before you try again.
+
+00:01:21.054 --> 00:01:23.574
+Small, urgent fixes can come as hotfixes.
+
+00:01:23.574 --> 00:01:24.454
+No new installer.
+
+00:01:24.454 --> 00:01:25.554
+If an update fails to start,
+
+00:01:25.554 --> 00:01:27.114
+the app can roll back. Self-healing.
+
+00:01:27.114 --> 00:01:28.034
+Like you after a breakup.
+
+00:01:28.034 --> 00:01:28.973
+But faster.
+
+00:01:28.973 --> 00:01:30.833
+And Help has answers to common questions,
+
+00:01:30.833 --> 00:01:32.993
+plus Report a problem, and Email us.
+
+00:01:32.993 --> 00:01:33.933
+More on bugs in a sec.
+

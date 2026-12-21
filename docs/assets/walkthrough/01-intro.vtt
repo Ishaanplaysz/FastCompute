@@ -1,0 +1,124 @@
+WEBVTT
+
+00:00:00.400 --> 00:00:01.460
+Your laptop sounds like a jet
+
+00:00:01.460 --> 00:00:03.240
+engine when you open two Chrome tabs.
+
+00:00:03.240 --> 00:00:04.840
+Meanwhile, some guy's monster PC is
+
+00:00:04.840 --> 00:00:06.680
+sitting at home, doing absolutely nothing.
+
+00:00:06.680 --> 00:00:07.697
+Today, we fix that.
+
+00:00:07.697 --> 00:00:09.397
+This is a FastCompute preview.
+
+00:00:09.397 --> 00:00:10.657
+I'll earn credits on Android,
+
+00:00:10.657 --> 00:00:11.757
+rent an Ubuntu desktop,
+
+00:00:11.757 --> 00:00:12.977
+and show you the bill.
+
+00:00:12.977 --> 00:00:14.657
+Then we'll try a simulated GPU job.
+
+00:00:15.539 --> 00:00:16.559
+Chapter one.
+
+00:00:16.559 --> 00:00:17.879
+Why did we even build this?
+
+00:00:18.398 --> 00:00:19.858
+Simple. My laptop couldn't handle
+
+00:00:19.858 --> 00:00:20.858
+what I wanted to do.
+
+00:00:20.858 --> 00:00:22.718
+Rendering, coding, running AI stuff.
+
+00:00:22.718 --> 00:00:24.058
+It just sat there, wheezing,
+
+00:00:24.058 --> 00:00:25.631
+like a grandpa climbing the stairs.
+
+00:00:25.631 --> 00:00:27.051
+So I looked at the options.
+
+00:00:27.051 --> 00:00:28.431
+Cloud PCs? Money.
+
+00:00:28.431 --> 00:00:29.931
+Every month. AI subscriptions?
+
+00:00:30.231 --> 00:00:31.391
+Also money. Every month.
+
+00:00:31.391 --> 00:00:33.231
+My wallet looked at me and said, hell no.
+
+00:00:33.598 --> 00:00:35.298
+Fine. I'll just buy more RAM.
+
+00:00:35.298 --> 00:00:36.658
+Apparently, every AI data center
+
+00:00:36.658 --> 00:00:38.140
+on the planet had the same idea.
+
+00:00:38.140 --> 00:00:39.880
+Then I checked the price
+of a new processor.
+
+00:00:40.260 --> 00:00:41.660
+I wanted a faster laptop.
+
+00:00:41.900 --> 00:00:43.738
+Why the hell am I looking
+at payment plans?
+
+00:00:43.738 --> 00:00:45.648
+While I'm waiting for a video to export,
+
+00:00:45.648 --> 00:00:46.808
+somebody else is at school,
+
+00:00:47.048 --> 00:00:48.328
+at work, or asleep.
+
+00:00:48.328 --> 00:00:49.228
+And their PC?
+
+00:00:49.228 --> 00:00:50.241
+Just vibing.
+
+00:00:50.241 --> 00:00:51.151
+So we built a way
+
+00:00:51.151 --> 00:00:52.711
+to share that spare power.
+
+00:00:52.711 --> 00:00:54.191
+Their PC finishes my export.
+
+00:00:54.191 --> 00:00:55.131
+They earn credits.
+
+00:00:55.131 --> 00:00:56.051
+Everybody wins.
+
+00:00:56.051 --> 00:00:57.391
+Except their electricity bill.
+
+00:00:57.391 --> 00:00:57.966
+A little.
+
