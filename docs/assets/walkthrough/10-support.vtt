@@ -1,166 +1,197 @@
 WEBVTT
 
-00:00:00.953 --> 00:00:02.293
+00:00:01.019 --> 00:00:02.529
 Chapter eight. Bugs.
 
-00:00:02.533 --> 00:00:04.253
-It's an alpha, so there will be bugs.
+00:00:02.749 --> 00:00:03.479
+It's an alpha.
 
-00:00:04.253 --> 00:00:05.133
-Like your damn room.
+00:00:03.479 --> 00:00:04.539
+We'll fix ours.
 
-00:00:05.617 --> 00:00:06.497
+00:00:04.539 --> 00:00:06.199
+You take that damn plate
+back to the kitchen.
+
+00:00:06.616 --> 00:00:07.496
 Found one?
 
-00:00:06.497 --> 00:00:08.177
+00:00:07.496 --> 00:00:09.176
 Open Help, then Report a problem.
 
-00:00:08.177 --> 00:00:09.677
+00:00:09.176 --> 00:00:10.676
 Send it and save your ticket number.
 
-00:00:09.677 --> 00:00:10.537
+00:00:10.676 --> 00:00:11.536
 Or use the Something is
 
-00:00:10.537 --> 00:00:11.925
+00:00:11.536 --> 00:00:12.924
 not working form on GitHub.
 
-00:00:11.925 --> 00:00:13.365
+00:00:12.924 --> 00:00:14.364
 Every report gets a level.
 
-00:00:13.365 --> 00:00:14.305
+00:00:14.364 --> 00:00:15.304
 Critical is the worst.
 
-00:00:14.305 --> 00:00:16.905
+00:00:15.304 --> 00:00:17.904
 Then Extreme, High, Medium,
 Low, and Informational.
 
-00:00:16.905 --> 00:00:18.061
+00:00:17.904 --> 00:00:19.060
 We fix the worst first.
 
-00:00:18.061 --> 00:00:20.201
+00:00:19.060 --> 00:00:21.200
 Critical means something
 like lost credits,
 
-00:00:20.401 --> 00:00:21.781
+00:00:21.400 --> 00:00:22.780
 a serious security problem,
 
-00:00:21.781 --> 00:00:23.161
+00:00:22.780 --> 00:00:24.160
 or the app breaking for everyone.
 
-00:00:23.161 --> 00:00:25.248
+00:00:24.160 --> 00:00:26.247
 An urgent fix can go out as a hotfix.
 
-00:00:25.248 --> 00:00:26.468
+00:00:26.247 --> 00:00:27.467
 Extreme is a main feature
 
-00:00:26.468 --> 00:00:28.028
+00:00:27.467 --> 00:00:29.027
 broken for lots of people,
 
-00:00:28.028 --> 00:00:29.128
+00:00:29.027 --> 00:00:30.127
 like nobody can rent.
 
-00:00:29.128 --> 00:00:30.848
+00:00:30.127 --> 00:00:31.847
 High is something broken for some people,
 
-00:00:30.848 --> 00:00:31.846
+00:00:31.847 --> 00:00:32.845
 with no way around it.
 
-00:00:31.846 --> 00:00:34.126
+00:00:32.845 --> 00:00:35.125
 Medium is annoying,
 but there's a workaround.
 
-00:00:34.346 --> 00:00:35.406
+00:00:35.345 --> 00:00:36.405
 Low is small stuff,
 
-00:00:35.406 --> 00:00:37.246
+00:00:36.405 --> 00:00:38.245
 like a typo or an ugly button.
 
-00:00:37.246 --> 00:00:40.166
+00:00:38.245 --> 00:00:41.165
 And Informational is
 ideas and suggestions.
 
-00:00:40.166 --> 00:00:40.926
+00:00:41.165 --> 00:00:41.925
 Post those in Discussions,
 
-00:00:40.926 --> 00:00:42.521
+00:00:41.925 --> 00:00:43.520
 where people can vote on them.
 
-00:00:42.521 --> 00:00:43.801
+00:00:43.520 --> 00:00:44.800
 We're a small team.
 
-00:00:43.801 --> 00:00:45.181
+00:00:44.800 --> 00:00:46.180
 No promised fix times.
 
-00:00:45.181 --> 00:00:46.361
+00:00:46.180 --> 00:00:47.360
 But one good sentence can save
 
-00:00:46.361 --> 00:00:47.821
+00:00:47.360 --> 00:00:48.820
 us a ridiculous amount of time.
 
-00:00:48.059 --> 00:00:49.459
-Instead of, it doesn't work...
+00:00:49.058 --> 00:00:50.328
+You wrote, It doesn't work.
 
-00:00:49.459 --> 00:00:50.339
-thanks, Sherlock...
+00:00:50.328 --> 00:00:51.608
+Cool. Now we're both stuck.
 
-00:00:50.339 --> 00:00:51.499
-try, I picked Ubuntu.
+00:00:51.608 --> 00:00:52.998
+Try, I picked Ubuntu.
 
-00:00:51.499 --> 00:00:52.559
+00:00:52.998 --> 00:00:54.058
 I clicked Open my computer.
 
-00:00:52.559 --> 00:00:53.379
+00:00:54.058 --> 00:00:54.898
+I expected a desktop.
+
+00:00:54.898 --> 00:00:55.658
 The window closed.
 
-00:00:53.379 --> 00:00:54.399
-Include your app version,
+00:00:55.658 --> 00:00:56.678
+Add your app version.
 
-00:00:54.399 --> 00:00:56.026
-what you expected, and what happened.
-
-00:00:56.026 --> 00:00:57.246
+00:00:56.842 --> 00:00:58.062
 Found a security problem?
 
-00:00:57.246 --> 00:00:58.706
+00:00:58.062 --> 00:00:59.522
 Don't post the details in public.
 
-00:00:58.706 --> 00:00:59.606
+00:00:59.522 --> 00:01:00.422
 Email us instead.
 
-00:01:00.537 --> 00:01:01.757
+00:01:01.353 --> 00:01:02.573
 That's FastCompute.
 
-00:01:01.757 --> 00:01:02.837
+00:01:02.573 --> 00:01:03.653
 Share your idle PC,
 
-00:01:02.837 --> 00:01:04.057
+00:01:03.653 --> 00:01:04.873
 rent a monster when you need one,
 
-00:01:04.057 --> 00:01:05.834
+00:01:04.873 --> 00:01:06.650
 and stop letting
 good computers go to waste.
 
-00:01:05.834 --> 00:01:06.754
+00:01:06.852 --> 00:01:08.102
+These are preview builds.
+
+00:01:08.102 --> 00:01:10.473
 Check the official downloads
+for Windows and Android.
 
-00:01:06.754 --> 00:01:08.754
-for the latest Windows
-and Android versions.
+00:01:10.473 --> 00:01:11.273
+First rental?
 
-00:01:08.754 --> 00:01:10.694
-Remember, renting needs hosts online.
+00:01:11.273 --> 00:01:12.473
+Pick a host who's online.
 
-00:01:10.694 --> 00:01:12.294
-The more people share, the better it gets.
+00:01:12.473 --> 00:01:13.153
+Check the rate.
 
-00:01:12.593 --> 00:01:13.893
-You made it through the whole video,
+00:01:13.153 --> 00:01:14.033
+Save your work,
 
-00:01:13.893 --> 00:01:16.133
-and your laptop fan's
-still screaming. Bro.
+00:01:14.033 --> 00:01:15.293
+then hit Stop computer.
 
-00:01:16.133 --> 00:01:18.233
-You can close
-the second Chrome tab now. Peace.
+00:01:15.293 --> 00:01:16.634
+Not the X.
 
+00:01:16.634 --> 00:01:19.412
+Now, can you turn the quality up?
+
+00:01:19.560 --> 00:01:21.233
+I said UP.
+
+00:01:21.348 --> 00:01:22.668
+Bro... Trust,
+
+00:01:22.668 --> 00:01:24.228
+there is so much to this app!
+
+00:01:24.228 --> 00:01:25.148
+Check it out!
+
+00:01:25.148 --> 00:01:26.936
+Yo, can I borrow your PC?
+
+00:01:27.343 --> 00:01:28.311
+No.
+
+00:01:28.311 --> 00:01:29.100
+[muffled] Byeee...
+
+00:01:29.219 --> 00:01:30.159
+Peace.

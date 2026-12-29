@@ -150,6 +150,15 @@
     }
     if (id === 'credits' || id === 'wallet') byId('credits').open = true;
     if (id === 'safety') byId('safety').open = true;
+    if (id === 'card-risk') {
+      openRisks();
+      // Not every browser can scroll to text in a closed box.
+      byId(id).scrollIntoView();
+    }
+  }
+
+  function openRisks() {
+    byId('card-risk').closest('details').open = true;
   }
 
   function detectPlatform() {
@@ -290,5 +299,6 @@
   followLink();
   window.addEventListener('hashchange', followLink);
   document.querySelector('.welcome').addEventListener('click', function () { byId('credits').open = true; });
+  document.querySelectorAll('a[href="#card-risk"]').forEach(function (link) { link.addEventListener('click', openRisks); });
   loadDownloads();
 })();

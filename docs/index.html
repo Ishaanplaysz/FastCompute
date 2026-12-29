@@ -116,7 +116,7 @@
           <h3>Android</h3>
           <span class="badge" id="dl-android-for" hidden>For this device</span>
         </div>
-        <p>Check your wallet and earn credits from optional ads on Android 8 or newer.</p>
+        <p>Check your wallet, see your rentals and earn credits from optional ads on Android 8 or newer.</p>
         <div class="dl-media">
           <div class="dl-qr">
             <img loading="lazy" src="img/qr-download.svg" width="88" height="88" alt="Scan to open downloads on your phone">
@@ -172,16 +172,16 @@
         <span>English captions</span>
       </div>
       <ol class="clips" aria-labelledby="clips-title">
-        <li><a href="assets/walkthrough/01-intro.mp4" aria-current="true"><span>Why FastCompute?</span> <time datetime="PT58S">0:58</time></a></li>
-        <li><a href="assets/walkthrough/02-who.mp4"><span>Who it&rsquo;s for</span> <time datetime="PT1M2S">1:02</time></a></li>
-        <li><a href="assets/walkthrough/03-android.mp4"><span>The Android app</span> <time datetime="PT42S">0:42</time></a></li>
-        <li><a href="assets/walkthrough/04-credits.mp4"><span>Earn credits</span> <time datetime="PT1M">1:00</time></a></li>
-        <li><a href="assets/walkthrough/05-share.mp4"><span>Share your PC</span> <time datetime="PT1M45S">1:45</time></a></li>
-        <li><a href="assets/walkthrough/06-ubuntu.mp4"><span>Rent an Ubuntu PC</span> <time datetime="PT1M55S">1:55</time></a></li>
-        <li><a href="assets/walkthrough/07-gpu.mp4"><span>GPU jobs &amp; settings</span> <time datetime="PT1M34S">1:34</time></a></li>
-        <li><a href="assets/walkthrough/08-next.mp4"><span>What&rsquo;s next</span> <time datetime="PT39S">0:39</time></a></li>
-        <li><a href="assets/walkthrough/09-safety.mp4"><span>Stay safe</span> <time datetime="PT55S">0:55</time></a></li>
-        <li><a href="assets/walkthrough/10-support.mp4"><span>Report a problem</span> <time datetime="PT1M20S">1:20</time></a></li>
+        <li><a href="assets/walkthrough/01-intro.mp4" aria-current="true"><span>Why FastCompute?</span> <time datetime="PT1M3S">1:03</time></a></li>
+        <li><a href="assets/walkthrough/02-who.mp4"><span>Who it&rsquo;s for</span> <time datetime="PT1M7S">1:07</time></a></li>
+        <li><a href="assets/walkthrough/03-android.mp4"><span>The Android app</span> <time datetime="PT41S">0:41</time></a></li>
+        <li><a href="assets/walkthrough/04-credits.mp4"><span>Earn credits</span> <time datetime="PT1M1S">1:01</time></a></li>
+        <li><a href="assets/walkthrough/05-share.mp4"><span>Share your PC</span> <time datetime="PT2M20S">2:20</time></a></li>
+        <li><a href="assets/walkthrough/06-ubuntu.mp4"><span>Rent an Ubuntu PC</span> <time datetime="PT2M15S">2:15</time></a></li>
+        <li><a href="assets/walkthrough/07-gpu.mp4"><span>GPU jobs &amp; settings</span> <time datetime="PT1M35S">1:35</time></a></li>
+        <li><a href="assets/walkthrough/08-next.mp4"><span>What&rsquo;s next</span> <time datetime="PT46S">0:46</time></a></li>
+        <li><a href="assets/walkthrough/09-safety.mp4"><span>Stay safe</span> <time datetime="PT54S">0:54</time></a></li>
+        <li><a href="assets/walkthrough/10-support.mp4"><span>Report a problem</span> <time datetime="PT1M31S">1:31</time></a></li>
       </ol>
     </div>
   </section>
@@ -232,9 +232,9 @@
             </a>
           </li>
           <li>
-            <span class="step"><strong>Choose what to share</strong>Pick your CPU, memory and storage limits. You can also share your graphics card for short jobs. Set your prices and turn sharing on.</span>
+            <span class="step"><strong>Choose what to share</strong>Pick your CPU, memory and storage limits. You can also share your graphics card for short jobs. If you want, people can use it inside the PC they rent from you, but read the risks on this page first. Set your prices and turn sharing on.</span>
             <a class="screen" href="img/pc-share.webp" aria-label="See the sharing controls at full size">
-              <img loading="lazy" src="img/pc-share.webp" width="1100" height="760" alt="Share your PC controls for CPU, memory, storage and prices">
+              <img loading="lazy" src="img/pc-share.webp" width="1100" height="760" alt="Share your PC controls for CPU, memory, storage, graphics card and prices">
               <svg class="icon" aria-hidden="true"><use href="#expand"/></svg>
             </a>
           </li>
@@ -277,7 +277,7 @@
         <summary>What about graphics inside Linux?</summary>
         <p>From V0.0.3.0, the Ubuntu 26.04 or 26.10 Desktop PC you rent can use its owner&rsquo;s real graphics card. Look for the label <strong>With graphics card</strong>. From a friend it is free. From other people you pay for the PC and for the card. You both share the card&rsquo;s speed.</p>
         <p>This is new. We tested it on one PC, with Windows 11 Enterprise and Intel Arc graphics. We have not tested it on Windows Home or Pro, or with NVIDIA or AMD cards. The 3D program Blender worked there. Pictures drawn with EEVEE can still have a few tiny black dots.</p>
-        <p><strong>Want to share your card with everyone?</strong> Know the risk first. A bad program in their PC can freeze your screen or make your PC restart. The card&rsquo;s driver works deep inside Windows, so a very skilled bad person could use a mistake in it to get into your PC and your files. Don&rsquo;t do this on a PC with important things. It stays off until you turn it on.</p>
+        <p id="card-risk"><strong>Want to share your card with everyone?</strong> Know the risk first. A bad program in their PC can freeze your screen or make your PC restart. The card&rsquo;s driver works deep inside Windows, so a very skilled bad person could use a mistake in it to get into your PC and your files. Don&rsquo;t do this on a PC with important things. It stays off until you turn it on.</p>
       </details>
     </div>
   </section>
@@ -294,9 +294,11 @@
         <p class="version">V0.0.3.0 <span class="badge released" data-release="0.0.3.0">Released</span></p>
         <h3>A simpler Home and spending limits</h3>
         <p>Rent or share from Home. The app tells you when your credits get low. You can set a spending limit for one PC or your whole Wallet.</p>
-        <p>The new Rented page shows every rental you are part of: the parts, the time, the price, the backup PC and every move. You can also rent a PC with a real graphics card inside Ubuntu.</p>
+        <p>The new Rented page shows every rental you are part of: the parts, the time, the price, the backup PC and every move.</p>
+        <p>You can rent a PC with a real graphics card inside Ubuntu. If you share your PC, you pick who can use your card: one friend or everyone. <a href="#card-risk">Read the risks first.</a></p>
         <p class="fixes">If your host leaves, a backup PC takes over by itself. If the next PC costs a lot more, the app asks you first.</p>
-        <p class="fixes">Older versions can&rsquo;t rent or share any more, so please update.</p>
+        <p class="fixes">You can give a new PC more space, delete many safe files at once and delete your account in the app. There is also a Discord for people who are 13 or older.</p>
+        <p class="fixes">Important fixes now install by themselves. Older versions can&rsquo;t rent or share any more, so please update.</p>
       </li>
     </ol>
   </section>
@@ -320,12 +322,12 @@
       <details>
         <summary>How do I stop paying?</summary>
         <p>Download your files first, then use <strong>Stop</strong> in My stuff. Closing the window doesn't stop a rental.</p>
-        <p>New storage copies renew every 30 days. With <strong>Keep my files</strong> on, stopping the PC leaves storage running. Stop each copy in My stuff to prevent renewal. Earlier one-time purchases don't renew.</p>
+        <p>New storage copies renew every 30 days. With <strong>Keep my data safe</strong> on, your storage keeps running after you stop the PC. On a free PC this box is called <strong>Keep my files</strong>. Stop each copy in My stuff to prevent renewal. Earlier one-time purchases don't renew.</p>
       </details>
       <details>
         <summary>Can my Linux desktop use a rented graphics card?</summary>
         <p>Yes, if the PC you rent has the label <strong>With graphics card</strong>. Then its Ubuntu 26.04 or 26.10 Desktop uses the owner&rsquo;s real graphics card. From a friend it is free. From other people you pay for the PC and for the card.</p>
-        <p>A graphics card you rent by itself runs separate jobs. Apps on the Linux desktop don&rsquo;t see them as a graphics card. <a href="#blender">See the Blender results.</a></p>
+        <p>A graphics card you rent by itself only runs separate jobs. Games and apps on the Linux desktop can&rsquo;t use it that way. <a href="#blender">See the Blender results.</a></p>
       </details>
       <details>
         <summary>What happens if the host goes offline?</summary>
@@ -351,6 +353,7 @@
       <ul class="footer-links">
         <li><a href="#download">Download</a></li>
         <li><a href="https://github.com/Ishaanplaysz/FastCompute">GitHub</a></li>
+        <li><a href="https://discord.gg/ApKMYvJSjB">Discord</a></li>
         <li><a href="https://github.com/Ishaanplaysz/FastCompute/discussions">Discussions</a></li>
         <li><a href="https://github.com/Ishaanplaysz/FastCompute/issues/new/choose">Report a problem</a></li>
         <li><a href="privacy.html">Privacy</a></li>

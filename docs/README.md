@@ -53,9 +53,10 @@ The rented Ubuntu desktop ran Blender 5.2.6 on its CPU (47.9 s). A separate run 
 used only Intel Arc for path tracing via oneAPI (6.97 s). These are individual render-and-save times,
 not transfer times, a controlled benchmark or evidence of GPU access in the guest.
 The Linux note under [the Blender comparison](https://ishaanplaysz.github.io/FastCompute/#blender) is about GPU PCs (new in V0.0.3.0):
-only a friend's card, only for free, in Ubuntu 26.04 or 26.10 Desktop, after the friend pressed **Set up GPU-PV for me**. It was tested
-on one PC with Windows 11 Enterprise and Intel Arc. All other rentals still use separate GPU jobs. More: "GPU PCs" in
-`DEVELOPERS.md`.
+the owner's real card inside Ubuntu 26.04 or 26.10 Desktop, free from a friend or for credits from anyone, after the owner turned on
+**Graphics card** on the Share page and picked who can use it. Keep the risk text there (`#card-risk`, other parts of the page link to it).
+It was tested on one PC with Windows 11 Enterprise and Intel Arc. A card rented by itself still only runs separate GPU jobs. More:
+"GPU PCs" in `DEVELOPERS.md`.
 
 ## Preview it on your PC
 

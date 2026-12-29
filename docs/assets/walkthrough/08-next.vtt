@@ -1,81 +1,97 @@
 WEBVTT
 
-00:00:01.000 --> 00:00:02.000
+00:00:01.016 --> 00:00:02.016
 Chapter six.
 
-00:00:02.000 --> 00:00:02.900
+00:00:02.016 --> 00:00:02.916
 What's coming next.
 
-00:00:03.409 --> 00:00:04.649
+00:00:03.425 --> 00:00:04.665
 We're in alpha right now.
 
-00:00:04.649 --> 00:00:05.649
+00:00:04.665 --> 00:00:05.665
 Early days.
 
-00:00:05.649 --> 00:00:06.449
+00:00:05.665 --> 00:00:06.465
 Things might break.
 
-00:00:06.449 --> 00:00:07.331
+00:00:06.465 --> 00:00:07.347
 But here's the plan.
 
-00:00:07.331 --> 00:00:08.511
+00:00:07.347 --> 00:00:08.527
 First, payouts.
 
-00:00:08.511 --> 00:00:09.851
+00:00:08.527 --> 00:00:09.867
 We want eligible hosts to cash
 
-00:00:09.851 --> 00:00:10.931
+00:00:09.867 --> 00:00:10.947
 out credits earned by sharing.
 
-00:00:10.931 --> 00:00:12.211
+00:00:10.947 --> 00:00:12.227
 Ad credits stay in the app.
 
-00:00:12.211 --> 00:00:14.471
+00:00:12.227 --> 00:00:14.487
 No cash payouts yet, and no promised date.
 
-00:00:14.471 --> 00:00:15.951
+00:00:14.487 --> 00:00:15.967
 A lower platform fee.
 
-00:00:15.951 --> 00:00:17.631
+00:00:15.967 --> 00:00:17.647
 Fifty percent is a lot. We know.
 
-00:00:17.631 --> 00:00:19.031
+00:00:17.647 --> 00:00:19.047
 As more people use FastCompute,
 
-00:00:19.031 --> 00:00:20.103
+00:00:19.047 --> 00:00:20.119
 we want to bring it down.
 
-00:00:20.103 --> 00:00:23.323
-Gaming? The viewer showed
-97 changes in 12 seconds.
+00:00:20.120 --> 00:00:22.370
+Gaming? That 12-second Luanti test?
 
-00:00:23.323 --> 00:00:24.563
-That's 8.1 a second.
+00:00:22.370 --> 00:00:23.830
+We detected 97 changes in the center
 
-00:00:24.563 --> 00:00:26.723
-Longest freeze? 1.38 seconds.
+00:00:23.830 --> 00:00:24.810
+of the renter's screen.
 
-00:00:27.102 --> 00:00:28.322
+00:00:24.810 --> 00:00:26.150
+Longest gap between detections?
+
+00:00:26.150 --> 00:00:27.450
+1.38 seconds.
+
+00:00:27.534 --> 00:00:28.844
+Separately, Intel Arc ran
+
+00:00:28.844 --> 00:00:30.516
+a game offline with scripted input.
+
+00:00:30.599 --> 00:00:32.219
+Since then, a live lab rental
+
+00:00:32.219 --> 00:00:34.818
+worked on one PC, with automated input.
+
+00:00:34.818 --> 00:00:36.038
 We want faster private connections
 
-00:00:28.322 --> 00:00:30.002
+00:00:36.038 --> 00:00:37.718
 and easier access to the phone app.
 
-00:00:30.002 --> 00:00:31.802
+00:00:37.718 --> 00:00:39.518
 Those are goals, not release dates.
 
-00:00:32.269 --> 00:00:34.969
+00:00:39.985 --> 00:00:42.685
 Then beta, and eventually version 1.0.
 
-00:00:34.969 --> 00:00:36.309
+00:00:42.685 --> 00:00:44.025
 Try it. Tell us where you got stuck.
 
-00:00:36.309 --> 00:00:37.189
+00:00:44.025 --> 00:00:44.905
 Tell your friends.
 
-00:00:37.189 --> 00:00:37.989
+00:00:44.905 --> 00:00:45.705
 Or your enemies.
 
-00:00:37.989 --> 00:00:38.729
+00:00:45.705 --> 00:00:46.417
 We don't judge.
-
