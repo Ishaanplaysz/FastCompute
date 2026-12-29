@@ -33,9 +33,9 @@ function guestGraphicsPreview(engine, peer, backend) {
 }
 
 // Who can rent a PC with the graphics card in it. friends: one friend, for free. everyone: anyone, who also pays for
-// the card (a GPU rental that belongs to that PC, the hub's card_pc). Everyone stays off until the way Windows lends
-// the card is checked for strangers too: change it here (engine.gpuPcRules), it is not a setting.
-const GPU_PCS = Object.freeze({ friends: true, everyone: false });
+// the card (a GPU rental that belongs to that PC, the hub's card_pc). Everyone needs the owner's own yes (cardForAll) and a
+// PC that passes strangerSafety(). A hotfix with everyone: false switches it off for all (engine.gpuPcRules, not a setting).
+const GPU_PCS = Object.freeze({ friends: true, everyone: true });
 // The Ubuntu Desktops that can have the card in them, in the order a host makes them (engine/vm/gpu-image.js).
 const GPU_PC_SYSTEMS = Object.freeze(['ubuntu2604', 'ubuntu2610']);
 // (the older previews know only Ubuntu 26.04)

@@ -430,7 +430,7 @@
       } else if (pc) {
         setText(gpuNote, 'Try Intel Arc in an offline Ubuntu desktop on this PC only. Open Rent for the free test.');
       } else {
-        setText(gpuNote, "GPU-PV lets a friend's Ubuntu 26.04 or 26.10 PC use this PC's graphics card. Share this PC and its card with that friend. Everyone else can still run short jobs on the card.");
+        setText(gpuNote, "GPU-PV lets an Ubuntu 26.04 or 26.10 PC that people rent from you use this PC's graphics card. In Share your PC, turn on Graphics card in the CPU and RAM box and pick everyone or one friend. Without it, people can still run short jobs on the card.");
       }
 
       show(osFolderRow, !!settings.osStorageFolder);

@@ -32,8 +32,9 @@ const RELAY_TRIES = 5;
 const GONE_MS = 45_000; // the helper gives Windows up to 30 s to end a PC, and 15 s to say so
 
 // What a stranger's PC gets less than a friend's: 'serial' (the text of its start) or 'vendor' (commands that only the
-// card's maker knows). Nothing yet: first the card must have worked without them (see DEVELOPERS.md).
-const STRANGER_WITHOUT = [];
+// card's maker knows). Tried on a real Intel Arc (scripts/gpu-card-smoke.js): the card is as fast without 'serial', but
+// Windows can't lend it at all without 'vendor' (see DEVELOPERS.md).
+const STRANGER_WITHOUT = ['serial'];
 
 const PIPE_RE = /^[A-Za-z0-9._-]{1,128}$/;
 const GUID_RE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;

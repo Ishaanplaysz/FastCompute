@@ -832,9 +832,14 @@
             : h('p', { class: 'dialog-text', text: all ? 'Anyone can rent your PC with your graphics card in it.' : `@${fixed} can use it in the PC they rent from you.` }),
           input, all ? null : error.el,
           h('ul', { class: 'legal-list', id: 'share-gpu-pc-rules' }, ...rules.map((text) => h('li', { text }))),
-          !all ? null : h('div', { class: 'flash flash-warn', id: 'share-gpu-pc-warning',
-            text: 'Save your work first. A bad program in their PC can freeze your graphics card or crash Windows. '
-              + 'Very rarely, a hole in Windows or in the graphics driver could let a bad program reach your PC, so keep both up to date.' }),
+          !all ? null : h('div', { class: 'flash flash-warn', id: 'share-gpu-pc-warning' },
+            h('strong', { text: 'Read this first' }),
+            h('ul', { class: 'legal-list' }, ...[
+              "Don't turn this on if important things are on this PC. The card's driver works deep inside Windows. A very skilled bad person could use a mistake in it to get into your real PC and your files.",
+              'A bad program can freeze your screen or make your PC restart. Save your work.',
+              'Your PC can get slow.',
+              "We can't check that the card forgets everything before the next person.",
+            ].map((text) => h('li', { text })))),
           windows === 'on' ? null : h('p', { class: 'dialog-note',
             text: `Press Yes once when Windows asks (on a child's account a grown-up types their password). ${FC.helperNote('will')}` }),
           all ? error.el : null),

@@ -11,7 +11,7 @@ FastCompute makes a FastCompute OS folder for Ubuntu, installer downloads (.iso)
 Q: What happens if I uninstall FastCompute on Windows?
 A: First save your files, stop rentals and sharing, and quit FastCompute from the tray. Connect any drive you chose for Ubuntu or Shared files. Uninstalling deletes saved sign-ins, keys, settings, Ubuntu downloads, rental disks, backups and hosted copies on this PC. Without your keys you may not be able to open rented files again.
 FastCompute keeps the folder you picked, unrelated files and storage another profile still uses. If it can't check a drive or confirm which files belong to the app, it leaves those files in place. Updates keep your data. Uninstalling does not delete your online account or stop charges for active rentals.
-If you let a friend use your graphics card, Windows asks for one more Yes. That removes a small helper service. If you press No, or in a silent uninstall, the service stays on this PC. The two Windows features that this turned on always stay on.
+If you let people use your graphics card in the PC they rent, Windows asks for one more Yes. That removes a small helper service. If you press No, or in a silent uninstall, the service stays on this PC. The two Windows features that this turned on always stay on.
 
 Q: What is the cart?
 A: On the Rent page, press Add to cart on a PC, a graphics card (GPU) or storage. Open My cart to change amounts, remove parts and see prices. Assemble opens the setup steps. Nothing is rented until you confirm.
@@ -44,12 +44,12 @@ Q: Why does FastCompute ask why I am renting?
 A: When you rent a whole PC, the app asks what it is for: AI, gaming, video or 3D, or general. It only helps us count what people use FastCompute for. You can press Skip, and the host never sees your answer.
 
 Q: Can my computer use the graphics card I rented?
-A: Yes, if a friend shares it with you for free. Then your rented Ubuntu PC runs on your friend's PC and uses the real graphics card there. You both share its speed. Cards that you rent from other people can only run short jobs.
-To use it, open Rent and look for your friend's PC with the label "With graphics card". Press Rent now and tick Use the graphics card. You get Ubuntu 26.04 or 26.10 Desktop. If the card does not work, the PC stops by itself.
-To share yours, open Share your PC. In the CPU and RAM box, turn on Graphics card. Type your friend's username and press Turn it on. Then only this friend can rent your PC, and it is free. Your friend needs at least 4 GB of memory in it. Keep "Approve each new PC rental" off. Windows then asks about Windows PowerShell. If you just turned on Graphics card, that is FastCompute, so press Yes. You may have to restart Windows once. FastCompute then makes a special Ubuntu. This happens only once. It first needs the full Ubuntu 26.04 Desktop on your PC, and then 20 GB more free space. FastCompute makes both by itself. After that it does the same for Ubuntu 26.10, if there is enough space.
-One friend can use it at a time. Only pick a friend you trust: a program in their PC can make your graphics card hang, and then Windows can crash.
+A: Yes, if the PC you rent has the label "With graphics card". Then your rented Ubuntu PC uses the real graphics card there. You and the owner share its speed. From a friend it is free. From other people you pay for the PC and for the card. All other cards that you rent can only run short jobs.
+To use it, open Rent and look for a PC with the label "With graphics card". Press Rent now and tick Use the graphics card. You get Ubuntu 26.04 or 26.10 Desktop. If the card does not work, the PC stops by itself.
+To share yours, open Share your PC. In the CPU and RAM box, turn on Graphics card. Pick Everyone or Only a friend, then press Turn it on. With Everyone, people pay your PC price and your graphics card price. With a friend, type their username: then only this friend can rent your PC, and it is free. Each person needs at least 4 GB of memory in it. Keep "Approve each new PC rental" off. Windows then asks about Windows PowerShell. If you just turned on Graphics card, that is FastCompute, so press Yes. You may have to restart Windows once. FastCompute then makes a special Ubuntu. This happens only once. It first needs the full Ubuntu 26.04 Desktop on your PC, and then 20 GB more free space. FastCompute makes both by itself. After that it does the same for Ubuntu 26.10, if there is enough space.
+One person can use it at a time. A program in their PC can make your graphics card hang, and then Windows can crash. A very skilled bad person could even get into your real PC. So only pick a friend you trust, and don't pick Everyone if important things are on your PC. Everyone also needs Windows 11 with the newest updates, Memory integrity turned on and a graphics driver that is less than a year old. FastCompute checks this and tells you what is missing.
 This is new. We tested it on one PC, with Windows 11 Enterprise and Intel Arc graphics. The 3D program Blender worked there. Pictures that Blender draws with EEVEE can still have a few tiny black dots. We have not tested it on Windows Home or Pro, or with NVIDIA or AMD cards.
-For short jobs on anyone's card, add the PC and GPU to the same cart, press Assemble and choose Short remote jobs only. Check the rate before you agree. Games and ordinary apps can't use a card this way. You pay for measured job time at the price per GPU minute. Work already done may cost credits even if you cancel.
+For short jobs on any other card, add the PC and GPU to the same cart, press Assemble and choose Short remote jobs only. Check the rate before you agree. Games and ordinary apps can't use a card this way. You pay for measured job time at the price per GPU minute. Work already done may cost credits even if you cancel.
 FastCompute cannot set a percentage limit on GPU use.
 In the rented terminal, type curl gpu.fastcompute.internal for the speed test instructions. To run your own WGSL programs, type curl -O gpu.fastcompute.internal/fcgpu.py and then python3 fcgpu.py --help. A job can use up to 32 MB of data and run for up to 60 seconds. The GPU host processes your code and data. Never send secrets.
 
@@ -98,7 +98,7 @@ A: Renters use a separate Linux computer, not your Windows desktop. Their intern
 Is your drive almost full? Then nobody new can rent your PC, and FastCompute may turn off a rented PC that takes a lot of space. Delete big files to make room.
 
 Q: What can people do with the graphics card I share?
-A: Most people can only run short jobs on it, like calculations. They can't use it inside Ubuntu. Only a friend you pick can use your card inside the PC they rent, and only after you turn on Graphics card in the CPU and RAM box. See "Can my computer use the graphics card I rented?".
+A: They can run short jobs on it, like calculations. They can only use it inside the Ubuntu PC they rent from you if you turn on Graphics card in the CPU and RAM box. There you pick everyone or one friend. See "Can my computer use the graphics card I rented?".
 You can keep using your PC while sharing. There is no fixed split, so games and other apps that use your graphics card may slow down.
 
 Q: How do I share for free with a friend?
@@ -152,7 +152,7 @@ If someone rents your PC, you see who it is. Please keep your PC on. If your PC 
 
 Q: What is a backup PC?
 A: It is another PC that keeps a copy of your rented PC's Home > data folder. We look for one that is as much like the first PC as possible. The copy is made about every 10 minutes. It stays locked, and only your PC has the key. Apps you installed, files in other folders and programs that are running are not copied.
-A backup turn takes 30 minutes. Then another PC takes its turn, if one is free. While a backup keeps a copy, the PC costs 15% extra ("Keep my data safe"). That pays the backup host. Free PCs, PCs from a friend (also with a graphics card inside) and PCs paid with Bonus hours have no backup.
+A backup turn takes 30 minutes. Then another PC takes its turn, if one is free. While a backup keeps a copy, the PC costs 15% extra ("Keep my data safe"). That pays the backup host. Free PCs, PCs from a friend, PCs with a graphics card inside and PCs paid with Bonus hours have no backup.
 
 Q: What happens if my host leaves?
 A: Your backup PC takes over by itself. Open your programs again when it is ready. What you did after the last copy is lost. From then on you pay the price of the new PC. We first look for one that costs at most 25% more than the price you said yes to.

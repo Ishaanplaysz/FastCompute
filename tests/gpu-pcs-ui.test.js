@@ -344,7 +344,7 @@ test('Share: "Everyone" says what that means, then turns on only what is missing
     assert.match(rules, said);
   }
   assert.match(p.find('share-gpu-pc-warning').textContent,
-    /Save your work first.*freeze your graphics card or crash Windows.*bad program reach your PC.*keep both up to date/);
+    /mistake in it to get into your real PC and your files.*freeze your screen or make your PC restart.*get slow.*forgets everything before the next person/);
   assert.deepEqual(p.sent, []);
   await p.click('share-gpu-pc-on');
   assert.deepEqual(p.sent, [

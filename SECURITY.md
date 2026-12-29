@@ -18,9 +18,24 @@ never keep important or secret files on a rented PC. See also the Terms (`legal/
 
 ## Your graphics card in a friend's PC
 
-From V0.0.3.0 a friend's rented Ubuntu PC can use your real graphics card. It is off until you press
-**Set up GPU-PV for me**. It is riskier than an ordinary rented PC, so it is only for a friend you choose, and only free
-of charge. Pick only someone you trust.
+From V0.0.3.0 the Ubuntu PC that someone rents from you can use your real graphics card. It is off until you turn on
+**Graphics card** in the CPU and RAM box and answer Windows' question with Yes. You pick who: one friend (free of
+charge) or everyone (they pay). It is riskier than an ordinary rented PC, so pick only someone you trust.
+
+**Everyone** is the riskiest choice, because you don't know these people. Don't use it on a PC with important things:
+
+* The card's driver works deep inside Windows. A very skilled bad person could use a mistake in it to get into your real
+  PC and your files.
+* They can freeze your screen or make your PC restart.
+* We can't check that the card forgets everything before the next person.
+* Your PC can get slow, and all its graphics cards are lent, not just one.
+
+FastCompute lowers this risk, but can't remove it. A stranger only gets the card if your PC has Windows 11 22H2 or newer
+with its newest updates, memory integrity, Windows' block list for bad drivers and a graphics driver that is at most a
+year old. Their PC starts without its serial port. If it makes the card hang, it ends, and that person doesn't get your
+card for 7 days. One part can't be closed: Windows needs the commands that only the card's maker knows.
+
+The rest counts for a friend's and for a stranger's PC:
 
 * **What the helper may do.** This installs a small Windows service, `FastComputeGpu-` and your Windows ID, in
   `C:\Program Files\FastCompute GPU\`. It starts with Windows and has the highest rights on your PC (LocalSystem),
@@ -49,7 +64,7 @@ Known limits:
 * Uninstalling asks for one more Yes to remove the service. With No, or in a silent uninstall, the service stays. The two
   Windows features that this turned on (`HypervisorPlatform` and `VirtualMachinePlatform`) always stay on.
 * Tested on one PC only: Windows 11 Enterprise with Intel Arc graphics. Windows Home and Pro, NVIDIA and AMD are not
-  tested.
+  tested. A rental by a stranger between two real PCs is not tested either.
 
 ## Found a security problem?
 

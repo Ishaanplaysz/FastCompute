@@ -241,6 +241,7 @@ test('v17 engine: the PC of someone who is not a friend comes with its card, whi
   const card = await share(host, MAIN);
   const e = await renterApp(t, u);
   const find = async () => (await e.call('market.list', { kind: 'minipc' })).find((o) => o.host === `Host #${host.alias}`);
+  e.gpuPcRules = { friends: true, everyone: false }; // (what a hotfix can switch back to)
   let offer = await find();
   const rentPc = (more) => e.call('rent.minipc', {
     offerId: offer.offerId, cores: 1, ramGb: 4, diskGb: 10, backup: false, os: 'ubuntu2604', edition: 'desktop',
@@ -250,7 +251,6 @@ test('v17 engine: the PC of someone who is not a friend comes with its card, whi
   const cardOf = async (pc) => (await receipts()).find((r) => r.card_pc === pc.rentalId);
   const end = (pc) => e.call('rental.end', pc);
 
-  e.gpuPcRules = { friends: true, everyone: false };
   assert.deepEqual([offer.cardInPc, offer.cardHour, e.state().gpuPc.canAll], [null, null, false]);
   await assert.rejects(rentPc(), /can't give you its graphics card/);
   e.gpuPcRules = { friends: true, everyone: true };

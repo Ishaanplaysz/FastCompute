@@ -88,9 +88,11 @@ Want a short tour first? See [the website](https://ishaanplaysz.github.io/FastCo
   "Keep my data safe" costs 15% extra on the PC. A move can lose recent work or start with a new disk. Free PCs have no backup.
 * **Rented page:** every running rental you are part of: the parts, the time, the price, the backup PC and every move
   to another PC. It never shows what is done inside the PC.
-* **A friend's graphics card (new):** a friend can let you use their real graphics card inside the Ubuntu 26.04 or 26.10 PC
-  you rent from them, for free. They turn on **Graphics card** in the CPU and RAM box on the Share page first. Cards from
-  other people only run short jobs. We tested this on one PC so far, with Windows 11 Enterprise and Intel Arc graphics.
+* **A PC with a graphics card (new):** the Ubuntu 26.04 or 26.10 PC you rent can use its owner's real graphics card. Look
+  for **With graphics card**. From a friend it is free, from other people you pay for the PC and the card. Owners turn on
+  **Graphics card** in the CPU and RAM box on the Share page and pick one friend or everyone. Everyone is risky: read
+  [SECURITY.md](SECURITY.md#your-graphics-card-in-a-friends-pc) first. A card you rent by itself only runs short jobs. We
+  tested this on one PC so far, with Windows 11 Enterprise and Intel Arc graphics, and not yet between two PCs.
 * **Hide my IP:** off at first. A direct connection can show your internet address (IP) to the other PC. Turn this
   on before you rent or share to use Tor or a private relay. The hub can still see the address you use to reach it.
 * **My safe files:** upload files to storage you rent. Delete one file, a few or all of them.

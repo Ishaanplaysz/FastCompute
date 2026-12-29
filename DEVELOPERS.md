@@ -330,16 +330,18 @@ flowchart LR
 
 ## GPU PCs
 
-New in V0.0.3.0. A friend who rents this PC can get an Ubuntu 26.04 or 26.10 Desktop that uses the host's real graphics card.
+New in V0.0.3.0. Someone who rents this PC can get an Ubuntu 26.04 or 26.10 Desktop that uses the host's real graphics card.
 This is GPU-PV, Microsoft's own way of sharing a graphics card with a virtual PC: the card stays in Windows, and both
 sides share its speed. Windows starts the PC through its Host Compute System (HCS), the way it starts WSL. It is not
 a Hyper-V PC made with scripts. What the helper may do and what the risks are:
 [SECURITY.md](SECURITY.md#your-graphics-card-in-a-friends-pc).
 
-**Rules.** Only for a friend, only free of charge, without a backup and without approval-first offers. The host shares
-CPU and RAM (at least 4 GB) and the graphics card with the same friend. Windows lends every card it can share, so all
-cards count as one set. One GPU PC per host at a time, and no GPU jobs next to it. If the card can't be given or never
-worked, the rental ends by itself. Nothing limits how much of the card is used.
+**Rules.** For one friend (free of charge) or for everyone (they pay the PC and the card, `cardForAll`; from hotfix 1),
+without a backup and without approval-first offers. The host shares CPU and RAM (at least 4 GB) and the graphics card
+with the same people. Windows lends every card it can share, so all cards count as one set. One GPU PC per host at a
+time, and no GPU jobs next to it. If the card can't be given or never worked, the rental ends by itself. Nothing limits
+how much of the card is used. `GPU_PCS` in `engine/roles/common.js` is the main switch: a hotfix with `everyone: false`
+switches "everyone" off in all apps.
 
 **The parts**
 
@@ -359,8 +361,8 @@ closes, that client's PCs end. The PC has no network card. The app reaches it ov
 (through `fc-gpu-vm.exe relay`, which runs with the user's normal rights and listens on 127.0.0.1) and 50023 to switch
 it off. Internet comes from the renter's PC, as in every rented PC.
 
-**Set-up.** The host turns on **Graphics card** on the CPU and RAM card of the Share page and types the friend's
-username. That shares the PC and its card with this friend only (`gpuPcControls` in `app/ui/js/tab-share.js`). Then the
+**Set-up.** The host turns on **Graphics card** on the CPU and RAM card of the Share page and picks everyone, or types a
+friend's username. That shares the PC and its card with them (`gpuPcControls` in `app/ui/js/tab-share.js`). Then the
 host answers one Windows question with Yes. It names "Windows PowerShell", because Windows' own PowerShell checks and
 starts the helper. **Set up GPU-PV for me** in Settings starts the same set-up again. The helper turns on the Windows
 features `HypervisorPlatform` and `VirtualMachinePlatform` (Windows may need a restart) and installs itself as the
@@ -370,7 +372,7 @@ newer.
 
 **The GPU-ready Ubuntu.** Each host makes one for each Ubuntu in `GPU_PC_SYSTEMS` (`engine/roles/common.js`), from the
 finished full Desktop image of that Ubuntu. 26.04 comes first. 26.10 follows quietly once 6 GB of memory are free, and
-friends can pick it when it is ready. The Desktop image is made first if it is missing, and it is never changed. The
+renters can pick it when it is ready. The Desktop image is made first if it is missing, and it is never changed. The
 app downloads the files in `downloads.json` (about 142 MB, each with a SHA-256), runs `provision.sh` in a QEMU PC (the
 Linux side of GPU-PV, Mesa and Intel's compute packages), turns the disk into a VHDX and writes the hashes to
 `image.json`. On the test PC this took 7 min 20 s and 9.7 GB, and up to 20 minutes while the PC was busy. Each needs
@@ -391,7 +393,8 @@ real hang (see below).
 needs Windows 11 22H2 or newer with no update or restart waiting, memory integrity, Windows' block list for bad
 drivers, and a graphics driver that is at most a year old. What can't be read counts as no. The check needs no
 administrator rights. Its first answer can take some minutes, because Windows Update is slow. A PC that already runs
-keeps the card.
+keeps the card. A stranger's PC also starts without the parts in `STRANGER_WITHOUT` (`engine/vm/hcs-pc.js`), today only
+`serial`.
 
 **Build and test the helper.** The installer build compiles it by itself. A development app looks for it in this
 folder:
@@ -424,7 +427,9 @@ more: `{ "ubuntu2604": "<folder>", "ubuntu2610": "<folder>" }`.
 `hcsGpuWithout` in the same file leaves out parts that a bad renter could misuse. `["vendor"]` is the commands that only
 the card's maker knows, `["serial"]` is the text of the PC's start. First try without this value, then with it: 3D and
 compute programs must work the same. If they do, on cards of each maker, the word can go into `STRANGER_WITHOUT` in
-`engine/vm/hcs-pc.js`. Then every stranger's PC starts without that part.
+`engine/vm/hcs-pc.js`. Then every stranger's PC starts without that part. So far only an Intel Arc was tried (29 Dec
+2026): without `serial` it was as fast (99% in 3D, 97% in compute). Without `vendor` Windows can't lend the card at all
+(0x80070032), so that part must stay. If `serial` makes trouble on NVIDIA or AMD cards, take it out again.
 
 One command tries all of this with the real card, on its own pipe and in its own test folder. Windows asks once for
 administrator rights. It needs 8 GB of free memory and the GPU image in
@@ -448,7 +453,8 @@ node scripts\dev.mjs node -e "require('./engine/vm/gpu-image').build({ onProgres
 In the rented PC, `glxinfo -B` must name the real card. `fc-gpu-report` prints as JSON what works and what doesn't.
 
 **Tested so far:** Ubuntu 26.04 and 26.10 on one PC with Windows 11 Enterprise and an Intel Core Ultra 7 165H with
-Intel Arc graphics. Not tested: Windows Home and Pro, NVIDIA, AMD.
+Intel Arc graphics. Stop while the card hangs worked there too: the PC ended after 11 seconds, the screen was back after
+5 seconds and Windows went on. Not tested: Windows Home and Pro, NVIDIA, AMD, and a stranger's rental between two PCs.
 
 ### The older Hyper-V test
 
