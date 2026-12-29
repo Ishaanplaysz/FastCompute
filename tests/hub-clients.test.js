@@ -252,6 +252,7 @@ async function fakeSupabase() {
   const refresh = new Map(); // refresh token -> user id
   const requests = [];
   const handlers = {};
+  const silent = new Map(); // path -> 'never' (no answer at all) or 'halfway' (the answer starts, but never ends)
   const now = () => Math.floor(Date.now() / 1000);
   const user = (id) => ({ id, aud: 'authenticated', role: 'authenticated', email: users.get(id), app_metadata: {}, user_metadata: {} });
   const accessToken = (id, ttl) => {
@@ -277,6 +278,10 @@ async function fakeSupabase() {
         res.writeHead(status, { 'content-type': 'application/json' });
         res.end(json === undefined ? '' : JSON.stringify(json));
       };
+      if (silent.has(url.pathname)) {
+        if (silent.get(url.pathname) === 'halfway') res.writeHead(200, { 'content-type': 'application/json' }).write('{"id":');
+        return undefined;
+      }
       const uidOf = (token) => {
         const id = access.get(token);
         if (!id) return null;
@@ -312,6 +317,7 @@ async function fakeSupabase() {
     url: `http://127.0.0.1:${server.address().port}`,
     requests,
     handlers,
+    silent,
     addUser(id, email) {
       users.set(id, email);
       return id;
@@ -325,9 +331,9 @@ async function fakeSupabase() {
   };
 }
 
-function supabaseClient(url, t) {
+function supabaseClient(url, t, options = {}) {
   const saved = { value: {} };
-  const c = new SupabaseHubClient({ url, anonKey: 'anon-key', store: { get: () => saved.value, set: (v) => { saved.value = JSON.parse(JSON.stringify(v)); } } });
+  const c = new SupabaseHubClient({ url, anonKey: 'anon-key', store: { get: () => saved.value, set: (v) => { saved.value = JSON.parse(JSON.stringify(v)); } }, ...options });
   c.subscribe = () => {}; // no realtime inbox in these tests
   c.events = { changed: [], expired: [] };
   c.on('session-changed', (s) => c.events.changed.push(s));
@@ -500,4 +506,93 @@ test('Supabase client: a call the hub refuses as expired is renewed and tried on
   const s = sb.session(uid);
   await c.importSession({ access_token: s.access_token, refresh_token: s.refresh_token });
   assert.equal((await c.rpc('ensure_profile')).id, uid);
+});
+
+test('Supabase client: a call the database stopped for getting in the way of another one is sent again, at most twice', async (t) => {
+  const sb = await fakeSupabase();
+  t.after(() => sb.close());
+  const uid = sb.addUser(crypto.randomUUID(), 'busy@example.com');
+  let collisions = 1;
+  sb.handlers.end_rental = () => (collisions-- > 0
+    ? [500, { code: '40P01', message: 'deadlock detected', details: 'Process 1 waits for ShareLock', hint: 'See server log' }]
+    : [200, { ok: true }]);
+  const c = supabaseClient(sb.url, t);
+  await c.whenReady(5000);
+  const s = sb.session(uid);
+  await c.importSession({ access_token: s.access_token, refresh_token: s.refresh_token });
+  const sent = () => sb.requests.filter((r) => r.path === '/rest/v1/rpc/end_rental').length;
+
+  assert.deepEqual(await c.rpc('end_rental'), { ok: true }, 'Stop works although the first try was stopped');
+  assert.equal(sent(), 2);
+  collisions = 99;
+  await assert.rejects(c.rpc('end_rental'), { message: 'the hub is very busy, please try again' });
+  assert.equal(sent(), 2 + 3, 'it does not go on for ever');
+});
+
+const NO_ANSWER = 'the hub did not answer in time';
+
+test('Supabase client: calls to a hub that never answers end in time, and are never sent twice', { timeout: 20000 }, async (t) => {
+  const sb = await fakeSupabase();
+  t.after(() => sb.close());
+  const uid = sb.addUser(crypto.randomUUID(), 'silent@example.com');
+  const c = supabaseClient(sb.url, t, { timeoutMs: 300 });
+  await c.whenReady(5000);
+  const s = sb.session(uid);
+  await c.importSession({ access_token: s.access_token, refresh_token: s.refresh_token });
+  sb.handlers.upsert_offer = () => [200, { ok: true }];
+
+  sb.silent.set('/rest/v1/rpc/upsert_offer', 'never').set('/rest/v1/rpc/hub_info', 'halfway');
+  await assert.rejects(c.rpc('upsert_offer'), { message: NO_ANSWER });
+  await assert.rejects(c.info(), { message: NO_ANSWER }, 'an answer that stops halfway counts too');
+  await sleep(1500); // (supabase-js asks again after a second, if it does)
+  const sent = (fn) => sb.requests.filter((r) => r.path === `/rest/v1/rpc/${fn}`).length;
+  assert.deepEqual([sent('upsert_offer'), sent('hub_info')], [1, 1]);
+
+  sb.silent.clear();
+  assert.deepEqual(await c.rpc('upsert_offer'), { ok: true });
+});
+
+test('Supabase client: a sign-in that a silent hub does not renew is kept, and counts as offline', { timeout: 20000 }, async (t) => {
+  const sb = await fakeSupabase();
+  t.after(() => sb.close());
+  const uid = sb.addUser(crypto.randomUUID(), 'patient@example.com');
+  const c = supabaseClient(sb.url, t, { timeoutMs: 300 });
+  await c.whenReady(5000);
+  const s = sb.session(uid);
+  await c.importSession({ access_token: s.access_token, refresh_token: s.refresh_token });
+
+  const { now } = Date;
+  let ahead = 0;
+  t.mock.method(Date, 'now', () => now() + ahead);
+  const renewals = () => sb.requests.filter((r) => r.path === '/auth/v1/token').length;
+  // supabase-js goes on trying to renew for 30 seconds: the clock jumps ahead, so the test needn't wait that long.
+  const failsToRenew = async (promise, check) => {
+    const before = renewals();
+    const failed = assert.rejects(promise, check);
+    await until(() => renewals() > before, 5000, 'a try to renew the sign-in');
+    ahead += 31_000;
+    await failed;
+  };
+
+  sb.silent.set('/auth/v1/token', 'never');
+  const other = sb.session(uid, -60);
+  await failsToRenew(c.importSession({ access_token: other.access_token, refresh_token: other.refresh_token }),
+    (e) => e.needsSignIn === false && e.message === NO_ANSWER);
+
+  sb.handlers.ensure_profile = () => [401, { code: 'PGRST301', message: 'JWT expired', details: null, hint: null }];
+  await failsToRenew(c.rpc('ensure_profile'), { message: NO_ANSWER }); // (this PC's clock runs slow: only the hub knows)
+
+  sb.handlers.ensure_profile = (id) => [200, { id }];
+  const sent = () => sb.requests.filter((r) => r.path === '/rest/v1/rpc/ensure_profile').length;
+  const sentBefore = sent();
+  ahead += 2 * 3600_000; // now this PC knows it too
+  await failsToRenew(c.rpc('ensure_profile'), { message: NO_ANSWER });
+  assert.equal(sent(), sentBefore, 'not sent as if nobody were signed in');
+  assert.deepEqual(c.events.expired, []);
+  assert.equal(c.userId, uid);
+  assert.equal(storedSession(c).refresh_token, s.refresh_token);
+
+  sb.silent.clear();
+  ahead += 61_000; // (supabase-js waits a minute after a failed renewal)
+  assert.equal((await c.rpc('ensure_profile')).id, uid, 'the hub answers again: it goes on with the same sign-in');
 });

@@ -14,6 +14,7 @@ const { defaultRoot } = require('../engine/profile');
 const { HostStore } = require('../engine/storage/host-store');
 const { StorageClient } = require('../engine/storage/client');
 const { Connection } = require('../engine/storage/protocol');
+const { RenterRole } = require('../engine/roles/renter');
 
 // Test data lives under %LOCALAPPDATA%\FastCompute\test, never in the OneDrive-synced repo.
 const ROOT = path.join(defaultRoot(), 'test', `storage-${process.pid}-${crypto.randomBytes(4).toString('hex')}`);
@@ -158,6 +159,34 @@ async function downloadAndHash(client, fileId) {
   const res = await client.download(fileId, out);
   assert.equal(res.path, out);
   return sha256(fs.readFileSync(out));
+}
+
+// The host holds back every chunk until open() is called; reached: the first one has arrived there.
+function holdPuts(holder) {
+  const put = holder.store.put.bind(holder.store);
+  const held = {};
+  held.reached = new Promise((resolve) => (held.arrived = resolve));
+  const opened = new Promise((resolve) => (held.open = resolve));
+  holder.store.put = async (...args) => {
+    held.arrived();
+    await opened;
+    return put(...args);
+  };
+  return held;
+}
+
+// An upload that stops halfway: its first chunk stays on the host.
+async function stoppedUpload(client, holder, name) {
+  const put = holder.store.put.bind(holder.store);
+  let n = 0;
+  holder.store.put = async (...args) => {
+    if (n++) throw new Error('disk trouble');
+    return put(...args);
+  };
+  await client.upload([makeFile(name, 5_000_000).file]);
+  await client.whenIdle();
+  holder.store.put = put;
+  assert.ok(client.state().files[0].error, 'the upload stopped');
 }
 
 test('a 10 MB file is encrypted, stored on both hosts and downloads intact', { timeout: 60000 }, async () => {
@@ -345,6 +374,32 @@ test('invalid chunk ids and requests are rejected; nothing is written outside th
   assert.ok(!fs.existsSync(path.join(ROOT, 'outside')));
 });
 
+test('a rental that gives a mini-PC more space holds one disk and takes no files, also after a restart', { timeout: 30000 }, async () => {
+  const h = await makeHolder('space');
+  const { store } = h;
+  const id = h.rental.rental_id;
+  const conn = await rawConnection(h);
+  const data = crypto.randomBytes(1000);
+  await conn.request({ op: 'put', chunk: sha256(data) }, data);
+  assert.throws(() => store.giveSpace(id, 'pc-1'), (e) => e.code === 'HAS_FILES');
+  assert.equal(store.spaceDisk(id), null, 'it stays a storage for files');
+  await conn.request({ op: 'del', chunk: sha256(data) });
+
+  const file = store.giveSpace(id, 'pc-1');
+  assert.equal(path.dirname(file), path.join(h.dir, 'shared', id));
+  assert.equal(store.giveSpace(id, 'pc-1'), file, 'the same question again');
+  assert.throws(() => store.giveSpace(id, 'pc-2'), (e) => e.code === 'OTHER_PC');
+  await assert.rejects(conn.request({ op: 'put', chunk: sha256(data) }, data), (e) => e.code === 'NO_FILES' && /keeps no files/.test(e.message));
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, 'x'.repeat(5000));
+  assert.equal(store.usedBytes(id), 5000);
+
+  const again = new HostStore({ indexFile: store.indexFile, folder: path.join(h.dir, 'other') });
+  assert.deepEqual([again.spaceDisk(id), again.spacesOf('pc-1'), again.spacesOf('pc-2')], [file, [id], []]);
+  await again.deleteRental(id);
+  assert.equal(fs.existsSync(path.dirname(file)), false);
+});
+
 test('delete removes the chunks from every host', { timeout: 60000 }, async () => {
   const a = await makeHolder('a');
   const b = await makeHolder('b');
@@ -377,6 +432,172 @@ test('delete removes the chunks from every host', { timeout: 60000 }, async () =
   await client.repair();
   assert.equal(a.blobs().length, 0);
   assert.deepEqual(JSON.parse(vault.secrets.get('storage-user-1')).trash, {});
+});
+
+test('deleting several files at once: gone from every host after one save and one wait, the others stay', { timeout: 60000 }, async () => {
+  const a = await makeHolder('a');
+  const b = await makeHolder('b');
+  const { client, vault } = makeClient(() => [a.rental, b.rental]);
+  const files = ['one.bin', 'two.bin', 'three.bin', 'keep.bin'].map((name) => makeFile(name, 1_000_000));
+  await client.upload(files.map((f) => f.file));
+  await client.whenIdle();
+  const id = (name) => client.state().files.find((f) => f.name === name).id;
+  const keep = id('keep.bin');
+
+  for (const nothing of [undefined, [], ['nope', null, 7]]) assert.deepEqual(await client.deleteMany(nothing), { deleted: 0 });
+  assert.equal(client.state().files.length, 4);
+
+  let saves = 0;
+  const write = vault.writeSecret;
+  vault.writeSecret = (...args) => {
+    saves++;
+    return write(...args);
+  };
+  const removeChunks = client.removeChunks.bind(client);
+  let rounds = 0;
+  client.removeChunks = (ids) => {
+    rounds++;
+    return removeChunks(ids);
+  };
+  const chosen = [id('one.bin'), id('two.bin'), id('one.bin'), 'nope', id('three.bin')];
+  assert.deepEqual(await client.deleteMany(chosen), { deleted: 3 });
+  assert.deepEqual([rounds, saves], [1, 2], 'the hosts are asked once; saved at once and when they are done');
+  for (const h of [a, b]) assert.equal(h.blobs().length, 1);
+  assert.deepEqual(client.state().files.map((f) => [f.id, f.copies]), [[keep, 2]]);
+  assert.equal(await downloadAndHash(client, keep), sha256(files[3].data));
+  assert.deepEqual(JSON.parse(vault.secrets.get('storage-user-1')).trash, {});
+});
+
+test('deleting uploads takes them off the list at once and cancels them; another waiting file still finishes', { timeout: 60000 }, async () => {
+  const a = await makeHolder('a');
+  const { client } = makeClient(() => [a.rental]);
+  const stays = makeFile('stays.bin', 1_000_000);
+  const held = holdPuts(a);
+  await client.upload([makeFile('running.bin', 9_000_000).file, makeFile('waiting.bin', 1_000_000).file, stays.file]);
+  await held.reached;
+  const deleting = client.deleteMany(client.state().files.filter((f) => f.name !== 'stays.bin').map((f) => f.id));
+  assert.deepEqual(client.state().files.map((f) => f.name), ['stays.bin'], 'before the running upload has stopped');
+  held.open();
+  assert.deepEqual(await deleting, { deleted: 2 });
+  await client.whenIdle();
+  const [f] = client.state().files;
+  assert.deepEqual([f.copies, f.error], [1, undefined]);
+  assert.equal(await downloadAndHash(client, f.id), sha256(stays.data));
+  assert.equal(a.blobs().length, 1, 'nothing of the cancelled uploads is left on the host');
+});
+
+test('clearing failed uploads: only those go; stored, uploading and waiting files stay', { timeout: 60000 }, async () => {
+  const a = await makeHolder('a');
+  const { client } = makeClient(() => [a.rental]);
+  const good = makeFile('good.bin', 1_000_000);
+  await client.upload([good.file]);
+  await client.whenIdle();
+  await stoppedUpload(client, a, 'stopped.bin');
+  assert.equal(a.blobs().length, 2, 'good.bin and a part of stopped.bin');
+
+  const held = holdPuts(a);
+  await client.upload([makeFile('running.bin', 1_000_000).file, makeFile('waiting.bin', 1_000_000).file]);
+  await held.reached;
+  const clearing = client.clearFailed();
+  held.open();
+  assert.deepEqual(await clearing, { cleared: 1 });
+  await client.whenIdle();
+  assert.deepEqual(client.state().files.map((f) => [f.name, f.copies, f.error]),
+    [['waiting.bin', 1, undefined], ['running.bin', 1, undefined], ['good.bin', 1, undefined]]);
+  assert.equal(a.blobs().length, 3, 'the part of stopped.bin is gone from the host too');
+  assert.equal(await downloadAndHash(client, client.state().files[2].id), sha256(good.data));
+  assert.deepEqual(await client.clearFailed(), { cleared: 0 });
+});
+
+test('no finished file is cleared while nobody knows what is rented, or while its host is only offline', { timeout: 60000 }, async () => {
+  const a = await makeHolder('a');
+  let rentals = () => [a.rental];
+  const { client } = makeClient(() => rentals());
+  const good = makeFile('good.bin', 1_000_000);
+  await client.upload([good.file]);
+  await client.whenIdle();
+  await stoppedUpload(client, a, 'stopped.bin');
+
+  rentals = () => null; // the hub has not answered yet
+  assert.deepEqual(await client.clearFailed(), { cleared: 1 }, 'the stopped upload can go at any time');
+  assert.deepEqual(client.state().files.map((f) => [f.name, f.copies, f.gone]), [['good.bin', 0, undefined]]);
+  assert.equal(a.blobs().length, 2, 'the host could not be asked yet');
+  rentals = () => {
+    throw new Error('no internet');
+  };
+  assert.deepEqual(await client.clearFailed(), { cleared: 0 });
+
+  rentals = () => [a.rental];
+  a.rental.host.online = false;
+  await client.repair();
+  assert.deepEqual(await client.clearFailed(), { cleared: 0 });
+  a.rental.host.online = true;
+  await client.repair();
+  assert.equal(a.blobs().length, 1, 'the part of the stopped upload is cleaned up later');
+  assert.equal(await downloadAndHash(client, client.state().files[0].id), sha256(good.data));
+});
+
+test('a finished file is cleared only after every storage that is still rented said it does not have it', { timeout: 60000 }, async () => {
+  const a = await makeHolder('a');
+  const b = await makeHolder('b');
+  const vault = fakeVault();
+  let rentals = [a.rental];
+  const { client } = makeClient(() => rentals, vault);
+  await client.upload([makeFile('only-on-a.bin', 1_000_000).file]);
+  await client.whenIdle();
+  rentals = [b.rental]; // a's storage ended before b got a copy
+  b.rental.host.online = false;
+  await client.repair();
+  assert.equal(client.state().files[0].gone, undefined, 'b was not asked yet');
+  assert.deepEqual(await client.clearFailed(), { cleared: 0 });
+  b.rental.host.online = true;
+  await client.repair();
+  assert.equal(client.state().files[0].gone, true);
+  assert.deepEqual(await client.clearFailed(), { cleared: 1 });
+
+  // b has a whole copy the list doesn't know about (the app closed before it was written down)
+  rentals = [a.rental, b.rental];
+  const both = makeFile('on-both.bin', 1_000_000);
+  await client.upload([both.file]);
+  await client.whenIdle();
+  client.close();
+  const saved = JSON.parse(vault.secrets.get('storage-user-1'));
+  saved.files[0].holders = [a.rental.rental_id];
+  vault.writeSecret('storage-user-1', saved);
+  const { client: again } = makeClient(() => [b.rental], vault);
+  assert.deepEqual(await again.clearFailed(), { cleared: 0 });
+  await again.repair();
+  const [f] = again.state().files;
+  assert.deepEqual([f.copies, f.gone], [1, undefined]);
+  assert.equal(await downloadAndHash(again, f.id), sha256(both.data));
+});
+
+test('stopped uploads can be cleared without rented storage, and another account\'s rentals never count', async () => {
+  const record = (n, more) => ({
+    id: String(n).padStart(32, '0'), name: `file-${n}.bin`, size: 10, uploadedAt: '2026-12-01T10:00:00.000Z', key: crypto.randomBytes(32).toString('base64'),
+    chunkSize: 4 * 1024 * 1024, chunks: [], holders: [], done: false, error: 'The upload was interrupted.', ...more,
+  });
+  const finished = (n) => record(n, { chunks: [sha256(`part ${n}`)], holders: ['rental-old'], done: true, error: null });
+  const unreadable = { id: 'from-a-newer-version' };
+  const vault = fakeVault();
+  vault.writeSecret('storage-user-1', { v: 1, files: [...Array.from({ length: 8 }, (_, n) => record(n)), finished(8), unreadable], trash: {} });
+  vault.writeSecret('storage-user-2', { v: 1, files: [finished(9)], trash: {} });
+  const role = new RenterRole({ user: { id: 'user-1' }, profile: vault, log() {} });
+  cleanups.push(() => role.stop());
+  role.initStorage();
+  assert.deepEqual(await role.clearFailedFiles(), { cleared: 8 });
+  assert.deepEqual(role.storageState().files.map((f) => [f.name, f.gone]), [['file-8.bin', undefined]], 'the hub has not answered yet');
+  role.onSync({ renting: [] });
+  assert.equal(role.storageState().files[0].gone, true);
+
+  await role.stop();
+  role.engine.user = { id: 'user-2' };
+  role.initStorage();
+  assert.deepEqual(await role.clearFailedFiles(), { cleared: 0 });
+  role.onSync({ renting: [] });
+  assert.deepEqual(await role.clearFailedFiles(), { cleared: 1 });
+  const left = JSON.parse(vault.secrets.get('storage-user-1')).files;
+  assert.deepEqual([left.length, left[0].name, left[1]], [2, 'file-8.bin', unreadable]);
 });
 
 test('repair copies files to a new storage rental when a host goes away', { timeout: 60000 }, async () => {

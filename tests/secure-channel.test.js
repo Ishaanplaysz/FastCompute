@@ -183,13 +183,14 @@ test('every answer engine/roles/host.js gives a renter is one the renter knows (
   const answers = [
     ...firstAfter(src, String.raw`\brefuse\([^)]*?`),
     ...allIn(src, /\bsetVm\(e, '[a-z]+', ([^;]*)\);/g),
-    ...firstAfter(part('  vmEntry(rental, sshKey, os, edition) {', '  setVm(e, state, text) {'), String.raw`(?:new Error\(|text: )`),
+    ...firstAfter(part('  vmEntry(rental, sshKey, os, edition, graphics) {', '  setVm(e, state, text) {'), String.raw`(?:new Error\(|text: )`),
     ...firstAfter(src, 'const UBUNTU_FAILED = '),
     ...firstAfter(part('function imagesUnsupported() {', 'function freeDiskBytes('), 'return '),
   ];
+  answers.push(...Object.values(require('../engine/roles/host-space').SAY));
   assert.ok(answers.length >= 20, answers.join(' | '));
   for (const t of answers) assert.equal(hostText(t, true), t, `host.js can answer "${t}": add it to HOST_TEXTS in engine/roles/common.js`);
-  for (const t of ['Getting the Ubuntu 24.04 desktop ready (one time)…', 'Getting Ubuntu 26.04 Server ready (one time, 45%)…',
+  for (const t of ['Getting the Ubuntu 26.04 desktop ready (one time)…', 'Getting Ubuntu 26.04 Server ready (one time, 45%)…',
     'Getting Ubuntu 26.10 Desktop ready (one time, 3%)…', 'Not enough free disk space for Ubuntu 26.04 Desktop (needs 25 GB).',
     'The Ubuntu desktop needs at least 2 GB of RAM.']) {
     assert.equal(hostText(t), t, 'with numbers and names in it');

@@ -1,0 +1,115 @@
+[
+  {
+    "name": "asb-dxgkrnl.tar.gz",
+    "url": "https://codeload.github.com/jamesstringer90/asb-dxgkrnl/tar.gz/afca5ac974e173f70b0ccdac5504928aa78c8bbc",
+    "sha256": "12d10a884169d32874170df5aa38dd0715ef3e79b9d78676d14a1c1c261bf3b9",
+    "tarSha256": "2aef41dc2767c974b370e5b0f39c08c0defa684106b72ceb3a9b0ea913d9290a",
+    "bytes": 92196,
+    "for": "guest",
+    "what": "source code of the /dev/dxg driver, tag 2026-12-12",
+    "licence": "GPL-2.0"
+  },
+  {
+    "name": "wsl-mesa.tar.zst",
+    "url": "https://raw.githubusercontent.com/jamesstringer90/appsandbox/4e9a5566c08bd2e1601490bf512440efbf80edde/vendor/mesa-d3d12/prebuilt/ubuntu-26.04-amd64/wsl-mesa.tar.zst",
+    "sha256": "a0a4dd6520c33c2f94cafc64c7c723967a66845494b491152e11e18ec376ea30",
+    "bytes": 22167969,
+    "for": "guest",
+    "what": "Mesa 26.2.6 with Vulkan on Direct3D 12 (dzn)",
+    "licence": "MIT"
+  },
+  {
+    "name": "MESA-LICENSE.txt",
+    "url": "https://raw.githubusercontent.com/jamesstringer90/appsandbox/4e9a5566c08bd2e1601490bf512440efbf80edde/vendor/mesa-d3d12/MESA-LICENSE.txt",
+    "sha256": "7008bf860f22fc21b758ef5070b2d16c8403c0c8612305eeaca3f52fcfb0e612",
+    "bytes": 1536,
+    "for": "guest",
+    "what": "licence text of that Mesa",
+    "licence": "MIT"
+  },
+  {
+    "name": "intel-igc-core-2_2.43.9+23453_amd64.deb",
+    "url": "https://github.com/intel/intel-graphics-compiler/releases/download/v2.43.9/intel-igc-core-2_2.43.9%2B23453_amd64.deb",
+    "sha256": "552916f771d8ec69a04e88f7c5a760f29c9cb2302dbf721ebde2144eae94817f",
+    "bytes": 29240396,
+    "for": "guest",
+    "what": "Intel's graphics compiler",
+    "licence": "MIT"
+  },
+  {
+    "name": "intel-igc-opencl-2_2.43.9+23453_amd64.deb",
+    "url": "https://github.com/intel/intel-graphics-compiler/releases/download/v2.43.9/intel-igc-opencl-2_2.43.9%2B23453_amd64.deb",
+    "sha256": "aec09bf2e1f30f6bfb79597a42b3f7d9935c5835c5cfbf863f28ceff48fc88d6",
+    "bytes": 79562268,
+    "for": "guest",
+    "what": "Intel's graphics compiler, OpenCL part",
+    "licence": "MIT"
+  },
+  {
+    "name": "intel-opencl-icd_26.44.40734.8-0_amd64.deb",
+    "url": "https://github.com/intel/compute-runtime/releases/download/26.44.40734.8/intel-opencl-icd_26.44.40734.8-0_amd64.deb",
+    "sha256": "9d54a23957cb695a9602d389e70d124b3734331a732e7e20074bb6894e221d22",
+    "bytes": 2745970,
+    "for": "guest",
+    "what": "Intel's OpenCL",
+    "licence": "MIT"
+  },
+  {
+    "name": "libigdgmm12_22.10.2_amd64.deb",
+    "url": "https://github.com/intel/compute-runtime/releases/download/26.44.40734.8/libigdgmm12_22.10.2_amd64.deb",
+    "sha256": "053fceadb84a1d2f9a30a0d1bc9b16424b3f1a90cc49900fcd80aadcf25c8a4d",
+    "bytes": 184502,
+    "for": "guest",
+    "what": "Intel's graphics memory library",
+    "licence": "MIT"
+  },
+  {
+    "name": "libze-intel-gpu1_26.44.40734.8-0_amd64.deb",
+    "url": "https://github.com/intel/compute-runtime/releases/download/26.44.40734.8/libze-intel-gpu1_26.44.40734.8-0_amd64.deb",
+    "sha256": "9e0a335ffeee6d38974b275d074ef2a95c48ddddbd507af810418857278e8142",
+    "bytes": 3921264,
+    "for": "guest",
+    "what": "Intel's Level Zero",
+    "licence": "MIT"
+  },
+  {
+    "name": "microsoft.direct3d.linux.1.611.1-81528511.nupkg",
+    "url": "https://pkgs.dev.azure.com/shine-oss/13eb32df-d33f-470f-b930-499535a958b4/_packaging/7925a3a1-b93c-4977-8a97-5b877bf2068b/nuget/v3/flat2/microsoft.direct3d.linux/1.611.1-81528511/microsoft.direct3d.linux.1.611.1-81528511.nupkg",
+    "sha256": "2a0e23e4b1755f1a9c639a5115063db123ad172120d36520ff2aa962c50973f4",
+    "bytes": 3517818,
+    "for": "wsl-lib",
+    "what": "Microsoft's Direct3D 12 for Linux guests; a zip file, only the files in \"inside\" are needed",
+    "licence": "Microsoft, see the package",
+    "inside": [
+      {
+        "path": "build/native/lib/x64/libd3d12.so",
+        "name": "libd3d12.so",
+        "sha256": "b3d78d409a4dbbe8612551fc0c0d746d3e58d7997ee7eba78ce1064d77cfa8c3",
+        "bytes": 801840
+      },
+      {
+        "path": "build/native/lib/x64/libd3d12core.so",
+        "name": "libd3d12core.so",
+        "sha256": "a4104a2022932d8e6c714f103ebd89db1c5bdbf36fe92151c88d3d93d4e3894d",
+        "bytes": 6880344
+      }
+    ]
+  },
+  {
+    "name": "microsoft.dxcore.linux.amd64fre.10.0.26100.1-240331-1435.ge-release.nupkg",
+    "url": "https://pkgs.dev.azure.com/shine-oss/13eb32df-d33f-470f-b930-499535a958b4/_packaging/7925a3a1-b93c-4977-8a97-5b877bf2068b/nuget/v3/flat2/microsoft.dxcore.linux.amd64fre/10.0.26100.1-240331-1435.ge-release/microsoft.dxcore.linux.amd64fre.10.0.26100.1-240331-1435.ge-release.nupkg",
+    "sha256": "a79ac04e0e81ddd4fb8a85ec679a08572b889c4553ec2552c3d0b646b950e9d4",
+    "bytes": 347174,
+    "for": "wsl-lib",
+    "what": "Microsoft's DXCore for Linux guests; a zip file, only the file in \"inside\" is needed, saved under its \"name\"",
+    "licence": "Microsoft, see the package",
+    "inside": [
+      {
+        "path": "build/native/lib/libDXCore.so",
+        "name": "libdxcore.so",
+        "sha256": "83d1671a839bcf71709349e77cd68341515df2e63080765618876996a0f4190c",
+        "bytes": 942048
+      }
+    ]
+  }
+]

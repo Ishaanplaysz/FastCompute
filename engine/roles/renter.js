@@ -2,22 +2,37 @@
 // Renter side: reaches the mini-PCs, storage and GPUs this user rents through encrypted tunnels (Tor or
 // direct), unlocks the mini-PC's private disk with a key that only this PC knows, and runs terminals.
 const { EventEmitter } = require('node:events');
-const { spawn } = require('node:child_process');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const net = require('node:net');
-const os = require('node:os');
 const path = require('node:path');
 const { StringDecoder } = require('node:string_decoder');
+const { isDeepStrictEqual } = require('node:util');
 const { Client } = require('ssh2');
-const { MICRO, every, newId, sleep, toCredits, clamp } = require('../util');
-const { ENDED, uiSpec, friendly, openTunnel, oneLine, hostText } = require('./common');
+const { MICRO, every, newId, sleep, clamp } = require('../util');
+const { ENDED, uiSpec, friendly, openTunnel, oneLine, hostText, localGpuPreview, localGraphicsPeer, graphicsLease, GRAPHICS_UNAVAILABLE, VENUS_LAB,
+  HCS_GPU, canHaveCard, GPU_PC_UNAVAILABLE, GPU_PC_BUSY, GPU_PC_NO_CARD, GPU_PC_ENDED, GPU_PC_HUNG, graphicsUnavailable, requireRemoteJobs, blenderPreview,
+  blenderBackend, farmPreview, DRIVE_ENDED } = require('./common');
+const { BLENDER_OFF } = require('../gpu/protocol');
+const { deviceId } = require('../vm/gpu-api');
 const { RentalNet } = require('../vm/netproxy');
+const { DESKTOP_OSES, REAL_DESKTOPS } = require('../vm/ubuntu-image');
+const { desktopFiles } = require('./desktop-files');
+const { DesktopAudio } = require('./desktop-audio');
+const { RenterSpaces } = require('./renter-space');
 
-// The Ubuntu desktops (engine/roles/host.js DESKTOPS): 'ubuntu' = 24.04, 'ubuntu2604' = 26.04, 'ubuntu2610' = 26.10.
-const DESKTOP_OSES = ['ubuntu', 'ubuntu2604', 'ubuntu2610'];
-const isDesktop = (os) => DESKTOP_OSES.includes(os);
-const hasGnomeImage = (os) => os === 'ubuntu2604' || os === 'ubuntu2610';
+// The Ubuntu desktops (engine/roles/host.js DESKTOPS): 'ubuntu2604' = 26.04, 'ubuntu2610' = 26.10; and 'ubuntu' = 24.04,
+// only for a PC rented before V0.0.3.0.
+const isDesktop = (os) => os === 'ubuntu' || DESKTOP_OSES.includes(os);
+const hasGnomeImage = (os) => Object.hasOwn(REAL_DESKTOPS, os);
+// GPUs need no boot step. The hub calls a new rental 'starting' until the host's first usage report.
+function gpuReady(r) {
+  return (r.state === 'starting' || r.state === 'active') && !r.card_pc && !r.gpu_connecting && !r.gpu_missing
+    && r.host?.online === true && !!r.host.address && !!r.host.pubkey;
+}
+const gpuLost = (r) => r.gpu_waiting || r.gpu_missing || r.host?.online === false;
+const slotId = (r) => r.gpu_root || r.rental_id;
+
 const LOGIN_USER = 'fc';
 // The rented PC's password (made on THIS PC for every rental): 3 groups of 4 letters and digits that are easy to read
 // and type (no 0/o, 1/l/i), e.g. "k7pm-3xqd-9rtw". About 62 bits.
@@ -36,6 +51,36 @@ function newPassword() {
 const USE_CHECK_MS = 5 * 60 * 1000;
 // ssh2 disconnects when the missed count exceeds the limit: four 15-second ticks.
 const SSH_KEEPALIVE = { keepaliveInterval: 15000, keepaliveCountMax: 3 };
+const PING_MIN_MS = 2000;
+const PING_TIMEOUT_MS = 4000;
+const nextPingAt = new WeakMap();
+
+// ssh2 1.17's own keepalive is a single SSH global request. There is no public Client.ping.
+// Replies are FIFO, without IDs: never queue behind another request or remove a timed-out
+// callback. Its eventual reply must not be mistaken for the next keepalive's.
+function sshPing(conn) {
+  const { _protocol: protocol, _callbacks: replies, _sock: sock } = conn;
+  const start = performance.now();
+  if (typeof protocol?.ping !== 'function' || !Array.isArray(replies) || replies.length ||
+      !sock?.writable || sock.destroyed || sock.writableNeedDrain || start < (nextPingAt.get(conn) || 0)) return null;
+  nextPingAt.set(conn, start + PING_MIN_MS);
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(null), PING_TIMEOUT_MS);
+    const reply = (failed) => {
+      clearTimeout(timer);
+      const ms = performance.now() - start;
+      // SSH REQUEST_FAILURE (true) is a real reply too. A lost connection passes an Error.
+      resolve(typeof failed === 'boolean' && ms < PING_TIMEOUT_MS ? ms : null);
+    };
+    replies.push(reply);
+    try {
+      protocol.ping();
+    } catch {
+      if (replies[0] === reply) replies.shift();
+      reply();
+    }
+  });
+}
 
 // The busy CPU time in /proc/stat's first line, in seconds (USER_HZ = 100): user, nice, system, irq, softirq and steal
 // (guest time is already inside user; idle and iowait are not busy). Null when it can't be read.
@@ -49,26 +94,44 @@ function busySeconds(procStat) {
 
 const END_TEXT = {
   renter_stopped: 'You stopped it.',
+  stop_timer: 'Stopped by your timer.',
   renter_canceled: 'You canceled the request.',
   host_lost: 'The host went offline for too long.',
   host_stopped: 'The host stopped sharing.',
   host_left: 'The host stopped sharing (they told you before).',
+  gpu_upgraded: 'Switched to a closer GPU match.',
   out_of_credit: 'Stopped: out of credits.',
   host_denied: 'The host said no. Try another host.',
   request_expired: 'The host did not answer in time. Try another host.',
+  request_unavailable: 'That rental is no longer available. Nothing was charged.',
   cash_removed: 'Stopped: it was paid with Cash credits, and Cash credits were removed.',
   // hub v15
   never_ready: 'It never got ready on the host, so it stopped after 45 minutes.',
+  price_no_answer: 'You did not answer the price question within 45 minutes, so it stopped. Nothing was charged for the new PC.',
   gpu_not_confirmed: 'Stopped: this PC did not say how long the graphics card worked.',
   renter_gone: 'Stopped: FastCompute on this PC was closed for more than 3 minutes.',
   storage_unpaid: 'Stopped: not enough credits for 30 more days of storage.',
+  storage_wallet_limit: 'Storage stopped: not enough Wallet limit left to renew this copy.',
+  wallet_limit: 'Stopped: you reached your Wallet limit.',
+  computer_limit: 'Stopped: this computer reached its spending limit.',
+  computer_stopped: 'Stopped with its computer.',
+  moderator_stopped: 'A moderator stopped it.',
+  account_banned: 'Stopped: one of the accounts was blocked.',
 };
+
+// The hub also says never_ready when the price question after a move was never answered.
+const endText = (r) => END_TEXT[r.end_reason === 'never_ready' && r.price_ok === false ? 'price_no_answer' : r.end_reason] || 'Ended.';
 
 // What a renter sees when their host gave notice.
 function leavingText(r) {
   const at = new Date(r.quit_at);
-  const time = Number.isNaN(at.getTime()) ? 'soon' : `at ${at.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
-  if (r.has_standby) return `The host is leaving ${time}. Your mini-PC will move to another PC by itself. Save your work before then.`;
+  const time = Number.isNaN(at.getTime()) ? 'soon' : `at ${at.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })}`;
+  if (r.kind === 'gpu') return `Host #${r.host?.alias || '…'} (${oneLine(r.gpu_name || 'GPU', 80)}) is leaving ${time}. `
+    + (r.gpu_original ? 'We’ll look for a similar GPU then.' : 'This rental ends then.') + ' Jobs do not move to another card.';
+  if (r.has_standby) {
+    const paid = r.pay_with !== 'cash_hours' && Object.values(r.prices || {}).some((v) => Number(v) > 0);
+    return `The host is leaving ${time}. Your mini-PC will move to another PC by itself. ${paid ? "From then on that PC's own price counts. " : ''}Save your work before then.`;
+  }
   if (r.kind === 'storage') return `The host is leaving ${time}. Download the files you want to keep before then.`;
   return `The host is leaving ${time}. This rental ends then.`;
 }
@@ -199,7 +262,7 @@ class ConsoleText {
 }
 
 // Most a rental can cost per hour (if it used everything it reserved), in credits.
-function maxRatePerHour(r) {
+function maxRatePerHour(r, extraPct) {
   const p = r.prices || {};
   const s = r.spec || {};
   let micro = 0;
@@ -207,12 +270,13 @@ function maxRatePerHour(r) {
     micro = (Number(s.cores) || 0) * (Number(p.cpu_core_h) || 0) + (Number(s.ram_gb) || 0) * (Number(p.ram_gb_h) || 0)
       + ((Number(s.disk_gb) || 0) * (Number(p.disk_gb_day) || 0)) / 24;
   } else if (r.kind === 'storage') {
-    // Prepaid storage has no hourly cost.
+    // No hourly cost for prepaid storage.
     micro = p.gb !== undefined && p.gb !== null ? 0 : ((Number(s.gb) || 0) * (Number(p.gb_day) || 0)) / 24;
   } else if (r.kind === 'gpu') {
     micro = (Number(p.gpu_min) || 0) * 60;
   }
-  if (r.backup && (r.backup_charging ?? r.has_standby)) micro *= 1.25;
+  // Every rental keeps the share it started with. Hubs that don't send it (and rentals from then) take 25%.
+  if (r.backup && (r.backup_charging ?? r.has_standby)) micro *= 1 + Number(r.backup_extra ?? (extraPct ?? 25) / 100);
   return Math.round(micro) / MICRO;
 }
 
@@ -222,13 +286,17 @@ function sshError(err) {
   const words = String(err?.message || '');
   if (typeof err?.code === 'number') return Object.assign(new Error('The mini-PC closed the connection.'), { detail: oneLine(words) });
   if (/^\(SSH\) Channel open failure/.test(words)) return Object.assign(new Error('The mini-PC said no.'), { detail: oneLine(words) });
+  // (checkHostKey said no)
+  if (/^Host denied/.test(words)) return Object.assign(new Error('Safety check failed: that is not the PC you rented.'), { fatal: true });
+  // ssh2 calls every broken connection fatal; here that would mean "never try again" (MiniPcSession.run)
+  if (err?.fatal) err.fatal = false;
   return err;
 }
 
 // fc-unlock (engine/vm/guest/fc-unlock) did not unlock, in the app's words (2, the wrong key, is handled first).
 const UNLOCK_FAILED = { 3: 'Your private disk has other files on it, so FastCompute did not touch it.' };
 
-function execWithInput(conn, command, input, timeoutMs, signal) {
+function execWithInput(conn, command, input, timeoutMs, signal, operation = command) {
   let timer, abort;
   return new Promise((resolve, reject) => {
     // The channel open itself can stall even when SSH keepalives still work.
@@ -242,7 +310,7 @@ function execWithInput(conn, command, input, timeoutMs, signal) {
     abort = () => stop(signal.reason);
     signal?.throwIfAborted();
     signal?.addEventListener('abort', abort);
-    timer = setTimeout(() => stop(new Error(`${command} timed out`)), timeoutMs);
+    timer = setTimeout(() => stop(new Error(`${operation} timed out`)), timeoutMs);
     conn.exec(command, (err, ch) => {
       if (err) {
         reject(sshError(err));
@@ -264,7 +332,8 @@ function execWithInput(conn, command, input, timeoutMs, signal) {
       ch.stderr.on('data', (d) => { out += d; });
       ch.on('exit', (c) => { code = c; });
       ch.on('close', () => resolve({ code, out, stdout }));
-      ch.end(input);
+      if (typeof input === 'function') input(ch); // (it writes what the command asks for)
+      else ch.end(input);
     });
   }).finally(() => {
     clearTimeout(timer);
@@ -295,11 +364,14 @@ function netdSetup(sha) {
   ].join('\n');
 }
 
-// A host may already have the original Desktop image. Run the current launcher as fc, not root, without
-// changing the host image or a running session. The light desktops have no GNOME helper.
-function desktopStart(system, size) {
+// Older GNOME rentals keep their original disk. Run the current launcher as fc, not root.
+// The graphics preview always uses XFCE; other 26.x hosts can have either desktop.
+function desktopStart(system, size, graphics) {
   const basic = `/usr/local/bin/fc-desktop start ${size}`;
-  if (!hasGnomeImage(system)) return { command: basic, input: '' };
+  if (graphics === VENUS_LAB || !hasGnomeImage(system)) {
+    const env = graphics === VENUS_LAB ? require('../vm/guest-graphics').desktopEnv : '';
+    return { command: env + basic, input: '', timeout: 90000 };
+  }
   const file = path.join(__dirname, '..', 'vm', 'guest-ubuntu-desktop', 'fc-desktop');
   const input = fs.readFileSync(file, 'utf8').replace(/\r\n/g, '\n');
   const sha = crypto.createHash('sha256').update(input).digest('hex');
@@ -314,12 +386,18 @@ function desktopStart(system, size) {
     'chmod 700 "$tmp"; mv -fT "$tmp" "$dir/fc-desktop"',
     `exec "$dir/fc-desktop" start ${size}`,
   ].join('\n');
-  return { command, input };
+  // Let the guest's two-minute cold login finish before giving up on the SSH channel.
+  return { command, input, timeout: 150000 };
 }
 
 // While a mini-PC's host has not been reached yet in private mode: a host's new private (Tor) address can take a few
 // minutes before others can reach it.
 const PRIVATE_WAIT = 'Reaching the host through private mode (this can take a few minutes)…';
+
+// A PC that can't have the graphics card I pay for right now. It is off then, and costs nothing (ensureCard).
+const CARD_MODERATED = 'A moderator ended the graphics card of this PC, so the PC is off. You pay nothing for it now.';
+const CARD_STOPPED = 'You stopped the graphics card of this PC, so the PC is off. Its files stay. To start it again, quit FastCompute and open it.';
+const CARD_WAIT = "This PC's graphics card is in use or not shared right now. FastCompute tries again by itself. Your files stay.";
 
 // One renter's live connection to one rented mini-PC. Reconnects by itself.
 class MiniPcSession extends EventEmitter {
@@ -339,9 +417,9 @@ class MiniPcSession extends EventEmitter {
     this.run();
   }
 
-  // Private mode and the host not reached yet.
+  // Even a direct host can advertise an onion address as a backup.
   privateWait() {
-    return !this.reached && !!this.rental.host?.address?.onion;
+    return !this.reached && !!this.role.engine.profile?.settings?.privateMode && !!this.rental.host?.address?.onion;
   }
 
   set(state, message) {
@@ -366,17 +444,26 @@ class MiniPcSession extends EventEmitter {
           const conn = this.conn;
           this.conn = null;
           conn?.end();
+          this.stopCardClock();
           this.role.log(`ssh ${this.id.slice(0, 8)}: ${e.message}${e.detail ? ` (the mini-PC said: ${e.detail})` : ''}`);
-          if (e.fatal) {
+          // ("not right now" can pass, so it only counts before the first start)
+          const noCard = e.message === GPU_PC_NO_CARD
+            || ([GPU_PC_UNAVAILABLE, GPU_PC_BUSY].includes(e.message) && !this.role.startedOnce(this.rental));
+          if (!e.retry && noCard && await this.endWithoutCard()) return;
+          if (e.message === DRIVE_ENDED && !this.toldFull) {
+            this.toldFull = true; // (when the rental is over, only "the host stopped" would be left to read)
+            this.role.engine.toast?.('warn', e.message);
+          }
+          if (e.fatal || [GRAPHICS_UNAVAILABLE, GPU_PC_HUNG].includes(e.message)) {
             this.set('error', e.message);
             return;
           }
           this.attempt += 1;
           // e.retry: the host answered (it is still making the mini-PC), so it was reached
           if (e.retry) this.reached = true;
-          this.set('connecting', e.retry ? e.message : this.privateWait() ? PRIVATE_WAIT : friendly(e));
+          this.set('connecting', e.retry || e.wait ? e.message : this.privateWait() ? PRIVATE_WAIT : friendly(e));
           // e.retry: the host answered that it is still making the mini-PC (it already waited a while): ask again soon
-          await sleep(e.retry ? 2000 : Math.min(30000, 1500 * this.attempt));
+          await sleep(e.wait || (e.retry ? 2000 : Math.min(30000, 1500 * this.attempt)));
         }
       }
     } finally {
@@ -390,12 +477,18 @@ class MiniPcSession extends EventEmitter {
     // progress: hosts that know it answer "still starting" (with what they are doing) every few seconds, so the start
     // progress bar moves; older hosts ignore it and answer once the mini-PC runs (or after about 100 s)
     if (this.privateWait() && this.state === 'connecting' && this.message !== PRIVATE_WAIT) this.set('connecting', PRIVATE_WAIT);
-    const stream = await role.openTunnel(this.rental, { ...role.sshPurpose(this.rental), progress: true }, 150000);
+    const paid = !!role.vaultRecord(this.rental).card && await this.ensureCard(); // the card of someone who is not a friend
+    if (this.closed) return;
+    const { stream, graphics } = await role.openSshTunnel(this.rental, true);
+    const card = graphics?.backend === HCS_GPU; // the host's own graphics card is in it; the rest is like a normal PC
+    const offline = graphics && !card;
     if (this.closed) {
       stream.destroy();
       return;
     }
     this.reached = true;
+    const first = paid && role.cardUnproven(this.rental); // (such a card counts from when it worked here once: checkCard)
+    if (paid && !first) this.startCardClock();
     const conn = new Client();
     this.connectingStream = stream;
     // A clean shutdown can half-close the tunnel without a 'close' from ssh2.
@@ -429,6 +522,8 @@ class MiniPcSession extends EventEmitter {
     conn.on('close', () => {
       if (this.conn !== conn) return;
       this.conn = null;
+      this.graphics = null;
+      this.stopCardClock();
       role.closeDesktop({ rentalId: this.id });
       if (!this.closed) {
         this.set('connecting', 'Reconnecting…');
@@ -457,9 +552,9 @@ class MiniPcSession extends EventEmitter {
       throw e;
     }
     role.afterUnlock(this.rental, stdout);
-    // On first boot the starting window opens the desktop as soon as login finishes. Overlap GDM with
-    // that login, never with the disk unlock. An early failure is retried by fc-desktop on open.
-    if (hasGnomeImage(role.osOf(this.rental)) && role.editionOf(this.rental) === 'desktop' && !role.startedOnce(this.rental)) {
+    // On first boot only, overlap GNOME with the remaining login work, never with disk unlock.
+    // The launcher retries on open if the user session is not ready yet.
+    if (!offline && hasGnomeImage(role.osOf(this.rental)) && role.editionOf(this.rental) === 'desktop' && !role.startedOnce(this.rental)) {
       const start = 'if [ -x /usr/local/sbin/fc-gnome-session ]; then sudo -n /usr/local/sbin/fc-gnome-session start; fi';
       execWithInput(conn, start, '', 15000).then(({ code }) => {
         if (code !== 0) role.log(`desktop ${this.id.slice(0, 8)}: early GNOME start exited ${code}`);
@@ -467,19 +562,161 @@ class MiniPcSession extends EventEmitter {
     }
     await role.setLoginPassword(this, conn);
     if (this.closed || this.conn !== conn) return;
+    if (!graphics) await role.spaces.open(this, conn);
+    if (this.closed || this.conn !== conn) return;
+    if (card) {
+      const { gpu } = stream.status;
+      const name = typeof gpu?.name === 'string' ? oneLine(gpu.name, 80) : '';
+      this.graphics = graphics.backend;
+      this.gpuText = name ? `Graphics card: ${name}` : 'With a graphics card';
+    } else if (graphics) {
+      if (graphics.backend !== VENUS_LAB) throw new Error(GRAPHICS_UNAVAILABLE);
+      const { probe, isArc } = require('../vm/guest-graphics');
+      const result = await execWithInput(conn, probe, '', 45000);
+      if (this.closed || this.conn !== conn) return;
+      if (result.code !== 0 || !isArc(result.stdout)) {
+        role.log(`graphics: ${oneLine(result.out, 240)}`);
+        throw new Error(GRAPHICS_UNAVAILABLE);
+      }
+      this.graphics = graphics.backend;
+    }
     this.attempt = 0;
     role.markStarted(this.rental);
     this.set('ready', 'Ready');
-    this.confirmReady();
-    this.startInternet();
-    this.startUseCheck();
-    role.ensureNetd(this, conn);
+    if (!first) this.confirmReady();
+    if (!offline) this.startInternet();
+    if (!first) this.startUseCheck();
+    if (card || (!graphics && !role.engine.config?.loopbackOnly)) role.ensureNetd(this, conn);
+    if (card) this.checkCard(conn, first).catch((e) => role.log(`graphics card ${this.id.slice(0, 8)}: ${e.message}`));
+  }
+
+  // The PC should have its host's graphics card but can't get it. Until the card has worked in it once, the rental ends
+  // by itself: a PC without the card is not what I picked. Later my files are in it, so it stays mine and tries again.
+  async endWithoutCard() {
+    if (this.closed || !this.role.cardUnproven(this.rental)) return false;
+    const { engine } = this.role;
+    this.set('error', GPU_PC_ENDED);
+    try {
+      await engine.endRental({ rentalId: this.id });
+    } catch (e) {
+      this.role.log(`end ${this.id.slice(0, 8)}: ${e.message}`);
+      return false;
+    }
+    engine.toast('warn', GPU_PC_ENDED);
+    return true;
+  }
+
+  // The host put its graphics card into the PC. Its Ubuntu says in this file whether the card works there too, up to two
+  // minutes after the start, later if it is slow (engine/vm/guest-ubuntu-gpu/fc-gpu-mount). Only a clear No counts: no
+  // answer, or one that says nothing, is asked for again, now and at the next connection.
+  // first: a card I pay for that never worked here. Its host counts after 330 seconds (host.js cardCounts), so no good
+  // answer until then is a No.
+  async checkCard(conn, first = false) {
+    let said = null;
+    let code = null;
+    if (first) this.cardCheckUntil ??= Date.now() + 240_000;
+    for (let i = 0; i < (said ? 90 : 45) && !['ready', 'failed', 'none', 'off'].includes(said?.state); i++) {
+      if (i && first && Date.now() > this.cardCheckUntil) break;
+      if (i) await sleep(3000);
+      if (this.closed || this.conn !== conn) return;
+      const answer = await execWithInput(conn, 'head -c 65536 /run/fc-gpu.json || [ -c /dev/dxg ]', '', 15000)
+        .catch((e) => this.role.log(`graphics card ${this.id.slice(0, 8)}: ${oneLine(e.message, 200)}`));
+      code = answer?.code;
+      try {
+        said = JSON.parse(answer.stdout);
+      } catch {
+        // not written yet, or no answer
+      }
+    }
+    if (this.closed || this.conn !== conn) return;
+    if (said?.state === 'ready') {
+      this.role.markCardWorked(this.rental);
+      if (first) {
+        this.startCardClock();
+        this.confirmReady();
+        this.startUseCheck();
+      }
+      return;
+    }
+    this.role.log(`graphics card ${this.id.slice(0, 8)}: ${oneLine(said?.reason || 'its Ubuntu says nothing about it', 200)}`);
+    const no = first || (said ? ['failed', 'none', 'off'].includes(said.state) : code === 1);
+    if (no && await this.endWithoutCard()) return;
+    const unsure = !no && this.role.cardUnproven(this.rental);
+    if (!said && !no && !unsure) return;
+    this.gpuText = `The graphics card ${unsure ? 'could not be checked' : 'stopped working'}. Save your files, then restart this PC.`;
+    this.role.emit('changed');
+  }
+
+  // The graphics card of someone who is not a friend is its own rental, for this PC only (engine.bookCard). Its host starts
+  // the PC only while it sees that rental. It ends when my app is closed, so here it is rented again first.
+  async ensureCard() {
+    const { role, id } = this;
+    const { engine } = role;
+    const { card, graphics } = role.vaultRecord(this.rental);
+    if (!card || graphics?.backend !== HCS_GPU) return false;
+    if (card.failed) throw new Error(GPU_PC_UNAVAILABLE); // (rentMiniPC could not book it or end this PC: run ends it)
+    if (!role.cardOf(id)) await engine.freshSync();
+    if (this.closed) return false;
+    const now = role.cardOf(id);
+    if (now) {
+      Object.assign(this, { cardId: now.rental_id, hadCard: true });
+      return true;
+    }
+    const [last] = role.renting.filter((r) => r.card_pc === id).sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
+    const off = last?.end_reason === 'moderator_stopped' ? CARD_MODERATED
+      : last?.end_reason === 'renter_stopped' && this.hadCard ? CARD_STOPPED : null;
+    if (off) throw Object.assign(new Error(off), { fatal: true });
+    let r;
+    try {
+      r = await engine.bookCard(id, card, this.rental.computer_limit_micro != null);
+    } catch (e) {
+      if (e.hubOld || /did not answer in time|can't reach the hub|not connected to the hub|lost connection to the hub|fetch failed|very busy/i.test(e.message)) throw e;
+      if (!role.startedOnce(this.rental)) throw new Error(GPU_PC_UNAVAILABLE); // (then run ends this PC)
+      throw Object.assign(new Error(/not available|can't give you|in use|price changed/i.test(e.message) ? CARD_WAIT : e.message), { wait: 30_000 });
+    }
+    Object.assign(this, { cardId: r.rental_id, hadCard: true, cardLeft: 0, cardOffAt: null });
+    await engine.freshSync();
+    return true;
+  }
+
+  // How long this PC really ran with the card I pay for. The hub takes the smaller of this and what the host says, and
+  // ends the card when this app says nothing for about 5 minutes.
+  startCardClock() {
+    if (this.cardTimer || this.closed) return;
+    const off = this.cardOffAt; // (after a short drop: the PC went on meanwhile, and its host counted that too)
+    this.cardAt = off && Date.now() - off < 300_000 ? off : Date.now();
+    this.cardTimer = setInterval(() => this.confirmCard(), 60_000);
+    this.cardTimer.unref?.();
+  }
+
+  stopCardClock() {
+    if (!this.cardTimer) return;
+    clearInterval(this.cardTimer);
+    this.cardTimer = null;
+    this.confirmCard();
+    this.cardOffAt = this.cardAt;
+  }
+
+  confirmCard() {
+    const { hub } = this.role.engine;
+    const now = Date.now();
+    this.cardLeft = (this.cardLeft || 0) + Math.min(300, (now - this.cardAt) / 1000);
+    this.cardAt = now;
+    const id = this.role.cardOf(this.id)?.rental_id || this.cardId;
+    const seconds = Math.min(300, Math.round(this.cardLeft * 10) / 10);
+    if (!hub || !id || seconds < 1) return;
+    this.cardLeft -= seconds;
+    this.lastCard = hub.rpc('report_gpu_use', { p_rental: id, p_gpu_s: seconds }).catch((e) => {
+      this.cardLeft += seconds;
+      this.role.log(`graphics card time ${this.id.slice(0, 8)}: ${e.message}`);
+    });
   }
 
   // Hub v15: the mini-PC costs nothing until we say it is ready (older hubs don't know this; the use check below
   // says it too, a few minutes later).
   confirmReady() {
-    this.role.engine.hub.rpc('rental_ready', { p_rental: this.id, p_epoch: this.rental.epoch }).catch((e) => {
+    const { engine } = this.role;
+    engine.hub.rpc('rental_ready', { p_rental: this.id, p_epoch: this.rental.epoch }).then(() => engine.syncNow?.(), (e) => {
       if (!e.hubOld) this.role.log(`ready ${this.id.slice(0, 8)}: ${e.message}`);
     });
   }
@@ -531,6 +768,7 @@ class MiniPcSession extends EventEmitter {
   startInternet() {
     if (this.inet || this.closed || this.role.internetOff(this.rental)) return;
     const role = this.role;
+    const card = this.graphics === HCS_GPU; // it has the internet in private test builds too
     const identity = role.engine.identity;
     const inet = { client: null, timer: null, attempt: 0, sockets: new Set(), stopped: false };
     this.inet = inet;
@@ -546,7 +784,7 @@ class MiniPcSession extends EventEmitter {
       let port;
       let stream;
       try {
-        port = await role.ensureProxy();
+        port = await (card ? role.ensureCardProxy() : role.ensureProxy());
         stream = await role.openTunnel(this.rental, role.sshPurpose(this.rental), 60000);
       } catch (e) {
         role.log(`internet ${this.id.slice(0, 8)}: ${e.message}`);
@@ -568,6 +806,10 @@ class MiniPcSession extends EventEmitter {
             return;
           }
           inet.attempt = 0;
+          if (role.engine.config?.loopbackOnly && !card) {
+            role.log(`mini-PC ${this.id.slice(0, 8)}: local GPU service only`);
+            return;
+          }
           role.log(`internet ${this.id.slice(0, 8)}: on (through this PC)`);
           if (this.conn) role.ensureNetd(this, this.conn); // (the Alpine PC gets nftables for it from the internet)
         });
@@ -708,6 +950,7 @@ class MiniPcSession extends EventEmitter {
     this.connectingStream?.destroy();
     this.stopInternet();
     this.stopUseCheck();
+    this.stopCardClock();
     try {
       this.conn?.end();
     } catch {
@@ -722,12 +965,13 @@ class RenterRole extends EventEmitter {
     super();
     this.engine = engine;
     this.renting = [];
+    this.rentingLoaded = false; // true once the hub sent this account's list
     this.sessions = new Map(); // rentalId -> MiniPcSession
-    this.terms = new Map(); // termId -> { ch, rentalId }
-    this.bridges = new Map(); // rentalId -> { server, port }
+    this.terms = new Map(); // termId -> { ch, rentalId, conn }
     this.desktops = new Map(); // rentalId -> { wss, token, port } (Ubuntu desktop screens)
     this.osCache = new Map(); // rentalId -> 'terminal' | 'alpine' | 'ubuntu' | 'ubuntu2604' | 'ubuntu2610'
     this.editionCache = new Map(); // rentalId -> 'desktop' | 'server' (Ubuntu PCs, V0.0.2.1)
+    this.netOffCache = new Map();
     this.loginState = new Map(); // rentalId -> 'ready' | 'unavailable' (its password, set when this PC connects)
     this.startedCache = new Map(); // rentalId -> true once its mini-PC was ready here (no start progress after that)
     this.backupHistoryCache = new Map();
@@ -736,7 +980,10 @@ class RenterRole extends EventEmitter {
     this.storage = null;
     this.gpuClient = null;
     this.gpuApi = null; // gpu.fastcompute.internal inside my computers (engine/vm/gpu-api.js)
+    this.gpuSearchErrors = new Map();
+    this.blenderTasks = new Set();
     this.vmPorts = new Map(); // this PC's end of a computer's internet connection (local port) -> its rental id
+    this.spaces = new RenterSpaces(this, execWithInput); // "Give my rented PC more space"
     this.cliPath = null;
     this.started = false;
   }
@@ -755,6 +1002,9 @@ class RenterRole extends EventEmitter {
 
   async stop() {
     this.started = false;
+    this.rentingLoaded = false; // (the next account must not be judged by this account's rentals)
+    this.gpuPv?.cut('renter stopped');
+    for (const task of this.blenderTasks) task.controller.abort();
     this.stopFailover?.();
     this.stopRepair?.();
     this.stopFailover = null;
@@ -767,17 +1017,24 @@ class RenterRole extends EventEmitter {
       }
     }
     this.terms.clear();
+    const { hub } = this.engine;
+    const cards = [...this.sessions.values()].map((s) => [s, this.cardOf(s.id)?.rental_id]).filter(([, id]) => id);
     for (const s of this.sessions.values()) s.close();
     this.sessions.clear();
+    // Nobody says how long a card I pay for works while this app is closed, so its rental ends now. That PC turns off and
+    // keeps its files. The card is rented again when the app is back (ensureCard).
+    const ended = cards.map(([s, id]) => Promise.resolve(s.lastCard).then(() => hub.rpc('end_rental', { p_rental: id }))
+      .catch((e) => this.log(`end a graphics card: ${e.message}`)));
     this.backupHistoryCache.clear();
     for (const id of [...this.consoles.keys()]) this.dropConsole(id);
-    for (const b of this.bridges.values()) b.server.close();
-    this.bridges.clear();
     for (const id of [...this.desktops.keys()]) this.closeDesktop({ rentalId: id });
     const proxy = this.proxy;
+    const cardProxy = this.cardProxy;
     this.proxy = null;
     this.proxyPort = null;
+    this.cardProxy = null;
     await proxy?.close().catch(() => {});
+    await cardProxy?.then((c) => c.proxy.close()).catch(() => {});
     try {
       this.storage?.close();
     } catch {
@@ -786,16 +1043,40 @@ class RenterRole extends EventEmitter {
     this.storage = null;
     this.gpuClient = null;
     this.gpuApi = null;
+    this.gpuSearchErrors.clear();
     this.vmPorts.clear();
+    this.spaces.clear();
+    if (ended.length) await Promise.race([Promise.all(ended), sleep(3000)]);
   }
 
   onSync(s) {
+    const previous = this.renting;
     this.renting = s.renting || [];
+    this.rentingLoaded = Array.isArray(s.renting);
+    // A dedicated GPU-PV pair never makes an SSH session, even on cancelled checkout.
+    if (this.gpuPv) {
+      this.gpuPv.onSync();
+      this.emit('changed');
+      return;
+    }
+    for (const task of this.blenderTasks) if (!task.current()) task.controller.abort();
+    for (const id of this.gpuSearchErrors.keys()) {
+      if (!this.renting.some((r) => r.rental_id === id && r.gpu_original && gpuLost(r))) this.gpuSearchErrors.delete(id);
+    }
+    // Respond to a departure as soon as the hub tells us. Retry on the regular timer, not every sync.
+    for (const r of this.renting) {
+      if (r.gpu_original && gpuLost(r) && !previous.some((old) => old.rental_id === r.rental_id && gpuLost(old))) {
+        this.checkGpu(r);
+      }
+    }
     const active = new Map();
-    for (const r of this.renting) if (r.kind === 'minipc' && !ENDED.has(r.state)) active.set(r.rental_id, r);
+    // hub v17: a mini-PC that moved to a PC that costs a lot more stays closed until I say yes (rental.acceptPrice)
+    for (const r of this.renting) {
+      if (r.kind === 'minipc' && !ENDED.has(r.state) && r.price_ok !== false && !this.startedElsewhere(r)) active.set(r.rental_id, r);
+    }
     for (const [id, sess] of this.sessions) {
       const r = active.get(id);
-      if (!r || r.epoch !== sess.epoch) {
+      if (!r || r.epoch !== sess.epoch || (sess.graphics && !this.graphicsValid(r, this.vaultRecord(r).graphics))) {
         sess.close();
         this.sessions.delete(id);
         this.closeTerminalsOf(id);
@@ -805,8 +1086,11 @@ class RenterRole extends EventEmitter {
       }
     }
     if (this.started) {
-      for (const [id, r] of active) if (!this.sessions.has(id)) this.sessions.set(id, new MiniPcSession(this, r));
+      for (const [id, r] of active) {
+        if (!this.sessions.has(id) && !this.spaces.holds(id)) this.sessions.set(id, new MiniPcSession(this, r));
+      }
     }
+    this.spaces.onSync();
     this.emit('changed');
   }
 
@@ -821,18 +1105,7 @@ class RenterRole extends EventEmitter {
     if (!this.proxyPort) {
       if (!this.proxyStart) {
         this.proxyStart = (async () => {
-          const { NetProxy, publicAddresses } = require('../vm/netproxy');
-          const { GPU_HOST } = require('../vm/gpu-api');
-          const proxy = new NetProxy({
-            allow: () => this.started && (this.engine.transportMode !== 'tor' || !!this.engine.tor?.socksPort),
-            upstream: () => (this.engine.transportMode === 'tor'
-              ? { type: 'socks5', host: '127.0.0.1', port: this.engine.tor?.socksPort }
-              : { type: 'direct' }),
-            ownAddresses: publicAddresses, // (my public IPv4/IPv6 from STUN: no hairpin NAT to my router)
-            log: (l) => this.log(`internet: ${l}`),
-            local: { [GPU_HOST]: (client, req) => this.gpuApiHandler()(client, req) },
-          });
-          const port = await proxy.listen();
+          const { proxy, port } = await this.newProxy(this.engine.config?.loopbackOnly);
           this.proxy = proxy;
           this.proxyPort = port;
           return port;
@@ -843,6 +1116,39 @@ class RenterRole extends EventEmitter {
       return this.proxyStart;
     }
     return this.proxyPort;
+  }
+
+  // In a private test build that proxy only answers for the GPU service. A PC with the host's own graphics card (HCS_GPU)
+  // has the internet there too, through a second one.
+  async ensureCardProxy() {
+    this.cardProxy ??= this.newProxy(false);
+    try {
+      return (await this.cardProxy).port;
+    } catch (e) {
+      this.cardProxy = null;
+      throw e;
+    }
+  }
+
+  async newProxy(localOnly) {
+    const { NetProxy, publicAddresses } = require('../vm/netproxy');
+    const { GPU_HOST } = require('../vm/gpu-api');
+    // NetProxy answers GPU_HOST locally before checking whether it may forward a request.
+    const proxy = new NetProxy({
+      allow: () => !localOnly && this.started && (this.engine.transportMode !== 'tor' || !!this.engine.tor?.socksPort),
+      upstream: () => (this.engine.transportMode === 'tor'
+        ? { type: 'socks5', host: '127.0.0.1', port: this.engine.tor?.socksPort }
+        : { type: 'direct' }),
+      ownAddresses: localOnly ? null : publicAddresses, // No STUN in the private build.
+      log: (l) => this.log(`internet: ${l}`),
+      local: { [GPU_HOST]: (client, req) => this.gpuApiHandler()(client, req) },
+    });
+    return { proxy, port: await proxy.listen() };
+  }
+
+  // The running rental of the graphics card I pay for in my PC (hub v17 card_pc), or null.
+  cardOf(id) {
+    return this.renting.find((r) => r.kind === 'gpu' && r.card_pc === id && !ENDED.has(r.state)) || null;
   }
 
   vaultRecord(rental) {
@@ -871,23 +1177,62 @@ class RenterRole extends EventEmitter {
     return this.editionCache.get(id);
   }
 
-  setOs(rentalId, os, edition = null) {
+  // paid: the PC of someone who is not a friend, whose card is its own rental (ensureCard)
+  graphicsValid(pc, binding, paid = !!pc && !!this.vaultRecord(pc).card) {
+    return this.graphicsRenterLease(pc, binding, binding?.backend === HCS_GPU ? HCS_GPU : VENUS_LAB, paid);
+  }
+
+  graphicsRenterLease(pc, binding, expectedBackend, paid = false) {
+    const { identity } = this.engine;
+    return localGraphicsPeer(this.engine, pc?.host?.pubkey, expectedBackend) && !!identity.deviceId && pc.renter_device === identity.deviceId
+      && pc.has_standby === false && pc.backup_charging === false
+      && graphicsLease(pc, binding, pc.host, identity.device.public, pc.offer_id ?? binding?.offer, expectedBackend, this.gpuPv?.edition, paid && expectedBackend === HCS_GPU);
+  }
+
+  setOs(rentalId, os, edition = null, graphics = null, card = null) {
     const name = `rental-${rentalId}`;
     const rec = this.engine.profile.readSecret(name, {}) || {};
     rec.os = os;
     rec.edition = isDesktop(os) && edition === 'server' ? 'server' : isDesktop(os) ? 'desktop' : null;
+    if (graphics) rec.graphics = graphics;
+    if (card) rec.card = card; // { offer, prices }: the graphics card I pay for in it (engine.bookCard)
+    if (graphics && graphics.backend !== HCS_GPU) {
+      rec.internetOff = true;
+      this.netOffCache.set(rentalId, true);
+    }
     this.engine.profile.writeSecret(name, rec);
     this.osCache.set(rentalId, os);
     this.editionCache.delete(rentalId);
   }
 
   sshPurpose(rental) {
+    if (this.gpuPv) throw new Error(GRAPHICS_UNAVAILABLE);
     const os = this.osOf(rental);
-    // edition only for a Server: hosts before V0.0.2.1 never get one (the hub makes sure), and say nothing else.
+    const rec = this.vaultRecord(rental);
+    const { graphics } = rec;
+    const card = graphics?.backend === HCS_GPU;
+    if (graphics !== undefined && ((!card && (rec.internetOff !== true || !this.internetOff(rental))) || !canHaveCard(os, graphics?.backend)
+      || rec.os !== os || rec.edition !== 'desktop' || !this.graphicsValid(rental, graphics))) {
+      // (the hub's word about a friend's PC can change back; only that PC's own No counts: endWithoutCard)
+      throw Object.assign(new Error(graphicsUnavailable(graphics?.backend)), card ? { retry: true } : {});
+    }
     return {
       kind: 'ssh', sshKey: this.engine.identity.renterSsh.public, os: isDesktop(os) ? os : 'terminal',
-      ...(this.editionOf(rental) === 'server' ? { edition: 'server' } : {}),
+      ...(graphics ? { graphics, edition: 'desktop' } : this.editionOf(rental) === 'server' ? { edition: 'server' } : {}),
     };
+  }
+
+  async openSshTunnel(rental, progress = false) {
+    const purpose = this.sshPurpose(rental);
+    const { graphics } = purpose;
+    const card = graphics?.backend === HCS_GPU;
+    const stream = await this.openTunnel(rental, { ...purpose, progress }, 150000);
+    const agreed = isDeepStrictEqual(stream.status?.graphics, graphics) && (!graphics || card || stream.via === 'tcp');
+    if (!agreed || (graphics && !this.graphicsValid(this.renting.find((r) => r.rental_id === rental.rental_id), graphics))) {
+      stream.destroy();
+      throw Object.assign(new Error(graphicsUnavailable(graphics?.backend)), agreed && card ? { retry: true } : {});
+    }
+    return { stream, graphics };
   }
 
   // A mini-PC that was ready once on this PC is not "starting" any more when it reconnects later.
@@ -897,19 +1242,39 @@ class RenterRole extends EventEmitter {
     return this.startedCache.get(id);
   }
 
+  // Rented on this person's other PC: only that one can open it (the host lets in the PC that rented it).
+  startedElsewhere(rental) {
+    const me = this.engine.identity?.deviceId;
+    return !!me && !!rental.renter_device && rental.renter_device !== me;
+  }
+
   markStarted(rental) {
     if (this.startedOnce(rental)) return;
     const name = `rental-${rental.rental_id}`;
     const rec = this.vaultRecord(rental);
     rec.started = true;
+    if (rec.graphics?.backend === HCS_GPU) rec.cardWorked = false;
     this.engine.profile.writeSecret(name, rec);
     this.startedCache.set(rental.rental_id, true);
+  }
+
+  // A PC with its host's graphics card, until that card has worked in it once. (PCs that started before cardWorked was
+  // kept count as checked.)
+  cardUnproven(rental) {
+    const { graphics, started, cardWorked } = this.vaultRecord(rental);
+    return graphics?.backend === HCS_GPU && (!started || cardWorked === false);
+  }
+
+  markCardWorked(rental) {
+    const rec = this.vaultRecord(rental);
+    if (rec.cardWorked !== false) return;
+    rec.cardWorked = true;
+    this.engine.profile.writeSecret(`rental-${rental.rental_id}`, rec);
   }
 
   // "Internet for this computer" (My stuff): on unless I turned it off for that rental (kept on this PC only).
   internetOff(rental) {
     if (!rental?.rental_id) return false;
-    this.netOffCache = this.netOffCache || new Map();
     const id = rental.rental_id;
     if (!this.netOffCache.has(id)) this.netOffCache.set(id, !!this.vaultRecord(rental).internetOff);
     return this.netOffCache.get(id);
@@ -919,10 +1284,12 @@ class RenterRole extends EventEmitter {
     const s = this.sessions.get(rentalId);
     if (!s) throw new Error('That computer is not running here.');
     const rec = this.vaultRecord(s.rental);
+    const card = rec.graphics?.backend === HCS_GPU;
+    if (on && !card && this.engine.config?.loopbackOnly) throw new Error('Internet access is off in private test builds.');
+    if (on && !card && rec.graphics) throw new Error('The local graphics preview must stay offline.');
     if (on) delete rec.internetOff;
     else rec.internetOff = true;
     this.engine.profile.writeSecret(`rental-${rentalId}`, rec);
-    this.netOffCache = this.netOffCache || new Map();
     this.netOffCache.set(rentalId, !on);
     if (!on) s.stopInternet();
     else if (s.state === 'ready') s.startInternet();
@@ -932,6 +1299,7 @@ class RenterRole extends EventEmitter {
 
   // The internet line of a mini-PC in My stuff: { on, usedBytes (since the app started), pausedUntil (the data cap) }.
   internetOf(r) {
+    if (this.engine.config?.loopbackOnly && this.vaultRecord(r).graphics?.backend !== HCS_GPU) return null;
     const s = this.sessions.get(r.rental_id);
     return {
       on: !this.internetOff(r),
@@ -1044,7 +1412,7 @@ class RenterRole extends EventEmitter {
   // The rented PC's login for the app: { username, status: 'ready' | 'pending' | 'unavailable' } (no password).
   // pending: not connected yet (the password is set when it is ready); unavailable: an older host's PC (no fc-setpass).
   loginOf(r) {
-    if (r.kind !== 'minipc' || ENDED.has(r.state)) return null;
+    if (this.gpuPv || r.kind !== 'minipc' || ENDED.has(r.state)) return null;
     const known = this.loginState.get(r.rental_id);
     if (known === 'unavailable') return { username: LOGIN_USER, status: 'unavailable' };
     const ready = known === 'ready' && this.sessions.get(r.rental_id)?.state === 'ready';
@@ -1053,6 +1421,7 @@ class RenterRole extends EventEmitter {
 
   // "Show" / "Copy" in My stuff and the "Starting your computer" window: the rented PC's username and password.
   login(rentalId) {
+    if (this.gpuPv) throw new Error(GRAPHICS_UNAVAILABLE);
     const id = String(rentalId || '');
     const r = this.renting.find((x) => x.rental_id === id && x.kind === 'minipc' && !ENDED.has(x.state));
     if (!r) throw new Error('This computer is not in your list any more.');
@@ -1092,9 +1461,41 @@ class RenterRole extends EventEmitter {
     }
   }
 
+  async checkGpu(r) {
+    const e = this.engine;
+    const identity = e.identity;
+    if (!this.started || !identity?.deviceId || r.renter_device !== identity.deviceId || e.accountBusy || e.rentShareBlocked
+      || e.cart?.busy || r.pay_with !== 'platform' || !r.gpu_original || !this.renting.includes(r)) return;
+    if (!gpuLost(r) && (!r.gpu_temporary || r.gpu_connecting || r.quit_at)) return;
+    if ([...this.blenderTasks].some((task) => task.farm && task.hosts.has(deviceId(r)))) return;
+    const routes = {};
+    if (e.config?.transport === 'tcp') routes.tcp = 1;
+    if (e.relay?.canAnswer()) routes.relay = 1;
+    if (e.relay?.p2pOn()) routes.p2p = 1;
+    try {
+      await this.gpuApiHandler().whenIdle(r, async () => {
+        const res = await e.hub.rpc('replace_gpu', { p_rental: r.rental_id, p_device: identity.deviceId, p_routes: routes });
+        if (!this.started || e.identity !== identity) return;
+        if (this.gpuSearchErrors.delete(r.rental_id)) this.emit('changed');
+        if (res.state !== (r.gpu_waiting ? 'searching' : r.state)) await e.freshSync();
+      });
+    } catch (err) {
+      this.log(`replace_gpu: ${err.message}`);
+      if (this.started && e.identity === identity && gpuLost(r)) {
+        this.gpuSearchErrors.set(r.rental_id, oneLine(err.message));
+        this.emit('changed');
+      }
+    }
+  }
+
   async checkFailovers() {
     for (const r of this.renting) {
-      if (r.kind !== 'minipc' || ENDED.has(r.state) || r.host?.online !== false) continue;
+      if (r.kind === 'gpu' && r.gpu_original) {
+        await this.checkGpu(r);
+        continue;
+      }
+      // Without replacement, the old offline grace period still applies.
+      if ((r.kind !== 'minipc' && r.kind !== 'gpu') || ENDED.has(r.state) || r.host?.online !== false) continue;
       try {
         const res = await this.engine.hub.rpc('check_failover', { p_rental: r.rental_id });
         if (res.epoch !== r.epoch || res.state !== r.state) this.engine.syncNow();
@@ -1104,12 +1505,31 @@ class RenterRole extends EventEmitter {
     }
   }
 
+  // Only probe the login carrying this open view, even if the rental reconnects under the same ID.
+  async ping({ rentalId, termId, desktopId } = {}) {
+    const s = this.sessions.get(rentalId);
+    const conn = s?.conn;
+    const current = () => {
+      if (!conn || s.closed || s.state !== 'ready' || s.conn !== conn || this.sessions.get(rentalId) !== s) return false;
+      if (termId) {
+        const t = this.terms.get(termId);
+        return !desktopId && t?.rentalId === rentalId && t.conn === conn;
+      }
+      const d = this.desktops.get(rentalId);
+      return desktopId && d?.desktopId === desktopId && d.conn === conn && d.request === s.desktopRequest && !d.request.signal.aborted;
+    };
+    if (!current()) return { ms: null };
+    const ms = await sshPing(conn);
+    return { ms: current() ? ms : null };
+  }
+
   // ------------------------------------------------------------------ terminals
 
   async openTerminal(rentalId) {
     const s = this.sessions.get(rentalId);
     if (!s) throw new Error('That mini-PC is not running.');
     await s.waitReady(180000);
+    const conn = s.conn;
     const ch = await s.shell(100, 30);
     const termId = newId();
     const decoder = new StringDecoder('utf8');
@@ -1125,7 +1545,7 @@ class RenterRole extends EventEmitter {
       this.terms.delete(termId);
       this.engine.emit('terminal.exit', { termId, code });
     });
-    this.terms.set(termId, { ch, rentalId });
+    this.terms.set(termId, { ch, rentalId, conn });
     return { termId };
   }
 
@@ -1144,7 +1564,10 @@ class RenterRole extends EventEmitter {
 
   closeTerminal(termId) {
     const t = this.terms.get(termId);
-    if (t) t.ch.close();
+    if (t) {
+      t.conn = null;
+      t.ch.close();
+    }
     return {};
   }
 
@@ -1176,7 +1599,7 @@ class RenterRole extends EventEmitter {
       };
     }
     const ui = this.rentalsState([row])[0];
-    const starting = !!ui.start && ui.state !== 'requested';
+    const starting = !this.gpuPv && !!ui.start && ui.state !== 'requested';
     let c = this.consoles.get(id);
     if (!c && starting) {
       c = { text: new ConsoleText(), stream: null, connecting: false, unsupported: false, closed: false, retryAt: 0, failures: 0, askedAt: 0, live: null };
@@ -1319,7 +1742,9 @@ class RenterRole extends EventEmitter {
         profile: this.engine.profile,
         userId: this.engine.user.id,
         openTunnel: (rental, purpose) => this.openTunnel(rental, purpose),
-        getRentals: () => this.renting.filter((r) => r.kind === 'storage' && !ENDED.has(r.state)),
+        // null: not loaded yet, so no file may count as "not stored any more"
+        getRentals: () => (this.rentingLoaded
+        ? this.renting.filter((r) => r.kind === 'storage' && !ENDED.has(r.state) && !this.spaces.isSpace(r)) : null),
         log: (l) => this.log(`storage: ${l}`),
         onChange: () => this.emit('changed'),
       });
@@ -1338,7 +1763,7 @@ class RenterRole extends EventEmitter {
 
   requireStorage() {
     if (!this.storage) throw new Error(`Storage is not ready yet${this.storageError ? `: ${this.storageError}` : '.'}`);
-    if (!this.renting.some((r) => r.kind === 'storage' && !ENDED.has(r.state))) {
+    if (!this.renting.some((r) => r.kind === 'storage' && !ENDED.has(r.state) && !this.spaces.isSpace(r))) {
       throw new Error('Get some storage space first, then add files.');
     }
   }
@@ -1367,6 +1792,17 @@ class RenterRole extends EventEmitter {
     return {};
   }
 
+  async deleteFiles(fileIds) {
+    if (!this.storage) throw new Error('Storage is not ready yet.');
+    return this.storage.deleteMany(fileIds);
+  }
+
+  // Works without rented storage too: old failed uploads must not need a new rental to go away.
+  async clearFailedFiles() {
+    if (!this.storage) throw new Error('Storage is not ready yet.');
+    return this.storage.clearFailed();
+  }
+
   // ------------------------------------------------------------------ GPU
 
   async waitForRental(id, ms) {
@@ -1388,13 +1824,9 @@ class RenterRole extends EventEmitter {
     return this.gpuClient;
   }
 
-  gpuCredits(rental, gpuSeconds) {
-    return toCredits((gpuSeconds / 60) * Number(rental.prices?.gpu_min || 0));
-  }
-
-  // Hub v15: a GPU is charged at most for the time this app saw its jobs take, so tell the hub after every job
-  // (older hubs don't know this). Returns what the job cost.
-  gpuUsed(rental, gpuSeconds) {
+  // Confirm each job with the hub. The estimate is per job; Wallet shows the settled usage reports.
+  gpuResult(rental, result) {
+    const { gpuSeconds } = result;
     const send = (tries) => this.engine.hub.rpc('report_gpu_use', {
       p_rental: rental.rental_id, p_gpu_s: Math.round(gpuSeconds * 1000) / 1000,
     }).catch((e) => {
@@ -1403,62 +1835,202 @@ class RenterRole extends EventEmitter {
       else this.log(`gpu use ${String(rental.rental_id).slice(0, 8)}: ${e.message}`);
     });
     if (gpuSeconds > 0) send(3);
-    return this.gpuCredits(rental, gpuSeconds);
+    const payWith = rental.pay_with === 'cash_hours' ? 'cash_hours' : 'platform';
+    const credits = payWith === 'cash_hours' ? 0 : Math.floor(gpuSeconds * (rental.prices?.gpu_min ?? 0) / 60) / MICRO;
+    return { ...result, credits, payWith };
   }
 
-  async runGpuDemo(demo) {
+  gpuDemoCard(r) {
+    if (r.kind !== 'gpu' || !gpuReady(r) || !this.engine.identity?.deviceId
+      || r.renter_device !== this.engine.identity.deviceId || !['platform', 'cash_hours'].includes(r.pay_with)
+      || !Number.isSafeInteger(r.prices?.gpu_min) || r.prices.gpu_min < 0) return null;
+    return { device: deviceId(r), price: r.prices.gpu_min / MICRO, payWith: r.pay_with };
+  }
+
+  async runGpuDemo(demo, selection = {}) {
+    requireRemoteJobs(selection);
     if (!['fractal', 'speedtest'].includes(demo)) throw new Error('Unknown GPU demo.');
-    let rental = this.renting.find((r) => r.kind === 'gpu' && !ENDED.has(r.state) && r.host?.online !== false);
+    if ('device' in selection || 'price' in selection || 'payWith' in selection) {
+      const rental = this.renting.find((r) => r.kind === 'gpu' && deviceId(r) === selection.device);
+      const quote = rental && this.gpuDemoCard(rental);
+      if (!quote) throw new Error('That graphics card is no longer available. Choose a ready card.');
+      if (quote.price !== selection.price || quote.payWith !== selection.payWith) {
+        throw new Error('The GPU price or payment method changed. Review the card before running the demo.');
+      }
+      return this.gpuApiHandler().runDemo(rental, demo);
+    }
+    // Legacy clients did not send a selection. A stale explicit choice must never reach this path.
+    let rental = this.renting.find((r) => r.kind === 'gpu' && gpuReady(r));
     if (!rental) {
-      const { rentalId } = await this.engine.rentGpu({});
+      if (this.renting.some((r) => r.gpu_original)) throw new Error('Your GPU is not ready. Check My stuff for a replacement.');
+      const { rentalId } = await this.engine.rentGpu({ graphics: 'jobs' });
       rental = await this.waitForRental(rentalId, 30000);
     }
-    const res = await this.gpuClientFor().run(rental, demo);
-    const gpuSeconds = Number(res.gpuSeconds) || 0;
-    return { image: res.image, text: res.text, gpuSeconds, credits: this.gpuUsed(rental, gpuSeconds) };
+    return this.gpuApiHandler().runDemo(rental, demo);
   }
 
-  // The graphics card a computer of mine may use from inside (gpu.fastcompute.internal): only one assembled with it,
-  // never another card I rent (the computer's host controls the computer and could run up a card I rent elsewhere).
-  // Only my own computers' connections count (vmPorts).
-  gpuForComputer(pcRentalId) {
-    const computer = pcRentalId ? this.engine.cart?.computerOf(pcRentalId) ?? null : null;
-    return (computer && this.gpusOf(computer)[0]) || null;
+  // Only the computer at this end of the private link (vmPorts) can use the cards assembled with it.
+  gpusForComputer(pcRentalId) {
+    const computer = pcRentalId && this.engine.cart?.computerOf(pcRentalId);
+    return computer ? this.gpusOf(computer) : [];
   }
 
   gpusOf(computer) {
-    return this.renting.filter((r) => r.kind === 'gpu' && !ENDED.has(r.state) && r.state !== 'requested'
-      && this.engine.cart?.computerOf(r.rental_id) === computer);
+    return this.renting.filter((r) => r.kind === 'gpu' && !ENDED.has(r.state)
+      && this.engine.cart?.computerOf(slotId(r)) === computer);
   }
 
-  // A computer's GPU jobs may use at most one GPU-hour per hour for each graphics card built into it (all the time the
-  // cards can work, so all the renter can be billed for), one job at a time (gpu-api.js).
+  defaultGpuId(computer) {
+    // The cart saves the PC, then its GPUs, then storage. It keeps the original IDs even after ended rentals leave sync.
+    return this.engine.cart.data().computers[computer]?.rentalIds?.[1];
+  }
+
+  // The computer's shared hourly limit still applies if a graphics card leaves.
   gpuBudget(gpu) {
-    const computer = this.engine.cart?.computerOf(gpu.rental_id) ?? null;
-    return { key: computer || gpu.rental_id, seconds: 3600 * Math.max(1, computer ? this.gpusOf(computer).length : 1) };
+    const computer = this.engine.cart?.computerOf(slotId(gpu)) ?? null;
+    const count = computer ? this.gpusOf(computer).filter(gpuReady).length : 1;
+    return { key: computer || slotId(gpu), seconds: 3600 * Math.max(1, count) };
+  }
+
+  blenderCard(r) {
+    const backend = blenderBackend(this.engine, r);
+    if (!backend || !this.started || !gpuReady(r) || r.pay_with !== 'platform'
+      || !Number.isSafeInteger(r.prices?.gpu_min) || r.prices.gpu_min < 0
+      || !this.engine.identity?.deviceId || r.renter_device !== this.engine.identity.deviceId) return null;
+    const computer = this.engine.cart?.computerOf(slotId(r));
+    if (computer && !localGpuPreview(this.engine, 'multiGpu') && this.defaultGpuId(computer) !== slotId(r)) return null;
+    return { device: deviceId(r), backend, price: Number(r.prices.gpu_min) / MICRO };
+  }
+
+  quotedBlender({ device, backend, price }) {
+    const rental = device && this.renting.find((r) => this.blenderCard(r)?.device === device && r.blender === backend);
+    if (!rental) throw new Error(BLENDER_OFF);
+    if (price !== rental.prices.gpu_min / MICRO) throw new Error('The GPU price changed. Review the price before rendering.');
+    return rental;
+  }
+
+  checkBlenderRequest(requestId) {
+    if (typeof requestId !== 'string' || !requestId.trim() || requestId.length > 64
+      || [...this.blenderTasks].some((t) => t.requestId === requestId)) throw new Error('Open the Blender preview again.');
+  }
+
+  // Only a native picker on the renter's PC can supply the project path.
+  async pickBlenderFile(signal) {
+    const paths = await this.engine.bridge.pickFiles({ blender: true, title: 'Choose a trusted Blender file to preview' });
+    if (signal.aborted) throw new Error('Blender preview stopped.');
+    if (!paths.length) return null;
+    if (paths.length !== 1) throw new Error('Choose just one Blender file.');
+    return paths[0];
+  }
+
+  async renderBlender(options) {
+    requireRemoteJobs(options);
+    const { device, backend, price, source, requestId } = options;
+    const rental = this.quotedBlender({ device, backend, price });
+    if (source !== 'file' && source !== 'sample') throw new Error('Choose a Blender file or the sample.');
+    this.checkBlenderRequest(requestId);
+    return this.gpuApiHandler().renderBlender(rental, backend, async (signal) => {
+      const { exportScene, sampleScene } = require('../gpu/blender');
+      if (source === 'sample') return sampleScene();
+      const file = await this.pickBlenderFile(signal);
+      return file ? exportScene(file, signal) : null;
+    }, requestId);
+  }
+
+  async renderFrames(options) {
+    requireRemoteJobs(options);
+    const { cards, first, last, requestId } = options;
+    if (!farmPreview(this.engine)) throw new Error('The render farm needs the local multi-GPU and Blender previews.');
+    this.checkBlenderRequest(requestId);
+    if ([...this.blenderTasks].some((t) => t.farm)) throw new Error('Another frame batch is still running.');
+    const { renderFrames } = require('../gpu/render-farm');
+    const { exportFrames } = require('../gpu/blender');
+    const controller = new AbortController();
+    const hosts = new Map();
+    const current = () => farmPreview(this.engine) && cards.every((c) => this.renting.some((r) =>
+      r.host?.pubkey === hosts.get(c.device) && this.blenderCard(r)?.device === c.device
+      && r.blender === c.backend && r.prices.gpu_min / MICRO === c.price));
+    const task = { controller, current, requestId, farm: true, hosts };
+    this.blenderTasks.add(task);
+    try {
+      return await renderFrames({
+        cards, first, last,
+        // Stop the batch before the app's 15-minute IPC deadline, including picking and exporting.
+        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(14 * 60 * 1000)]),
+        load: async (signal) => {
+          for (const card of cards) {
+            const rental = this.quotedBlender(card);
+            // Each host has one opt-in Cycles worker, even if it offers several WebGPU cards.
+            if ([...hosts.values()].includes(rental.host.pubkey)) throw new Error('Choose only one Blender card per host.');
+            hosts.set(card.device, rental.host.pubkey);
+          }
+          const file = await this.pickBlenderFile(signal);
+          if (!file) return null;
+          if (!current()) throw new Error(BLENDER_OFF);
+          return exportFrames(file, first, last, signal);
+        },
+        render: (card, scene, signal) => {
+          if (!current()) throw new Error(BLENDER_OFF);
+          const rental = this.quotedBlender(card);
+          return this.gpuApiHandler().renderBlender(rental, card.backend, () => scene, undefined, signal);
+        },
+      });
+    } finally {
+      this.blenderTasks.delete(task);
+    }
+  }
+
+  cancelBlender({ requestId }) {
+    const task = requestId && [...this.blenderTasks].find((t) => t.requestId === requestId);
+    if (task) task.controller.abort();
+    return { stopped: !!task };
+  }
+
+  async runBlender(rental, backend, readScene, { requestId, signal } = {}) {
+    const device = deviceId(rental);
+    const host = rental.host.pubkey;
+    const price = rental.prices.gpu_min;
+    const current = () => this.renting.find((r) => r.host?.pubkey === host && r.blender === backend
+      && r.prices?.gpu_min === price && this.blenderCard(r)?.device === device);
+    const controller = new AbortController();
+    const stop = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+    const task = { controller, current, requestId };
+    this.blenderTasks.add(task);
+    try {
+      const scene = await readScene(stop);
+      if (!scene) return null;
+      const card = current();
+      if (!card) throw new Error(BLENDER_OFF);
+      if (stop.aborted) throw new Error('Blender preview stopped.');
+      const res = await this.gpuClientFor().runBlender(card, backend, scene, stop);
+      if (stop.aborted) throw new Error('Blender preview stopped.');
+      if (!current()) throw new Error(BLENDER_OFF);
+      return this.gpuResult(card, res);
+    } finally {
+      this.blenderTasks.delete(task);
+    }
   }
 
   gpuApiHandler() {
     if (!this.gpuApi) {
       const { createGpuApi } = require('../vm/gpu-api');
       this.gpuApi = createGpuApi({
-        find: (client) => this.gpuForComputer(this.vmPorts.get(client.remotePort)),
+        multiGpu: () => localGpuPreview(this.engine, 'multiGpu'),
+        find: (client) => this.gpusForComputer(this.vmPorts.get(client.remotePort)),
+        isDefault: (r) => this.defaultGpuId(this.engine.cart.computerOf(slotId(r))) === slotId(r),
+        isReady: gpuReady,
         budget: (r) => this.gpuBudget(r),
         describe: (r) => ({
-          name: r.gpu_name ? `${r.gpu_name} (Host #${r.host?.alias || '…'})` : `the graphics card of Host #${r.host?.alias || '…'}`,
-          price: toCredits(Number(r.prices?.gpu_min || 0)),
+          name: oneLine(r.gpu_name ? `${r.gpu_name} (Host #${r.host?.alias || '…'})` : `the graphics card of Host #${r.host?.alias || '…'}`),
+          price: Number(r.prices?.gpu_min || 0) / MICRO,
+          blender: this.blenderCard(r)?.backend,
         }),
-        runDemo: async (r, demo) => {
-          const res = await this.gpuClientFor().run(r, demo);
-          const gpuSeconds = Number(res.gpuSeconds) || 0;
-          return { ...res, gpuSeconds, credits: this.gpuUsed(r, gpuSeconds) };
-        },
+        runBlender: (r, backend, read, options) => this.runBlender(r, backend, read, options),
+        runDemo: async (r, demo) => this.gpuResult(r, await this.gpuClientFor().run(r, demo)),
         runJob: async (r, job) => {
           const client = this.gpuClientFor();
           if (typeof client.runJob !== 'function') throw new Error('This FastCompute can\'t run your own GPU programs yet.');
-          const res = await client.runJob(r, job);
-          const gpuSeconds = Number(res.gpuSeconds) || 0;
-          return { ...res, gpuSeconds, credits: this.gpuUsed(r, gpuSeconds) };
+          return this.gpuResult(r, await client.runJob(r, job));
         },
         log: (l) => this.log(`gpu (in a computer): ${l}`),
       });
@@ -1485,88 +2057,14 @@ class RenterRole extends EventEmitter {
     }
   }
 
-  // ------------------------------------------------------------------ connect apps (SSH bridge, VS Code)
-
-  async keyFile() {
-    const file = this.engine.profile.path('keys', `renter-${this.engine.user.id}`);
-    if (!fs.existsSync(file)) {
-      fs.mkdirSync(path.dirname(file), { recursive: true });
-      fs.writeFileSync(file, this.engine.identity.renterSsh.private, { mode: 0o600 });
-      // only this Windows user may read the key (OpenSSH refuses keys others can read)
-      await new Promise((resolve) => {
-        const p = spawn('icacls.exe', [file, '/inheritance:r', '/grant:r', `${os.userInfo().username}:F`], { windowsHide: true });
-        p.on('error', resolve);
-        p.on('exit', resolve);
-      });
-    }
-    return file;
-  }
-
-  async openBridge(rentalId) {
-    const s = this.sessions.get(rentalId);
-    if (!s) throw new Error('That mini-PC is not running.');
-    let b = this.bridges.get(rentalId);
-    if (!b) {
-      const server = net.createServer({ pauseOnConnect: true }, (sock) => {
-        sock.on('error', () => {});
-        const rental = this.sessions.get(rentalId)?.rental;
-        if (!rental) {
-          sock.destroy();
-          return;
-        }
-        this.openTunnel(rental, this.sshPurpose(rental), 150000).then((stream) => {
-          const close = () => {
-            sock.destroy();
-            stream.destroy();
-          };
-          stream.on('error', close);
-          stream.on('close', close);
-          sock.on('close', close);
-          sock.pipe(stream);
-          stream.pipe(sock);
-          sock.resume();
-        }).catch(() => sock.destroy());
-      });
-      await new Promise((resolve, reject) => {
-        server.once('error', reject);
-        server.listen(0, '127.0.0.1', resolve);
-      });
-      b = { server, port: server.address().port };
-      this.bridges.set(rentalId, b);
-    }
-    const keyPath = await this.keyFile();
-    return {
-      host: '127.0.0.1', port: b.port, user: 'fc', keyPath,
-      sshCommand: `ssh -i "${keyPath}" -p ${b.port} -o StrictHostKeyChecking=accept-new fc@127.0.0.1`,
-    };
-  }
-
-  async openVSCode(rentalId) {
-    const b = await this.openBridge(rentalId);
-    const name = `fastcompute-${rentalId.slice(0, 8)}`;
-    const dir = path.join(os.homedir(), '.ssh');
-    const file = path.join(dir, 'config');
-    const begin = `# >>> ${name} (added by FastCompute)`;
-    const end = `# <<< ${name}`;
-    const block = [begin, `Host ${name}`, '  HostName 127.0.0.1', `  Port ${b.port}`, '  User fc',
-      `  IdentityFile "${b.keyPath}"`, '  IdentitiesOnly yes', '  StrictHostKeyChecking accept-new', end, ''].join('\n');
-    fs.mkdirSync(dir, { recursive: true });
-    let text = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
-    const re = new RegExp(`${begin.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[\\s\\S]*?${end}\\r?\\n?`);
-    text = re.test(text) ? text.replace(re, block) : `${text}${text && !text.endsWith('\n') ? '\n' : ''}${block}`;
-    fs.writeFileSync(file, text);
-    const child = spawn('code', ['--remote', `ssh-remote+${name}`, '/home/fc/data'], { shell: true, detached: true, windowsHide: true, stdio: 'ignore' });
-    child.on('error', () => {});
-    child.unref();
-    return {};
-  }
-
   // ------------------------------------------------------------------ Ubuntu desktop screen
 
   // Starts the desktop inside an Ubuntu PC (fc-desktop) and gives the app a private address for its screen: a
   // WebSocket on 127.0.0.1 with a secret path. The screen (VNC) travels inside SSH, inside the encrypted tunnel;
   // inside the mini-PC it only exists on 127.0.0.1, so nobody else can reach it.
-  async openDesktop({ rentalId, width, height } = {}) {
+  async openDesktop({ rentalId, width, height, graphics, graphicsRentalId } = {}) {
+    if (graphics !== undefined || graphicsRentalId !== undefined) throw new Error("You can't add a graphics card to a PC you already rent.");
+    if (this.gpuPv) return this.gpuPv.open(rentalId);
     const s = this.sessions.get(rentalId);
     if (!s) throw new Error('That PC is not running.');
     if (!isDesktop(this.osOf(s.rental)) || this.editionOf(s.rental) === 'server') throw new Error('This PC has no desktop. Use its terminal instead.');
@@ -1578,20 +2076,31 @@ class RenterRole extends EventEmitter {
     const conn = s.conn;
     const current = () => !request.signal.aborted && this.sessions.get(rentalId) === s && conn && s.conn === conn;
     if (!current()) throw new Error('The desktop connection changed.');
-    const w = clamp(Math.round(Number(width) || 1600), 800, 3840);
-    const h = clamp(Math.round(Number(height) || 900), 600, 2160);
-    const system = this.osOf(s.rental);
-    const { command, input } = desktopStart(system, `${w}x${h}`);
-    // A cold GNOME login can still be bringing up its monitor at 90s. Let its 2-minute
-    // startup check finish before abandoning the SSH channel and starting it all over.
-    const timeout = hasGnomeImage(system) ? 150000 : 90000;
-    const { code, out, stdout } = await execWithInput(conn, command, input, timeout, request.signal);
+    const saved = this.vaultRecord(s.rental).graphics;
+    if ((s.graphics || saved !== undefined)
+      && (![VENUS_LAB, HCS_GPU].includes(s.graphics) || this.sshPurpose(s.rental).graphics?.backend !== s.graphics)) {
+      throw new Error(graphicsUnavailable(saved?.backend));
+    }
+    const w = clamp(Math.floor(Number(width) || 1600), 800, 3840);
+    const h = clamp(Math.floor(Number(height) || 900), 600, 2160);
+    const { command, input, timeout } = desktopStart(this.osOf(s.rental), `${w}x${h}`, s.graphics);
+    const { code, out, stdout } = await execWithInput(conn, command, input, timeout, request.signal, 'Starting the desktop');
     if (!current()) throw new Error('The desktop connection changed.');
     if (code !== 0 || !/^ready 5901\r?$/m.test(stdout)) {
       // (what the PC printed only goes to the log: the host runs it)
       this.log(`desktop ${String(rentalId).slice(0, 8)}: fc-desktop said (exit ${code}): ${oneLine(out, 200)}`);
       throw new Error('The desktop did not start. Try again in a moment.');
     }
+    const d = await this.desktopListener(rentalId, current);
+    if (!current()) throw new Error('The desktop connection changed.');
+    d.desktopId = newId(12);
+    d.request = request;
+    d.conn = conn;
+    return { url: `ws://127.0.0.1:${d.port}/${d.token}`, desktopId: d.desktopId, width: w, height: h,
+      fastInput: s.via === 'direct' || s.via === 'tcp', ...(s.graphics ? { graphics: s.graphics } : {}) };
+  }
+
+  async desktopListener(rentalId, current) {
     let d = this.desktops.get(rentalId);
     if (!d) {
       const token = crypto.randomBytes(24).toString('base64url');
@@ -1610,11 +2119,32 @@ class RenterRole extends EventEmitter {
       d = { wss, token, port: wss.address().port };
       this.desktops.set(rentalId, d);
     }
-    return { url: `ws://127.0.0.1:${d.port}/${d.token}`, width: w, height: h, fastInput: s.via === 'direct' || s.via === 'tcp' };
+    return d;
+  }
+
+  async desktopFiles(p) {
+    const s = this.sessions.get(p.rentalId);
+    const d = this.desktops.get(p.rentalId);
+    if (!d || d.desktopId !== p.desktopId || !s?.conn || s.state !== 'ready' ||
+        s.desktopRequest !== d.request || d.request.signal.aborted) throw new Error('Open the desktop again to transfer files.');
+    return desktopFiles(s.conn, this.engine.bridge, d, p);
+  }
+
+  async desktopAudio(p) {
+    const s = this.sessions.get(p.rentalId);
+    const d = this.desktops.get(p.rentalId);
+    if (!s?.conn || s.closed || s.state !== 'ready' || !d?.audio || d.desktopId !== p.desktopId ||
+        s.conn !== d.audio.conn || s.desktopRequest !== d.request || d.request.signal.aborted) {
+      throw new Error('Open the Ubuntu desktop again to use audio.');
+    }
+    return d.audio.call(p);
   }
 
   pipeDesktop(rentalId, ws) {
+    if (this.gpuPv) return this.gpuPv.pipe(rentalId, ws);
     const conn = this.sessions.get(rentalId)?.conn;
+    const desktop = this.desktops.get(rentalId);
+    const desktopId = desktop?.desktopId;
     ws.on('error', () => ws.terminate());
     if (!conn) {
       ws.close(1011, 'not connected');
@@ -1631,6 +2161,11 @@ class RenterRole extends EventEmitter {
         ch.close();
         ws.close();
         return;
+      }
+      if (desktopId && desktop === this.desktops.get(rentalId) && desktop.desktopId === desktopId && !desktop.request.signal.aborted) {
+        desktop.audio?.close();
+        desktop.audio = new DesktopAudio(conn, ws, ch, desktop.request.signal,
+          (info) => this.engine.emit('desktop.audioEnded', { rentalId, desktopId, ...info }));
       }
       ch.on('data', (data) => {
         if (ws.readyState === 1) ws.send(data);
@@ -1649,9 +2184,14 @@ class RenterRole extends EventEmitter {
   }
 
   closeDesktop({ rentalId } = {}) {
+    if (this.gpuPv?.binding && this.gpuPv.binding.pc === rentalId && !this.gpuPv.closed) {
+      this.gpuPv.cut('desktop closed');
+      return {};
+    }
     this.sessions.get(rentalId)?.desktopRequest?.abort(new Error('The desktop connection changed.'));
     const d = this.desktops.get(rentalId);
     if (!d) return {};
+    d.audio?.close();
     this.desktops.delete(rentalId);
     for (const c of d.wss.clients) c.terminate();
     d.wss.close();
@@ -1661,7 +2201,13 @@ class RenterRole extends EventEmitter {
   // ------------------------------------------------------------------ UI state
 
   rentalsState(list) {
-    return list.map((r) => {
+    const endingStorage = new Set(list.filter((r) => r.kind === 'storage' && r.stop_with_pc && !ENDED.has(r.state)
+      && !this.spaces.isSpace(r)).map((r) => r.stop_with_pc));
+    const extraPct = new Map((this.engine.sync?.rented || []).map((x) => [x?.id, x?.backup?.extra_pct]));
+    // The rental of the card in my PC shows as part of that PC.
+    const cards = list.filter((r) => r.card_pc && list.some((pc) => pc.rental_id === r.card_pc));
+    return list.filter((r) => !cards.includes(r)).map((r) => {
+      const inPc = cards.filter((c) => c.card_pc === r.rental_id);
       let state = r.state;
       let message = '';
       const hours = r.pay_with === 'cash_hours';
@@ -1669,18 +2215,31 @@ class RenterRole extends EventEmitter {
       // connected to the new host, it is simply ready
       const live = r.kind === 'minipc' ? this.sessions.get(r.rental_id) : null;
       const movedIn = r.state === 'failover' && live?.state === 'ready' && live.epoch === r.epoch;
-      if (r.state === 'out_of_credit') message = hours ? 'Stopped: out of Bonus hours.' : END_TEXT.out_of_credit;
-      else if (r.state === 'ended' || r.state === 'denied') message = END_TEXT[r.end_reason] || 'Ended.';
-      else if (r.state === 'requested') message = 'Waiting for the host to say yes (you pay with Bonus hours)…';
-      else if (r.state === 'failover' && !movedIn) message = 'Moving your mini-PC to another PC…';
-      else if (r.kind === 'minipc') {
+      if (r.gpu_waiting) {
+        state = 'searching';
+        message = 'Your GPU host left. ' + (r.renter_device === this.engine.identity?.deviceId
+          ? `Looking for a match for ${oneLine(r.gpu_original, 80)}. No charge while searching.`
+          : 'Open FastCompute on the PC you rented from to look for a replacement.');
+      } else if (r.state === 'out_of_credit') message = hours ? 'Stopped: out of Bonus hours.' : END_TEXT.out_of_credit;
+      else if (r.state === 'ended' || r.state === 'denied') message = endText(r);
+      else if (r.state === 'requested') message = hours ? 'Waiting for the host to say yes (you pay with Bonus hours)…'
+        : 'Waiting for host approval. Nothing starts or costs credits until the host says yes.';
+      else if (r.price_ok === false) message = 'Your host left and the next PC costs more. You pay nothing until you say yes on the Rented page.';
+      else if (r.state === 'failover' && !movedIn) message = 'Moving your PC to another PC…';
+      else if (r.kind === 'minipc' && this.gpuPv) {
+        const pv = this.gpuPv;
+        const ready = pv.ready && r.rental_id === pv.binding.pc && pv.current();
+        state = pv.closed ? 'error' : ready ? 'active' : 'booting';
+        message = pv.closed ? 'The offline GPU preview has ended.' : ready
+          ? 'Free local GPU preview · Offline' : 'Starting the offline GPU preview…';
+      } else if (r.kind === 'minipc') {
         const s = this.sessions.get(r.rental_id);
         if (!s) {
           state = 'starting';
-          message = 'Starting…';
+          message = this.spaces.holds(r.rental_id) ? 'Adding your extra space…' : 'Starting…';
         } else if (s.state === 'ready') {
           state = 'active';
-          message = 'Ready';
+          message = s.graphics === HCS_GPU ? s.gpuText : s.graphics ? 'Intel Arc graphics preview · Offline' : 'Ready';
         } else if (s.state === 'unlocking') {
           state = 'booting';
           message = s.message;
@@ -1693,10 +2252,27 @@ class RenterRole extends EventEmitter {
         }
       } else if (r.kind === 'storage') {
         state = 'active';
-        message = r.host?.online === false ? 'Host offline. Check your other copies.' : 'Keeping your locked files';
+        message = this.spaces.isSpace(r) ? 'More space for your PC'
+          : r.host?.online === false ? 'Host offline. Check your other copies.' : 'Keeping your locked files';
       } else if (r.kind === 'gpu') {
-        state = 'active';
-        message = r.host?.online === false ? 'Host offline' : 'Ready for GPU jobs';
+        if (r.gpu_original && gpuLost(r)) {
+          state = 'searching';
+          message = r.gpu_missing ? 'The selected GPU is unavailable. Looking for a replacement.' : 'GPU host offline. Looking for a replacement.';
+        } else if (r.host?.online === false) {
+          state = 'error';
+          message = 'GPU host offline. This rental ends if the host stays offline for 15 minutes.';
+        } else if (!gpuReady(r)) {
+          state = 'starting';
+          message = r.gpu_connecting ? 'Replacement found. Waiting for its host to connect…' : 'Waiting for the GPU host…';
+        } else {
+          state = 'active';
+          message = r.gpu_previous ? (r.gpu_previous.upgrade ? 'Closer GPU match active.'
+            : `Host #${r.gpu_previous.host} left. Replacement GPU active.`) : 'Ready for GPU jobs';
+          if (r.gpu_temporary) message += ` Still looking for ${oneLine(r.gpu_original, 80)}.`;
+        }
+      }
+      if (state === 'searching' && this.gpuSearchErrors.has(r.rental_id)) {
+        message = `GPU search paused: ${this.gpuSearchErrors.get(r.rental_id)} We’ll try again.`;
       }
       return {
         id: r.rental_id,
@@ -1705,18 +2281,32 @@ class RenterRole extends EventEmitter {
         host: `Host #${r.host?.alias || '…'}`,
         spec: uiSpec(r.spec),
         backup: !!r.backup,
+        ...(r.kind === 'gpu' ? { gpuName: oneLine(r.gpu_name || '', 80), gpuDemo: this.gpuDemoCard(r),
+          autoReplace: !!r.gpu_original, gpuReplaced: !!r.gpu_previous } : {}),
+        ...(r.kind === 'gpu' && blenderPreview(this.engine) ? { blender: this.blenderCard(r) } : {}),
         ...(r.kind === 'minipc' ? {
           backupHistory: this.backupHistoryOf(r),
-          storageOnStop: this.engine.cart?.storageOnStop?.(r.rental_id) ?? null,
+          computerLimit: r.computer_limit_micro == null ? null : r.computer_limit_micro / MICRO,
+          computerLeft: r.computer_left_micro == null ? null : r.computer_left_micro / MICRO,
+          storageOnStop: endingStorage.has(r.rental_id) ? 'end' : this.engine.cart?.storageOnStop?.(r.rental_id) ?? null,
+          space: ENDED.has(r.state) ? null : this.spaces.stateOf(r),
+          canSetTimer: r.timer_available === true && !ENDED.has(r.state) && r.renter_device === this.engine.identity?.deviceId,
         } : {}),
+        stopAt: ENDED.has(r.state) && r.state !== 'requested' ? null : r.stop_at || null,
+        ...(r.kind === 'storage' ? { use: this.spaces.isSpace(r) ? 'os' : 'files' } : {}),
         ...(r.kind === 'storage' && !ENDED.has(r.state) && r.storage_renews_at ? {
           storageRenewsAt: r.storage_renews_at, storageCost: r.storage_period_micro / MICRO,
         } : {}),
         usage: {},
-        spentCredits: toCredits(r.charged_micro),
-        ratePerHour: hours ? 0 : maxRatePerHour(r),
-        startedAt: r.created_at,
+        spentCredits: inPc.reduce((sum, c) => sum + (c.charged_micro ?? 0), r.charged_micro ?? 0) / MICRO,
+        ratePerHour: state === 'searching' ? null : hours ? 0 : inPc.filter((c) => !ENDED.has(c.state))
+          .reduce((sum, c) => sum + maxRatePerHour(c), maxRatePerHour(r, extraPct.get(r.rental_id))),
+        startedAt: r.started_at === undefined ? r.created_at : r.started_at,
+        endedAt: r.ended_at || null,
         message,
+        // it ran on this PC before, so it is not booting: only the connection is gone
+        ...(r.kind === 'minipc' && ['starting', 'booting'].includes(state) && this.startedOnce(r) ? { reconnecting: true } : {}),
+        ...(r.kind === 'minipc' && !ENDED.has(r.state) && this.startedElsewhere(r) ? { otherPc: true } : {}),
         purpose: r.purpose || r.kind,
         hostTrust: Number(r.host_trust) || 0,
         payWith: hours ? 'cash_hours' : 'platform',
@@ -1731,7 +2321,7 @@ class RenterRole extends EventEmitter {
         quitAt: ENDED.has(r.state) ? null : r.quit_at || null,
         moving: !!r.quit_at && !!r.has_standby,
         notice: ENDED.has(r.state) || !r.quit_at ? null : leavingText(r),
-        computerId: this.engine.cart?.computerOf(r.rental_id) ?? null, // parts assembled together share one id
+        computerId: this.engine.cart?.computerOf(slotId(r)) ?? null, // a replacement belongs to the original computer
         hostName: r.host_name || r.host?.host_name || null, // the host's username (hub v10+), else null
         start: this.startOf(r), // the start progress bar while a mini-PC starts (null when ready or stopped)
         // mini-PCs: "Internet for this computer" (its internet is this PC's own): { on, usedBytes, pausedUntil }
@@ -1745,7 +2335,8 @@ class RenterRole extends EventEmitter {
   // window shows it (every second), else from what the host last answered.
   startOf(r) {
     if (r.kind !== 'minipc') return null;
-    if (r.state === 'requested') return { ...START.asking };
+    if (this.gpuPv) return this.gpuPv.closed || this.gpuPv.ready || ENDED.has(r.state) ? null : { ...START.booting };
+    if (r.state === 'requested' && r.pay_with === 'cash_hours') return { ...START.asking };
     if (ENDED.has(r.state) || r.state === 'failover') return null;
     const s = this.sessions.get(r.rental_id);
     if (!s) return { ...START.asking };
@@ -1774,16 +2365,19 @@ class RenterRole extends EventEmitter {
   // "Use Alpine instead" in the "Starting your computer" window: my Ubuntu PC whose host is still getting Ubuntu ready
   // (or could not) starts the small Linux right away instead. Hosts from V0.0.1.9 can; older ones say no.
   async useAlpine(rentalId) {
+    if (this.gpuPv) throw new Error(GRAPHICS_UNAVAILABLE);
     const id = String(rentalId || '');
     const row = this.renting.find((x) => x.rental_id === id && x.kind === 'minipc' && !ENDED.has(x.state));
     if (!row) throw new Error('This computer is not in your list any more.');
     if (!isDesktop(this.osOf(row))) return { os: this.osOf(row) };
+    const { graphics } = this.vaultRecord(row);
+    if (graphics !== undefined) throw new Error(graphicsUnavailable(graphics?.backend));
     let stream;
     try {
       stream = await this.openTunnel(row, { kind: 'system', os: 'terminal' }, 30000);
     } catch (e) {
       if (e.refusal === 'unknown request') {
-        throw new Error('This host has an older FastCompute, so it can not switch. Cancel (it is free) and rent Alpine instead.');
+        throw new Error('This host has an older FastCompute, so it can not switch. Cancel and rent Alpine instead.');
       }
       throw new Error(friendly(e));
     }
@@ -1797,4 +2391,4 @@ class RenterRole extends EventEmitter {
   }
 }
 
-module.exports = { RenterRole, startStep, cleanConsoleLine, ConsoleText, CONSOLE_LINES, newPassword, PASS_CHARS, busySeconds, sshError };
+module.exports = { RenterRole, startStep, cleanConsoleLine, ConsoleText, CONSOLE_LINES, newPassword, PASS_CHARS, busySeconds, sshError, endText, leavingText };

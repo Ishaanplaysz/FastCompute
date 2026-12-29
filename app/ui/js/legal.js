@@ -157,6 +157,11 @@
     }
   };
 
+  // One line about what is new, shown only with the version it was written for.
+  const TERMS_NEWS = {
+    '0.1.7': 'New: how backup PCs work and what they cost, and a friend\'s graphics card inside a rented PC.',
+  };
+
   // Signed in, but this account has not agreed to this version: a dialog that can't be closed.
   let blocking = null;
   async function openBlocking() {
@@ -177,7 +182,8 @@
     });
     const d = FC.dialog({
       title: 'Terms and Privacy',
-      body: termsBody(legal, version, 'The Terms changed, or you have not agreed to them yet. Please read them and agree to keep using FastCompute.', choices),
+      body: termsBody(legal, version, ['The Terms changed, or you have not agreed to them yet. Please read them and agree to keep using FastCompute.',
+        TERMS_NEWS[version]].filter(Boolean).join(' '), choices),
       className: 'dialog-terms dialog-terms-blocking',
       dismissible: false,
       actions: [
@@ -247,14 +253,14 @@
   };
 
   // Before every PC start. Resolves the rules version, or null for Cancel.
-  FC.askRules = async function (charges = []) {
+  FC.askRules = async function (charges = [], option = null) {
     const legal = await loadOrSay();
     if (!legal) return null;
     const version = String(legal.rulesVersion || legalState().rulesVersion || '');
     const d = FC.dialog({
       title: legal.rulesTitle || 'Before you start: the FastCompute rules',
       body: [charges.length ? h('div', { class: 'estimate', id: 'checkout-summary' },
-        ...charges.map((text) => h('div', { text }))) : null, rulesBody(legal)],
+        ...charges.map((text) => h('div', { text }))) : null, option, rulesBody(legal)],
       className: 'dialog-small dialog-rules',
       actions: [
         { label: 'Cancel', kind: 'soft', value: false, id: 'btn-rules-cancel' },

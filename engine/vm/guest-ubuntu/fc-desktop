@@ -9,6 +9,7 @@ set -u
 DISP=:1
 PORT=5901
 LOG="$HOME/.cache/fc-desktop.log"
+export XDG_RUNTIME_DIR="$HOME/.cache/fc-runtime"
 
 running() { pgrep -u "$(id -u)" -f "Xvnc $DISP " >/dev/null 2>&1; }
 answers() { (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null; }
@@ -17,12 +18,14 @@ case "${1:-}" in
 start)
 	size="${2:-1600x900}"
 	[[ "$size" =~ ^[0-9]{3,4}x[0-9]{3,4}$ ]] || size=1600x900
-	mkdir -p "$HOME/.cache" "$HOME/.cache/fc-runtime"
-	chmod 700 "$HOME/.cache/fc-runtime"
-	export XDG_RUNTIME_DIR="$HOME/.cache/fc-runtime"
+	mkdir -p "$XDG_RUNTIME_DIR"
+	chmod 700 "$XDG_RUNTIME_DIR"
+	# This SSH login has no systemd user session. Start only the guest's audio server, not a capture.
+	pulseaudio --start --exit-idle-time=-1 </dev/null >>"$LOG" 2>&1 ||
+		echo "fc-desktop: guest audio is unavailable" >>"$LOG"
 	if ! running; then
 		setsid -f Xvnc "$DISP" -localhost -rfbport "$PORT" -SecurityTypes None -geometry "$size" -depth 24 \
-			-AlwaysShared -desktop "FastCompute PC" -nolisten tcp >"$LOG" 2>&1 </dev/null
+			-AlwaysShared -desktop "FastCompute PC" -nolisten tcp >>"$LOG" 2>&1 </dev/null
 		for _ in $(seq 1 100); do answers && break; sleep 0.1; done
 		DISPLAY="$DISP" setsid -f dbus-launch --exit-with-session startxfce4 >>"$LOG" 2>&1 </dev/null
 	fi
@@ -36,6 +39,7 @@ start)
 stop)
 	pkill -u "$(id -u)" -f "startxfce4|xfce4-session" 2>/dev/null
 	pkill -u "$(id -u)" -f "Xvnc $DISP " 2>/dev/null
+	if pulseaudio --check; then pulseaudio --kill; fi
 	echo stopped
 	;;
 status)

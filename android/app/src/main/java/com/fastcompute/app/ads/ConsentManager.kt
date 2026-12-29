@@ -9,6 +9,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.fastcompute.app.BuildConfig
 import com.fastcompute.app.MainActivity
+import com.fastcompute.app.data.AppLog
 import com.google.android.ump.ConsentDebugSettings
 import com.google.android.ump.ConsentInformation
 import com.google.android.ump.ConsentRequestParameters
@@ -37,7 +38,7 @@ class ConsentManager(private val app: Application) {
     var problem by mutableStateOf<String?>(null)
         private set
 
-    val canRequestAds: Boolean get() = state == State.Ready
+    val canRequestAds: Boolean get() = state == State.Ready && info.canRequestAds()
 
     /** Runs when asking ends or the person changed their privacy choices. true = ads may load now. */
     var onChange: ((Boolean) -> Unit)? = null
@@ -78,6 +79,7 @@ class ConsentManager(private val app: Application) {
         underAge = value
         gen++
         state = State.Waiting
+        privacyOptionsRequired = false
         problem = null
         wanted = value != null
         if (wanted) ask()
@@ -85,22 +87,20 @@ class ConsentManager(private val app: Application) {
 
     /** Ads are wanted (Wallet opened, "Watch an ad" tapped): ask now if there is no answer yet. */
     fun request() {
-        if (underAge == null || state == State.Ready || state == State.Asking) return
+        if (underAge == null || canRequestAds || state == State.Asking) return
         wanted = true
         ask()
     }
 
     /** Me > "Privacy choices": Google's form to change the answer. */
-    fun showPrivacyOptions(activity: Activity) {
+    fun showPrivacyOptions(activity: Activity, onError: (String) -> Unit) {
+        if (!privacyOptionsRequired || state == State.Asking) return
+        val mine = ++gen
+        state = State.Asking
         UserMessagingPlatform.showPrivacyOptionsForm(activity) { error ->
-            if (error != null) Log.w(TAG, "privacy choices form: ${error.errorCode} ${error.message}")
-            privacyOptionsRequired = info.privacyOptionsRequirementStatus == ConsentInformation.PrivacyOptionsRequirementStatus.REQUIRED
-            if (state == State.Ready || state == State.Blocked) {
-                val ok = info.canRequestAds()
-                state = if (ok) State.Ready else State.Blocked
-                problem = if (ok) null else NEED_CHOICE
-                onChange?.invoke(ok)
-            }
+            if (mine != gen) return@showPrivacyOptionsForm
+            done(mine, error, ask = false)
+            if (error != null) onError(formProblem(error.errorCode))
         }
     }
 
@@ -120,19 +120,23 @@ class ConsentManager(private val app: Application) {
                 return@updated
             }
             UserMessagingPlatform.loadAndShowConsentFormIfRequired(now) { error -> done(mine, error, ask = false) }
-        }, { error -> done(mine, error, ask = false, network = true) })
+        }, { error -> done(mine, error, ask = false) })
     }
 
-    private fun done(mine: Int, error: FormError?, ask: Boolean, network: Boolean = false) {
+    private fun done(mine: Int, error: FormError?, ask: Boolean) {
         if (mine != gen) return
-        if (error != null) Log.w(TAG, "consent: ${error.errorCode} ${error.message}")
+        if (error != null) {
+            val note = "ads: consent failed (UMP code ${error.errorCode})"
+            AppLog.add(note)
+            Log.w(TAG, note)
+        }
         privacyOptionsRequired = info.privacyOptionsRequirementStatus == ConsentInformation.PrivacyOptionsRequirementStatus.REQUIRED
         // After an error Google keeps the answer from the last time, so ads may still be fine.
         val ok = info.canRequestAds()
         state = if (ok) State.Ready else State.Blocked
         problem = when {
             ok -> null
-            network -> "Ads could not start. Check your internet connection and try again."
+            error != null -> formProblem(error.errorCode)
             else -> NEED_CHOICE
         }
         wanted = ask
@@ -160,5 +164,11 @@ class ConsentManager(private val app: Application) {
     companion object {
         private const val TAG = "FastComputeAds"
         private const val NEED_CHOICE = "Ads need your privacy choice first. Tap Watch an ad to choose."
+
+        internal fun formProblem(code: Int): String = when (code) {
+            FormError.ErrorCode.INTERNET_ERROR -> "Could not load privacy choices. Check your connection and try again."
+            FormError.ErrorCode.TIME_OUT -> "Loading privacy choices took too long. Try again in a minute."
+            else -> "Could not open privacy choices. Please try again or report this in Help."
+        }
     }
 }

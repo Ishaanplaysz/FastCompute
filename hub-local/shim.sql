@@ -13,6 +13,10 @@ create table if not exists auth.users (
   unique (provider, provider_sub)
 );
 
+-- Supabase records linked sign-in providers here. The local hub has one provider per user.
+create or replace view auth.identities as
+  select id as user_id, provider from auth.users;
+
 create table if not exists auth.sessions (
   token_hash text primary key,
   user_id uuid not null references auth.users(id) on delete cascade,

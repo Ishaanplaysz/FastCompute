@@ -1,0 +1,16 @@
+#!/bin/sh
+# GNOME Shell stays on the CPU, and an app takes over the settings of whoever starts it. GLib starts every app through
+# the program in GIO_LAUNCH_DESKTOP (normally its own gio-launch-desktop). In a PC with a graphics card that is this
+# file: it gives the app the card's settings and then goes on as usual.
+glib=/usr/lib/x86_64-linux-gnu/glib-2.0/gio-launch-desktop
+[ -x "$glib" ] && set -- "$glib" "$@"
+case "${GIO_LAUNCHED_DESKTOP_FILE:-} $* " in
+/var/lib/snapd/* | *" /snap/bin/"*)
+	# A snap brings its own libraries and can't see the driver, so it would find no graphics at all.
+	if [ -r /run/fc-gpu/env ]; then
+		while IFS='=' read -r name _; do unset "$name"; done </run/fc-gpu/env
+	fi
+	exec "$@"
+	;;
+esac
+exec /usr/local/bin/fc-gpu -q "$@"

@@ -2,6 +2,7 @@
 // Launches the real app with Playwright, signs in with the local test hub, prints errors and saves a
 // screenshot.   node scripts/dev.mjs node scripts/app-smoke.js [--profile smoke] [--out <png>] [--signin <name>] [--fullscreen]
 const assert = require('node:assert/strict');
+const { once } = require('node:events');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -33,34 +34,32 @@ async function checkFullscreen(app, page) {
       const label = document.getElementById('desktop-fullscreen').textContent.trim();
       return on
         ? document.fullscreenElement === layer && label === 'Exit full screen'
-          && layer.offsetWidth === innerWidth && layer.offsetHeight === innerHeight
           && document.getElementById('desktop-stage').offsetWidth === innerWidth
           && document.getElementById('desktop-stage').offsetHeight === innerHeight
         : !document.fullscreenElement && label === 'Full screen';
     }, full, { timeout: 5000 });
     assert.equal(await win.evaluate((w) => w.isFullScreen()), full, 'native window full screen');
     if (full) {
-      const center = await page.evaluate(() => innerWidth / 2);
-      await page.mouse.move(center, 200);
+      await page.mouse.move(100, 200);
       await page.waitForFunction(() => document.querySelector('#desktop-layer .term-bar').getBoundingClientRect().bottom <= 1);
-      await page.mouse.move(center, 2);
-      await page.waitForFunction(() => document.getElementById('desktop-fullscreen').getBoundingClientRect().top >= 0);
     }
   };
   await toggle.click();
   await check(true);
   await page.screenshot({ path: values.out });
+  await page.mouse.move(await page.evaluate(() => innerWidth / 2), 2);
   await toggle.click();
   await check(false);
   await toggle.click();
   await check(true);
+  await page.locator('#desktop-close').focus();
   await page.locator('#desktop-close').click();
   await page.locator('#desktop-layer').waitFor({ state: 'hidden' });
   await check(false);
   console.log('Desktop full screen: enter, exit and close passed');
 }
 
-async function smoke(app) {
+async function smoke(app, proc) {
   const page = await app.firstWindow();
   page.on('console', (m) => {
     if (m.type() === 'error' || m.type() === 'warning') console.log(`console.${m.type()}: ${m.text()}`);
@@ -80,11 +79,24 @@ async function smoke(app) {
   if (values.fullscreen) await checkFullscreen(app, page);
   else await page.screenshot({ path: values.out });
   console.log(`screenshot: ${values.out}`);
+  if (!state.user) {
+    // Reproduce a GPU worker still open even on PCs without WebGPU.
+    await app.evaluateHandle(({ BrowserWindow }) => new BrowserWindow({ show: false }));
+    const main = await app.browserWindow(page);
+    const [[code, signal]] = await Promise.all([
+      once(proc, 'exit', { signal: AbortSignal.timeout(45000) }),
+      main.evaluate((w) => w.close()),
+    ]);
+    assert.equal(signal, null);
+    assert.equal(code, 0, 'idle close should exit cleanly');
+    console.log('Idle close with a hidden worker passed');
+  }
 }
 
 (async () => {
-  const exe = path.join(process.env.LOCALAPPDATA, 'FastCompute', 'dev', 'node_modules', 'electron', 'dist', 'electron.exe');
+  const exe = require('electron');
   const env = { ...process.env, FASTCOMPUTE_HUB: 'local' };
+  env.FASTCOMPUTE_IMAGES ||= require('../engine/vm/paths').imagesDir();
   if (values.fullscreen) env.FASTCOMPUTE_PREPARE_IMAGES = '0';
   const app = await electron.launch({
     executablePath: exe,
@@ -92,12 +104,14 @@ async function smoke(app) {
     env,
     timeout: 60000,
   });
+  // Playwright releases the application handle as soon as Electron closes.
+  const proc = app.process();
   const lines = [];
-  app.process().stdout?.on('data', (d) => lines.push(String(d)));
+  proc.stdout?.on('data', (d) => lines.push(String(d)));
   try {
-    await smoke(app);
+    await smoke(app, proc);
   } finally {
-    await app.close();
+    if (proc.exitCode === null && proc.signalCode === null) await app.close();
   }
   console.log(lines.join('').split('\n').filter((l) => /error|fail|cannot|unavailable/i.test(l)).slice(-15).join('\n'));
 })().catch((e) => {

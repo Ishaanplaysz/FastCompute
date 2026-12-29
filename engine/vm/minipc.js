@@ -17,6 +17,7 @@ const { buildFatImage } = require('./fat');
 const { ensureBaseImage } = require('./base-image');
 const { procStats, processInfo, pidAlive } = require('./proc-stats');
 const lowrights = require('./lowrights');
+const jail = require('./jail');
 
 const fsp = fs.promises;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -113,9 +114,11 @@ class MiniPC extends EventEmitter {
   /**
    * @param {{ id: string, dir: string, cores?: number, ramGb?: number, diskGb?: number,
    *   renterKey?: string, fcnetKey?: string, accel?: 'auto'|'whpx'|'tcg',
-   *   log?: (line: string) => void, bootTimeoutMs?: number,
-   *   baseImage?: () => Promise<string>, serialMaxBytes?: number }} opts   (baseImage: another OS image, e.g. the Ubuntu
-   *   desktop; default Alpine. serialMaxBytes: the screen log's limit, SERIAL_MAX_BYTES)
+   *   log?: (line: string) => void, bootTimeoutMs?: number, checkGraphicsLease?: () => boolean,
+   *   baseImage?: () => Promise<string>, serialMaxBytes?: number, extraDisk?: string }} opts   (baseImage: another OS
+   *   image, e.g. the Ubuntu desktop; default Alpine. serialMaxBytes: the screen log's limit, SERIAL_MAX_BYTES.
+   *   extraDisk: one more disk, made by engine/vm/extra-disk.js. It is not in the backup or the stats and stays when
+   *   this mini-PC is destroyed)
    */
   constructor(opts = {}) {
     super();
@@ -131,10 +134,15 @@ class MiniPC extends EventEmitter {
     this.renterKey = renterKey ? normalizePublicKey(renterKey, 'renterKey') : null;
     this.fcnetKey = fcnetKey ? normalizePublicKey(fcnetKey, 'fcnetKey') : null;
     this.accel = accel;
+    this.checkGraphicsLease = opts.checkGraphicsLease;
     this.bootTimeoutMs = bootTimeoutMs || 240_000;
     this.baseImage = typeof baseImage === 'function' ? baseImage : null;
     this.serialMaxBytes = Number(serialMaxBytes) > 0 ? Number(serialMaxBytes) : SERIAL_MAX_BYTES;
     this._serialWatch = null;
+    this.extraDisk = opts.extraDisk ? path.resolve(opts.extraDisk) : null;
+    this._extra = null; // the extra disk this start really has
+    this._rootBase = null; // the base image its root disk is made on
+    this._lock = null; // how QEMU starts in its second lock (engine/vm/jail.js), null: without it
     // Encrypted data-disk backup to start from (failover); used only when the
     // VM folder has no data disk yet.
     this.restoreDataDisk = restoreDataDisk ? path.resolve(restoreDataDisk) : null;
@@ -204,8 +212,11 @@ class MiniPC extends EventEmitter {
       // Low rights (engine/vm/lowrights.js): QEMU may only write in this folder. A new folder gets its label before
       // anything is made in it, so all files made in it later are QEMU's to write; it is never relabelled after that.
       await lowrights.prepareFolder(this.dir, (l) => this.log(l));
+      // The second lock (engine/vm/jail.js). Its one check per run of FastCompute goes on while the disks are made.
+      const lock = this.constructor === MiniPC && !this.checkGraphicsLease ? jail.forPc(this.id, { log: (l) => this.log(l) }) : null;
       await this._killStale();
       this._checkAborted();
+      if (this.checkGraphicsLease) await require('./guest-graphics').preflight(this.dir, this.ramGb, base);
       await this._prepareDisks(base);
       const accel = await qemu.resolveAccel(this.accel);
       // No WHPX: software emulation isolates a renter's mini-PC less well (an explicit 'tcg' or the test switch only).
@@ -217,8 +228,11 @@ class MiniPC extends EventEmitter {
       this.lowRights = await lowrights.prepare({
         exe: paths.qemuSystemExe(), dirs: [this.dir], files: ['root', 'data', 'swap'].map((n) => this._file(n)), log: (l) => this.log(l),
       });
+      this._lock = this.lowRights ? await lock : null;
+      this._extra = await this._readyExtraDisk();
+      const bootAt = Date.now(); // (the first start may have waited for the image and for the lock's own check)
       await this._launch(accel);
-      await this._waitForSsh(t0 + this.bootTimeoutMs);
+      await this._waitForSsh(bootAt + this.bootTimeoutMs);
       this.bootMs = Date.now() - t0;
       this._setState('running');
       this.log(`running: booted in ${(this.bootMs / 1000).toFixed(1)} s (${accel}), ssh on 127.0.0.1:${this._sshPort}`);
@@ -236,6 +250,18 @@ class MiniPC extends EventEmitter {
 
   _checkAborted() {
     if (this._stopRequested) throw new Error('start aborted by stop()');
+  }
+
+  // The extra disk for this start. When something is wrong with it the mini-PC starts without it.
+  async _readyExtraDisk() {
+    if (!this.extraDisk) return null;
+    try {
+      await require('./extra-disk').checkExtraDisk(this.extraDisk, (l) => this.log(l));
+      return this.extraDisk;
+    } catch (err) {
+      this.log(`starting without the extra disk: ${err.message}`);
+      return null;
+    }
   }
 
   /** Kills a QEMU left behind by a crashed host app, if it really is ours. */
@@ -298,6 +324,10 @@ class MiniPC extends EventEmitter {
       newMeta.rootBase = rec || null;
     }
     fs.writeFileSync(metaFile, JSON.stringify(newMeta, null, 2));
+    // The locked QEMU gets to read this image. The record lies where QEMU writes, so only a real image folder counts.
+    const recorded = newMeta.rootBase && path.resolve(String(newMeta.rootBase.path));
+    const imageDirs = [path.dirname(base), paths.imagesDir(), paths.alpineImagesDir()].map((d) => path.resolve(d).toLowerCase());
+    this._rootBase = recorded && /\.qcow2$/i.test(recorded) && imageDirs.includes(path.dirname(recorded).toLowerCase()) ? recorded : path.resolve(base);
     // Never recreate or replace an existing data disk: it holds the renter's encrypted files.
     const data = this._file('data');
     if (!fs.existsSync(data)) {
@@ -333,6 +363,10 @@ class MiniPC extends EventEmitter {
   }
 
   _qemuArgs(accel, sshPort, qmpPort) {
+    const graphics = !!this.checkGraphicsLease;
+    if (graphics && (accel !== 'whpx' || !this.lowRights || !this.checkGraphicsLease())) {
+      throw new Error('The graphics lease or its isolated runtime is unavailable.');
+    }
     const v = qemu.optValue;
     const ramMb = Math.round(this.ramGb * 1024);
     // num-queues=1: by default QEMU gives every virtio disk one queue per core, and on Windows each queue is a handle
@@ -341,7 +375,7 @@ class MiniPC extends EventEmitter {
     const disk = (drive, extra = '') => `virtio-blk-pci,drive=${drive},serial=fc${drive},num-queues=1${extra}`;
     return [
       '-name', `fc-${this.id}`,
-      '-nodefaults', '-no-user-config', '-display', 'none', '-vga', 'none', '-monitor', 'none',
+      '-nodefaults', '-no-user-config', '-display', graphics ? 'egl-headless' : 'none', '-vga', 'none', '-monitor', 'none',
       '-L', paths.qemuDataDir(),
       '-machine', 'q35', ...qemu.accelArgs(accel),
       '-smp', String(this.cores), '-m', String(ramMb),
@@ -354,11 +388,14 @@ class MiniPC extends EventEmitter {
       '-device', disk('swap'),
       '-drive', `file=${v(this._file('seed'))},if=none,id=seed,format=raw,readonly=on`,
       '-device', disk('seed'),
+      // werror=report: when its drive is full the extra space says so; the mini-PC itself goes on.
+      ...(this._extra ? ['-drive', `file=${v(this._extra)},if=none,id=extra,format=qcow2,werror=report`, '-device', disk('extra')] : []),
       // restrict=on: the guest cannot open connections to the host, LAN or internet. ipv6=off: no IPv6 in that network
       // either (SSH comes in over IPv4).
       '-netdev', `user,id=n0,restrict=on,ipv6=off,hostfwd=tcp:127.0.0.1:${sshPort}-:22`,
       '-device', 'virtio-net-pci,netdev=n0',
       '-device', 'virtio-rng-pci',
+      ...(graphics ? ['-device', require('./guest-graphics').device] : []),
       '-qmp', `tcp:127.0.0.1:${qmpPort},server=on,wait=off`,
     ];
   }
@@ -371,9 +408,22 @@ class MiniPC extends EventEmitter {
         if (fs.existsSync(this._file('serial'))) await fsp.rename(this._file('serial'), this._file('serialPrev'));
       } catch { /* keep going with the old log */ }
 
-      const child = spawn(paths.qemuSystemExe(), this._qemuArgs(accel, sshPort, qmpPort), {
+      this._checkAborted();
+      const args = this._qemuArgs(accel, sshPort, qmpPort);
+      const locked = this._lock;
+      if (locked) fs.writeFileSync(this._file('serial'), ''); // in the lock QEMU can open this file, not make it
+      const child = locked ? locked.spawn(args, {
+        dir: this.dir,
+        write: [...['root', 'data', 'swap', 'serial'].map((n) => this._file(n)), ...(this._extra ? [this._extra] : [])],
+        read: [this._file('seed')],
+        shared: [this._rootBase],
+        memoryMb: Math.round(this.ramGb * 1024) + 2048,
+      }) : spawn(paths.qemuSystemExe(), args, {
         windowsHide: true,
         stdio: ['ignore', 'pipe', 'pipe'],
+        ...(this.checkGraphicsLease ? {
+          env: { ...process.env, TMP: this.dir, TEMP: this.dir, LOCALAPPDATA: this.dir, ANGLE_DEFAULT_PLATFORM: 'd3d11' },
+        } : {}),
       });
       let stderr = '';
       const onOutput = (d) => {
@@ -381,21 +431,25 @@ class MiniPC extends EventEmitter {
         stderr = (stderr + text).slice(-4000);
         for (const line of text.split(/\r?\n/)) if (line.trim()) this.log(`qemu: ${line.trim()}`);
       };
-      child.stdout.on('data', onOutput);
+      if (!locked) child.stdout.on('data', onOutput); // the lock's own line; there QEMU's output comes on stderr
       child.stderr.on('data', onOutput);
       child.on('error', (err) => this.log(`qemu spawn error: ${err.message}`));
       child.on('exit', (code) => this._onExit(child, code));
       this._proc = child;
       this._sshPort = sshPort;
-      if (child.pid) {
-        fs.writeFileSync(this._file('pid'), JSON.stringify({ pid: child.pid, exe: paths.qemuSystemExe(), startedAt: new Date().toISOString() }));
-      }
+      const notePid = () => fs.writeFileSync(this._file('pid'), JSON.stringify({ pid: child.pid, exe: paths.qemuSystemExe(), startedAt: new Date().toISOString() }));
+      if (child.pid && !locked) notePid();
 
       try {
+        if (locked) {
+          await child.inside;
+          notePid();
+        }
         // Windows lets nobody rewrite QEMU's file while it runs: checked again now, so the program that started is the
         // one that was checked (not one swapped in just before the start).
         await lowrights.checkQemu(paths.qemuSystemExe(), (l) => this.log(l), { quiet: true });
         this._qmp = await this._connectQmp(child, qmpPort);
+        if (this.checkGraphicsLease) await require('./guest-graphics').verifyRunning(child.pid);
         this._watchSerial(child);
         return;
       } catch (err) {
@@ -406,17 +460,22 @@ class MiniPC extends EventEmitter {
           this.log(`port clash, retrying (${stderr.trim().split('\n').pop()})`);
           continue;
         }
+        if (this._extra && !this._stopRequested) {
+          this.log(`QEMU did not start with the extra disk, trying without it (${stderr.trim().split('\n').pop() || err.message})`);
+          this._extra = null;
+          continue;
+        }
         throw new Error(`QEMU failed to start: ${stderr.trim() || err.message}`);
       }
     }
   }
 
   async _connectQmp(child, port) {
-    const deadline = Date.now() + 20_000;
+    const deadline = Date.now() + 90_000; // (1 to 3 seconds, much more on a very busy PC)
     for (;;) {
       if (child.exitCode !== null || this._proc !== child) throw new Error('QEMU exited');
       try {
-        const qmp = await Qmp.connect(port, { timeoutMs: 5000 });
+        const qmp = await Qmp.connect(port, { timeoutMs: 30_000 });
         qmp.on('event', (e) => {
           if (['SHUTDOWN', 'POWERDOWN', 'RESET', 'GUEST_PANICKED'].includes(e.event)) this.log(`guest event: ${e.event}`);
         });
@@ -495,14 +554,19 @@ class MiniPC extends EventEmitter {
     if (!child) return;
     const exited = new Promise((r) => child.once('exit', r));
     try { child.kill(); } catch { /* already gone */ }
-    await Promise.race([exited, sleep(10_000)]);
+    await this._untilExit(exited);
+  }
+
+  // How long to wait for a PC that was killed.
+  _untilExit(exited) {
+    return Promise.race([exited, sleep(10_000)]);
   }
 
   // -------------------------------------------------------------------------
   // stop / destroy
 
   /** Graceful ACPI power-off via QMP; the QEMU process is killed after timeoutMs. */
-  stop({ timeoutMs = 20_000 } = {}) {
+  stop({ timeoutMs = 90_000 } = {}) {
     if (this._stopping) return this._stopping;
     this._stopping = this._stop(timeoutMs).finally(() => { this._stopping = null; });
     return this._stopping;
@@ -533,7 +597,7 @@ class MiniPC extends EventEmitter {
     if (!graceful && child.exitCode === null) {
       if (!booting) this.log(`guest did not power off within ${Math.round(timeoutMs / 1000)} s; killing QEMU`);
       try { child.kill(); } catch { /* exited */ }
-      await Promise.race([exited, sleep(10_000)]);
+      await this._untilExit(exited);
     }
     this.lastStopGraceful = graceful;
     this.log(`stopped in ${((Date.now() - t0) / 1000).toFixed(1)} s (${graceful ? 'graceful' : 'killed'})`);
@@ -543,7 +607,7 @@ class MiniPC extends EventEmitter {
 
   /** Stops the VM and deletes its folder (disks, logs, keys). */
   async destroy() {
-    await this.stop();
+    await this.stop({ timeoutMs: 20_000 }); // (its disks go anyway)
     const meta = readJson(this._file('meta'));
     if (meta && meta.id === this.id) {
       await fsp.rm(this.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 });
@@ -636,6 +700,7 @@ class MiniPC extends EventEmitter {
     // writes, and set back to normal before anyone uses it (engine/vm/lowrights.js).
     const lowTarget = !!this.lowRights;
     if (lowTarget) await lowrights.labelFile(part, 'Low');
+    if (this._lock) await this._lock.mayWrite(part);
     const node = `fcbk${Date.now().toString(36)}`;
     const jobId = `${node}job`;
     let jobError = null;
@@ -758,6 +823,7 @@ class MiniPC extends EventEmitter {
    * host key is pinned on first use (trust on first use) in the VM folder.
    */
   async enableInternet({ proxyPort, fcnetPrivateKey } = {}) {
+    if (this.checkGraphicsLease) throw new Error('The local graphics preview must stay offline.');
     if (this._state !== 'running') throw new Error('enableInternet: the mini-PC is not running');
     if (!Number.isInteger(proxyPort) || proxyPort < 1 || proxyPort > 65535) throw new Error('enableInternet: invalid proxyPort');
     if (!fcnetPrivateKey) throw new Error('enableInternet: fcnetPrivateKey is required');

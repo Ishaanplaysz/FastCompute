@@ -221,7 +221,7 @@ test('desktop: a stalled channel open times out and a newer request cancels the 
 });
 
 test('desktop: a cold GNOME login can finish after 90s without reopening the screen', async (t) => {
-  const { role, row } = fakeRole({ os: 'ubuntu2604' });
+  const { role, row } = fakeRole({ os: 'ubuntu2610' });
   const rentalId = row.rental_id;
   const ch = Object.assign(new EventEmitter(), { stderr: new EventEmitter(), end() {}, close: t.mock.fn() });
   const conn = { exec: (_, cb) => cb(null, ch) };
@@ -236,6 +236,34 @@ test('desktop: a cold GNOME login can finish after 90s without reopening the scr
   ch.emit('close');
   assert.match((await pending).url, /^ws:\/\/127\.0\.0\.1:/);
   assert.equal(ch.close.mock.callCount(), 0);
+});
+
+test('desktop: only the bound Venus lab session launches XFCE with its driver and no GNOME script', async (t) => {
+  const { renterRole: role } = previewRenter();
+  const { renting: row, graphics } = previewPc();
+  const rentalId = row.rental_id;
+  role.renting = [row];
+  role.setOs(rentalId, 'ubuntu2604', 'desktop', graphics);
+  const ch = Object.assign(new EventEmitter(), { stderr: new EventEmitter(), end: t.mock.fn() });
+  const conn = { exec: t.mock.fn((_, cb) => cb(null, ch)) };
+  const session = { rental: row, conn, waitReady: async () => {} };
+  role.sessions.set(rentalId, session);
+  t.after(() => role.closeDesktop({ rentalId }));
+  await assert.rejects(role.openDesktop({ rentalId, graphics: true }), /already rent/);
+  await assert.rejects(role.openDesktop({ rentalId }), /offline graphics/, 'never launch a CPU desktop for an unverified preview');
+  session.graphics = 'venus-lab';
+  role.engine.config.packaged = true;
+  await assert.rejects(role.openDesktop({ rentalId }), /offline graphics/);
+  assert.equal(conn.exec.mock.callCount(), 0);
+  role.engine.config.packaged = false;
+  const pending = role.openDesktop({ rentalId, width: 1200.75, height: 800.667 });
+  await tick();
+  assert.equal(conn.exec.mock.calls[0].arguments[0], require('../engine/vm/guest-graphics').desktopEnv + '/usr/local/bin/fc-desktop start 1200x800');
+  assert.equal(ch.end.mock.calls[0].arguments[0], '');
+  ch.emit('data', 'ready 5901\n');
+  ch.emit('exit', 0);
+  ch.emit('close');
+  assert.equal((await pending).graphics, 'venus-lab');
 });
 
 test('desktop: a dropped login closes the screen socket and reconnect uses the new route without recording a move', async (t) => {
@@ -450,26 +478,26 @@ function frameReader(stream) {
 
 test('host: while it gets Ubuntu ready, the boot screen shows the numbers and the live progress, every second', async () => {
   const { host, dir } = fakeHost();
-  host.ubuntuImage = {
+  host.desktops.ubuntu2604 = {
     state: 'building', progress: 12.3, text: 'Getting the Ubuntu desktop ready (one time, 12%)…', step: 'download',
     label: 'Downloading Ubuntu', detail: 'Downloaded 70 of 598 MB',
   };
-  const e = { id: 'vm-1', state: 'preparing', os: 'ubuntu', text: 'Getting the Ubuntu desktop ready (one time, 12%)…' };
+  const e = { id: 'vm-1', state: 'preparing', os: 'ubuntu2604', text: 'Getting the Ubuntu desktop ready (one time, 12%)…' };
   const stream = new PassThrough();
   const seen = frameReader(stream);
   const done = host.streamConsole(stream, e, { framed: true });
   await sleep(50);
-  host.ubuntuImage = { ...host.ubuntuImage, progress: 13, detail: 'Downloaded 80 of 598 MB' };
+  host.desktops.ubuntu2604 = { ...host.desktops.ubuntu2604, progress: 13, detail: 'Downloaded 80 of 598 MB' };
   await sleep(500);
   e.stopping = true;
   await done;
-  assert.match(seen.text(), /^FastCompute: this PC is getting Ubuntu 24\.04 ready \(one time\)\. Your computer starts right after\.\n/);
+  assert.match(seen.text(), /^FastCompute: this PC is getting Ubuntu 26\.04 ready \(one time\)\. Your computer starts right after\.\n/);
   assert.match(seen.text(), /\rDownloading Ubuntu: Downloaded 70 of 598 MB \(12%\)\rDownloading Ubuntu: Downloaded 80 of 598 MB \(13%\)$/,
     'one line, written again with the new numbers');
   const p = seen.progress();
   assert.deepEqual(p[0], {
-    state: 'preparing', os: 'ubuntu', text: e.text,
-    prep: { what: 'ubuntu', name: 'Ubuntu 24.04', pct: 12.3, step: 'download', label: 'Downloading Ubuntu', detail: 'Downloaded 70 of 598 MB' },
+    state: 'preparing', os: 'ubuntu2604', text: e.text,
+    prep: { what: 'ubuntu', name: 'Ubuntu 26.04', pct: 12.3, step: 'download', label: 'Downloading Ubuntu', detail: 'Downloaded 70 of 598 MB' },
   });
   assert.equal(p[p.length - 1].prep.pct, 13);
 
@@ -482,11 +510,11 @@ test('host: while it gets Ubuntu ready, the boot screen shows the numbers and th
   await sleep(50);
   e.stopping = true;
   await done2;
-  assert.match(raw, /^FastCompute: this PC is getting Ubuntu 24\.04 ready.*\n\rDownloading Ubuntu: Downloaded 80 of 598 MB \(13%\)$/s);
+  assert.match(raw, /^FastCompute: this PC is getting Ubuntu 26\.04 ready.*\n\rDownloading Ubuntu: Downloaded 80 of 598 MB \(13%\)$/s);
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test('host: each Ubuntu (24.04, 26.04, 26.10) shows its own name and progress; one setup at a time, the next one waits', async () => {
+test('host: each Ubuntu (26.04, 26.10) shows its own name and progress; one setup at a time, the next one waits', async () => {
   const { host, dir } = fakeHost();
   host.desktops.ubuntu2604 = {
     state: 'building', progress: 40, text: 'x', step: 'setup', label: 'Setting up Ubuntu 26.04', detail: 'Installing the desktop: installed 9 of 176 parts',
@@ -499,6 +527,225 @@ test('host: each Ubuntu (24.04, 26.04, 26.10) shows its own name and progress; o
   assert.equal(host.prepOf({ ...e, os: 'ubuntu2610' }), null, 'a PC that waits for 26.10 does not show 26.04');
   assert.equal(host.prepOf({ ...e, os: 'terminal' }), null);
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+function previewEngine(engine, peer) {
+  Object.assign(engine, {
+    config: { packaged: false, guestGraphics: true, guestGraphicsPeer: peer, transport: 'tcp', loopbackOnly: true },
+    hub: { mode: 'local', url: 'ws://127.0.0.1:8123' },
+    transportMode: 'tcp', transport: { bindHost: '127.0.0.1', publicHost: '127.0.0.1', allowTcp: true },
+  });
+}
+
+function previewPc() {
+  const host = { online: true, pubkey: 'host', alias: 'A', address: { tcp: '127.0.0.1:3456' } };
+  const prices = { cpu_core_h: 0, ram_gb_h: 0, disk_gb_day: 0, net_gb: 0 };
+  const row = { rental_id: 'p', kind: 'minipc', purpose: 'minipc', epoch: 2, state: 'starting', pay_with: 'platform',
+    spec: { cores: 4, ram_gb: 4, disk_gb: 20 }, edition: 'desktop', backup: false, prices };
+  const offer = { kind: 'minipc', share_as: 'pc', friend_only: true, prices };
+  return {
+    hosting: { ...row, role: 'main', offer_id: 'pc', renter_pubkey: 'renter', renter_name: 'Friend', main: host, standby: null },
+    renting: { ...row, renter_device: 'me', host, has_standby: false, backup_charging: false },
+    offer: { ...offer, id: 'pc', active: true, friend_name: 'Friend' },
+    listing: { ...offer, offer_id: 'pc', host: 'A', online: true, fast: true, free: true, desktops: { ubuntu2604: { state: 'ready' } } },
+    graphics: { backend: 'venus-lab', pc: 'p', epoch: 2, offer: 'pc', host: 'A', hostKey: 'host', renterKey: 'renter' },
+  };
+}
+
+test('host: graphics use one live friend PC, exclude GPU work and stop on revocation without deleting disks', async (t) => {
+  const { host, dir } = fakeHost();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const engine = host.engine;
+  previewEngine(engine, 'renter');
+  engine.machine = { accel: 'whpx' };
+  engine.identity = { device: { public: 'host' } };
+  engine.profile.settings = { sharing: { gpu: { enabled: false }, minipc: { enabled: true, shareMode: 'friend' } } };
+  const { hosting: pc, offer, graphics } = previewPc();
+  engine.sync.offers = [offer];
+  host.started = true;
+  host.desktops.ubuntu2604.state = 'ready';
+  host.hosting = [pc];
+  host.bootVm = async () => {};
+  const key = newSshKey('preview').public;
+  const purpose = { kind: 'ssh', rental: 'p', epoch: 2, sshKey: key, os: 'ubuntu2604', edition: 'desktop', graphics };
+  engine.freshSync = async () => {};
+  assert.equal(await host.authorize('renter', purpose), 'graphics unavailable');
+  engine.freshSync = async () => { host.hosting = [pc]; };
+  assert.equal(await host.authorize('renter', { ...purpose, graphics: { id: 'g', epoch: 2 } }), 'graphics unavailable');
+  for (const backend of [undefined, 'venus', 'hyperv-gpu-pv', 'jobs']) {
+    const unbound = { ...graphics, backend };
+    assert.equal(await host.authorize('renter', { ...purpose, graphics: unbound }), 'graphics unavailable');
+    assert.throws(() => host.vmEntry(pc, key, 'ubuntu2604', 'desktop', unbound), /offline graphics/);
+    assert.ok(!fs.existsSync(host.metaFile('p')));
+  }
+  assert.equal(await host.authorize('renter', purpose), pc);
+  const request = () => host.vmEntry(pc, key, 'ubuntu2604', 'desktop', graphics);
+  for (const override of [{ state: 'ended' }, { epoch: 1 }, { role: 'standby' }, { renter_pubkey: 'other' },
+    { main: { ...pc.main, pubkey: 'other' } }, { renter_name: 'other' }, { prices: { ...pc.prices, ram_gb_h: 1 } },
+    { pay_with: 'cash_hours' }, { edition: 'server' }, { offer_id: 'other' }, { backup: true }, { standby: {} }, { quit_at: 'soon' }]) {
+    host.hosting = [{ ...pc, ...override }];
+    assert.throws(request, /offline graphics/);
+    assert.ok(!fs.existsSync(host.metaFile('p')));
+  }
+  host.hosting = [pc, { kind: 'gpu', state: 'active', rental_id: 'g' }];
+  assert.throws(request, /offline graphics/);
+  host.hosting = [pc];
+  for (const override of [{ friend_only: false }, { active: false }, { prices: { ...offer.prices, cpu_core_h: 1 } }]) {
+    engine.sync.offers = [{ ...offer, ...override }];
+    assert.throws(request, /offline graphics/);
+  }
+  engine.sync.offers = [offer, { kind: 'gpu', active: true }];
+  assert.throws(request, /offline graphics/);
+  engine.sync.offers = [offer];
+  for (const [obj, prop, value] of [[engine.machine, 'accel', 'tcg'], [host.sharing.gpu, 'enabled', true],
+    [host, 'gpu', { busy: true }], [host, 'gpu', { uploads: 1 }], [host.sharing.minipc, 'shareMode', 'free']]) {
+    const old = obj[prop];
+    obj[prop] = value;
+    assert.throws(request, /offline graphics/);
+    obj[prop] = old;
+  }
+  const entry = request();
+  t.after(() => clearTimeout(entry.graphicsTimer));
+  assert.ok(host.graphicsBusy());
+  assert.equal(entry.image, 'ubuntu2604');
+  assert.equal(request(), entry);
+  assert.throws(() => host.vmEntry(pc, newSshKey('other').public, 'ubuntu2604', 'desktop', graphics), /offline graphics/);
+  assert.throws(() => host.vmEntry(pc, key, 'ubuntu2604'), /offline graphics/);
+  const second = { ...pc, rental_id: 'other' };
+  host.hosting.push(second);
+  assert.throws(() => host.vmEntry(second, key, 'ubuntu2604', 'desktop', { ...graphics, pc: 'other' }), /offline graphics/);
+  let stopped = false;
+  entry.vm = { stop: async () => { stopped = true; } };
+  offer.friend_only = false;
+  host.onSync({ hosting: [pc] });
+  assert.ok(stopped);
+  assert.equal(entry.state, 'error');
+  assert.ok(fs.existsSync(host.metaFile('p')));
+  host.vms.clear();
+  assert.equal(host.vmEntry(pc, null), null);
+  assert.throws(request, /offline graphics/);
+  offer.friend_only = true;
+  const saved = JSON.parse(fs.readFileSync(host.metaFile('p'), 'utf8'));
+  saved.graphics = { id: 'g', epoch: 2, offer: 'pc' };
+  fs.writeFileSync(host.metaFile('p'), JSON.stringify(saved));
+  assert.throws(request, /offline graphics/, 'old GPU booking cannot authorize this PC');
+  assert.throws(() => host.vmEntry(pc, key, 'ubuntu2604'), /offline graphics/);
+});
+
+function previewRenter() {
+  const { Engine } = require('../engine/engine');
+  const engine = Object.create(Engine.prototype);
+  Object.assign(engine, {
+    user: {}, identity: { deviceId: 'me', device: { public: 'renter' }, renterSsh: { public: 'ssh' } },
+    hubInfo: { hub: 16, free_sharing: true, host_controls: true }, creatingPCs: 0, syncNow() {}, toast() {},
+  });
+  previewEngine(engine, 'host');
+  const records = new Map();
+  engine.profile = { readSecret: (name) => records.get(name), writeSecret: (name, rec) => records.set(name, rec) };
+  engine.renterRole = new RenterRole(engine);
+  return engine;
+}
+
+test('checkout: a graphics card inside the PC is refused, even on a Venus-enabled machine; no quote, booking or fallback', async (t) => {
+  const engine = previewRenter();
+  engine.hub.rpc = t.mock.fn();
+  engine.syncNow = t.mock.fn();
+  engine.profile.writeSecret = t.mock.fn();
+  const options = { offerId: 'pc', ramGb: 4, backup: false, os: 'ubuntu2604', edition: 'desktop',
+    agreeRules: (await engine.call('legal.get')).rulesVersion };
+  const unavailable = /graphics card inside it.*Nothing was rented or charged/;
+  for (const mode of [{ graphics: true }, { graphics: 'hyperv-gpu-pv' }, { graphics: 'venus' },
+    { graphics: 'true' }, { graphics: null }, { graphicsRentalId: 'g' }]) {
+    await assert.rejects(engine.call('rent.minipc', { ...options, ...mode }), unavailable);
+    await assert.rejects(engine.call('rent.gpu', mode), unavailable);
+  }
+  await assert.rejects(engine.call('rent.minipc', { ...options, graphics: 'jobs' }), unavailable);
+  await assert.rejects(engine.rentGpu({}, 'pc'), unavailable);
+  for (const [obj, prop, value] of [[engine.config, 'packaged', true], [engine.config, 'guestGraphics', false],
+    [engine.config, 'loopbackOnly', false], [engine.hub, 'url', 'ws://192.0.2.3:8888'], [engine.hub, 'mode', 'supabase']]) {
+    const old = obj[prop];
+    obj[prop] = value;
+    await assert.rejects(engine.call('rent.minipc', { ...options, graphics: 'venus-lab' }), unavailable);
+    obj[prop] = old;
+  }
+  assert.equal(engine.hub.rpc.mock.callCount(), 0);
+  assert.equal(engine.profile.writeSecret.mock.callCount(), 0);
+  assert.equal(engine.syncNow.mock.callCount(), 0);
+});
+
+test('checkout: explicit Venus lab pins one zero-price friend PC at purchase; no extra booking or legacy fallback', async () => {
+  const engine = previewRenter();
+  const { listing, renting: pc, graphics } = previewPc();
+  const created = [];
+  let offered = listing;
+  engine.hub.rpc = async (method, args) => {
+    if (method === 'list_offers') return [offered];
+    assert.equal(method, 'create_rental');
+    created.push(args);
+    return pc;
+  };
+  const options = { offerId: 'pc', cores: 4, ramGb: 4, diskGb: 20, backup: false, payWith: 'platform',
+    os: 'ubuntu2604', edition: 'desktop', graphics: 'venus-lab', agreeRules: (await engine.call('legal.get')).rulesVersion };
+  const rent = (changes) => engine.call('rent.minipc', { ...options, ...changes });
+  for (const change of [{ backup: true },
+    { os: 'ubuntu2610' }, { edition: 'server' }, { payWith: 'cash_hours' }, { ramGb: 3 }]) {
+    await assert.rejects(rent(change), /offline graphics/);
+  }
+  for (const change of [{ friend_only: false }, { require_approval: true }, { prices: { ...pc.prices, disk_gb_day: 1 } },
+    { fast: false }, { desktops: {} }, { share_as: 'cpu' }, { reach: { relay: true } }]) {
+    offered = { ...listing, ...change };
+    await assert.rejects(rent(), /offline graphics/);
+  }
+  assert.equal(created.length, 0);
+  offered = listing;
+  assert.deepEqual(await rent(), { rentalId: 'p', state: 'starting' });
+  assert.equal(created.length, 1);
+  assert.deepEqual(created[0].p_spec, { ...pc.spec, expected_friend_only: true, expected_approval: false });
+  assert.deepEqual(created[0].p_expected_prices, listing.prices);
+  assert.equal(created[0].p_backup, false);
+  assert.deepEqual(engine.renterRole.sshPurpose(pc).graphics, graphics);
+  pc.rental_id = 'bad';
+  pc.host.pubkey = 'wrong';
+  await assert.rejects(rent(), /offline graphics/);
+  assert.throws(() => engine.renterRole.sshPurpose(pc), /offline graphics/);
+  pc.rental_id = 'cpu';
+  await rent({ graphics: false });
+  assert.equal(engine.renterRole.sshPurpose(pc).graphics, undefined);
+  assert.equal(engine.renterRole.internetOff(pc), false);
+});
+
+test('renter: only the pinned, offline desktop and matching host reply can use the preview', async () => {
+  const engine = previewRenter();
+  const role = engine.renterRole;
+  const { renting: pc, graphics } = previewPc();
+  const { host } = pc;
+  role.renting = [pc];
+  role.setOs('p', 'ubuntu2604', 'desktop', graphics);
+  for (const [obj, prop, value] of [[engine.config, 'packaged', true], [engine.config, 'guestGraphicsPeer', 'other'],
+    [engine.config, 'fakeVm', true], [engine.config, 'loopbackOnly', false], [engine.config, 'guestGraphics', false],
+    [engine.hub, 'url', 'ws://192.0.2.3:8888'], [engine.hub, 'mode', 'supabase'], [host, 'pubkey', 'other'],
+    [host.address, 'tcp', '192.0.2.3:3456'], [host.address, 'relay', 1], [pc, 'has_standby', true], [pc, 'renter_device', 'someone'],
+    [pc, 'stop_at', new Date(0).toISOString()], [pc, 'epoch', 3], [pc, 'pay_with', 'cash_hours'], [pc.prices, 'cpu_core_h', 1]]) {
+    const old = obj[prop];
+    obj[prop] = value;
+    assert.throws(() => role.sshPurpose(pc), /offline graphics/);
+    obj[prop] = old;
+  }
+  role.sessions.set('p', { rental: pc });
+  assert.equal(role.internetOff(pc), true);
+  assert.throws(() => role.setInternet('p', true), /off/);
+  await assert.rejects(role.useAlpine('p'), /offline graphics/);
+  let closed = 0;
+  for (const status of [{}, { graphics: { ...graphics, epoch: 3 } }, { graphics: { id: 'g', epoch: 2 } },
+    { graphics: { ...graphics, backend: 'hyperv-gpu-pv' } }]) {
+    role.openTunnel = async () => ({ via: 'tcp', status, destroy() { closed++; } });
+    await assert.rejects(role.openSshTunnel(pc), /offline graphics/);
+  }
+  assert.equal(closed, 4);
+  role.openTunnel = async (_, purpose) => ({ via: 'tcp', status: { graphics: purpose.graphics } });
+  assert.deepEqual((await role.openSshTunnel(pc)).graphics, graphics);
+  role.setOs('p', 'ubuntu2604', 'desktop', { id: 'g', epoch: 2, host: 'A' });
+  await assert.rejects(role.openSshTunnel(pc), /offline graphics/);
 });
 
 test('host: the newer Ubuntus can be picked, a made-up one can not', () => {
@@ -520,7 +767,7 @@ test('host (V0.0.2.1): an Ubuntu Server needs no desktop (1 GB is enough); the h
   host.bootVm = async () => {};
   const e = host.vmEntry(rental('r-srv'), renter.public, 'ubuntu2604', 'server');
   assert.deepEqual([e.os, e.edition], ['ubuntu2604', 'server']);
-  assert.equal(host.vmEntry(rental('r-hub', { edition: 'server' }), renter.public, 'ubuntu').edition, 'server', 'the hub says Server');
+  assert.equal(host.vmEntry(rental('r-hub', { edition: 'server' }), renter.public, 'ubuntu2610').edition, 'server', 'the hub says Server');
   assert.equal(host.vmEntry(rental('r-term'), renter.public, 'terminal', 'server').edition, null, 'only Ubuntu has editions');
   assert.throws(() => host.vmEntry(rental('r-desk'), renter.public, 'ubuntu2604', 'desktop'), /at least 2 GB/);
   assert.throws(() => host.vmEntry(rental('r-odd'), renter.public, 'ubuntu2604', 'laptop'), /does not know that kind of PC/);
@@ -533,7 +780,7 @@ test('host (V0.0.2.1): an Ubuntu Server needs no desktop (1 GB is enough); the h
     what: 'ubuntu', name: 'Ubuntu 26.04 Server', pct: 55, step: 'setup', label: 'Setting up Ubuntu 26.04 Server', detail: '',
   });
   assert.equal(host.prepOf({ ...e, state: 'preparing', edition: null, image: 'ubuntu2604' }), null, 'the 26.04 desktop is not being made');
-  assert.deepEqual(Object.keys(host.desktops).sort(), ['ubuntu', 'ubuntu-server', 'ubuntu2604', 'ubuntu2604-desktop', 'ubuntu2604-server',
+  assert.deepEqual(Object.keys(host.desktops).sort(), ['ubuntu2604', 'ubuntu2604-desktop', 'ubuntu2604-server',
     'ubuntu2610', 'ubuntu2610-desktop', 'ubuntu2610-server']);
   fs.rmSync(dir, { recursive: true, force: true });
 });
@@ -559,13 +806,66 @@ test('host (V0.0.2.1): Desktop is the real Ubuntu Desktop once this PC has it re
   assert.equal(host.vmEntry(rental('r-real', 8), renter.public, 'ubuntu2604').image, 'ubuntu2604-desktop');
   assert.equal(host.vmEntry(rental('r-small', 2), renter.public, 'ubuntu2604').image, 'ubuntu2604', 'too little memory for it: light');
   assert.equal(host.vmEntry(rental('r-2610', 8), renter.public, 'ubuntu2610').image, 'ubuntu2610', '26.10 is not ready');
-  assert.equal(host.vmEntry(rental('r-24', 8), renter.public, 'ubuntu').image, 'ubuntu', '24.04 has no real one');
+  const moved = host.vmEntry(rental('r-24', 8), renter.public, 'ubuntu');
+  assert.deepEqual([moved.os, moved.image], ['ubuntu2604', 'ubuntu2604'], 'a 24.04 PC that moves here gets the light 26.04');
   assert.equal(host.vmEntry(rental('r-srv', 8), renter.public, 'ubuntu2604', 'server').image, 'ubuntu2604-server');
   // Made once: an old mini-PC keeps its light desktop after a restart (its disk is an overlay on that image).
   host.vms.clear();
   assert.equal(host.vmEntry(rental('r-light', 8), null, undefined).image, 'ubuntu2604');
   assert.equal(host.vmEntry(rental('r-real', 8), null, undefined).image, 'ubuntu2604-desktop');
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('host (V0.0.3.0): a mini-PC with Ubuntu 24.04 keeps it until its rental ends; then the old files go', async (t) => {
+  const { host, dir } = fakeHost();
+  const data = (name) => path.join(dir, 'data', name);
+  const folders = { FASTCOMPUTE_IMAGES: data('images'), FASTCOMPUTE_DOWNLOADS: data('downloads') };
+  const before = Object.fromEntries(Object.keys(folders).map((k) => [k, process.env[k]]));
+  Object.assign(process.env, folders);
+  t.after(() => {
+    for (const [k, v] of Object.entries(before)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const write = (file, value) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify(value));
+  };
+  const old = ['images/fc-ubuntu-v5.qcow2', 'images/fc-ubuntu-v6.json', 'images/fc-ubuntu-v6.qcow2', 'images/fc-ubuntu-srv-v1.qcow2',
+    'downloads/ubuntu-24.04-server-cloudimg-amd64.img'];
+  const kept = ['images/fc-base-v4.qcow2', 'images/fc-ubuntu2604-v4.qcow2', 'images/fc-ubuntu2604-srv-v1.qcow2',
+    'downloads/ubuntu-26.04-server-cloudimg-amd64.img'];
+  for (const name of [...old, ...kept]) write(data(name), name);
+  const here = () => [...old, ...kept].filter((name) => fs.existsSync(data(name)));
+  host.engine.profile.root = path.join(dir, 'elsewhere');
+  host.dropOldUbuntu();
+  assert.deepEqual(here(), [...old, ...kept], 'the folders of another FastCompute are left alone');
+  host.engine.profile.root = path.join(dir, 'data');
+
+  const renter = newSshKey('boot-test-renter-5').public;
+  const rental = { rental_id: 'r-24', epoch: 1, spec: { cores: 2, ram_gb: 8, disk_gb: 10 } };
+  host.bootVm = async () => {};
+  write(host.metaFile('r-24'), { renterKey: renter, os: 'ubuntu', edition: null, image: 'ubuntu', epoch: 1 });
+  const e = host.vmEntry(rental, renter, 'ubuntu');
+  assert.deepEqual([e.os, e.image], ['ubuntu', 'ubuntu'], 'it goes on with its own system');
+  host.dropOldUbuntu();
+  assert.deepEqual(here(), [...old, ...kept], 'in use');
+  const other = data('profiles/second/vms/r-9/minipc.json');
+  write(other, { rootBase: { path: data('images/fc-ubuntu-v5.qcow2') } });
+  await host.retireVm('r-24');
+  assert.deepEqual(here(), [...old, ...kept], 'another profile on this PC still has a disk made from it');
+  fs.rmSync(other);
+  host.vmEntry({ ...rental, rental_id: 'r-26' }, renter, 'ubuntu2604');
+  await host.retireVm('r-26');
+  assert.deepEqual(here(), kept);
+
+  // A 24.04 PC whose image is not here any more starts as Ubuntu 26.04.
+  const images = require('../engine/vm/ubuntu-image');
+  const file = images.imagePath('ubuntu2604');
+  write(file.replace('.qcow2', '.json'), { sha256: require('node:crypto').createHash('sha256').update(fs.readFileSync(file)).digest('hex') });
+  assert.equal(await images.systemById('ubuntu').ensure(), file);
 });
 
 test('host (V0.0.2.1): the real Ubuntu Desktop waits for free memory (no error, the others go first); only hosts queue it', async (t) => {
@@ -624,13 +924,43 @@ test('host (V0.0.2.1): the real Ubuntu Desktop waits for free memory (no error, 
   host.engine.profile.settings = { sharing: { minipc: { enabled: false } } };
   host.prepareImages();
   await sleep(5);
-  if (host.desktops.ubuntu.state === 'unsupported') return; // (a PC that can not run mini-PCs makes none)
-  assert.deepEqual(queued, ['ubuntu2604', 'ubuntu2610', 'ubuntu', 'ubuntu2604-server', 'ubuntu2610-server', 'ubuntu-server']);
+  if (host.desktops.ubuntu2604.state === 'unsupported') return; // (a PC that can not run mini-PCs makes none)
+  assert.deepEqual(queued, ['ubuntu2604', 'ubuntu2610', 'ubuntu2604-server', 'ubuntu2610-server']);
   queued.length = 0;
   host.engine.profile.settings.sharing.minipc.enabled = true;
   host.prepareImages();
   await sleep(5);
   assert.deepEqual(queued.slice(-2), ['ubuntu2604-desktop', 'ubuntu2610-desktop']);
+});
+
+test('host: disabling background preparation still advertises cached systems and builds a requested image', async (t) => {
+  const { host, dir } = fakeHost();
+  const previous = process.env.FASTCOMPUTE_PREPARE_IMAGES;
+  process.env.FASTCOMPUTE_PREPARE_IMAGES = '0';
+  t.after(() => {
+    if (previous === undefined) delete process.env.FASTCOMPUTE_PREPARE_IMAGES;
+    else process.env.FASTCOMPUTE_PREPARE_IMAGES = previous;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const ensured = [];
+  t.mock.method(require('../engine/vm/ubuntu-image'), 'systemById', (id) => ({
+    ready: () => id === 'ubuntu2604',
+    ensure: async () => { ensured.push(id); return `${id}.qcow2`; },
+  }));
+  host.engine.config.fakeVm = false;
+  host.engine.profile.settings = { sharing: { minipc: { enabled: true } } };
+  host.started = true;
+  host.ensureListener = async () => {};
+  host.ensureBaseImage = async () => {};
+  host.prepareImages();
+  host.ensureRunning('minipc');
+  await tick();
+  assert.deepEqual(ensured, ['ubuntu2604']);
+  assert.equal(host.desktops.ubuntu2604.state, 'ready');
+  assert.equal(host.desktops['ubuntu2604-server'].state, 'idle');
+  assert.equal(await host.ensureUbuntu('ubuntu2604-server'), 'ubuntu2604-server.qcow2');
+  assert.deepEqual(ensured, ['ubuntu2604', 'ubuntu2604-server']);
+  assert.equal(host.desktops['ubuntu2604-server'].state, 'ready');
 });
 
 test('host: a rented mini-PC comes first: no other Ubuntu setup next to it, only the one a renter here waits for', async (t) => {
@@ -647,6 +977,7 @@ test('host: a rented mini-PC comes first: no other Ubuntu setup next to it, only
   host.started = true;
   host.freeMem = () => 16 * 1024 ** 3;
   t.mock.timers.enable({ apis: ['setTimeout'] });
+  const listeners = host.listenerCount('changed');
   // 16 Dec: the 26.10 setup started next to a rented, running 26.04 desktop and froze it
   const running = { id: 'r-run', state: 'running', image: 'ubuntu2604' };
   host.vms.set(running.id, running);
@@ -670,7 +1001,7 @@ test('host: a rented mini-PC comes first: no other Ubuntu setup next to it, only
   await host.retireVm(running.id);
   assert.equal(await other, 'ubuntu2610.qcow2');
   assert.deepEqual(started, ['ubuntu2604-server', 'ubuntu2610']);
-  assert.equal(host.listenerCount('changed'), 0);
+  assert.equal(host.listenerCount('changed'), listeners);
 });
 
 test('host: stopping releases Ubuntu setups waiting for a rental or memory without starting a build', async (t) => {
@@ -682,6 +1013,7 @@ test('host: stopping releases Ubuntu setups waiting for a rental or memory witho
   host.engine.config.fakeVm = false;
   host.started = true;
   host.freeMem = () => 1024 ** 3;
+  const listeners = host.listenerCount('changed');
   const desktop = host.ensureUbuntu('ubuntu2604-desktop');
   await tick();
   assert.match(host.desktops['ubuntu2604-desktop'].detail, /free memory/);
@@ -692,7 +1024,7 @@ test('host: stopping releases Ubuntu setups waiting for a rental or memory witho
   const stopped = [desktop, server].map((setup) => assert.rejects(setup, /app stopped/));
   await host.stop();
   await Promise.all(stopped);
-  assert.equal(host.listenerCount('changed'), 0);
+  assert.equal(host.listenerCount('changed'), listeners);
   assert.equal(host.desktopPromises.size, 0);
 });
 
@@ -701,7 +1033,7 @@ test('host: "Use Alpine instead" starts the small Linux at once while Ubuntu is 
   host.ensureUbuntu = () => new Promise(() => {}); // this PC never gets Ubuntu ready in this test
   const renter = newSshKey('boot-test-renter');
   const e = {
-    id: 'vm-2', epoch: 1, spec: { cores: 2, ram_gb: 4, disk_gb: 10 }, renterKey: renter.public, os: 'ubuntu',
+    id: 'vm-2', epoch: 1, spec: { cores: 2, ram_gb: 4, disk_gb: 10 }, renterKey: renter.public, os: 'ubuntu2604',
     state: 'preparing', text: '', vm: null, restarts: 0,
   };
   host.vms.set(e.id, e);
@@ -720,11 +1052,11 @@ test('host: "Use Alpine instead" starts the small Linux at once while Ubuntu is 
   await booting;
   assert.equal(e.state, 'running', 'the small Linux runs, without waiting for Ubuntu');
 
-  const e3 = { ...e, id: 'vm-3', os: 'ubuntu', vm: e.vm };
+  const e3 = { ...e, id: 'vm-3', os: 'ubuntu2604', vm: e.vm };
   host.vms.set(e3.id, e3);
   host.switchToSmallLinux(new PassThrough(), { rental_id: 'vm-3' }, { os: 'terminal' }, (m) => refused.push(m));
   assert.deepEqual(refused, ['Ubuntu is already starting, so it can not switch now.']);
-  assert.equal(e3.os, 'ubuntu');
+  assert.equal(e3.os, 'ubuntu2604');
   await e.vm.destroy();
   fs.rmSync(dir, { recursive: true, force: true });
 });
@@ -786,7 +1118,7 @@ test('renter: the live progress from the host moves the bar every second; "Use A
 test('renter: a host too old to switch says so in plain words', async () => {
   const { role, setAnswer } = fakeRole({ os: 'ubuntu' });
   setAnswer(Object.assign(new Error('This host has an older FastCompute.'), { refusal: 'unknown request' })); // (common.js openTunnel)
-  await assert.rejects(role.useAlpine('rent-1'), /older FastCompute, so it can not switch\. Cancel \(it is free\) and rent Alpine instead/);
+  await assert.rejects(role.useAlpine('rent-1'), /older FastCompute, so it can not switch\. Cancel and rent Alpine instead/);
   assert.equal(role.osOf(role.renting[0]), 'ubuntu');
 });
 
@@ -830,6 +1162,45 @@ test('renter: what the mini-PC prints when its private disk does not unlock is o
   assert.ok(logs.some((l) => l.includes(PHISH)), 'in the log');
 });
 
+// The SSH library marks every broken connection "fatal" (this connection is over). In the app that word means "never
+// try again", so a mini-PC that switched off just while I connected stayed on an error until the app was restarted.
+test('renter: a mini-PC that goes away while I log in is tried again, one with another key is not', async (t) => {
+  const { Server } = require('ssh2');
+  const net = require('node:net');
+  const listen = async (server) => {
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    return server.address().port;
+  };
+  const off = net.createServer((sock) => sock.end()); // the line opens and closes again: it is switching off
+  const other = new Server({ hostKeys: [newSshKey('boot-test-other').private] }, (client) => client.on('error', () => {}));
+  const sessionAt = async (server) => {
+    const port = await listen(server);
+    const { role, row, secrets } = fakeRole();
+    role.engine.identity.renterSsh = newSshKey('boot-test-again');
+    role.started = true;
+    let tries = 0;
+    role.openTunnel = async () => {
+      tries += 1;
+      const sock = net.connect(port, '127.0.0.1');
+      await new Promise((r) => sock.once('connect', r));
+      return sock;
+    };
+    if (server === other) secrets.hostKeys = { [row.epoch]: 'the key it had before' };
+    role.onSync({ renting: [row] });
+    const s = role.sessions.get('rent-1');
+    t.after(() => {
+      s.close();
+      server.close();
+    });
+    return { s, tries: () => tries };
+  };
+  const [lost, wrong] = [await sessionAt(off), await sessionAt(other)];
+  for (let i = 0; i < 100 && lost.tries() < 2; i++) await new Promise((r) => setTimeout(r, 50));
+  assert.ok(lost.tries() > 1, 'tried again');
+  assert.deepEqual([lost.s.state, lost.s.message], ['connecting', 'The host is not reachable right now. Trying again…']);
+  assert.deepEqual([wrong.s.state, wrong.s.message, wrong.tries()], ['error', 'Safety check failed: that is not the PC you rented.', 1]);
+});
+
 test('renter: the desktop\'s start text and an SSH "no" with the mini-PC\'s words are only logged', async () => {
   const { role, row } = fakeRole({ os: 'ubuntu2604' });
   const logs = [];
@@ -859,9 +1230,30 @@ test('renter: the desktop\'s start text and an SSH "no" with the mini-PC\'s word
   assert.equal(sshError(own), own, 'ssh2\'s own words stay');
 });
 
+test('renter: a host with a Tor address does not turn on the Private mode message', async () => {
+  for (const p2p of [1, undefined]) {
+    const { role, row, setAnswer } = fakeRole();
+    role.engine.profile.settings = { privateMode: false };
+    row.host.address = { p2p, onion: 'host.onion' };
+    role.engine.identity.renterSsh = { public: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAItest renter' };
+    role.started = true;
+    setAnswer(new Error('ECONNREFUSED'));
+    role.onSync({ renting: [row] });
+    const session = role.sessions.get(row.rental_id);
+    try {
+      assert.doesNotMatch(session.message, /private mode/i, 'first connection');
+      await tick();
+      assert.match(role.rentalsState([row])[0].message, /host is not reachable/i, 'show the real retry reason');
+    } finally {
+      session.close();
+    }
+  }
+});
+
 test('renter: in private mode it says "Reaching the host through private mode" until the host answers', async () => {
   const { role, row, opened, setAnswer } = fakeRole();
-  row.host.address = { onion: 'abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqrstuvwx.onion' };
+  role.engine.profile.settings = { privateMode: true };
+  row.host.address = { p2p: 1, onion: 'abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqrstuvwx.onion' };
   role.engine.identity.renterSsh = { public: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAItest renter' };
   role.started = true;
   setAnswer(new Error('Tor could not reach the host yet'));

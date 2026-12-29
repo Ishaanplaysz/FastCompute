@@ -7,7 +7,7 @@ import java.time.OffsetDateTime
 
 // What the hub sends. Every field is optional: an older hub may not send it, and the app then hides it.
 // Money is Platform credits. Bonus hours (the hub calls them cash_hours) are free hours earned by sharing
-// (1 per 500 credits earned, and backup computers earn +0.25 per full hour on standby).
+// (1 per 500 credits earned, and backup computers earn up to +0.25 per full hour on standby).
 // Hubs before v4 also had Cash credits ("cash"): those rows are skipped here.
 
 object Kinds {
@@ -69,7 +69,7 @@ object States {
     val LIVE = setOf("starting", "active", "failover")
     const val REQUESTED = "requested"
     const val DENIED = "denied"
-    private val NEVER_RAN_REASONS = setOf("host_denied", "request_expired", "renter_canceled", "renter_cancelled")
+    private val NEVER_RAN_REASONS = setOf("host_denied", "request_expired", "renter_canceled", "renter_cancelled", "request_unavailable")
 
     fun isLive(state: String?) = state in LIVE
 
@@ -130,15 +130,18 @@ data class Profile(
     val heldMicro: Long? = null,
     val heldNextAt: Long? = null,
     val heldUntil: Long? = null,
-    /** Hub v14: whether the free 200 credits came, and if not why ([GIFT_PC_USED], [GIFT_REJOINED] or "needs_update"). */
+    /** Whether the welcome gift arrived. A shared connection can delay it without using up the device's gift. */
     val giftGiven: Boolean? = null,
     val giftNote: String? = null,
     /** Hub v14: when credits were taken back for cheating (the one warning before a ban), or null. */
     val cheatWarnedAt: Long? = null,
+    /** What this person may do as a moderator (["owner"] for the owner). Empty for everyone else and on older hubs. */
+    val modPermissions: List<String> = emptyList(),
 ) {
     companion object {
         const val GIFT_PC_USED = "pc_used"
         const val GIFT_REJOINED = "rejoined"
+        const val GIFT_IP_USED = "ip_used"
 
         fun parse(o: JSONObject): Profile {
             val trustByKind = LinkedHashMap<String, Long>()
@@ -174,6 +177,7 @@ data class Profile(
                 giftGiven = o.obj("gift")?.bool("given"),
                 giftNote = o.obj("gift")?.str("note"),
                 cheatWarnedAt = Times.parse(o.str("cheat_warned_at")),
+                modPermissions = o.arr("mod_permissions")?.let { list -> (0 until list.length()).mapNotNull { list.opt(it) as? String } }.orEmpty(),
             )
         }
     }
@@ -246,6 +250,8 @@ data class ActivityRow(
     /** Usernames (hub v10), or null: show the IDs. */
     val hostName: String? = null,
     val renterName: String? = null,
+    /** False on a rental of mine that waits, or ended while waiting, for my yes to a higher price. */
+    val priceOk: Boolean? = null,
 ) {
     companion object {
         fun parse(o: JSONObject) = ActivityRow(
@@ -264,6 +270,7 @@ data class ActivityRow(
             payWith = o.str("pay_with"),
             hostName = name(o, "host_name"),
             renterName = name(o, "renter_name"),
+            priceOk = o.bool("price_ok"),
         )
     }
 }
@@ -334,11 +341,11 @@ data class LedgerEntry(
 data class RentalInfo(val kind: String?, val purpose: String?)
 
 /** One change of my Trust Score (list_trust_events). */
-data class TrustEvent(val kind: String?, val delta: Long, val reason: String?, val at: Long?) {
+data class TrustEvent(val kind: String?, val delta: Long, val reason: String?, val at: Long?, val text: String? = null) {
     companion object {
         fun parseList(value: Any?): List<TrustEvent> = (value as? JSONArray)?.objects()?.mapNotNull { o ->
             val delta = o.long("delta") ?: return@mapNotNull null
-            TrustEvent(o.str("kind"), delta, o.str("reason"), Times.parse(o.str("at")))
+            TrustEvent(o.str("kind"), delta, o.str("reason"), Times.parse(o.str("at")), o.str("text"))
         } ?: emptyList()
     }
 }
@@ -393,6 +400,13 @@ data class RentingItem(
     val quitAt: Long? = null,
     /** The host's username (hub v10), or null: show the ID. */
     val hostName: String? = null,
+    /**
+     * False: the next PC costs more, and the hub waits for my yes in the Windows app (45 minutes, then the rental ends).
+     * [priceBeforeMicro] and [priceAfterMicro] are its prices per hour, before and after the move.
+     */
+    val priceOk: Boolean? = null,
+    val priceBeforeMicro: Long? = null,
+    val priceAfterMicro: Long? = null,
 )
 
 /** Someone asks to use one of my computers with Bonus hours: I say yes or no within 10 minutes. */
@@ -477,6 +491,9 @@ data class Overview(
                     endReason = it.str("end_reason"),
                     quitAt = Times.parse(it.str("quit_at")),
                     hostName = name(it, "host_name"),
+                    priceOk = it.bool("price_ok"),
+                    priceBeforeMicro = it.long("price_before_micro"),
+                    priceAfterMicro = it.long("price_after_micro"),
                 )
             },
             requests = o.arr("requests")?.objects()?.mapNotNull {

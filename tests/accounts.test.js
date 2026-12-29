@@ -10,6 +10,7 @@ const { startHub } = require('../hub-local/server');
 const { Engine } = require('../engine/engine');
 const { createStandaloneBridge } = require('../engine/bridge');
 const { SupabaseHubClient } = require('../engine/hub/supabase-client');
+const { hubError } = require('../engine/hub/errors');
 const { termsVersion: TERMS_VERSION, rulesVersion: RULES } = require('../engine/legal').load();
 const AGREE = { version: TERMS_VERSION, ageGroup: 'adult' }; // the test person agrees to the Terms
 
@@ -23,6 +24,22 @@ async function waitFor(fn, ms, what) {
     if (Date.now() > until) throw new Error(`timed out waiting for ${what}`);
     await sleep(50);
   }
+}
+
+// A new host comes online, and the engine's account rents a mini-PC there. Returns the rental's id.
+async function rentPc(e, hub) {
+  const host = await hub.db.upsertUser({ provider: 'dev', sub: 'host', email: 'host@local.test', meta: { full_name: 'host' } });
+  await hub.db.call(host, 'ensure_profile');
+  await hub.db.call(host, 'accept_terms', { p_version: TERMS_VERSION, p_age_group: 'adult' });
+  const hostDev = await hub.db.call(host, 'register_device', { p_pubkey: crypto.randomBytes(32).toString('base64'), p_name: 'h', p_info: { accel: 'tcg' } });
+  await hub.db.call(host, 'device_sync', { p_device: hostDev.id });
+  const offer = await hub.db.call(host, 'upsert_offer', {
+    p_device: hostDev.id, p_kind: 'minipc', p_active: true, p_cap: { cores: 4, ram_gb: 8, disk_gb: 50 }, p_prices: { cpu_core_h: 1_000_000 }, p_internet: true,
+    p_agreed_host: '1',
+  });
+  const { rentalId } = await e.call('rent.minipc', { agreeRules: RULES, offerId: offer.id, cores: 1, ramGb: 1, diskGb: 2 });
+  await e.freshSync();
+  return rentalId;
 }
 
 test('switching accounts on one PC (local hub)', async (t) => {
@@ -58,17 +75,7 @@ test('switching accounts on one PC (local hub)', async (t) => {
   // Sharing belongs to this PC: it stops when another account is added.
   e.profile.updateSettings({ sharing: { minipc: { enabled: true } } });
   // What alice rents from this PC stops too (the person's choice); she sees how many before switching.
-  const host = await hub.db.upsertUser({ provider: 'dev', sub: 'host', email: 'host@local.test', meta: { full_name: 'host' } });
-  await hub.db.call(host, 'ensure_profile');
-  await hub.db.call(host, 'accept_terms', { p_version: TERMS_VERSION, p_age_group: 'adult' });
-  const hostDev = await hub.db.call(host, 'register_device', { p_pubkey: crypto.randomBytes(32).toString('base64'), p_name: 'h', p_info: { accel: 'tcg' } });
-  await hub.db.call(host, 'device_sync', { p_device: hostDev.id });
-  const offer = await hub.db.call(host, 'upsert_offer', {
-    p_device: hostDev.id, p_kind: 'minipc', p_active: true, p_cap: { cores: 4, ram_gb: 8, disk_gb: 50 }, p_prices: { cpu_core_h: 1_000_000 }, p_internet: true,
-    p_agreed_host: '1',
-  });
-  const { rentalId } = await e.call('rent.minipc', { agreeRules: RULES, offerId: offer.id, cores: 1, ramGb: 1, diskGb: 2 });
-  await e.freshSync();
+  const rentalId = await rentPc(e, hub);
   assert.equal(e.state().accounts[0].stopsRentals, 1);
   await e.signInDev('bob', AGREE);
   const bob = e.user.id;
@@ -129,6 +136,96 @@ test('switching accounts on one PC (local hub)', async (t) => {
   await waitFor(() => e.user, 15000, 'the kept sign-in after a restart');
   assert.equal(e.user.id, alice);
   assert.deepEqual(list(), ['alice*']);
+});
+
+test('"Delete my account": the hub goes first, and only after its OK this PC forgets that account', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'fc-delete-'));
+  const hub = await startHub({ port: 0, dataDir: null });
+  const e = new Engine({
+    profileName: 'pc',
+    config: { root, hub: { mode: 'local', url: hub.url }, transport: 'tcp', fakeVm: true },
+    bridge: createStandaloneBridge({}),
+  });
+  t.after(async () => {
+    await e.stop().catch(() => {});
+    await hub.close().catch(() => {});
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 200 });
+  });
+  const keyFolder = e.profile.folder('keys'); // ("Connect apps" kept an open key here, until V0.0.2.1)
+  await e.start();
+  assert.equal(fs.existsSync(keyFolder), false, 'the old open key is gone');
+  await assert.rejects(e.call('account.delete'), /^Error: Please sign in first\.$/);
+
+  await e.signInDev('alice', AGREE);
+  const alice = e.user.id;
+  await e.signInDev('bob', AGREE);
+  const bob = e.user.id;
+  await e.switchAccount({ id: alice });
+  const rentalId = await rentPc(e, hub);
+  e.renterRole.setOs(rentalId, 'alpine');
+  e.profile.updateSettings({ sharing: { gpu: { enabled: true }, minipc: { cardForAll: true } } });
+  e.renterRole.storage.save();
+  e.cart.data();
+  e.cart.save();
+  e.profile.writeSecret('rental-old', {});
+  const secret = (name) => fs.existsSync(e.profile.path('secrets', `${name}.bin`));
+  const filesOf = (id) => [...fs.readdirSync(e.profile.dir), ...fs.readdirSync(e.profile.path('secrets'))].filter((n) => n.includes(id)).sort();
+  const alices = filesOf(alice);
+  const bobs = filesOf(bob);
+  for (const name of [`cart-${alice}.json`, `identity-${alice}.bin`, `storage-${alice}.bin`]) assert.ok(alices.includes(name), name);
+
+  // What this PC keeps for people who rent from alice: a running PC, and a backup for another host's PC.
+  let destroyed = 0;
+  const backup = e.hostRole.backupFile('someones-backup');
+  const lendOut = () => {
+    e.hostRole.hosting = [{ rental_id: 'someones-backup', kind: 'minipc', role: 'standby', state: 'active' }];
+    e.hostRole.vms.set('someones-pc', { id: 'someones-pc', vm: { destroy: async () => { destroyed += 1; } } });
+    fs.mkdirSync(path.dirname(backup), { recursive: true });
+    fs.writeFileSync(backup, 'x');
+  };
+
+  const rpc = e.hub.rpc.bind(e.hub);
+  const no = "The owner's account can't be deleted in the app.";
+  e.hostRole.onSync = () => {}; // (a normal sync would clean up these made-up rentals)
+  for (const [answer, sentence] of [
+    [hubError('P0001', no), no],
+    [hubError('PGRST202', 'Could not find the function public.delete_my_account without parameters in the schema cache'),
+      'This works after the next online update. Nothing was deleted.'],
+    [new Error('lost connection to the hub'), 'FastCompute is not online right now. Nothing was deleted on this PC. Try again in a minute.'],
+  ]) {
+    e.hub.rpc = async (fn, args) => {
+      if (fn === 'delete_my_account') throw answer;
+      return rpc(fn, args);
+    };
+    lendOut();
+    await assert.rejects(e.call('account.delete'), { message: sentence });
+    assert.equal(e.user?.id, alice, 'still signed in');
+    assert.deepEqual([filesOf(alice), secret(`rental-${rentalId}`)], [alices, true], 'nothing was deleted');
+    assert.deepEqual([destroyed, fs.existsSync(backup), e.profile.settings.sharing.gpu.enabled], [0, true, true], 'nothing was stopped');
+    assert.equal(e.hubOld, false, 'the rest of the app goes on as before');
+    e.hostRole.vms.delete('someones-pc');
+  }
+  e.hub.rpc = rpc;
+  await e.freshSync();
+  assert.ok(e.sync.renting.some((r) => r.rental_id === rentalId), 'the rented PC is still there');
+
+  lendOut();
+  assert.deepEqual(await e.call('account.delete'), { ok: true });
+  const { rows } = await hub.db.query(`select (select count(*)::int from profiles where id = $1) as people,
+    (select count(*)::int from rentals where state in ('requested', 'starting', 'active', 'failover')) as rentals`, [alice]);
+  assert.deepEqual(rows[0], { people: 0, rentals: 0 }, 'gone at the hub too');
+  assert.deepEqual([e.user, e.hub.userId, e.profile.readSecret('session')], [null, null, null], 'signed out');
+  assert.deepEqual([filesOf(alice), secret(`rental-${rentalId}`)], [[], false], 'nothing of this account is left on this PC');
+  assert.deepEqual([destroyed, fs.existsSync(backup), e.profile.settings.sharing.gpu.enabled], [1, false, false], 'its shares stopped');
+  assert.equal(e.profile.settings.sharing.minipc.cardForAll, false, 'the next account chooses again who may use the graphics card');
+  assert.deepEqual(e.state().accounts.map((a) => a.id), [bob], 'the other account stays');
+  assert.deepEqual([filesOf(bob), secret('rental-old')], [bobs, true]);
+  e.cart.save();
+  assert.deepEqual(filesOf(alice), [], 'and nothing writes it again');
+
+  await e.switchAccount({ id: bob });
+  await e.call('account.delete');
+  assert.deepEqual([e.state().accounts, filesOf(bob), secret('rental-old')], [[], [], false], 'the last account takes older leftovers along');
 });
 
 test('Supabase sign-out only signs out this PC, and kept sign-ins that ended are told apart from being offline', async () => {

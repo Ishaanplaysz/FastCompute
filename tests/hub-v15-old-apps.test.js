@@ -281,9 +281,8 @@ test('graphics cards on Windows 11 Pro-class PCs pay hub_meta.gpu_pro_fee; every
   const pro = { accel: 'tcg', gpu_name: 'Test GPU', windows_edition: 'Professional', windows_build: '26100' };
   const host = await user('gpu-pro-host');
   const hostDev = await device(host, 'gpu-pro-pc', NEW, pro);
-  // 60 credits per GPU minute: 1 credit per GPU second
   const offer = await db.call(host, 'upsert_offer', {
-    p_device: hostDev, p_kind: 'gpu', p_active: true, p_cap: { slots: 4 }, p_prices: { gpu_min: 60 * CREDIT }, p_internet: true, p_agreed_host: '1',
+    p_device: hostDev, p_kind: 'gpu', p_active: true, p_cap: { slots: 4 }, p_prices: { gpu_min: 3 * CREDIT }, p_internet: true, p_agreed_host: '1',
   });
   // (a renter app before V0.0.2.1: its GPU time counts while it is open, see report_usage)
   const renter = await user('gpu-pro-renter', OLD);

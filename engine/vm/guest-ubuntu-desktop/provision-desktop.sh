@@ -1,5 +1,5 @@
 #!/bin/sh
-# FastCompute Ubuntu Desktop 26.04 image (fc-ubuntu2604-desktop-v1), step 2 of 2: the first start of the Ubuntu Desktop
+# FastCompute Ubuntu Desktop 26.04 and 26.10 images, step 2 of 2: the first start of the Ubuntu Desktop
 # that Ubuntu's own installer has just put on the disk (step 1: autoinstall.yaml). Runs once as root (fc-build.service,
 # from the "fcbuild" disk) and adds what every FastCompute mini-PC has: the users fc and fcnet, the renter's encrypted
 # data disk (fc-unlock, fc-lock), encrypted swap (fc-swap), fc-setpass, fc-seed-apply, fc-init, the SSH rules, sudo
@@ -153,7 +153,8 @@ apt_try apt-get -o Acquire::Retries=3 update -q
 step 20 "installing the private screen and the usual tools"
 # Xvnc (the screen the app shows) and the RDP viewer for GNOME Remote Desktop (fc-desktop), and the tools every
 # FastCompute PC has (python3, git, nano, curl, htop, zip).
-apt_try $APT install --no-install-recommends tigervnc-standalone-server freerdp-x11 libx11-protocol-perl openssh-server openssl \
+apt_try $APT install --no-install-recommends tigervnc-standalone-server freerdp-x11 libx11-protocol-perl gdebi openssh-server openssl \
+	pipewire-pulse wireplumber pulseaudio-utils libopus0 \
 	cryptsetup cryptsetup-bin e2fsprogs psmisc curl ca-certificates git nano htop zip unzip python3 python3-pip python3-venv
 # Ubuntu 25.10 and newer use sudo-rs; the classic sudo (sudo.ws) is there too. The mini-PC's sudo rules (sudoers-fc)
 # are made and checked for the classic one, so use it (as engine/vm/guest-ubuntu/provision.sh does).
@@ -291,10 +292,11 @@ printf 'fc-check-12345\n' | su -s /bin/sh fc -c 'sudo -S -k -p "" true' >/dev/nu
 su -s /bin/sh fc -c 'sudo -n /usr/local/sbin/fc-gnome-session status' >/dev/null 2>&1 || { WHY="fc may not start its desktop"; exit 1; }
 echo 'fc:*' | chpasswd -e
 modprobe dm_crypt
-for c in Xvnc xfreerdp grdctl gnome-shell openssl ss perl flock /usr/libexec/gdm-new-session; do
+for c in Xvnc xfreerdp grdctl gnome-shell gdebi-gtk openssl ss perl flock /usr/libexec/gdm-new-session pipewire-pulse pactl parec; do
 	command -v "$c" >/dev/null || { WHY="$c is missing"; exit 1; }
 done
 perl -MX11::Protocol -e 1 || { WHY="the X11 viewer resize module is missing"; exit 1; }
+python3 -I -c 'import ctypes; ctypes.CDLL("libopus.so.0")' || { WHY="Opus is missing"; exit 1; }
 # The desktop itself: start fc's GNOME session the way fc-desktop does, and wait for GNOME Shell.
 systemctl start fc-gnome-session.service
 up=0

@@ -102,9 +102,9 @@ android {
             isMinifyEnabled = false
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             if (releaseSigning != null) signingConfig = signingConfigs.getByName("release")
-            // The real AdMob app and its rewarded ad unit "Get credits" (50 credits); see ADMOB.md.
-            manifestPlaceholders["admobAppId"] = "ca-app-pub-5413014537901773~6555602698"
-            buildConfigField("String", "ADMOB_REWARDED_UNIT_ID", javaString("ca-app-pub-5413014537901773/3943036744"))
+            // Keep the rewarded unit in sync with the SSV allowlist; see ADMOB.md.
+            manifestPlaceholders["admobAppId"] = "ca-app-pub-5413014537901773~7181132074"
+            buildConfigField("String", "ADMOB_REWARDED_UNIT_ID", javaString("ca-app-pub-5413014537901773/8055587869"))
             // Never test the consent form in a release build.
             buildConfigField("String", "CONSENT_TEST_GEOGRAPHY", javaString(""))
             buildConfigField("String", "CONSENT_TEST_DEVICE", javaString(""))

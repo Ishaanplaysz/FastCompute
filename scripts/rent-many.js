@@ -85,6 +85,8 @@ fs.readFileSync = function readFileSync(file, ...rest) {
 const fakeModule = require('../engine/roles/fake-minipc');
 const { Server: SshServer } = require('ssh2');
 const { newSshKey } = require('../engine/identity');
+const { BACKUP_EXTRA } = require('../engine/util');
+const BACKUP_PAY = 0.125; // must match the hub (_backup_pay)
 const FAKE_DISKS = new Map(); // the host's mini-PC folder -> { hostKey, passHash }
 class KeptFakeMiniPC extends fakeModule.FakeMiniPC {
   constructor(opts) {
@@ -122,7 +124,7 @@ fakeModule.FakeMiniPC = KeptFakeMiniPC;
 const { termsVersion: TERMS, rulesVersion: RULES, hostVersion: HOST } = legal.load();
 const AGREE = { version: TERMS, ageGroup: 'adult' };
 const FINAL = new Set(['ended', 'out_of_credit', 'denied']);
-const OSES = ['terminal', 'alpine', 'ubuntu', 'ubuntu2604', 'ubuntu2610'];
+const OSES = ['terminal', 'alpine', 'ubuntu2604', 'ubuntu2610'];
 const isDesk = (o) => /^ubuntu/.test(String(o));
 const UBUNTU_NOT_READY = /can not get Ubuntu ready/;
 const PNG_1PX = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
@@ -372,9 +374,10 @@ const PRICES = [
   { cpuCoreHour: 1, ramGbHour: 0.5, diskGbDay: 0.2, netGb: 0.5 }, // the defaults
   { cpuCoreHour: 0.1, ramGbHour: 0.05, diskGbDay: 0.01, netGb: 0 }, // cheap
   { cpuCoreHour: 5, ramGbHour: 2, diskGbDay: 1, netGb: 0 }, // dear
-  { cpuCoreHour: 0, ramGbHour: 0, diskGbDay: 0, netGb: 0 }, // free between friends
+  { cpuCoreHour: 0, ramGbHour: 0, diskGbDay: 0, netGb: 0 }, // free public PC
   { cpuCoreHour: 0.37, ramGbHour: 0.13, diskGbDay: 0.07, netGb: 0 }, // odd numbers (rounding)
 ];
+const freePc = (prices) => prices.cpuCoreHour === 0 && prices.ramGbHour === 0 && prices.diskGbDay === 0;
 
 async function shareMiniPc(ctx, ent, s) {
   await ent.e.call('sharing.update', {
@@ -403,10 +406,10 @@ async function mkHost(ctx, role, share, { old = true, machine = MACHINES.medium 
 }
 
 // A backup host that fits whatever the renter takes from a host on the same kind of PC.
-async function mkStandby(ctx, role, machine, { old = true, acceptCashHours = false } = {}) {
+async function mkStandby(ctx, role, machine, { old = true, acceptCashHours = false, prices = PRICES[0] } = {}) {
   return mkHost(ctx, role, {
     cores: machine.cores - 1, ramGb: machine.ramGb - 4, diskGb: Math.min(250, machine.diskFreeGb - 10), slots: 1,
-    prices: PRICES[0], acceptCashHours,
+    prices, acceptCashHours,
   }, { old, machine });
 }
 
@@ -427,7 +430,7 @@ async function desktopReady(ctx, renter, host, os) {
     poke(host);
     const list = await renter.e.call('market.list', { kind: 'minipc', limit: 50 });
     const o = list.find((x) => x.offerId === host.offer.id);
-    return o && (os === 'ubuntu' ? o.desktopReady : o.desktops?.[os]?.state === 'ready');
+    return o?.desktops?.[os]?.state === 'ready';
   }, 20000, `${os} to be ready on ${host.role}'s PC`);
 }
 
@@ -596,15 +599,18 @@ const GROUPS = {
     async run(ctx, p) {
       const machine = MACHINES[p.size];
       const host = await mkHost(ctx, 'host', p.share, { old: p.oldHost, machine });
-      const standby = p.standby ? await mkStandby(ctx, 'standby', machine) : null;
+      // The hub pairs paid PCs only with paid ones. A free PC has no backup PC (hub v17).
+      const prices = freePc(p.share.prices) ? p.share.prices : PRICES[0];
+      const keeps = p.backup && !freePc(p.share.prices);
+      const standby = p.standby ? await mkStandby(ctx, 'standby', machine, { prices }) : null;
       const renter = await mkRenter(ctx, 'renter');
       await desktopReady(ctx, renter, host, p.os);
       const id = await rent(ctx, renter, host, p.spec, { os: p.os, backup: p.backup });
       const row = await rentalRow(id);
       ctx.check(Number(row.spec.cores) === p.spec.cores && Number(row.spec.ram_gb) === p.spec.ramGb && Number(row.spec.disk_gb) === p.spec.diskGb,
         `the hub keeps the size asked for: ${JSON.stringify(row.spec)}`);
-      ctx.check(row.backup === p.backup, `backup at the hub is ${row.backup}`);
-      if (p.backup && standby) ctx.check(row.standby_device === standby.dev, 'the other PC is the backup host');
+      ctx.check(row.backup === keeps, `backup at the hub is ${row.backup}`);
+      if (keeps && standby) ctx.check(row.standby_device === standby.dev, 'the other PC is the backup host');
       if (!standby) ctx.check(!row.standby_device, 'no backup host without another PC');
       await waitActive(ctx, renter, id);
       const vm = host.e.hostRole.vms.get(id);
@@ -613,12 +619,14 @@ const GROUPS = {
       ctx.check(vm?.os === (p.os === 'alpine' ? 'terminal' : p.os), `the host's mini-PC runs ${vm?.os}, rented ${p.os}`);
       ctx.check(uiRental(renter, id)?.os === p.os, `the renter's app shows the system ${uiRental(renter, id)?.os}`);
       await terminalEcho(ctx, renter, id);
-      if (p.backup && standby && p.shipBackup) {
+      if (keeps && standby && p.shipBackup) {
         // the host sends its locked copy to the backup host now (else every minute); hub v15: the backup host earns
-        // its +25% once the host said the copy arrived (backup_received)
+        // its part of the +15% once the host said the copy arrived (backup_received)
         await host.e.freshSync(); // the host must see the renter's ready signal before the first snapshot
+        host.e.hostRole.proofAfterMs = [[0, 0]]; // else the first question comes 1 to 3 minutes later
         host.e.hostRole.backupTick();
-        await waitFor(ctx, () => vm.backupAt, 30000, 'the locked copy to reach the backup host');
+        await waitFor(ctx, () => vm.backupAt && !vm.backingUp, 30000, 'the locked copy to reach the backup host');
+        host.e.hostRole.backupTick(); // the hub hears of the copy once the backup host showed that it has it
         const b = await rentalRow(id);
         if ('backup_ok_at' in b) {
           const ok = await waitFor(ctx, async () => (await rentalRow(id))?.backup_ok_at, 10000, 'backup_ok_at').catch(() => false);
@@ -641,7 +649,8 @@ const GROUPS = {
     params(r, k) {
       const os = pick(r, OSES);
       const share = shareOf(r, MACHINES.medium, { minRamPerSlot: isDesk(os) ? 2 : 1 });
-      share.prices = pick(r, PRICES);
+      const prices = pick(r, PRICES);
+      share.prices = freePc(prices) ? PRICES[0] : prices; // free offers cannot take Bonus hours
       return {
         variant: `${os} ${[0.25, 0.5, 1, 2, 5][k % 5]} h`, os, share, hours: [0.25, 0.5, 1, 2, 5][k % 5], askBackup: r() < 0.5,
         spec: specIn(r, slotCap(share), { minRam: isDesk(os) ? 2 : 1 }), bills: bills(r, rint(r, 1, 2)),
@@ -717,7 +726,7 @@ const GROUPS = {
   limits: {
     count: 18,
     params(r, k) {
-      return { variant: LIMIT_CASES[k % LIMIT_CASES.length], os: pick(r, ['ubuntu', 'ubuntu2604', 'ubuntu2610']) };
+      return { variant: LIMIT_CASES[k % LIMIT_CASES.length], os: pick(r, ['ubuntu2604', 'ubuntu2610']) };
     },
     async run(ctx, p) {
       const v = p.variant;
@@ -759,7 +768,7 @@ const GROUPS = {
         const first = renter.uid;
         await renter.e.signInDev(`${renter.profile}-two`, AGREE);
         ctx.check(renter.e.state().user.credits === 0, `the second account on that PC has ${renter.e.state().user.credits} credits`);
-        await rejects(ctx, try1(), /not enough credits \(you need at least 1\)/, 'renting with 0 credits');
+        await rejects(ctx, try1(), /at least 1 credit/, 'renting with 0 credits');
         await renter.e.call('auth.switchAccount', { id: first });
       } else if (v === 'no-hours') {
         await rejects(ctx, try1({ payWith: 'cash_hours' }), /not enough Bonus hours/, 'Bonus hours with none left');
@@ -1041,7 +1050,8 @@ const GROUPS = {
         mode: pick(r, ['engine', 'busy']), hours: pick(r, [250, 300, 777]) };
     },
     async run(ctx, p) {
-      const dear = { cpuCoreHour: 40, ramGbHour: 10, diskGbDay: 1, netGb: 0 };
+      // Within the new-host cap; even 1 core + 1 GB drains 200 credits in under 7 busy hours.
+      const dear = { cpuCoreHour: 20, ramGbHour: 10, diskGbDay: 1, netGb: 0 };
       const host = await mkHost(ctx, 'host', { cores: 8, ramGb: 8, diskGb: 40, slots: 1, prices: dear, acceptCashHours: p.variant === 'hours' });
       const host2 = p.variant === 'two-rentals' ? await mkHost(ctx, 'host2', { cores: 8, ramGb: 8, diskGb: 40, slots: 1, prices: dear }) : null;
       const renter = await mkRenter(ctx, 'renter');
@@ -1075,7 +1085,7 @@ const GROUPS = {
         ctx.check(Number(prof.credits_micro) === 0, `no credits left (${prof.credits_micro})`);
         ctx.check(charged === 200e6, `the rental(s) took exactly the 200 credits (${charged})`);
         await rejects(ctx, renter.e.call('rent.minipc', { agreeRules: RULES, offerId: host.offer.id, cores: 1, ramGb: 1, diskGb: 1, backup: false }),
-          /not enough credits/, 'renting again with 0 credits');
+          /at least 1 credit/, 'renting again with 0 credits');
       }
       for (const x of [id, id2].filter(Boolean)) {
         await waitUiEnded(ctx, renter, x);
@@ -1378,7 +1388,7 @@ const GROUPS = {
         cart = await renter.e.call('cart.add', { kind: 'storage', gb: p.gb });
       }
       ctx.check(cart.items.length === 1 + p.gpu + p.storage, `the cart has ${cart.items.length} parts`);
-      const built = await renter.e.call('cart.assemble', { revision: cart.revision, os: p.os, keepFiles: p.keepFiles, agreeRules: RULES });
+      const built = await renter.e.call('cart.assemble', { revision: cart.revision, os: p.os, graphics: p.gpu ? 'jobs' : false, keepFiles: p.keepFiles, agreeRules: RULES });
       const parts = () => renter.e.state().rentals.filter((x) => x.computerId === built.computerId);
       const pc = await waitFor(ctx, () => {
         poke(renter);
@@ -1451,6 +1461,8 @@ const GROUPS = {
         await waitFor(ctx, () => g.e.hostRole.ready('gpu'), 30000, `graphics card ${i} to be ready`);
       }
       const renter = await mkRenter(ctx, 'renter');
+      Object.assign(renter.e.config, { packaged: false, multiGpu: true });
+      ctx.check(renter.e.state().multiGpu, 'the unpackaged loopback renter has the multi-GPU preview');
       let cart = await renter.e.call('cart.add', { kind: 'pc', offerId: host.offer.id, cores: 2, ramGb: 2, diskGb: 10 });
       const gpus = await waitFor(ctx, async () => {
         const list = await renter.e.call('market.list', { kind: 'gpu', limit: 50 });
@@ -1458,7 +1470,7 @@ const GROUPS = {
       }, 30000, 'the 4 graphics card offers');
       for (const g of gpus.slice(0, 4)) cart = await renter.e.call('cart.add', { kind: 'gpu', offerId: g.offerId });
       ctx.check(cart.items.length === 5, `the cart has ${cart.items.length} parts (a PC + 4 graphics cards)`);
-      const built = await renter.e.call('cart.assemble', { os: 'terminal', keepFiles: false, agreeRules: RULES });
+      const built = await renter.e.call('cart.assemble', { os: 'terminal', graphics: 'jobs', keepFiles: false, agreeRules: RULES });
       const parts = () => renter.e.state().rentals.filter((x) => x.computerId === built.computerId);
       await waitFor(ctx, () => {
         poke(renter);
@@ -1605,10 +1617,12 @@ async function checkInvariants(ctx) {
     const F = R - H - B;
     const n = rep.n + (r.kind === 'storage' ? 1 : 0);
     ctx.check(F >= 0, `${tag}: hosts got more (${H} + ${B}) than the renter paid (${R})`);
-    ctx.check(H + B <= R * (1 - fee) + 1e-6, `${tag}: hosts got ${H} + ${B} of ${R}, more than ${(1 - fee) * 100}%`);
-    ctx.check(H + B >= R * (1 - fee) - n - 1, `${tag}: hosts got ${H} + ${B} of ${R}, less than ${(1 - fee) * 100}% (minus rounding over ${n} bills)`);
+    // hub v17: the backup host gets 12.5% of the PC's price (_backup_pay) out of the 15% on top; the fee keeps the rest
+    const own = R - (B * BACKUP_EXTRA) / BACKUP_PAY; // what the renter paid for the PC alone
+    ctx.check(H <= own * (1 - fee) + 1e-6, `${tag}: the host got ${H} of ${own}, more than ${(1 - fee) * 100}%`);
+    ctx.check(H >= own * (1 - fee) - 2 * n - 1, `${tag}: the host got ${H} of ${own}, less than ${(1 - fee) * 100}% (minus rounding over ${n} bills)`);
     if (!r.backup) ctx.check(B === 0, `${tag}: no backup was paid for, but a backup host got ${B}`);
-    else ctx.check(B <= R * 0.1 * (1 - fee) / 0.5 + n, `${tag}: the backup host got ${B} of ${R}, more than its 25% on top`);
+    else ctx.check(B <= R * (BACKUP_PAY / (1 + BACKUP_EXTRA)) + n, `${tag}: the backup host got ${B} of ${R}, more than ${BACKUP_PAY * 100}% of the PC's price`);
     for (const l of rows.filter((x) => plat(x) && (x.reason === 'earn' || x.reason === 'earn_backup'))) {
       ctx.check(l.user_id !== r.renter && userSet.has(l.user_id), `${tag}: ${l.reason} paid to ${l.user_id === r.renter ? 'the renter' : 'someone outside'}`);
     }

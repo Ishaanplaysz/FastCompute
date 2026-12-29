@@ -20,7 +20,8 @@ try {
   // no version: hotfixes stay off
 }
 // Only the installed app takes hotfixes (a developer's copy never changes its own code).
-const hotfix = hotfixBoot.init({ appDir: ROOT, dataDir: path.join(DATA_ROOT, 'hotfix'), appVersion: version, enabled: app.isPackaged && version !== '0' });
+const hotfix = hotfixBoot.init({ appDir: ROOT, dataDir: path.join(DATA_ROOT, 'hotfix'), appVersion: version,
+  enabled: app.isPackaged && !globalThis.__fcGuard?.candidate && version !== '0' });
 if (app.requestSingleInstanceLock()) hotfix.atStart(); // (without the lock main.js quits at once: FastCompute is already open)
 
 try {

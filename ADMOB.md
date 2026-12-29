@@ -1,10 +1,16 @@
 # AdMob for FastCompute: setup and staying safe
 
 The phone app pays **50 credits for a rewarded ad** (with a wait between ads and a daily limit: the exact numbers are
-in the `_ad_*` functions in `supabase/setup.sql`). Since V0.0.1.7 the
-**release** build uses the real AdMob app `ca-app-pub-5413014537901773~6555602698` and its rewarded unit
-`ca-app-pub-5413014537901773/3943036744`. **Debug** builds keep **Google's test ads** (`android/app/build.gradle.kts`).
+in the `_ad_*` functions in `supabase/setup.sql`). The Android
+**release** build now targets AdMob app `ca-app-pub-5413014537901773~7181132074` and rewarded unit
+`ca-app-pub-5413014537901773/8055587869`. **Debug** builds keep **Google's test ads** (`android/app/build.gradle.kts`).
 This page says how the setup works and how to keep the AdMob account from being limited or closed.
+
+**Before distributing the updated APK:** deploy the [SSV function](supabase/functions/admob-ssv/README.md)
+with both unit numbers allowed. Verify and save its callback on `8055587869` with reward **50 credits** and
+check the published privacy message for the new app ID. Keep `3943036744` and its callback active while
+supported older installs still use it. The publisher is unchanged, so the seller line in `app-ads.txt` stays the same.
+Changing these IDs requires an Android update, not a desktop file hotfix.
 
 Facts checked on 7 and 8 Dec 2026 against Google's, Xiaomi's, Samsung's and Amazon's own help pages (see the links). Things
 they do not say clearly are marked *(not sure)*.
@@ -24,7 +30,12 @@ they do not say clearly are marked *(not sure)*.
 
 ## Setup, step by step
 
-Steps 1, 2, 3 and 5 are done. Step 4 needs your Supabase and AdMob logins (about 15 minutes).
+The IDs are configured in the release build. Verify the app and rewarded unit in the owner's console separately;
+an ID match alone does not confirm ownership, consent, server-side verification or live ad serving.
+For **FastCompute**, check the **existing Android entry** for `com.fastcompute.app`, its store link, app readiness
+and Policy center first. A failed load or no fill is not a reason to register the same app again. Steps 1-3 are
+for first-time setup only.
+
 1. **Sign up** at [admob.google.com](https://admob.google.com) with the account that will own it (see above).
    Verify the phone number. Payment details: choose **Individual**, write your name **exactly** as at the bank, and
    an address that gets post (Google mails a PIN).
@@ -35,10 +46,14 @@ Steps 1, 2, 3 and 5 are done. Step 4 needs your Supabase and AdMob logins (about
 4. **Server-side verification (SSV)**, so only views Google confirms pay credits:
    deploy `supabase/functions/admob-ssv` (see its README; JWT checking **off**, the function checks Google's
    signature itself), then in the ad unit: Advanced settings > Server-side verification > enter the function's
-   address > **Verify URL** > **Use verified URL** > Save. Then turn on SSV in the hub
-   (`update hub_meta set ads_ssv = true`). ([SSV help](https://support.google.com/admob/answer/9603226))
-5. **Give the two IDs to the app:** they go into the release build (`android/app/build.gradle.kts`). Debug builds
-   keep Google's test IDs forever.
+   address > **Verify URL** > **Use verified URL** > Save. The owner should verify the callback and rewarded unit
+   before enabling SSV on the hub. Check that `ad_status.ssv` agrees with that setup; the app does not switch
+   to client claims when verification settings are missing. ([SSV help](https://support.google.com/admob/answer/9603226))
+5. **Check the two IDs** in `android/app/build.gradle.kts`: the release `admobAppId` (with `~`) goes in
+   `com.google.android.gms.ads.APPLICATION_ID`; `ADMOB_REWARDED_UNIT_ID` (with `/`) is for `RewardedAd.load`.
+   Only if the owner confirms a different registration is needed, update the release pair together and recheck
+   its privacy message and the unit accepted by the SSV service. This does not require changing the Android
+   package, signing key or Google's debug test IDs.
 6. **Privacy:**
    - The privacy policy is https://ishaanplaysz.github.io/FastCompute/privacy.html (`docs/privacy.html`). It says
      ads may use the advertising ID and cookies, and links to
@@ -62,13 +77,14 @@ Steps 1, 2, 3 and 5 are done. Step 4 needs your Supabase and AdMob logins (about
        8. Privacy policy URL: `https://ishaanplaysz.github.io/FastCompute/privacy.html`.
        9. Click **Publish** (not Save draft). Leave the ad partners on the default "commonly used" list.
        ([Create the message](https://support.google.com/admob/answer/10113207))
-     - **Test it** (debug build, test ads): build with `.\gradlew.bat assembleDebug -P"fastcompute.consentTest=eea"`
-       and open the Wallet on an emulator: Google's form should show before the first ad. A real phone also needs
-       `-P"fastcompute.consentTestDevice=<the hashed id that logcat prints>"`. Release builds never use these.
-       Google's form only shows after step 9 is published.
+     - **Test the integration** with the local test hub and a debug build using Google's sample IDs:
+       `.\gradlew.bat assembleDebug -P"fastcompute.consentTest=eea"`. A real test phone also needs
+       `-P"fastcompute.consentTestDevice=<the hashed id that logcat prints>"`. Release builds ignore these.
+       Debug geography does not select the owner's app or prove its message is published. Verify that separately
+       in **Privacy & messaging** for the release app.
    - Under-18 accounts: ads are marked for kids or teens (tag for under the age of consent, rating G, no
      personalised ads: `RewardedAds.kt`). ([Age treatment](https://support.google.com/admob/answer/6219315))
-   - The Terms (`legal/terms.txt`, version 0.1.5) say FastCompute is for **13 and older** (13 to 17 with a parent's
+   - The Terms (`legal/terms.txt`, version 0.1.7) say FastCompute is for **13 and older** (13 to 17 with a parent's
      OK) and describe the ads truthfully: real Google AdMob ads, you choose to watch, consent form in some countries.
 7. **app-ads.txt is published.** [The live file](https://ishaanplaysz.github.io/app-ads.txt) returned HTTP 200
    on 17 Dec 2026 with the seller line below. It belongs at the root of `Ishaanplaysz.github.io`, **not** under
@@ -87,9 +103,10 @@ Steps 1, 2, 3 and 5 are done. Step 4 needs your Supabase and AdMob logins (about
      **US$25** fee and an ID check, then a closed test with **12 testers for 14 days** (new personal accounts), then
      publish. Upload the **store build** as an app bundle (`-Pfastcompute.store=play`, see `android/README.md`):
      stores don't allow apps that update themselves. Play also needs the Data safety form, with the account
-     deletion page https://ishaanplaysz.github.io/FastCompute/delete-account.html (the app opens it from
-     Me > Delete my account). When the app is live: AdMob > Apps > View all apps > FastCompute > App settings >
-     **Add app store details** > Google Play > find FastCompute > Add. AdMob then reviews the app (a few days).
+     deletion page https://ishaanplaysz.github.io/FastCompute/delete-account.html (in the app, Me > Delete my
+     account deletes it right there and also links to this page). When the app is live: AdMob > Apps >
+     View all apps > FastCompute > App settings > **Add app store details** > Google Play > find FastCompute >
+     Add. AdMob then reviews the app (a few days).
      This also covers Google's developer verification that comes for all Android apps in 2027.
      ([Play testing rule](https://support.google.com/googleplay/android-developer/answer/14151465),
      [Link to a store](https://support.google.com/admob/answer/10037806))
@@ -122,7 +139,9 @@ Steps 1, 2, 3 and 5 are done. Step 4 needs your Supabase and AdMob logins (about
 
 - Before every ad, show what you get ("Watch 1 ad to get 50 credits") and let people say no. The app already
   does this, and the ad can be skipped.
-- Always give the reward when the ad was watched (SSV makes this exact).
+- Check that eligible completed views are credited. With SSV the hub handles payment; the phone cannot
+  confirm an individual payment from a balance increase, a cooldown or the account's ad count. Check Wallet
+  history and investigate missing rewards on the server rather than issuing a second client claim.
 - Keep FastCompute's own limits on: the wait between ads, the daily limit and the bot strikes (the `_ad_*`
   functions in `supabase/setup.sql`).
 - Test with debug builds (test ads) or with your phone added as a **test device**, never with real ads.

@@ -1,11 +1,13 @@
 'use strict';
 // Per-profile folders, settings and encrypted secrets.
-// Everything lives in %LOCALAPPDATA%\FastCompute\profiles\<name> (not roaming, not OneDrive).
+// Account data always stays in %LOCALAPPDATA%\FastCompute\profiles\<name>.
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { readJson, writeJson } = require('./util');
+const { MICRO, readJson, writeJson } = require('./util');
+const { osStorageDir } = require('./vm/paths');
+const DISK_FOLDERS = new Set(['vms', 'vm-backups', 'vm-backups-out']);
 
 function defaultRoot() {
   return path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'FastCompute');
@@ -32,6 +34,9 @@ function defaultSettings(machine, profileDir) {
         internet: true,
         prices: { cpuCoreHour: 1, ramGbHour: 0.5, diskGbDay: 0.2, netGb: 0.5 },
         acceptCashHours: false,
+        requireApproval: false,
+        dailyWindow: null,
+        cardForAll: false, // everyone who rents this PC can have its graphics card in it (only when the owner chose that)
       },
       // storageGb: credits per GB, paid once when someone stores (no daily charge)
       storage: { enabled: false, gb: 10, folder: path.join(profileDir, 'shared-storage'), prices: { storageGb: 2 } },
@@ -40,7 +45,7 @@ function defaultSettings(machine, profileDir) {
   };
 }
 
-// Settings of features removed in V0.0.1.7: "Share a part" (sharing.parts) and Turbo (turbo).
+// Retired settings: "Share a part", Turbo and the GPU job percentage.
 // Parts that were still switched on are turned off at the hub by the engine after its next sync (retireOldParts).
 function dropRemovedKeys(settings) {
   let changed = false;
@@ -55,6 +60,10 @@ function dropRemovedKeys(settings) {
   }
   if ('turbo' in settings) {
     delete settings.turbo;
+    changed = true;
+  }
+  if (settings.sharing?.gpu?.gpuTimePct !== undefined) {
+    delete settings.sharing.gpu.gpuTimePct;
     changed = true;
   }
   return { changed, oldParts };
@@ -77,12 +86,26 @@ function dropCashKeys(sharing) {
   return changed;
 }
 
-// The most a host may ask, in credits per unit (the hub has the same caps). Prices are never below 0.
+// Legacy absolute limits for old settings and quotes. New offers have tighter limits (see _offer_prices on the hub).
 const PRICE_MAX = { cpuCoreHour: 100, ramGbHour: 100, diskGbDay: 100, netGb: 100, gpuMinute: 100, storageGb: 100 };
+
+function sharePriceLimits(machine, user, card = machine?.gpuName) {
+  const name = String(card || '').trim();
+  const premium = /^(NVIDIA +)?(GeForce +)?RTX *[345]0[89]0( *Ti)?( *Super)?$/i.test(name)
+    || /^NVIDIA +(A100|H100|H200|B100|B200)( |$)/i.test(name);
+  const gpuHour = premium ? 500 : 250;
+  return {
+    ...PRICE_MAX,
+    cpuCoreHour: (user?.use_days != null ? user.use_days >= 7 : user?.new_account === false) ? 50 : 20,
+    ramGbHour: /^(LP)?DDR4$/i.test(String(machine?.ramType || '').trim()) ? 50 : 100,
+    gpuHour,
+    gpuMinute: Math.floor(gpuHour * MICRO / 60) / MICRO,
+  };
+}
 
 // Storage used to cost per GB-day (storageGbDay); now it is paid once per GB (storageGb = 10 x the old price, at most
 // the cap). Saved prices above the caps are lowered to the cap. Returns true when something changed.
-function fixPrices(sharing, saved) {
+function fixPrices(sharing, saved, limits = PRICE_MAX) {
   let changed = false;
   const st = sharing.storage?.prices;
   if (st && 'storageGbDay' in st) {
@@ -95,7 +118,7 @@ function fixPrices(sharing, saved) {
   for (const share of [sharing.minipc, sharing.gpu, sharing.storage]) {
     const prices = share?.prices;
     if (!prices || typeof prices !== 'object') continue;
-    for (const [k, max] of Object.entries(PRICE_MAX)) {
+    for (const [k, max] of Object.entries(limits)) {
       if (prices[k] === undefined) continue;
       const v = Math.min(max, Math.max(0, Number(prices[k]) || 0));
       if (v !== prices[k]) {
@@ -118,17 +141,18 @@ function deepMerge(base, patch) {
 }
 
 class Profile {
-  constructor({ name = 'default', root = defaultRoot() } = {}) {
+  constructor({ name = 'default', root = defaultRoot(), isolatedDisks = false } = {}) {
     if (!/^[a-zA-Z0-9_-]{1,40}$/.test(name)) throw new Error('bad profile name');
     this.name = name;
     this.root = root;
     this.dir = path.join(root, 'profiles', name);
+    this.diskDir = isolatedDisks ? this.dir : osStorageDir() || this.dir;
     fs.mkdirSync(this.dir, { recursive: true });
     this.secretKey = null;
   }
 
   path(...parts) {
-    return path.join(this.dir, ...parts);
+    return path.join(DISK_FOLDERS.has(parts[0]) ? this.diskDir : this.dir, ...parts);
   }
 
   folder(...parts) {
@@ -172,6 +196,12 @@ class Profile {
     this.settings = deepMerge(this.settings, patch);
     writeJson(this.path('settings.json'), this.settings);
     return this.settings;
+  }
+
+  limitSavedPrices(machine, user) {
+    if (fixPrices(this.settings.sharing, null, sharePriceLimits(machine, user))) {
+      writeJson(this.path('settings.json'), this.settings);
+    }
   }
 
   // Secrets are encrypted with a random key. When running inside the app, that key is itself
@@ -244,4 +274,4 @@ class Profile {
   }
 }
 
-module.exports = { Profile, defaultRoot, deepMerge, PRICE_MAX };
+module.exports = { Profile, defaultRoot, deepMerge, PRICE_MAX, sharePriceLimits };

@@ -44,7 +44,7 @@
   }
 
   // ---------------------------------------------------------------- big ON/OFF switch
-  ui.toggle = function ({ label, sub, icon, id, compact, onChange }) {
+  ui.toggle = function ({ label, sub, icon, id, compact, onChange, confirmOn = false, confirmOff = false }) {
     const swId = id || nextId('switch');
     const sw = h(
       'button',
@@ -66,13 +66,15 @@
 
     let on = false;
     let latest = false;
+    let confirming = false;
+    let disabled = false;
     const paint = () => {
       sw.setAttribute('aria-checked', on ? 'true' : 'false');
       el.classList.toggle('is-on', on);
     };
     const hold = holder(() => applyLatest());
     function applyLatest() {
-      if (hold.active() || on === latest) return;
+      if (confirming || hold.active() || on === latest) return;
       on = latest;
       paint();
     }
@@ -80,6 +82,19 @@
     sw.addEventListener('click', async () => {
       if (sw.disabled) return;
       const next = !on;
+      if (next ? confirmOn : confirmOff) {
+        // Setup can outlast any optimistic hold. Paint only what the engine reports.
+        hold.clear();
+        confirming = true;
+        sw.disabled = true;
+        sw.setAttribute('aria-busy', 'true');
+        await runChange(onChange, next);
+        confirming = false;
+        sw.disabled = disabled;
+        sw.removeAttribute('aria-busy');
+        applyLatest();
+        return;
+      }
       on = next;
       paint();
       hold.start(60000);
@@ -100,7 +115,8 @@
       set(value, opts) {
         if (opts) {
           if ('disabled' in opts) {
-            sw.disabled = !!opts.disabled;
+            disabled = !!opts.disabled;
+            sw.disabled = confirming || disabled;
             el.classList.toggle('is-disabled', !!opts.disabled);
           }
           if (opts.sub !== undefined) {
@@ -115,37 +131,60 @@
     };
   };
 
+  // ---------------------------------------------------------------- numbers people type
+  // "1.50", "1,50", "1,234.50" and "1.234,50" are numbers. Everything else is null ('', 'abc', '-5', '1e5', '1.2.3'), and
+  // so is "1,234", which can mean two things. Never guess with money: the caller keeps the old number.
+  FC.readNumber = function (text) {
+    const s = String(text === undefined || text === null ? '' : text).trim();
+    let plain = s.replace(',', '.');
+    if (/^\d{1,3}(,\d{3})+\.\d+$/.test(s)) plain = s.replace(/,/g, '');
+    else if (/^\d{1,3}(\.\d{3})+,\d+$/.test(s)) plain = s.replace(/\./g, '').replace(',', '.');
+    else if (/^[1-9]\d{0,2},\d{3}$/.test(s)) return null;
+    return /^(\d+\.?\d*|\.\d+)$/.test(plain) ? Number(plain) : null;
+  };
+
   // ---------------------------------------------------------------- number field (no sliders anywhere)
-  ui.numberField = function ({ id, label, sub, unit, min = 0, max = 1e9, step = 1, decimals = 0, onCommit, onInput, compact }) {
+  // problem(value, typing) says why a number can't be used ('' = it can). value is null when the text is no number;
+  // typing: the person is not done yet. A wrong number is never saved: the last good one comes back.
+  // (A text box on purpose: a number box turns "1,5" into 15 and gives no text for "abc".)
+  ui.numberField = function ({ id, label, sub, unit, min = 0, decimals = 0, onCommit, problem, compact }) {
     const inputId = id || nextId('num');
-    const input = h('input', { class: 'text-input num-input', type: 'number', id: inputId });
-    input.min = String(min);
-    input.max = String(max);
-    input.step = String(step);
+    const input = h('input', { class: 'text-input num-input', type: 'text', inputMode: 'decimal', autocomplete: 'off', id: inputId });
+    const hint = h('span', { class: 'field-error num-hint', id: `${inputId}-hint`, role: 'alert', hidden: true });
     const fmtVal = (v) => (decimals ? num(v).toFixed(decimals) : String(Math.round(num(v))));
     const el = h('div', { class: compact ? 'field field-compact' : 'field-row' },
       h('label', { class: 'field-texts', htmlFor: inputId },
         h('span', { class: 'field-label', text: label }),
         sub ? h('span', { class: 'field-sub', text: sub }) : null),
-      h('div', { class: 'num-wrap' }, input, unit ? h('span', { class: 'num-unit', text: unit }) : null));
+      h('div', { class: 'num-wrap' }, input, unit ? h('span', { class: 'num-unit', text: unit }) : null),
+      hint);
     let latest = num(min);
-    let lo = min;
-    let hi = max;
     const hold = holder(() => applyLatest());
     function applyLatest() {
       if (hold.active() || document.activeElement === input) return;
       if (input.value !== fmtVal(latest)) input.value = fmtVal(latest);
     }
-    const parse = () => {
-      const f = Math.pow(10, decimals);
-      return clamp(Math.round(num(input.value, latest) * f) / f, lo, hi);
+    const tell = (why, red) => {
+      setText(hint, why);
+      show(hint, !!why);
+      input.setAttribute('aria-invalid', red ? 'true' : 'false');
     };
     input.addEventListener('input', () => {
       hold.start(HOLD_MS);
-      if (onInput) onInput(parse());
+      const why = problem(FC.readNumber(input.value), true);
+      tell(why, !!why);
     });
     input.addEventListener('change', async () => {
-      const v = parse();
+      const typed = FC.readNumber(input.value);
+      const why = problem(typed, false);
+      tell(why, false); // (not red: a good number is back in the field; the hint stays until the next key)
+      if (why) {
+        hold.clear();
+        input.value = fmtVal(latest);
+        return;
+      }
+      const f = Math.pow(10, decimals);
+      const v = Math.round(typed * f) / f;
       input.value = fmtVal(v);
       if (!onCommit) {
         latest = v;
@@ -169,15 +208,11 @@
       el,
       input,
       set(v, opts) {
-        if (opts) {
-          if (opts.min !== undefined) input.min = String((lo = opts.min));
-          if (opts.max !== undefined) input.max = String((hi = opts.max));
-          if ('disabled' in opts) input.disabled = !!opts.disabled;
-        }
+        if (opts && 'disabled' in opts) input.disabled = !!opts.disabled;
         if (v !== undefined && v !== null && v !== '') latest = num(v);
         applyLatest();
       },
-      get: parse,
+      get: () => latest,
     };
   };
 
@@ -410,6 +445,37 @@
     return { el: h('div', { class: 'select-wrap' }, sel), select: sel };
   };
 
+  // Do not round or clamp a spending decision on blur. Validate the value the renter typed: whole credits, 1 to 1,000,000.
+  // (A text box: a number box turned "1,5" into 15 without a word.)
+  ui.creditField = function (id, label, value) {
+    const input = h('input', { class: 'text-input num-input', type: 'text', inputMode: 'numeric', autocomplete: 'off', id,
+      pattern: '0*(1000000|[1-9][0-9]{0,5})', required: true, value: value ?? '', placeholder: 'Credits' });
+    Object.defineProperty(input, 'valueAsNumber', { get: () => Number(input.value) });
+    input.addEventListener('invalid', () => input.setCustomValidity('Please type a whole number, like 50.'));
+    input.addEventListener('input', () => input.setCustomValidity(''));
+    const el = h('div', { class: 'field-row' }, h('label', { class: 'field-label', htmlFor: id, text: label }), input);
+    return { el, input };
+  };
+
+  ui.computerLimit = function (id, previous) {
+    const field = ui.creditField(`${id}-credits`, 'Stop after this many credits', previous);
+    const check = ui.checkbox({
+      id, label: 'Set a spending limit for this computer', checked: previous != null,
+      sub: 'Stops this PC and its attached GPUs, not storage. Your Wallet limit still applies.',
+      onChange: (on) => {
+        show(field.el, on);
+        if (on) field.input.focus();
+      },
+    });
+    show(field.el, check.get());
+    const el = h('div', { class: 'form' }, check.el, field.el);
+    return {
+      el,
+      valid: () => el.hidden || !check.get() || field.input.reportValidity(),
+      get: () => (!el.hidden && check.get() ? field.input.valueAsNumber : null),
+    };
+  };
+
   // ---------------------------------------------------------------- meter / progress
   ui.meter = function ({ label, icon }) {
     const fill = h('span', { class: 'meter-fill' });
@@ -595,28 +661,25 @@
     }
   };
 
-  ui.copyBox = function (text, opts) {
-    const code = h('code', { class: 'code-text', text: text || '' });
-    const btn = ui.button('Copy', { kind: 'soft', size: 'sm', icon: 'copy', data: (opts && opts.data) || null });
-    btn.addEventListener('click', () => FC.copyText(code.textContent));
-    return {
-      el: h('div', { class: 'code-box' }, code, btn),
-      set(t) {
-        setText(code, t);
-      },
-    };
+  // Why somebody can't pay for this now, and how to get credits ('' = they have enough).
+  FC.lowCredits = function (need, what) {
+    const have = num(FC.state?.user?.credits);
+    if (have >= need) return '';
+    const left = FC.fmt.credits(Math.floor(have * 100) / 100); // (never "1.00" for 0.999)
+    return `You need at least ${need === 1 ? '1 credit' : `${FC.fmt.price(need)} credits`} to ${what}. You have ${left}. To get more, share your PC or watch ads in the phone app.`;
   };
 
   // ---------------------------------------------------------------- the login of a rented PC
   // "Username: fc   Password: ●●●●●●●●  [Show] [Copy]" and a short line under it. The password is never in the state:
-  // Show and Copy ask the engine for it (rental.login). set(login, rentalId) with login { username, status }:
+  // Show and Copy ask the engine for it (rental.login). set(login, rentalId, os) with login { username, status }:
   // 'ready' (it works now), 'pending' (the PC is still starting), 'unavailable' (an older host: no password);
   // no login = the row hides.
   const PASS_MASK = '●●●●●●●●';
   const LOGIN_NOTE = {
     ready: 'Use it for sudo, like: sudo apt install <app>',
+    readySmall: 'Use it for sudo, like: sudo apk add <app>', // (the small terminal PC runs Alpine Linux)
     pending: 'Your password works once your PC is ready.',
-    unavailable: 'This PC is from an older FastCompute, so it has no password.',
+    unavailable: 'This PC has no password, so commands with sudo don’t work on it.', // (an older host, or setting it failed)
   };
   ui.loginRow = function (opts) {
     const base = (opts && opts.id) || nextId('login');
@@ -633,6 +696,7 @@
     const el = h('div', { class: 'login-row', id: base, hidden: true, role: 'group', aria: { label: 'Login for this PC' } }, line, note);
     let rentalId = '';
     let status = '';
+    let small = false;
     let shown = false;
 
     function mask() {
@@ -646,7 +710,7 @@
       el.dataset.status = st;
       setText(user, username ? String(username) : 'fc');
       show(line, st !== 'unavailable');
-      setText(note, LOGIN_NOTE[st] || '');
+      setText(note, LOGIN_NOTE[st === 'ready' && small ? 'readySmall' : st] || '');
       show(note, !!LOGIN_NOTE[st]);
       if (st === 'unavailable') mask();
     }
@@ -687,7 +751,7 @@
 
     return {
       el,
-      set(login, id) {
+      set(login, id, os) {
         const l = login && typeof login === 'object' ? login : null;
         const wantId = String(id || '');
         if (wantId !== rentalId) {
@@ -697,7 +761,9 @@
         show(el, !!l);
         if (!l) return;
         const st = typeof l.status === 'string' ? l.status : '';
-        if (st !== status || el.dataset.user !== String(l.username || '')) {
+        const isSmall = !!os && !FC.isDesktopOs(os);
+        if (st !== status || isSmall !== small || el.dataset.user !== String(l.username || '')) {
+          small = isSmall;
           el.dataset.user = String(l.username || '');
           paint(st, l.username);
         }
@@ -705,9 +771,17 @@
     };
   };
 
-  // ---------------------------------------------------------------- toasts (bottom right)
+  // ---------------------------------------------------------------- toasts (bottom right; top left while a window is open)
   const TOAST_ICONS = { info: 'info', success: 'check-circle', warn: 'alert', error: 'x-circle' };
   const recentToasts = new Map();
+  // A message lies over the page, also over buttons, so it lets the mouse through to them. It gets no mouse events then:
+  // the place of the mouse tells if somebody points at it.
+  let mouse = null;
+  document.addEventListener('mousemove', (e) => { mouse = { clientX: e.clientX, clientY: e.clientY }; }, true);
+  function pointsAt(el, at) {
+    const r = el.getBoundingClientRect();
+    return !!at && at.clientX >= r.left && at.clientX <= r.right && at.clientY >= r.top && at.clientY <= r.bottom;
+  }
   FC.toast = function (kind, text) {
     const k = TOAST_ICONS[kind] ? kind : 'info';
     const msg = String(text === undefined || text === null ? '' : text).slice(0, 300);
@@ -729,6 +803,8 @@
       h('span', { class: 'toast-text', text: msg }),
       close,
     );
+    box.style.pointerEvents = 'none'; // (set here: boot.html shows messages too, with other style sheets)
+    close.style.pointerEvents = 'auto';
     box.appendChild(el);
     while (box.children.length > 4) box.firstElementChild.remove();
 
@@ -739,13 +815,14 @@
       el.classList.add('leaving');
       setTimeout(() => el.remove(), 220);
     };
-    timer = setTimeout(dismiss, k === 'error' ? 7000 : 4500);
+    // Pointing at it gives more time to read, but 15 seconds at most: a resting mouse must not keep it for ever.
+    let more = 6;
+    const timeUp = () => {
+      if (more-- > 0 && pointsAt(el, mouse)) timer = setTimeout(timeUp, 2500);
+      else dismiss();
+    };
+    timer = setTimeout(timeUp, k === 'error' ? 7000 : 4500);
     close.addEventListener('click', dismiss);
-    el.addEventListener('mouseenter', () => clearTimeout(timer));
-    el.addEventListener('mouseleave', () => {
-      clearTimeout(timer);
-      timer = setTimeout(dismiss, 2500);
-    });
     return el;
   };
 
@@ -758,10 +835,10 @@
       .filter((el) => !el.disabled && el.offsetParent !== null);
   }
 
-  FC.dialog = function ({ title, icon, body, actions, className, dismissible = true, initialFocus, onClose }) {
+  FC.dialog = function ({ title, icon, body, actions, className, dismissible = true, initialFocus, onClose, container }) {
     // A dialog always covers an open pop-up menu (the menu would otherwise float above it).
     if (FC.closePopover) FC.closePopover();
-    const layer = document.getElementById('dialog-layer');
+    const layer = container || document.getElementById('dialog-layer');
     const previousFocus = document.activeElement;
     const titleId = nextId('dialog-title');
     let resolveClosed;
@@ -829,7 +906,10 @@
     if (!actionsEl.children.length) actionsEl.remove();
     if (closeBtn) closeBtn.addEventListener('click', () => close(undefined));
     backdrop.addEventListener('mousedown', (e) => {
-      if (e.target === backdrop && dismissible) close(undefined);
+      if (e.target !== backdrop || !dismissible) return;
+      // (A press on a message comes through to here. It does not mean "close this window".)
+      const messages = Array.from(document.getElementById('toasts')?.children || []);
+      if (!messages.some((el) => pointsAt(el, e))) close(undefined);
     });
     card.addEventListener('keydown', (e) => {
       if (e.key !== 'Tab') return;
@@ -850,7 +930,8 @@
     dialogs.push(api);
     setTimeout(() => {
       const target = initialFocus || autofocusBtn || actionsEl.querySelector('.btn:last-child') || closeBtn;
-      if (target && !done) target.focus();
+      // Don't redirect typing if the user already picked a field while the dialog opened.
+      if (target && dialogs.at(-1) === api && !card.contains(document.activeElement)) target.focus();
     }, 30);
     return api;
   };

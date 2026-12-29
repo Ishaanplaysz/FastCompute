@@ -3,6 +3,7 @@ package com.fastcompute.app
 import com.fastcompute.app.data.Describe
 import com.fastcompute.app.data.DeviceCode
 import com.fastcompute.app.data.Format
+import com.fastcompute.app.data.HubInfo
 import com.fastcompute.app.data.Kinds
 import com.fastcompute.app.data.LedgerEntry
 import com.fastcompute.app.data.MarketActivity
@@ -23,6 +24,7 @@ import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 import java.time.ZoneOffset
 import java.util.Locale
 
@@ -70,11 +72,22 @@ class HubDataTest {
     @Test
     fun daysAndTimesReadNaturally() {
         val now = Times.parse("2026-12-05T15:00:00+00:00")!!
-        // Newer Java versions put a narrow space before AM/PM.
-        fun day(at: String) = Format.dayAndTime(Times.parse(at)!!, now, ZoneOffset.UTC, us).replace('\u202F', ' ')
+        // The same words on every phone: also with a language that writes "14:05" (Newer Java versions put a narrow space
+        // before AM/PM in localized times).
+        fun day(at: String) = Format.dayAndTime(Times.parse(at)!!, now, ZoneOffset.UTC, us)
         assertEquals("Today, 2:05 PM", day("2026-12-05T14:05:00+00:00"))
         assertEquals("Yesterday, 9:12 AM", day("2026-12-04T09:12:00+00:00"))
         assertEquals("Dec 3, 2:05 PM", day("2026-12-03T14:05:00+00:00"))
+        val before = Locale.getDefault()
+        try {
+            for (l in listOf(Locale.GERMANY, Locale.UK, Locale.forLanguageTag("en-IN"))) {
+                Locale.setDefault(l)
+                assertEquals("8:06 PM", Format.time(Times.parse("2026-12-05T20:06:00+00:00")!!, ZoneOffset.UTC))
+                assertEquals("Today, 2:05 PM", Format.dayAndTime(Times.parse("2026-12-05T14:05:00+00:00")!!, now, ZoneOffset.UTC))
+            }
+        } finally {
+            Locale.setDefault(before)
+        }
     }
 
     @Test
@@ -117,6 +130,38 @@ class HubDataTest {
         assertEquals("Storage: 500 GB", Describe.whatItIs(disk))
         assertEquals("0.2 credits per GB per day", Describe.price(disk, 9))
         assertEquals("2 credits per GB per copy (paid once)", Describe.price(disk, 10))
+    }
+
+    @Test
+    fun gpuOffersIgnoreLegacyPercentagesAndKeepCardDetailsAndRates() {
+        val json = JSONObject(
+            """{"offer_id":"g","share_as":"pc","available":{"slots":2},"prices":{"gpu_min":20000},"gpu_time_pct":50}""",
+        )
+        val slots = Offer.parse(json, Kinds.GPU)!!
+        assertEquals("GPU: 2 slots", Describe.whatItIs(slots))
+        assertEquals("1.2 credits per hour", Describe.price(slots))
+
+        val named = Offer.parse(json.put("gpu_name", "NVIDIA GeForce RTX 4090"), Kinds.GPU)!!
+        assertEquals("GPU: RTX 4090", Describe.whatItIs(named))
+        json.remove("gpu_time_pct")
+        assertEquals(named, Offer.parse(json, Kinds.GPU))
+    }
+
+    @Test
+    fun gpuRentalsAndActivityIgnoreLegacyPercentages() {
+        val json = JSONObject(
+            """{"renting":[{"rental_id":"a","kind":"gpu","host":"HH","state":"active","mine":true,
+                "spec":{"slots":1},"charged_micro":1200000,"gpu_time_pct":73}]}""",
+        )
+        val rental = Overview.parse(json).renting!!.single()
+        val row = MarketActivity.parse(json).renting.single()
+        assertEquals("1 GPU slot", Describe.amounts(rental.spec))
+        assertEquals(1_200_000L, rental.chargedMicro)
+        assertEquals("GPU", Describe.rentalWhat(row.kind, row.purpose, row.spec))
+
+        json.getJSONArray("renting").getJSONObject(0).remove("gpu_time_pct")
+        assertEquals(rental, Overview.parse(json).renting!!.single())
+        assertEquals(row, MarketActivity.parse(json).renting.single())
     }
 
     @Test
@@ -201,7 +246,7 @@ class HubDataTest {
         val groups = Describe.byDay(rows, now, ZoneOffset.UTC)
         assertEquals(listOf(Describe.Day.TODAY, Describe.Day.YESTERDAY, Describe.Day.EARLIER), groups.map { it.first })
         assertEquals(listOf(2, 1, 1), groups.map { it.second.size })
-        assertEquals("2:05 PM", Describe.everyoneTime(rows[0].endedAt!!, now, ZoneOffset.UTC, us).replace('\u202F', ' '))
+        assertEquals("2:05 PM", Describe.everyoneTime(rows[0].endedAt!!, now, ZoneOffset.UTC, us))
         assertEquals("Dec 1", Describe.everyoneTime(rows[3].endedAt!!, now, ZoneOffset.UTC, us))
     }
 
@@ -330,18 +375,21 @@ class HubDataTest {
         assertEquals("+0.5 Bonus hours", Format.signedHours(grouped[0].deltaMicro, us))
         assertEquals("+0.25 Bonus hours", Format.signedHours(bonus[0].deltaMicro, us))
 
-        // The host gave notice (quit_at): local 24-hour time.
+        // The host gave notice (quit_at): the phone's own time zone, "2:30 PM" like in the PC app.
         val at = Times.parse("2026-12-05T09:00:00+00:00")!!
         val ist = java.time.ZoneId.of("Asia/Kolkata")
-        assertEquals("14:30", Format.clock(at, ist))
         assertEquals(
-            "Host #A7F3 is leaving at 14:30. Your PC will move to another host by itself.",
+            "Host #A7F3 is leaving at 2:30 PM. Your PC moves to another host by itself if one is free. Then that PC's own price counts.",
             Describe.quitNotice("A7F3", at, Describe.Role.RENTER, zone = ist),
         )
-        assertEquals("You are leaving at 14:30. Their PC will move to another host by itself.", Describe.quitNotice("A7F3", at, Describe.Role.HOST, zone = ist))
+        assertEquals(
+            "Host #A7F3 is leaving at 2:30 PM. Your PC moves to another host by itself if one is free.",
+            Describe.quitNotice("A7F3", at, Describe.Role.RENTER, zone = ist, payWith = Pay.CASH_HOURS),
+        )
+        assertEquals("You are leaving at 2:30 PM. Their PC moves to another host by itself if one is free.", Describe.quitNotice("A7F3", at, Describe.Role.HOST, zone = ist))
         // A GPU, storage or a part does not move by itself: it stops when the host leaves.
-        assertEquals("Host #A7F3 is leaving at 14:30. Save your work before then.", Describe.quitNotice("A7F3", at, Describe.Role.RENTER, moves = false, zone = ist))
-        assertEquals("You are leaving at 14:30. The renter was told.", Describe.quitNotice("A7F3", at, Describe.Role.HOST, moves = false, zone = ist))
+        assertEquals("Host #A7F3 is leaving at 2:30 PM. Save your work before then.", Describe.quitNotice("A7F3", at, Describe.Role.RENTER, moves = false, zone = ist))
+        assertEquals("You are leaving at 2:30 PM. The renter was told.", Describe.quitNotice("A7F3", at, Describe.Role.HOST, moves = false, zone = ist))
         assertTrue(Describe.movesWhenHostLeaves(Kinds.MINIPC, "minipc"))
         assertTrue(Describe.movesWhenHostLeaves(Kinds.MINIPC, null))
         assertFalse(Describe.movesWhenHostLeaves(Kinds.MINIPC, "ram"))
@@ -355,7 +403,8 @@ class HubDataTest {
         )
         assertEquals(listOf(at, null), ov.renting!!.map { it.quitAt })
         assertEquals(at, ov.hosting!!.single().quitAt)
-        assertEquals("Moving to another host...", Describe.rentalState("failover"))
+        assertEquals("Moving to another host...", Describe.rentalState("failover", Pay.CASH_HOURS))
+        assertEquals("Moving to another host... If it costs over 25% more, the Windows app asks you first.", Describe.rentalState("failover", Pay.CREDITS))
         assertEquals("the host left; it moved to another host", Describe.whyEnded("ended", "host_moved", Describe.Role.RENTER))
         assertEquals("you left; it moved to another host", Describe.whyEnded("ended", "host_moved", Describe.Role.HOST))
         assertEquals("the host stopped sharing (they told you before)", Describe.whyEnded("ended", "host_left", Describe.Role.RENTER))
@@ -378,6 +427,119 @@ class HubDataTest {
         )
         assertEquals("Trust Score went down", Describe.trustReason(null, -1))
         assertEquals("Shared with Bonus hours", Describe.trustReason("served_cash_hours", 2))
+        // A reason this app does not know: the hub's own words, when it sends them.
+        assertEquals("Left early", Describe.trustReason("something_new", -3, "Left early"))
+        assertEquals("Trust Score went down", Describe.trustReason("something_new", -3, " "))
+        assertEquals("Money back", Describe.ledgerTitle(LedgerEntry(1_000_000, "refund", null, null), null))
+        assertEquals("A moderator gave you credits", Describe.ledgerTitle(LedgerEntry(5_000_000, "mod_added", null, null), null))
+        assertEquals("A moderator took credits", Describe.ledgerTitle(LedgerEntry(-5_000_000, "mod_removed", null, null), null))
+    }
+
+    /**
+     * Real answers of the V0.0.3.0 hub (setup.sql run locally, made-up people), read exactly like the app reads them:
+     * a move to the backup host at its own price, left backup jobs, and rentals that never ran.
+     */
+    @Test
+    fun answersOfTheNewHubReadRight() {
+        val answers = JSONObject(File("src/test/resources/hub-answers-0.0.3.0.json").readText(Charsets.UTF_8))
+        fun overview(view: String) = Overview.parse(answers.getJSONObject("$view.account_overview"))
+        fun mine(view: String) = MarketActivity.parse(answers.getJSONObject("$view.market_mine")).history.single()
+        fun credits(micro: Long?) = Format.price(micro!!, us)
+        val ist = java.time.ZoneId.of("Asia/Kolkata")
+
+        // Nina: her PC moves to Sara, the backup host. First hour 2.5 (2 + 25% for the backup), then Sara's own 2.4.
+        val moving = overview("renter_moving").renting!!.single()
+        assertEquals("Moving to another host... If it costs over 25% more, the Windows app asks you first.", Describe.rentalState(moving.state, moving.payWith))
+        assertEquals("Sara 2.5", "${Format.host(moving.host, moving.hostName)} ${credits(moving.chargedMicro)}")
+        val moved = overview("renter_moved").renting!!.single()
+        assertEquals("active 4.9", "${moved.state} ${credits(moved.chargedMicro)}")
+        val done = overview("renter_done")
+        val row = mine("renter_done")
+        assertEquals("you stopped it", Describe.whyEnded(row.state, row.endReason, Describe.roleOf(row, done.myDevices)))
+        assertEquals("You rented a PC from Sara for less than a minute.", Describe.everyoneSentence(row, Describe.roleOf(row, done.myDevices)))
+        val everyone = MarketActivity.parse(answers.getJSONObject("renter_done.market_all"))
+        assertTrue((everyone.renting + everyone.history).any { it.rentalId == row.rentalId })
+        fun wallet(view: String) = LedgerEntry.group(LedgerEntry.parseList(answers.getJSONArray("$view.list_ledger"))).map {
+            Describe.ledgerTitle(it, RentalInfo(Kinds.MINIPC, "minipc")) + " " + if (it.isHours) Format.signedHours(it.deltaMicro, us) else Format.signedCredits(it.deltaMicro, us)
+        }
+        assertEquals(listOf("Rented a computer -4.9", "Welcome gift +200"), wallet("renter_done"))
+        val offer = Offer.parseList(answers.getJSONArray("renter_done.list_offers"), Kinds.MINIPC).single()
+        assertEquals("from 2.4 credits per hour", Describe.price(offer, 17))
+        val info = HubInfo.parse(answers.getJSONObject("renter_done.hub_info"))
+        assertFalse(info.tooOldToRentShare("0.0.3.0"))
+        assertTrue(info.tooOldToRentShare("0.0.2.0"))
+
+        // Leo left three backup jobs in a row.
+        assertEquals("standby", overview("backup_running").hosting!!.single().role)
+        val events = TrustEvent.parseList(answers.getJSONArray("leaver.list_trust_events"))
+        assertEquals(
+            listOf("-10 Left backup jobs again and again", "-3 Left a backup job", "-3 Left a backup job"),
+            events.map { "${it.delta} ${Describe.trustReason(it.reason, it.delta, it.text)}" },
+        )
+        assertEquals("Left backup jobs early several times in a row", events.first().text)
+        assertEquals(listOf("Backup bonus +0.25 Bonus hours", "Earned as a backup computer +0.25", "Welcome gift +200"), wallet("leaver"))
+        // Tom went offline; Sara took over at her own price.
+        val offline = TrustEvent.parseList(answers.getJSONArray("old_host_done.list_trust_events")).single()
+        assertEquals("-5 Went offline while sharing", "${offline.delta} ${Describe.trustReason(offline.reason, offline.delta, offline.text)}")
+        assertEquals(listOf("Earned from sharing +1.2", "Welcome gift +200"), wallet("new_host_done"))
+        assertEquals("1.2", credits(overview("new_host_done").hosting!!.single().earnedMicro))
+
+        // Ben did not say yes to a dearer backup PC (Max) in time.
+        for (view in listOf("renter_never_ready", "host_never_ready")) {
+            val it = mine(view)
+            assertEquals("the PC was not ready after 45 minutes", Describe.whyEnded(it.state, it.endReason, Describe.roleOf(it, overview(view).myDevices)))
+        }
+        // A Bonus-hours request that no longer fits: it never ran.
+        val asker = mine("renter_request_gone")
+        val asked = mine("host_request_gone")
+        assertEquals("You asked Ida for a PC, but it was no longer possible.", Describe.everyoneSentence(asker, Describe.roleOf(asker, overview("renter_request_gone").myDevices)))
+        assertEquals("Kai asked you for a PC, but it was no longer possible.", Describe.everyoneSentence(asked, Describe.roleOf(asked, overview("host_request_gone").myDevices)))
+        assertEquals("it was no longer possible", Describe.whyEnded(asker.state, asker.endReason, Describe.Role.RENTER))
+        val request = overview("host_request").requests!!.single()
+        assertEquals("Kai 5.0 10:25 PM", "${request.renterName} ${request.cashHoursAvailable} ${Format.time(request.expiresAt!!, ist)}")
+        // A host gives notice.
+        val notice = overview("renter_notice").renting!!.single()
+        assertEquals(
+            "Eva is leaving at 11:15 PM. Your PC moves to another host by itself if one is free. Then that PC's own price counts.",
+            Describe.quitNotice(notice.host, notice.quitAt!!, Describe.Role.RENTER, Describe.movesWhenHostLeaves(notice.kind, notice.purpose), ist, notice.hostName, notice.payWith),
+        )
+        assertEquals(notice.quitAt, overview("host_notice").hosting!!.single().quitAt)
+    }
+
+    @Test
+    fun aHigherPriceWaitsForMyYes() {
+        val ov = Overview.parse(
+            JSONObject(
+                """{"renting":[{"rental_id":"r1","kind":"minipc","state":"failover","host":"A7F3","price_ok":false,"price_before_micro":2000000,"price_after_micro":3000000},
+                               {"rental_id":"r2","kind":"minipc","state":"failover","host":"B1"}]}""",
+            ),
+        )
+        val (asked, moving) = ov.renting!!
+        assertEquals(false, asked.priceOk)
+        assertNull(moving.priceOk)
+        assertEquals(
+            "Your host left and the next PC costs more: 3 credits per hour instead of 2. Say yes or no in the Windows app. You pay nothing until you say yes.",
+            Describe.priceQuestion(asked.priceBeforeMicro, asked.priceAfterMicro),
+        )
+        assertEquals("Your host left and the next PC costs more. Say yes or no in the Windows app. You pay nothing until you say yes.", Describe.priceQuestion(null, null))
+        val history = MarketActivity.parse(
+            JSONObject("""{"history":[{"rental_id":"r1","state":"ended","end_reason":"never_ready","mine":true,"price_ok":false},{"rental_id":"r3","state":"ended","end_reason":"never_ready","mine":true}]}"""),
+        ).history
+        assertEquals(
+            listOf("you did not answer the price question in 45 minutes", "the PC was not ready after 45 minutes"),
+            history.map { Describe.whyEnded(it.state, it.endReason, Describe.Role.RENTER, priceAsked = it.priceOk == false) },
+        )
+        assertEquals("the PC was not ready after 45 minutes", Describe.whyEnded("ended", "never_ready", Describe.Role.HOST, priceAsked = true))
+    }
+
+    @Test
+    fun modsAndTheDiscordLinkComeFromTheHub() {
+        assertEquals(listOf("owner"), Profile.parse(JSONObject("""{"id":"u1","mod_permissions":["owner"]}""")).modPermissions)
+        for (none in listOf("""{"id":"u1"}""", """{"id":"u1","mod_permissions":null}""")) assertTrue(Profile.parse(JSONObject(none)).modPermissions.isEmpty())
+        fun link(value: String) = HubInfo.discordInvite(HubInfo.parse(JSONObject("""{"hub":17,"discord_invite":$value}""")))
+        assertEquals("https://discord.gg/NewOne1", link("\"https://discord.gg/NewOne1\""))
+        for (other in listOf("null", "\"https://discord.gg.example.com/x\"", "\"http://discord.gg/x\"")) assertEquals("https://discord.gg/ApKMYvJSjB", link(other))
+        assertEquals("https://discord.gg/ApKMYvJSjB", HubInfo.discordInvite(null))
     }
 
     @Test
@@ -430,6 +592,8 @@ class HubDataTest {
         assertEquals("CPU + RAM, 4 cores, 8 GB", a.renting[0].let { Describe.rentalWhat(it.kind, it.purpose, it.spec) })
         assertEquals("you stopped it", Describe.whyEnded(mine.state, mine.endReason, Describe.Role.RENTER))
         assertEquals("the renter stopped it", Describe.whyEnded(mine.state, mine.endReason, Describe.Role.HOST))
+        assertEquals("your stop timer ended it", Describe.whyEnded("ended", "stop_timer", Describe.Role.RENTER))
+        assertEquals("the renter's stop timer ended it", Describe.whyEnded("ended", "stop_timer", Describe.Role.HOST))
         assertEquals("stopped when Cash credits were removed", Describe.whyEnded("ended", "cash_removed"))
         assertEquals("you ran out of credits", Describe.whyEnded("out_of_credit", null, Describe.Role.RENTER))
         assertEquals("your computer went offline", Describe.whyEnded("ended", "host_lost", Describe.Role.HOST))

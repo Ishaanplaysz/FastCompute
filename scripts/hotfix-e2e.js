@@ -33,7 +33,8 @@ const VERSION = /V([\d.]+)\.exe$/.exec(SETUP)[1];
 const realArg = process.argv.indexOf('--real');
 const REAL = realArg > 0 && process.argv[realArg + 1] ? path.resolve(process.argv[realArg + 1]) : null;
 const TAMPER = process.argv.includes('--tamper');
-// Resolve short %TEMP% paths to match the long paths Windows reports for running processes.
+// %TEMP% can be an 8.3 short path (C:\Users\LONGNA~1\...) while Windows names running programs by their long path
+// (C:\Users\longname\...): the test folder is the long one, so the test copy's processes can be found.
 const TMP = os.tmpdir();
 const LONG_TMP = fs.realpathSync.native(TMP);
 const BASE = path.join(LONG_TMP, 'fc-hotfix-test');
@@ -386,7 +387,9 @@ async function tamperRun(env) {
 async function main() {
   if ((await stopTestProcesses('left from an earlier run')).length) throw new Error(`a test copy still runs from ${BASE}`);
   fs.rmSync(BASE, { recursive: true, force: true });
-  fs.mkdirSync(DATA, { recursive: true });
+  // Hotfixes run on returning profiles; the first-run picker has its own smoke test.
+  fs.mkdirSync(path.join(DATA, 'profiles', 'default'), { recursive: true });
+  fs.writeFileSync(path.join(DATA, 'profiles', 'default', 'settings.json'), '{}');
 
   const hadKey = spawnSync('reg.exe', ['query', KEY], { stdio: 'ignore' }).status === 0;
   if (hadKey) spawnSync('reg.exe', ['export', KEY, REG_BACKUP, '/y'], { stdio: 'ignore' });

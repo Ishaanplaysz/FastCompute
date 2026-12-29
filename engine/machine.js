@@ -8,12 +8,17 @@ const path = require('node:path');
 const { powershell } = require('./winutil');
 
 // Asks QEMU itself whether the Windows hypervisor works (the Windows feature flag alone is misleading).
-async function probeAccel() {
+// With `waitMs`: null if there is no answer by then. The check goes on, so ask again without it for the answer.
+async function probeAccel(waitMs = 0) {
+  let timer;
   try {
     const { resolveAccel } = require('./vm/qemu');
-    return (await resolveAccel('auto')) === 'whpx' ? 'whpx' : 'tcg';
+    const late = waitMs ? [new Promise((resolve) => { timer = setTimeout(resolve, waitMs, null); })] : [];
+    return await Promise.race([resolveAccel('auto'), ...late]);
   } catch {
     return 'tcg';
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -51,6 +56,11 @@ function windowsVersion() {
     .then((outs) => parseWindowsVersion(outs.join('\n')), () => ({}));
 }
 
+function diskFreeGb(dir) {
+  const { bavail, bsize } = fs.statfsSync(dir);
+  return Math.floor((bavail * bsize) / 2 ** 30);
+}
+
 async function detectMachine({ dataDir }) {
   const windows = windowsVersion(); // read while the slower checks below run
   const cpus = os.cpus();
@@ -58,6 +68,7 @@ async function detectMachine({ dataDir }) {
     cpuModel: (cpus[0]?.model || 'CPU').replace(/\s+/g, ' ').trim(),
     cores: cpus.length,
     ramGb: Math.round(os.totalmem() / 2 ** 30),
+    ramType: null,
     gpuName: null,
     gpuSupported: false,
     accel: 'tcg',
@@ -67,23 +78,27 @@ async function detectMachine({ dataDir }) {
     win11Pro: false,      // Windows 11 Pro or above (see isWin11Pro)
   };
   try {
-    const s = fs.statfsSync(dataDir);
-    info.diskFreeGb = Math.floor((s.bavail * s.bsize) / 2 ** 30);
+    info.diskFreeGb = diskFreeGb(dataDir);
   } catch {
     // unknown
   }
   try {
     const out = await powershell(
       "$g = Get-CimInstance Win32_VideoController | Where-Object { $_.Name -notmatch 'Basic|Remote|Virtual|Meta|Parsec' } | Select-Object -First 1 -ExpandProperty Name;" +
-      "Write-Output (@{ gpu = $g } | ConvertTo-Json -Compress)",
+      "$ram = @(Get-CimInstance Win32_PhysicalMemory -ErrorAction SilentlyContinue | Select-Object -ExpandProperty SMBIOSMemoryType);" +
+      "Write-Output (@{ gpu = $g; ram = $ram } | ConvertTo-Json -Compress)",
     );
     const parsed = JSON.parse(out);
     info.gpuName = parsed.gpu || null;
     info.gpuSupported = !!parsed.gpu; // confirmed later by the WebGPU worker
+    // SMBIOS type 26 is DDR4, 30 is LPDDR4. Never publish module identifiers.
+    if (parsed.ram?.includes(26)) info.ramType = 'DDR4';
+    else if (parsed.ram?.includes(30)) info.ramType = 'LPDDR4';
+    else if (parsed.ram?.includes(34)) info.ramType = 'DDR5';
   } catch {
     // keep defaults
   }
-  info.accel = await probeAccel();
+  info.accel = await probeAccel(30_000); // null = still being checked (engine.js waits for the answer)
   Object.assign(info, await windows);
   info.win11Pro = isWin11Pro(info);
   return info;
@@ -129,4 +144,4 @@ async function pcCode({ root, extra = '' } = {}) {
   return crypto.createHash('sha256').update(`fastcompute-pc-v1:${id}${extra ? `:${extra}` : ''}`).digest('hex');
 }
 
-module.exports = { detectMachine, pcCode, parseWindowsVersion, isWin11Pro, windowsVersion };
+module.exports = { detectMachine, probeAccel, diskFreeGb, pcCode, parseWindowsVersion, isWin11Pro, windowsVersion };

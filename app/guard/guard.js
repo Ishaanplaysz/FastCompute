@@ -11,6 +11,15 @@ const check = require('./check');
 const manifest = require('./manifest.json');
 
 const INSTALL_DIR = path.dirname(process.execPath);
+// Only the sealed candidate manifest selects this mode. Set the data root before
+// the lock, Electron, the local hub or the engine can open a regular profile.
+if (manifest.candidate) {
+  process.env.LOCALAPPDATA = path.join(process.env.LOCALAPPDATA || app.getPath('appData'), 'FastCompute-Candidates', manifest.candidate.id);
+  process.env.FASTCOMPUTE_ROOT = path.join(process.env.LOCALAPPDATA, 'FastCompute');
+  process.env.FASTCOMPUTE_PREPARE_IMAGES = '0';
+  delete process.env.FASTCOMPUTE_HUB;
+  delete process.env.FASTCOMPUTE_DOWNLOADS;
+}
 const DATA_ROOT = path.join(process.env.LOCALAPPDATA || app.getPath('appData'), 'FastCompute');
 const LOG_FILE = path.join(DATA_ROOT, 'logs', 'tamper-lock.log');
 const BACKGROUND_FIRST_MS = 20_000;
@@ -30,6 +39,21 @@ function log(line) {
 
 const guard = check.createGuard({ installDir: INSTALL_DIR, manifest, dataDir: path.join(DATA_ROOT, 'hotfix'), log });
 const fileOf = (rel) => path.join(INSTALL_DIR, ...rel.split('/'));
+
+// No windows, profile startup, updates or hub in the uninstaller process.
+if (process.argv.includes('--fc-uninstall')) {
+  let code = 1;
+  try {
+    if (process.argv.length !== 2 || !manifest.uninstallMutex) throw new Error('Invalid uninstall request');
+    guard.installHook((problems) => console.error(check.describe(problems)));
+    const helper = require(path.join(guard.appDir, 'app', 'main', 'uninstall-data.js'));
+    code = helper.uninstall({ install: INSTALL_DIR, root: DATA_ROOT, manifest });
+  } catch (err) {
+    console.error(`Could not run uninstall cleanup: ${err.message}`);
+  }
+  app.exit(code);
+  return;
+}
 
 // ------------------------------------------------------------------ self-test (the installer build runs it)
 
@@ -98,6 +122,8 @@ guard.installHook((problems) => tampered(problems, 'main'));
 // For app/main/main.js (the engine and the local hub start through child.js) and app/main/protocol.js (every file a
 // window gets is checked first).
 globalThis.__fcGuard = Object.freeze({
+  candidate: manifest.candidate,
+  gpuPv: !!check.gpuPvBuild(manifest),
   childModule: path.join(__dirname, 'child.js'),
   childArgs: (entry, args = []) => ['--fc-entry', entry, ...args],
   exitCode: check.TAMPER_EXIT,

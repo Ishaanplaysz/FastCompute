@@ -1,0 +1,29 @@
+#!/bin/sh
+# GPU image copy of guest-ubuntu/fc-swap: only the way the swap disk is found differs (fc-find-disk).
+# FastCompute encrypted swap (a new random key on every boot): fc-swap start | stop
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+case "${1:-}" in
+start)
+	dev=$(/usr/local/libexec/fc-find-disk fcswap 2 5) || { echo "fc-swap: no swap disk"; exit 0; }
+	# Found by its place only (Hyper-V): never write over a disk that holds something, for example a data disk.
+	case "$dev" in
+	/dev/sd*)
+		if blkid -p "$dev" >/dev/null 2>&1; then echo "fc-swap: $dev is not empty; refusing to use it" >&2; exit 1; fi
+		;;
+	esac
+	modprobe -q dm_crypt 2>/dev/null || true
+	cryptsetup open --type plain --batch-mode --cipher aes-xts-plain64 --key-size 512 \
+		--key-file /dev/urandom --keyfile-size 64 "$dev" fcswap &&
+		mkswap /dev/mapper/fcswap >/dev/null &&
+		swapon /dev/mapper/fcswap
+	;;
+stop)
+	swapoff /dev/mapper/fcswap 2>/dev/null
+	cryptsetup close fcswap 2>/dev/null
+	exit 0
+	;;
+*)
+	echo "usage: fc-swap start|stop" >&2
+	exit 1
+	;;
+esac

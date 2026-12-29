@@ -19,7 +19,8 @@ const { startHub } = require(path.join(ROOT, 'hub-local', 'server.js'));
 const [OLD_SETUP, NEW_SETUP] = process.argv.slice(2);
 const OLD_VERSION = /V([\d.]+)\.exe$/.exec(OLD_SETUP)[1];
 const NEW_VERSION = /V([\d.]+)\.exe$/.exec(NEW_SETUP)[1];
-// Resolve short %TEMP% paths to match the long paths Windows reports for running processes.
+// %TEMP% can be an 8.3 short path (C:\Users\LONGNA~1\...) while Windows names running programs by their long path
+// (C:\Users\longname\...): the test folder is the long one, so the test copy's processes can be found.
 const TMP = os.tmpdir();
 const LONG_TMP = fs.realpathSync.native(TMP);
 const BASE = path.join(LONG_TMP, 'fc-update-test');
@@ -188,7 +189,10 @@ async function main() {
   if ((await stopTestProcesses('left from an earlier run')).length) throw new Error(`a test copy still runs from ${BASE}`);
   fs.rmSync(APP, { recursive: true, force: true });
   fs.rmSync(LAD, { recursive: true, force: true });
-  fs.mkdirSync(path.join(LAD, 'FastCompute'), { recursive: true });
+  // Model an existing user upgrading, not a new install waiting at the folder picker.
+  const profile = path.join(LAD, 'FastCompute', 'profiles', 'default');
+  fs.mkdirSync(profile, { recursive: true });
+  fs.writeFileSync(path.join(profile, 'settings.json'), '{}');
 
   // The real install's registration (the test copy has the same AppId).
   const hadKey = spawnSync('reg.exe', ['query', KEY], { stdio: 'ignore' }).status === 0;

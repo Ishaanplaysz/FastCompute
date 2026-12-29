@@ -58,6 +58,7 @@ const REMOTE_TEXT = {
   BAD_REQUEST: 'The storage host rejected the request.',
   BAD_OP: 'The storage host runs an older FastCompute.',
   GONE: 'This storage rental has ended.',
+  NO_FILES: 'This storage gives a rented PC more space, so it keeps no files.',
   IO: 'The storage host could not use its disk.',
 };
 

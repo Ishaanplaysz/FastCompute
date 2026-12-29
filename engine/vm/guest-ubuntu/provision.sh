@@ -1,8 +1,8 @@
 #!/bin/sh
-# FastCompute Ubuntu desktop image provisioning: Ubuntu 24.04 (fc-ubuntu-v4), 26.04 (fc-ubuntu2604-v2) and 26.10
-# (fc-ubuntu2610-v2). The file "fc-variant" on the build disk says which ("ubuntu2604 newlook"). Every version gets
+# FastCompute Ubuntu desktop image provisioning: Ubuntu 26.04 (fc-ubuntu2604-v4) and 26.10
+# (fc-ubuntu2610-v4). The file "fc-variant" on the build disk says which ("ubuntu2604 newlook"). Every version gets
 # Ubuntu's own look (Yaru, the Ubuntu font and wallpaper, a top bar and a dock on the left).
-# V0.0.2.1: the same script makes the Ubuntu Servers (fc-ubuntu-srv-v1, fc-ubuntu2604-srv-v1, fc-ubuntu2610-srv-v1;
+# V0.0.2.1: the same script makes the Ubuntu Servers (fc-ubuntu2604-srv-v1, fc-ubuntu2610-srv-v1;
 # fc-variant "ubuntu2604 server"): everything except the desktop, Firefox and the private screen.
 # Runs once as root inside the builder VM: cloud-init (NoCloud) runs it as user-data. The other files are on the
 # same "cidata" disk; fc-unlock, fc-lock, fc-setpass, fc-seed-apply, sshd_config, proxy.sh and sudoers-fc are shared
@@ -195,7 +195,8 @@ done
 if apt-cache show fonts-ubuntu >/dev/null 2>&1; then LOOK="$LOOK fonts-ubuntu"
 elif apt-cache show fonts-ubuntu-classic >/dev/null 2>&1; then LOOK="$LOOK fonts-ubuntu-classic"; fi
 apt_try $APT install --no-install-recommends xfce4-session xfwm4 xfce4-panel xfdesktop4 xfdesktop4-data xfce4-settings xfconf \
-	thunar xfce4-terminal xfce4-notifyd xfce4-appfinder mousepad ristretto exo-utils \
+	thunar xfce4-terminal xfce4-notifyd xfce4-appfinder mousepad ristretto exo-utils gdebi \
+	pulseaudio pulseaudio-utils libopus0 \
 	tigervnc-standalone-server elementary-xfce-icon-theme adwaita-icon-theme \
 	fonts-dejavu-core fonts-liberation2 xfonts-base fontconfig at-spi2-core $LOOK
 # Open web links in Firefox and terminals in xfce4-terminal without asking.
@@ -541,7 +542,7 @@ echo 'fc:*' | chpasswd -e
 modprobe dm_crypt
 if [ "$SERVER" = 1 ]; then
 	# A Server has no desktop at all.
-	for c in Xvnc startxfce4 firefox fc-desktop; do
+	for c in Xvnc startxfce4 firefox fc-desktop gdebi-gtk; do
 		if command -v "$c" >/dev/null; then echo "Ubuntu Server must have no desktop, but $c is there"; exit 1; fi
 	done
 else
@@ -549,6 +550,10 @@ command -v Xvnc >/dev/null
 command -v startxfce4 >/dev/null
 command -v firefox >/dev/null
 command -v exo-open >/dev/null
+command -v gdebi-gtk >/dev/null || { WHY="GDebi Package Installer is missing"; exit 1; }
+command -v pactl >/dev/null && command -v parec >/dev/null && pulseaudio --dump-modules | grep -q module-pipe-source \
+	|| { WHY="PulseAudio desktop tools are missing"; exit 1; }
+python3 -I -c 'import ctypes; ctypes.CDLL("libopus.so.0")' || { WHY="Opus is missing"; exit 1; }
 [ -s /etc/xdg/xfce4/xfconf/xfce-perchannel-xml/xfce4-panel.xml ]
 fi
 

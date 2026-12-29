@@ -7,7 +7,7 @@ const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const { HubDb } = require('../hub-local/db');
 
-const NEW_ADS_APP = { 'x-fastcompute-version': '0.0.2.1' };
+const NEW_ADS_APP = { 'x-fastcompute-version': require('../package.json').version };
 let db;
 
 const pcCode = (name) => crypto.createHash('sha256').update(`ad-bots-pc:${name}`).digest('hex');

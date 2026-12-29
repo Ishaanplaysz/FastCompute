@@ -1,13 +1,24 @@
 'use strict';
+process.env.FASTCOMPUTE_PREPARE_IMAGES = '0'; // Only build the system this test actually rents.
 // "Build your PC" check with a REAL mini-PC: a local hub plus two engines. alice shares her PC, bob rents the Ubuntu
 // desktop, his app opens its screen through SSH inside the encrypted tunnel, and a screenshot is taken over the
 // same private address the app's desktop window uses (VNC/RFB). Also checks the PC's internet goes through bob.
-//   node scripts/dev.mjs node scripts/desktop-smoke.js [--os ubuntu|ubuntu2604|ubuntu2610] [--out <folder for the screenshot>] [--keep]
+//   node scripts/dev.mjs node scripts/desktop-smoke.js [--os ubuntu2604|ubuntu2610] [--full] [--out <screenshot folder>] [--keep]
+// --full needs the corresponding built ISO desktop in FASTCOMPUTE_IMAGES. Running this script with Electron
+// also tests Fast view, reconnect and noVNC clipboard transfer without reading or writing the local clipboard.
 // Also checks the rented PC's login: username fc, a new password, and sudo takes it (only it).
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const zlib = require('node:zlib');
+if (process.versions.electron) {
+  require('node:module')._initPaths();
+  const { app, protocol } = require('electron');
+  const { registerSchemes } = require('../app/main/protocol');
+  app.setPath('userData', path.join(process.env.LOCALAPPDATA, 'FastCompute', 'test', 'desktop-viewer-profile'));
+  app.on('window-all-closed', () => {});
+  registerSchemes(protocol);
+}
 const WebSocket = require('ws');
 const { startHub } = require('../hub-local/server');
 const { Engine } = require('../engine/engine');
@@ -20,11 +31,13 @@ const HOST = require('../engine/legal').load().hostVersion; // the host promise 
 const KEEP = process.argv.includes('--keep');
 const outArg = process.argv.indexOf('--out');
 const OUT = outArg > 0 ? path.resolve(process.argv[outArg + 1]) : process.cwd();
-// --os ubuntu (24.04, default) | ubuntu2604 (26.04) | ubuntu2610 (26.10)
+// --os ubuntu2604 (26.04, default) | ubuntu2610 (26.10)
 const osArg = process.argv.indexOf('--os');
-const OS = osArg > 0 ? process.argv[osArg + 1] : 'ubuntu';
-const OS_NAME = { ubuntu: '24.04', ubuntu2604: '26.04', ubuntu2610: '26.10' }[OS];
+const OS = osArg > 0 ? process.argv[osArg + 1] : 'ubuntu2604';
+const OS_NAME = { ubuntu2604: '26.04', ubuntu2610: '26.10' }[OS];
 if (!OS_NAME) throw new Error(`unknown --os ${OS}`);
+const FULL = process.argv.includes('--full');
+const RAM = FULL ? 4 : 3;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const t0 = Date.now();
 const stamp = () => `${((Date.now() - t0) / 1000).toFixed(1)}s`;
@@ -163,7 +176,87 @@ function png(width, height, bgrx) {
     chunk('IDAT', zlib.deflateSync(rows, { level: 6 })), chunk('IEND', Buffer.alloc(0))]);
 }
 
+async function checkViewer(engine, rentalId, screen) {
+  const { app, BrowserWindow, protocol, net } = require('electron');
+  const { handleProtocol, setUiPermissions } = require('../app/main/protocol');
+  await app.whenReady();
+  handleProtocol(protocol, net);
+  const viewer = new BrowserWindow({
+    show: false, useContentSize: true, width: 1280, height: 800,
+    webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false },
+  });
+  setUiPermissions(viewer.webContents.session, () => null);
+  const js = (code) => viewer.webContents.executeJavaScript(code);
+  try {
+    await viewer.loadURL('fc://app/desktop.html');
+    await waitFor(() => js('!!window.fcDesktop?.connect'), 15000, 'the viewer module');
+    async function connect(address, fast) {
+      await js(`window.connection = null;
+        window.fcDesktop.connect(${JSON.stringify(address.url)}, e => {
+          if (e.type === 'clipboard') window.received = e.text;
+          else window.connection = e.type;
+          if (e.type === 'connected' && ${fast}) window.fcDesktop.setFastView(true);
+        }, ${address.fastInput})`);
+      await waitFor(() => js(`window.connection === 'connected'`), 15000, 'the private viewer');
+    }
+    async function size(w, h) {
+      await waitFor(() => js(`(() => {
+        const canvas = document.querySelector('#screen canvas');
+        return canvas?.width === ${w} && canvas.height === ${h} &&
+          canvas.clientWidth === innerWidth && canvas.clientHeight === innerHeight;
+      })()`), 15000, `the remote ${w}x${h} screen filling the local window`);
+    }
+    await connect(screen, false);
+    await size(1280, 800);
+    await js('window.fcDesktop.setFastView(true)');
+    await size(1152, 720);
+    await js('window.fcDesktop.setFastView(false)');
+    await size(1280, 800);
+    await js('window.fcDesktop.disconnect()');
+    await engine.call('desktop.close', { rentalId });
+    const reopened = await engine.call('desktop.open', { rentalId, width: 1280, height: 800 });
+    if (reopened.desktopId === screen.desktopId || reopened.url === screen.url) throw new Error('screen address reused');
+    await connect(reopened, true);
+    await size(1152, 720);
+    await js('window.fcDesktop.setFastView(false)');
+    await size(1280, 800);
+    // Test the clipboard an actual app sees, including the GNOME bridge, not just the outer Xvnc screen.
+    const display = FULL ? `export XDG_RUNTIME_DIR=/run/user/$(id -u)
+export DISPLAY=$(systemctl --user show-environment | sed -n 's/^DISPLAY=//p')
+export XAUTHORITY=$(systemctl --user show-environment | sed -n 's/^XAUTHORITY=//p')` : 'export DISPLAY=:1';
+    const gtk = `${display}
+GDK_BACKEND=x11 timeout 15 python3 - <<'PY'
+import gi
+gi.require_version('Gtk', '3.0')
+from gi.repository import Gtk, Gdk, GLib
+clip = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+`;
+    await sleep(1000);
+    if (!await js(`window.fcDesktop.sendClipboard('From the viewer')`)) throw new Error('viewer refused plain text');
+    const answer = await execIn(engine, rentalId, `${gtk}
+def exchange():
+    if clip.wait_for_text() != 'From the viewer':
+        return True
+    print('received')
+    clip.set_text('From Ubuntu', -1)
+    GLib.timeout_add_seconds(4, Gtk.main_quit)
+    return False
+GLib.timeout_add(300, exchange)
+Gtk.main()
+PY`);
+    if (!answer.includes('received')) throw new Error(`Ubuntu did not receive the text. ${answer.slice(-300)}`);
+    await waitFor(() => js(`window.received === 'From Ubuntu'`), 10000, 'text from Ubuntu');
+    await js('window.fcDesktop.disconnect()');
+  } finally {
+    viewer.destroy();
+  }
+}
+
 async function main() {
+  if (FULL) {
+    const image = require('../engine/vm/ubuntu-image').systemFor(OS, 'desktop', { ramGb: RAM });
+    if (!image?.real || !image.ready()) throw new Error(`Build the full Ubuntu ${OS_NAME} test image first.`);
+  }
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'fc-desktop-'));
   const hub = await startHub({ port: 0, dataDir: null });
   const engines = [];
@@ -195,16 +288,17 @@ async function main() {
     await bob.signInDev('bob', AGREE);
 
     step('alice shares her PC (the Ubuntu desktop gets ready in the background)');
-    await alice.call('sharing.update', { kind: 'minipc', enabled: true, agreeHost: HOST, cores: 2, ramGb: 3, diskGb: 4 });
+    await alice.call('sharing.update', { kind: 'minipc', enabled: true, agreeHost: HOST, cores: 2, ramGb: RAM, diskGb: 4 });
     await waitFor(() => alice.hostRole.ready('minipc'), 20 * 60000, 'alice ready to host');
     const offer = await waitFor(async () => {
       bob.syncNow();
-      return (await bob.call('market.list', { kind: 'minipc' }))[0];
+      const pc = (await bob.call('market.list', { kind: 'minipc' }))[0];
+      return !FULL || pc?.realDesktops?.[OS]?.state === 'ready' ? pc : null;
     }, 30000, 'an offer');
     await assertRejects(bob.call('rent.minipc', { agreeRules: RULES, offerId: offer.offerId, cores: 1, ramGb: 1, diskGb: 2, os: OS }), /at least 2 GB/, 'Ubuntu with 1 GB');
 
     step(`bob rents the Ubuntu ${OS_NAME} desktop (${OS})`);
-    const { rentalId } = await bob.call('rent.minipc', { agreeRules: RULES, offerId: offer.offerId, cores: 2, ramGb: 3, diskGb: 2, backup: false, os: OS });
+    const { rentalId } = await bob.call('rent.minipc', { agreeRules: RULES, offerId: offer.offerId, cores: 2, ramGb: RAM, diskGb: 2, backup: false, os: OS, edition: 'desktop' });
     let last = '';
     await waitFor(() => {
       const r = bob.state().rentals.find((x) => x.id === rentalId);
@@ -217,6 +311,7 @@ async function main() {
       return r?.state === 'active';
     }, 45 * 60000, 'the Ubuntu PC to be ready');
     if (bob.state().rentals.find((x) => x.id === rentalId).os !== OS) throw new Error(`the rental should say os ${OS}`);
+    if (alice.hostRole.vms.get(rentalId)?.image !== (FULL ? `${OS}-desktop` : OS)) throw new Error('wrong desktop image');
 
     step('the login: username fc and a new password; sudo takes it (and only it)');
     const login = await bob.call('rental.login', { rentalId });
@@ -232,6 +327,10 @@ async function main() {
     if (!/^0\s*$/m.test(sudoOk) || !/rc=0/.test(sudoOk)) throw new Error('sudo did not take the password');
     if (/rc=0/.test(sudoBad)) throw new Error('sudo took a wrong password');
     if (/rc=0/.test(sudoNone)) throw new Error('sudo worked without a password');
+
+    step('GDebi is ready to open local packages on the desktop');
+    const gdebi = await execIn(bob, rentalId, "command -v gdebi-gtk && dpkg-query -W -f='${Status}' gdebi");
+    if (!gdebi.trim().endsWith('install ok installed')) throw new Error(`GDebi missing: ${gdebi}`);
 
     step('inside the Ubuntu PC: what it is, and its internet comes from bob');
     let out = '';
@@ -275,7 +374,52 @@ async function main() {
       console.log(why.split(/\r?\n/).map((l) => `    | ${l}`).join('\n'));
       throw new Error(colors.size < 20 ? 'the desktop looks empty' : 'the desktop has no top bar');
     }
+    step('cancel and retry a multi-chunk file above the old 16 MiB limit, then copy it back');
+    const files = (action, params) => bob.call('desktop.files', { rentalId, desktopId: screen.desktopId, action, ...params });
+    const name = 'Test picture.bin';
+    const chunk = 1024 * 1024;
+    const data = require('node:crypto').randomBytes(17 * chunk + 37);
+    const params = { name, size: data.length };
+    const bytes = (offset, length) => Uint8Array.from(data.subarray(offset, offset + length)).buffer;
+    const send = () => files('send', { ...params, data: bytes(0, chunk) });
+    const cancelled = await send();
+    if (!cancelled.transferId || cancelled.offset !== chunk) throw new Error('expected a partial upload');
+    await files('cancel', { transferId: cancelled.transferId });
+    await assertRejects(files('next', cancelled), /stopped/, 'continuing a cancelled transfer');
+    if ((await files('list')).files.some((f) => f.name === name)) throw new Error('cancel published a partial file');
+    async function finish(result, upload) {
+      // Both Send and Save finish their first chunk before asking for the next one.
+      let offset = chunk;
+      if (!result.transferId || result.offset !== offset) throw new Error('wrong initial transfer step');
+      while (result.transferId) {
+        const { transferId, length } = result;
+        if (result.offset !== offset || length !== Math.min(chunk, data.length - offset) || length <= 0) {
+          throw new Error(`wrong transfer step at ${offset}`);
+        }
+        result = await files('next', { transferId, offset, data: upload ? bytes(offset, length) : undefined });
+        offset += length;
+      }
+      if (offset !== data.length) throw new Error('transfer stopped early');
+      return result;
+    }
+    if (!(await finish(await send(), true)).sent) throw new Error('upload did not finish');
+    await assertRejects(send(), /already in Ubuntu/, 'overwriting a guest file');
+    const listing = await files('list');
+    if (!listing.files.some((f) => f.name === name && f.size === data.length)) throw new Error('file not listed in Ubuntu');
+    const dest = path.join(root, name);
+    bob.bridge.pickSaveFile = async (opts) => {
+      if (opts.defaultPath !== name) throw new Error('wrong suggested name');
+      return dest;
+    };
+    const result = await finish(await files('save', params), false);
+    if (!result.saved || !data.equals(fs.readFileSync(dest))) throw new Error('the saved file is different');
+    await assertRejects(files('save', params), /already exists/, 'overwriting a local file');
+    if (process.versions.electron) {
+      step('resize, restore, reconnect, and exchange text with an Ubuntu app through noVNC');
+      await checkViewer(bob, rentalId, screen);
+    }
     await bob.call('desktop.close', { rentalId });
+    await assertRejects(files('list'), /Open the desktop again/, 'using a closed desktop');
 
     step('bob stops renting; alice deletes the PC');
     await bob.call('rental.end', { rentalId });
@@ -314,7 +458,8 @@ async function assertRejects(promise, pattern, what) {
   throw new Error(`${what} should not work`);
 }
 
-main().then(() => process.exit(0), (e) => {
+const exit = (code) => process.versions.electron ? require('electron').app.exit(code) : process.exit(code);
+main().then(() => exit(0), (e) => {
   console.error(`FAILED at ${stamp()}: ${e.stack || e.message}`);
-  process.exit(1);
+  exit(1);
 });

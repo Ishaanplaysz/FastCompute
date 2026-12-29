@@ -23,6 +23,10 @@ const CIPHER = 'aes-256-gcm';
 const KEM = 'ml-kem-768';
 const MAX_FRAME = 64 * 1024;
 const MAX_PAYLOAD = MAX_FRAME - 64;
+// A host TCP read can contain multiple SSH packets (including the desktop screen).
+// Allow a 32 KiB channel packet plus SSH overhead through authentication without
+// waiting for the rest of a 64 KiB burst. Keep bulk tunnels at their usual size.
+const SSH_REPLY_PAYLOAD = 33 * 1024;
 const MAX_HANDSHAKE = 8 * 1024;
 const TAG = 16;
 // The writer waits for the socket to drain only once this much is queued in it.
@@ -98,9 +102,10 @@ function nonceFor(counter) {
 }
 
 class SecureStream extends Duplex {
-  constructor(socket, { sendKey, recvKey, reader, peer, purpose, pq = false }) {
+  constructor(socket, { sendKey, recvKey, reader, peer, purpose, pq = false, maxPayload = MAX_PAYLOAD }) {
     super({ allowHalfOpen: true });
     this.socket = socket;
+    this.maxPayload = maxPayload;
     this.sendKey = sendKey;
     this.recvKey = recvKey;
     this.sendCounter = 0n;
@@ -173,7 +178,7 @@ class SecureStream extends Duplex {
     return Buffer.concat(parts, 4 + len);
   }
 
-  // Seals the buffers into frames of up to MAX_PAYLOAD bytes and hands them to the socket.
+  // Seals the buffers into frames and hands them to the socket.
   // Backpressure: the write completes on the next tick while the socket holds at most
   // SEND_BUFFER bytes, otherwise once the socket has drained.
   send(bufs, callback) {
@@ -182,11 +187,11 @@ class SecureStream extends Duplex {
       let size = 0;
       for (let b of bufs) {
         while (b.length) {
-          const n = Math.min(b.length, MAX_PAYLOAD - size);
+          const n = Math.min(b.length, this.maxPayload - size);
           pieces.push(n === b.length ? b : b.subarray(0, n));
           size += n;
           b = b.subarray(n);
-          if (size === MAX_PAYLOAD) {
+          if (size === this.maxPayload) {
             this.socket.write(this.seal(0, pieces));
             pieces = [];
             size = 0;
@@ -447,6 +452,7 @@ async function acceptHandshake(socket, { identity, authorize, timeoutMs = 60000,
   reader.limit = MAX_FRAME + 64;
   return new SecureStream(socket, {
     sendKey: keys.r2i, recvKey: keys.i2r, reader, peer: hello.id, purpose: hello.purpose || {}, pq: !!pqSecret,
+    maxPayload: hello.purpose?.kind === 'ssh' ? SSH_REPLY_PAYLOAD : MAX_PAYLOAD,
   });
 }
 

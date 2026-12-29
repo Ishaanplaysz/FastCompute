@@ -1,7 +1,7 @@
 'use strict';
 // My cart: the parts of a new computer (one PC = the brain, graphics cards, storage), their prices and Assemble.
-// Assemble: no PC -> "Add a PC first"; warnings -> "Your computer is a bit small"; then "Pick a system"
-// (Terminal / Alpine Linux / Ubuntu 24.04, 26.04 or 26.10 + Keep my files); for an Ubuntu "Desktop or Server?" (V0.0.2.1,
+// Assemble: no PC -> "Add a PC first"; GPUs -> explicit remote jobs choice; warnings -> "Your computer is a bit small"; then "Pick a system"
+// (Terminal / Alpine Linux / Ubuntu 26.04 or 26.10 + Keep my files); for an Ubuntu "Desktop or Server?" (V0.0.2.1,
 // on PCs that can make Ubuntu Server); then "Why are you renting this?" (V0.0.2.1, Skip is fine); then the FastCompute
 // rules; then cart.assemble.
 (function () {
@@ -12,6 +12,14 @@
   const obj = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {});
   const arr = (v) => (Array.isArray(v) ? v.filter((x) => x && typeof x === 'object') : []);
   const RENT_OFF = 'Update FastCompute to rent again.';
+  FC.gpuJobNote = 'These GPUs run short remote jobs only. They don’t give games or Linux apps a graphics card.';
+  FC.gpuBillingNote = `${FC.gpuJobNote} Each paid GPU is billed separately per minute of use.`;
+  const BACKUP_MOVES = `If the host leaves, the backup PC takes over and its own price counts. If it costs over ${FC.BACKUP.maxExtra}% more, we ask you first.`;
+  FC.gpuReplacement = (id) => ui.checkbox({
+    id, checked: true, label: 'Find a similar GPU if the host leaves',
+    sub: 'Closest match from the same brand first. Another brand only if no eligible match is available. The rate won’t go above the one you picked. '
+      + 'We keep looking for a closer match between jobs. Interrupted jobs won’t restart.',
+  });
 
   // state.cart, safe to read (older engines send none).
   FC.cartOf = function (s) {
@@ -26,6 +34,26 @@
     };
   };
 
+  // Check both prospective additions and saved carts. One host can offer several distinct cards.
+  FC.gpuCartReason = function (s, offer) {
+    const cards = FC.cartOf(s).items.filter((it) => it.kind === 'gpu');
+    if (offer) {
+      if (!offer.offerId) return 'Refresh the list to check this GPU.';
+      if (cards.some((it) => it.offerId === offer.offerId)) return 'Already in My cart. Remove it there to switch.';
+      cards.push(offer);
+    }
+    if (cards.length < 2) return '';
+    if (new Set(cards.map((it) => it.offerId)).size !== cards.length) return 'Remove the duplicate GPU from My cart.';
+    if (s.multiGpu === true) return '';
+    return offer ? 'One GPU per PC. Remove the other GPU in My cart first.' : 'One GPU per PC. Remove extra GPUs to assemble.';
+  };
+  const APPROVAL_BLOCK = 'This PC now needs host approval. Use Ask host on the Rent page to request it without a cart.';
+  function assembleBlock(s) {
+    if (s?.rentShareBlocked) return RENT_OFF;
+    const pc = FC.cartOf(s).items.find((it) => it.kind === 'pc');
+    return pc && offerOf(pc)?.requireApproval ? APPROVAL_BLOCK : FC.gpuCartReason(s);
+  }
+
   // The offer an item came from (the Rent page keeps the last list), for names and the most you can pick.
   const offerOf = (it) => (FC.offerById ? FC.offerById(it.offerId) : null);
   const hostText = (it) => {
@@ -33,24 +61,29 @@
     return (o && o.hostName) || it.hostName || it.host || '';
   };
 
-  // "Brain and memory" / "4 cores, 8 GB memory, 40 GB disk - from Host #30BB"
+  // "PC" / "4 cores, 8 GB RAM, 40 GB disk - from Host #30BB"
   FC.cartItemText = function (it) {
     const from = hostText(it) ? ` - from ${hostText(it)}` : '';
     if (it.kind === 'pc') {
-      return { title: 'Brain and memory', icon: 'cpu', spec: `${fmt.plural(num(it.cores), 'core', 'cores')}, ${num(it.ramGb)} GB memory, ${num(it.diskGb)} GB disk${from}` };
+      return { title: 'PC', icon: 'cpu', spec: `${fmt.plural(num(it.cores), 'core', 'cores')}, ${num(it.ramGb)} GB RAM, ${num(it.diskGb)} GB disk${from}` };
     }
     if (it.kind === 'gpu') {
-      const o = offerOf(it);
-      return { title: 'Graphics card', icon: 'gpu', spec: `${(o && o.gpuName) || 'A graphics card'}${from}` };
+      const title = it.gpuName || offerOf(it)?.gpuName || 'Graphics card';
+      return { title, icon: 'gpu', spec: `Remote GPU jobs${from} · ${priceText(it)}` };
     }
     const copies = arr(it.copies);
-    const detail = copies.length ? `${fmt.plural(copies.length, 'copy', 'copies')} · ${fmt.copies(copies)}` : 'Refresh price to see hosts and copies';
-    return { title: 'Storage', icon: 'storage', spec: `${num(it.gb)} GB · ${detail}` };
+    const space = it.use === 'os';
+    const detail = !copies.length ? 'Refresh price to see hosts and copies'
+      : space ? 'the folder extra-space on your PC' : `${fmt.plural(copies.length, 'copy', 'copies')} · ${fmt.copies(copies)}`;
+    return { title: space ? 'Extra space' : 'Storage', icon: 'storage', spec: `${num(it.gb)} GB · ${detail}` };
   };
 
-  const priceText = (it) => it.kind === 'storage'
-    ? (it.copies?.length ? fmt.storagePrice(it.oneTime) : 'Refresh price')
-    : `${fmt.price(it.perHour)} credits per hour`;
+  function priceText(it) {
+    if (it.free) return it.friendOnly ? 'Free · shared with you' : 'Free';
+    if (it.kind === 'storage') return it.copies?.length ? fmt.storagePrice(it.oneTime) : 'Refresh price';
+    if (it.kind === 'gpu') return `${fmt.price(num(it.perHour) / 60)} credits per GPU-minute`;
+    return `${FC.shortCredits(it.perHour)} credits per hour`;
+  }
 
   // ---------------------------------------------------------------- amounts
   const RAM_STEPS = [1, 2, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 256];
@@ -126,7 +159,7 @@
     t.signedOut = ui.empty({
       icon: 'user',
       title: 'Sign in to start',
-      text: 'Sign in to fill your cart and build a computer. New accounts get 200 free credits.',
+      text: `Sign in to fill your cart and build a computer. ${FC.welcomeGift}`,
       actions: [ui.button('Sign in', { kind: 'primary', onClick: () => FC.showRegisterPrompt() })],
     });
     panel.append(t.body, t.empty, t.signedOut);
@@ -140,7 +173,7 @@
     const fields = {};
     if (it.kind === 'pc') {
       fields.cores = amountField(`cart-${it.id}-cores`, 'Cores (the brain)');
-      fields.ramGb = amountField(`cart-${it.id}-ram`, 'Memory');
+      fields.ramGb = amountField(`cart-${it.id}-ram`, 'RAM');
       fields.diskGb = amountField(`cart-${it.id}-disk`, 'Disk');
     } else if (it.kind === 'storage') fields.gb = amountField(`cart-${it.id}-gb`, 'How much');
     for (const [key, f] of Object.entries(fields)) {
@@ -170,7 +203,7 @@
     }
     setText(x.title, words.title);
     setText(x.spec, words.spec);
-    x.remove.title = `Remove ${words.title.toLowerCase()} from your cart`;
+    x.remove.title = `Remove ${it.kind === 'storage' ? words.title.toLowerCase() : words.title} from your cart`;
     const o = offerOf(it);
     const cap = obj(o && o.cap);
     const f = x.fields;
@@ -218,16 +251,23 @@
     show(t.signedOut, !signedIn);
     show(t.empty, signedIn && !count);
     show(t.body, signedIn && count > 0);
-    // View only (hub v15): this version can't rent any more, so Assemble is off (the cart itself still works).
-    const locked = !!s.rentShareBlocked;
+    const reason = assembleBlock(s);
+    const locked = !!reason;
     if (locked || t.assemble.dataset.locked === 'true') {
       t.assemble.dataset.locked = String(locked);
       t.assemble.disabled = locked;
-      t.assemble.title = locked ? RENT_OFF : '';
+      t.assemble.title = reason;
     }
     if (!signedIn || !count) return;
     FC.syncList(t.list, cart.items, (it) => it.id, createItem, updateItem);
     const notes = cart.warnings.filter((w) => w.part !== 'pc' || !cart.items.some((it) => it.kind === 'pc'));
+    const blockedPart = reason === APPROVAL_BLOCK ? 'pc' : 'gpu';
+    if (reason && !s.rentShareBlocked && !notes.some((w) => w.part === blockedPart && w.level === 'block')) {
+      notes.unshift({ level: 'block', part: blockedPart, text: reason });
+    }
+    if (cart.items.some((it) => it.kind === 'gpu') && !notes.some((w) => w.part === 'gpu' && w.level === 'info')) {
+      notes.push({ level: 'info', part: 'gpu', text: FC.gpuBillingNote });
+    }
     const key = JSON.stringify(notes.map((w) => [w.level, w.text]));
     if (t.notes.dataset.key !== key) {
       t.notes.dataset.key = key;
@@ -235,10 +275,12 @@
     }
     show(t.notes, notes.length > 0);
     const storage = cart.items.filter((it) => it.kind === 'storage');
-    setText(t.perHour, `${fmt.price(cart.perHour)} credits per hour`);
+    const compute = cart.items.filter((it) => it.kind !== 'storage');
+    setText(t.perHour, compute.length && compute.every((it) => it.free) ? 'Free' : `${FC.shortCredits(cart.perHour)} credits per hour`);
     setText(t.backup, cart.withBackupPerHour > cart.perHour
-      ? `${fmt.price(cart.withBackupPerHour)} per hour with a confirmed backup (+25% on the PC)` : '');
-    setText(t.oneTime, storage.some((it) => !it.copies?.length) ? 'Refresh storage prices' : fmt.storagePrice(cart.oneTime));
+      ? `${FC.shortCredits(cart.withBackupPerHour)} credits per hour with ${FC.keepSafe}. ${BACKUP_MOVES}` : '');
+    setText(t.oneTime, storage.some((it) => !it.copies?.length) ? 'Refresh storage prices'
+      : storage.every((it) => it.free) ? 'Free' : fmt.storagePrice(cart.oneTime));
     show(t.oneTimeRow, storage.length > 0);
     const costs = cart.items.map((it) => [FC.cartItemText(it).title, priceText(it)]);
     const costKey = JSON.stringify(costs);
@@ -247,11 +289,11 @@
       t.costList.replaceChildren(...costs.map(([name, price]) => h('div', { class: 'cart-cost' },
         h('span', { class: 'cart-cost-name', text: name }), h('span', { class: 'cart-cost-num num', text: price }))));
     }
-    setText(t.balance, `You have ${fmt.credits(s.user.credits)} credits.`);
+    setText(t.balance, `You have ${fmt.credits(s.user.credits)} credits.${fmt.walletLeft(s.user)}`);
   }
 
   // ---------------------------------------------------------------- Assemble
-  // The small ones first (row 1), then the Ubuntu desktops (row 2). Every Ubuntu needs 2 GB of memory.
+  // Text-only systems first, then Ubuntu versions with an edition choice.
   const SYSTEMS = [
     {
       os: 'terminal', name: 'Terminal', icon: 'terminal', short: 'The fastest. Text only.',
@@ -264,19 +306,13 @@
       good: 'Good for coding and small programs.',
     },
     {
-      os: 'ubuntu', name: 'Ubuntu 24.04', icon: 'desktop', short: 'A desktop. Starts the fastest.',
-      what: 'A full desktop with windows and Firefox. Needs at least 2 GB of memory.',
-      start: 'It starts in about a minute.',
+      os: 'ubuntu2604', name: 'Ubuntu 26.04', icon: 'desktop', short: 'The newest, with long support.',
+      what: 'Choose Desktop for windows and Firefox, or Server for commands. It gets updates until 2031.',
       good: 'Good for browsing the web and apps with windows.',
     },
     {
-      os: 'ubuntu2604', name: 'Ubuntu 26.04', icon: 'desktop', short: 'The newest, with long support.',
-      what: 'A newer desktop with windows and Firefox. It gets updates until 2031. Needs at least 2 GB of memory.',
-      good: 'Good for a desktop that stays up to date for a long time.',
-    },
-    {
       os: 'ubuntu2610', name: 'Ubuntu 26.10', icon: 'desktop', short: 'The very newest.',
-      what: 'The very newest desktop with windows. It gets updates until about mid-2027. Needs at least 2 GB of memory.',
+      what: 'Choose Desktop or Server. This version gets updates until about mid-2027.',
       good: 'Good for trying the newest things.',
     },
   ];
@@ -289,13 +325,28 @@
     const d = FC.dialog({
       title: 'Add a PC first',
       className: 'dialog-small dialog-cart-nopc',
-      body: h('p', { class: 'dialog-text', text: 'Add a PC first. It is the brain of your computer.' }),
+      body: h('p', { class: 'dialog-text', text: 'A PC is the brain of your computer. Pick one on the Rent page.' }),
       actions: [
         { label: 'Close', kind: 'soft', value: false, id: 'assemble-nopc-close' },
         { label: 'Go to Rent', kind: 'primary', value: true, id: 'assemble-go-rent' },
       ],
     });
     if ((await d.closed) === true) goRentPcs();
+  }
+
+  function askGraphics() {
+    return FC.dialog({
+      title: 'No graphics card inside this PC',
+      className: 'dialog-small',
+      body: [
+        h('p', { class: 'dialog-text', text: "This PC can't put its graphics card inside your computer. Nothing was rented or charged. Take the graphics card out of your cart to rent the PC without it." }),
+        h('p', { class: 'dialog-note', text: FC.gpuJobNote }),
+      ],
+      actions: [
+        { label: 'Back to cart', kind: 'primary', autofocus: true, id: 'assemble-gpu-back' },
+        { label: 'Short remote jobs only', kind: 'soft', value: 'jobs', id: 'assemble-gpu-jobs' },
+      ],
+    }).closed;
   }
 
   // "Your computer is a bit small": 'build' | 'more' | undefined (closed).
@@ -316,15 +367,15 @@
     return d.closed;
   }
 
-  // "Pick a system": 5 big cards (a radio group: arrows move, click or Enter/Space picks). The box under them
+  // "Pick a system": 4 big cards (a radio group: arrows move, click or Enter/Space picks). The box under them
   // tells about the card under the mouse or with the keyboard focus (else the picked one).
   // Each Ubuntu needs a PC that has that Ubuntu ready or is getting it ready right now (desks from systemsOf:
-  // { ubuntu: { ready, soon, pct, state }, ubuntu2604: ..., ubuntu2610: ... }; soon = the renter watches it get ready,
+  // { ubuntu2604: { ready, soon, pct, state }, ubuntu2610: ... }; soon = the renter watches it get ready,
   // free until it starts). The desktop needs 2 GB of memory; V0.0.2.1: a Server (servers, same shape plus offered) needs
   // no desktop, so 1 GB is enough. Resolves { os, keepFiles } or null. prev: the last pick (after Back).
   function pickSystem(pc, desks, servers, prev, cart) {
     const bigEnough = num(pc.ramGb) >= 2;
-    let picked = 'terminal';
+    let picked = null;
     let showing = null;
     const cards = [];
     const infoName = h('div', { class: 'sys-info-name' });
@@ -341,27 +392,32 @@
     const blocked = (os) => FC.isDesktopOs(os) && !deskOk(os) && !serverOk(os);
     const startText = (sys) => {
       const d = deskFor(sys.os);
-      if (!FC.isDesktopOs(sys.os) || d.ready || !d.soon) return sys.start || '';
+      if (!FC.isDesktopOs(sys.os) || d.ready || !d.soon) return '';
       const pct = d.pct === null || d.pct === undefined ? '' : ` (${Math.floor(num(d.pct))}%)`;
       return `This PC is getting ${sys.name} ready${pct}. You can watch it start.`;
     };
-    const notReady = (sys) => (deskFor(sys.os).state === 'idle'
+    const notReady = (sys) => (deskFor(sys.os).fullOnly ? 'Change RAM to at least 4 GB in My cart for this desktop.'
+      : deskFor(sys.os).state === 'idle'
       ? `This PC gets ${sys.name} ready later. Pick another one for now.`
       : `This PC can't run ${sys.name} right now. Pick Alpine, or another PC.`);
     // Only the Server fits (1 GB of memory, or the desktop is not ready on this PC).
-    const serverOnly = (sys) => (bigEnough ? `This PC can run ${sys.name} Server now, but not the desktop.`
-      : `Your PC has ${num(pc.ramGb)} GB of memory, so only ${sys.name} Server fits. The desktop needs 2 GB.`);
+    const serverOnly = (sys) => (deskFor(sys.os).fullOnly ? `Only ${sys.name} Server fits. The full desktop needs 4 GB of RAM.`
+      : bigEnough ? `This PC can run ${sys.name} Server now, but not the desktop.`
+      : `Your PC has ${num(pc.ramGb)} GB of RAM, so only ${sys.name} Server fits. The desktop needs 2 GB.`);
     function paintInfo() {
       const sys = sysOf(showing || picked);
+      show(info, !!sys);
+      if (!sys) return;
       setText(infoName, sys.name);
-      setText(infoWhat, sys.what);
-      const start = startText(sys);
+      const onlyServer = FC.isDesktopOs(sys.os) && !deskOk(sys.os) && serverOk(sys.os);
+      setText(infoWhat, onlyServer ? 'Server opens a terminal for commands, without a desktop.' : sys.what);
+      const start = onlyServer ? '' : startText(sys);
       setText(infoStart, start);
       show(infoStart, !!start);
-      setText(infoGood, sys.good);
+      setText(infoGood, onlyServer ? '' : sys.good);
       let no = '';
-      if (blocked(sys.os)) no = bigEnough ? notReady(sys) : `Your PC has ${num(pc.ramGb)} GB of memory. Change it to 2 GB or more in My cart to pick Ubuntu.`;
-      else if (FC.isDesktopOs(sys.os) && !deskOk(sys.os)) no = serverOnly(sys);
+      if (blocked(sys.os)) no = bigEnough || deskFor(sys.os).fullOnly ? notReady(sys) : `Your PC has ${num(pc.ramGb)} GB of RAM. Change it to 2 GB or more in My cart to pick Ubuntu.`;
+      else if (onlyServer) no = serverOnly(sys);
       setText(infoNo, no);
       show(infoNo, !!no);
       info.dataset.os = sys.os;
@@ -369,10 +425,11 @@
     function pick(os) {
       if (blocked(os)) return;
       picked = os;
+      build.disabled = !picked;
       for (const c of cards) {
         const on = c.dataset.os === os;
         c.setAttribute('aria-checked', on ? 'true' : 'false');
-        c.tabIndex = on ? 0 : -1;
+        c.tabIndex = on || (!picked && c === cards[0]) ? 0 : -1;
       }
       paintInfo();
     }
@@ -384,9 +441,8 @@
       },
       h('span', { class: 'sys-icon', aria: { hidden: 'true' } }, FC.icon(sys.icon)),
       h('span', { class: 'sys-name', text: sys.name }),
-      h('span', { class: 'sys-short', text: off ? (bigEnough ? "Can't run on this PC now" : 'Needs 2 GB of memory') : sys.short }));
+      h('span', { class: 'sys-short', text: off ? (deskFor(sys.os).fullOnly ? 'Needs 4 GB of RAM' : bigEnough ? "Can't run on this PC now" : 'Needs 2 GB of RAM') : sys.short }));
       if (off) card.classList.add('is-off');
-      card.classList.add(FC.isDesktopOs(sys.os) ? 'sys-card-desk' : 'sys-card-small');
       card.addEventListener('click', () => pick(sys.os));
       card.addEventListener('mouseenter', () => { showing = sys.os; paintInfo(); });
       card.addEventListener('mouseleave', () => { showing = cards.includes(document.activeElement) ? document.activeElement.dataset.os : null; paintInfo(); });
@@ -404,35 +460,38 @@
       next.focus();
       pick(next.dataset.os);
     });
-    const hasStorage = cart.items.some((it) => it.kind === 'storage');
+    const hasStorage = cart.items.some((it) => it.kind === 'storage' && it.use !== 'os');
     const keep = ui.checkbox({
-      label: hasStorage ? 'Keep my files' : 'Keep a backup host',
-      sub: 'A confirmed backup costs 25% extra on the PC.' + (hasStorage
-        ? ' When you stop the PC, rented storage keeps renewing. Turn this off to stop it with the PC.' : ' It does not save your disk after you stop the PC.'),
+      label: pc.free ? 'Keep my files' : FC.keepSafe,
+      sub: (pc.free ? 'This free PC has no backup PC.' : FC.keepSafeText) + (hasStorage
+        ? ' When you stop the PC, your storage stays and renews every 30 days. Turn this off to stop it with the PC.'
+        : cart.items.some((it) => it.use === 'os') ? ' When you stop the PC, its disk and its extra space are gone.' : ' When you stop the PC, its disk is gone.'),
       id: 'assemble-keep-files',
       checked: prev ? !!prev.keepFiles : true,
     });
-    pick(prev && !blocked(prev.os) ? prev.os : 'terminal');
+    show(keep.el, !pc.free || hasStorage);
+    const limit = ui.computerLimit('assemble-limit', prev?.computerLimit);
+    show(limit.el, FC.state.hub.version >= 16 && cart.items.some((it) => it.kind !== 'storage' && !it.free));
+    const previous = prev && !blocked(prev.os) ? prev.os : null;
     const body = h('div', { class: 'sys-pick' },
-      h('p', { class: 'dialog-text', text: 'What should your computer run? You can see more about each one here.' }),
-      group, info, keep.el);
+      h('p', { class: 'dialog-text', text: 'Pick a system. For Ubuntu, choose Desktop or Server next.' }),
+      group, info, keep.el, limit.el);
     const d = FC.dialog({
       title: 'Pick a system',
       className: 'dialog-cart-system',
       body,
-      initialFocus: cards.find((c) => c.dataset.os === picked) || cards[0],
+      initialFocus: cards.find((c) => c.dataset.os === previous) || cards[0],
       actions: [
         { label: 'Back', kind: 'soft', value: false, id: 'assemble-back' },
-        { label: 'Build my computer', kind: 'primary', value: true, id: 'assemble-build' },
+        { label: 'Next', kind: 'primary', value: true, id: 'assemble-build', onClick: () => !!picked && limit.valid() },
       ],
     });
-    return d.closed.then((v) => (v === true ? { os: picked, keepFiles: keep.get() } : null));
+    const build = d.el.querySelector('#assemble-build');
+    pick(previous);
+    return d.closed.then((v) => (v === true ? { os: picked, keepFiles: keep.get(), computerLimit: limit.get() } : null));
   }
 
-  // ---------------------------------------------------------------- V0.0.2.1: Desktop or Server?
-  // Asked after an Ubuntu is picked, on PCs that can make Ubuntu Server (FC.serverOf offered). Two big choices: click
-  // one and it is picked. One that can't be used now is grey and says why. desk / server: FC.deskOf / FC.serverOf of
-  // that PC. Resolves 'desktop' | 'server', or null (Back or closed).
+  // Always ask for Ubuntu, even if only one edition is available. Back returns to the system picker.
   function askEdition({ os, ramGb, desk, server, real }) {
     const name = FC.osName(os);
     // The real Ubuntu Desktop (26.04, 26.10) when that PC has it ready and there is memory for it; else the light one.
@@ -447,14 +506,14 @@
       {
         value: 'desktop', icon: 'desktop', title: 'Desktop',
         text: full ? 'The full Ubuntu Desktop: windows, mouse and apps.' : hasReal ? 'Light desktop for now: windows, mouse and apps.'
-          : 'Windows, mouse and apps, like a normal computer. Needs more memory.',
-        off: num(ramGb) < 2 ? 'Needs 2 GB of memory' : !desk.ready && !desk.soon ? offText(desk) : '',
+          : 'Windows, mouse and apps, like a normal computer. Needs more RAM.',
+        off: desk.fullOnly && !full ? 'Needs 4 GB of RAM' : num(ramGb) < 2 ? 'Needs 2 GB of RAM' : !desk.ready && !desk.soon ? offText(desk) : '',
         soon: !desk.ready && desk.soon ? soonText(desk, `the ${name} desktop`) : '',
       },
       {
         value: 'server', icon: 'server', title: 'Server',
         text: 'No desktop, just the terminal. Light and fast.',
-        off: !server.ready && !server.soon ? offText(server) : '',
+        off: !server.offered ? 'This PC does not offer Server' : !server.ready && !server.soon ? offText(server) : '',
         soon: !server.ready && server.soon ? soonText(server, `${name} Server`) : '',
       },
     ];
@@ -462,7 +521,7 @@
     const notes = [];
     const cards = choices.map((c) => {
       const card = h('button', {
-        class: 'sys-card sys-card-small', type: 'button', id: `edition-${c.value}`,
+        class: 'sys-card', type: 'button', id: `edition-${c.value}`,
         data: { edition: c.value }, aria: { disabled: c.off ? 'true' : 'false' },
       },
       h('span', { class: 'sys-icon', aria: { hidden: 'true' } }, FC.icon(c.icon)),
@@ -475,9 +534,10 @@
       if (c.soon) notes.push(c.soon);
       return card;
     });
-    if (num(ramGb) < 2) notes.push(`Your PC has ${num(ramGb)} GB of memory. The desktop needs 2 GB or more.`);
-    else if (hasReal && !full) {
-      notes.push(real ? 'The full Ubuntu Desktop needs 4 GB of memory, so you get the light desktop.'
+    if (desk.fullOnly && !full) notes.push('Only the full desktop is ready here. It needs 4 GB of RAM.');
+    else if (num(ramGb) < 2) notes.push(`Your PC has ${num(ramGb)} GB of RAM. The desktop needs 2 GB or more.`);
+    else if (hasReal && !full && !choices[0].off) {
+      notes.push(real ? 'The full Ubuntu Desktop needs 4 GB of RAM, so you get the light desktop.'
         : 'This PC is still getting the full Ubuntu Desktop ready, so you get the light desktop for now.');
     }
     const body = h('div', { class: 'sys-pick', id: 'edition-pick' },
@@ -499,17 +559,18 @@
   // honest tip comes after some answers. Resolves 'ai' | 'gaming' | 'render' | 'general', or null (Skip).
   const REASONS = [
     { value: 'ai', icon: 'sparkle', title: 'AI training / AI use', text: 'Train or run AI models.',
-      tip: "Tip: PyTorch and CUDA can't use a rented graphics card yet. Your own GPU programs can." },
+      tip: ['This PC has no graphics card. AI will be slow.', 'Your rented graphics card runs short remote jobs only. PyTorch can’t use it.'] },
     { value: 'gaming', icon: 'mouse', title: 'Gaming', text: 'Play games.',
-      tip: "Games can't use a rented graphics card yet." },
+      tip: ['This PC has no graphics card. Most games will be too slow.', 'Your rented graphics card runs short remote jobs only. Games can’t use it.'] },
     { value: 'render', icon: 'play', title: 'Video / 3D render', text: 'Make videos or 3D pictures.',
-      tip: "Tip: video and 3D apps can't use a rented graphics card yet. More cores make them faster." },
-    { value: 'general', icon: 'box', title: 'General', text: 'Coding, the web, anything else.', tip: '' },
+      tip: ['This PC has no graphics card. Videos and 3D pictures take longer.', 'Your rented graphics card runs short remote jobs only. Video and 3D apps can’t use it.'] },
+    { value: 'general', icon: 'box', title: 'General', text: 'Coding, the web, anything else.', tip: [] },
   ];
-  function askUseReason() {
+  // jobs: a graphics card for remote jobs is rented too. (A PC with its own graphics card never asks this.)
+  function askUseReason(jobs = false) {
     let d = null;
     const cards = REASONS.map((r) => {
-      const card = h('button', { class: 'sys-card sys-card-small', type: 'button', id: `reason-${r.value}`, data: { reason: r.value } },
+      const card = h('button', { class: 'sys-card', type: 'button', id: `reason-${r.value}`, data: { reason: r.value } },
         h('span', { class: 'sys-icon', aria: { hidden: 'true' } }, FC.icon(r.icon)),
         h('span', { class: 'sys-name', text: r.title }),
         h('span', { class: 'sys-short', text: r.text }));
@@ -531,7 +592,8 @@
     return d.closed.then((v) => {
       const r = REASONS.find((x) => x.value === v);
       if (!r) return null;
-      if (r.tip) FC.toast('info', r.tip);
+      const tip = r.tip[jobs ? 1 : 0];
+      if (tip) FC.toast('info', tip);
       return r.value;
     });
   }
@@ -540,9 +602,8 @@
 
   let assembling = false;
   // Can the cart's PC start each Ubuntu? A fresh look at the market (the Rent page's list if that fails):
-  // desks { ubuntu: { ready, soon, pct, state }, ubuntu2604: ..., ubuntu2610: ... } (FC.deskOf; soon: that PC is getting
-  // it ready right now) and servers, the same for each Ubuntu Server (FC.serverOf, V0.0.2.1). Older hosts only say
-  // whether 24.04 is ready, nothing about the newer ones, and nothing about Servers.
+  // desks { ubuntu2604: { ready, soon, pct, state }, ubuntu2610: ... } (FC.deskOf; soon: that PC is getting it ready
+  // right now) and servers, the same for each Ubuntu Server (FC.serverOf, V0.0.2.1). Older hosts say nothing about these.
   async function systemsOf(pc) {
     let o = null;
     try {
@@ -555,17 +616,18 @@
     const servers = {};
     const real = {};
     for (const u of FC.UBUNTUS) {
-      desks[u.os] = FC.deskOf(o, u.os);
+      desks[u.os] = FC.deskOf(o, u.os, pc.ramGb);
       servers[u.os] = FC.serverOf(o, u.os);
       real[u.os] = FC.realDeskReady(o, u.os);
     }
-    return { desks, servers, real };
+    return { desks, servers, real, requireApproval: o?.requireApproval };
   }
   async function assemble(btn) {
     if (assembling) return;
     if (!FC.requireAccount('Sign in to build a computer.')) return;
-    if (FC.state && FC.state.rentShareBlocked) {
-      FC.toast('info', RENT_OFF);
+    const reason = assembleBlock(FC.state);
+    if (reason) {
+      FC.toast('info', reason);
       return;
     }
     assembling = true;
@@ -577,6 +639,16 @@
         await noPc();
         return;
       }
+      const paid = cart.items.some((it) => it.kind !== 'storage' && !it.free);
+      const poor = FC.lowCredits?.(Math.max(paid ? 1 : 0, num(cart.oneTime)), 'build this computer');
+      if (poor) {
+        await FC.dialog({ title: 'Not enough credits', className: 'dialog-small', body: h('p', { class: 'dialog-text', text: poor }),
+          actions: [{ label: 'OK', kind: 'primary', value: true, id: 'assemble-poor-ok' }] }).closed;
+        return;
+      }
+      const cards = cart.items.filter((it) => it.kind === 'gpu');
+      const graphics = cards.length ? await askGraphics() : false;
+      if (cards.length && graphics !== 'jobs') return;
       const storage = cart.items.filter((it) => it.kind === 'storage');
       if (storage.some((it) => !it.copies?.length)) {
         FC.toast('warn', 'Press Refresh price on storage to review the hosts and prices first.');
@@ -589,13 +661,17 @@
           actions: [{ label: 'OK', kind: 'primary', value: true, id: 'assemble-block-ok' }] }).closed;
         return;
       }
-      const warns = cart.warnings.filter((w) => w.level === 'warn');
+      const warns = cart.warnings.filter((w) => w.level === 'warn' && w.part !== 'storage');
       if (warns.length) {
         const answer = await tooSmall(warns, cart.warnings.filter((w) => w.level === 'info'));
         if (answer === 'more') goRentPcs();
         if (answer !== 'build') return;
       }
       const systems = await systemsOf(pc);
+      if (systems.requireApproval) {
+        FC.toast('warn', APPROVAL_BLOCK);
+        return;
+      }
       let choice = null;
       let edition = null;
       for (;;) {
@@ -603,31 +679,54 @@
         if (!choice) return;
         edition = null;
         if (!FC.isDesktopOs(choice.os)) break;
-        const server = systems.servers[choice.os];
-        // A PC with an older FastCompute can't make Ubuntu Server: its Ubuntu is the desktop, without asking.
-        edition = server && server.offered
-          ? await askEdition({ os: choice.os, ramGb: pc.ramGb, desk: systems.desks[choice.os], server, real: systems.real[choice.os] })
-          : 'desktop';
+        edition = await askEdition({ os: choice.os, ramGb: pc.ramGb, desk: systems.desks[choice.os],
+          server: systems.servers[choice.os], real: systems.real[choice.os] });
         if (edition) break;
       }
-      const useReason = await askUseReason();
+      const useReason = await askUseReason(cards.length > 0);
       // The FastCompute rules, every time before a computer starts.
-      const charges = [fmt.computePrice(cart.perHour, choice.keepFiles ? cart.withBackupPerHour : null), FC.pcBilling];
-      if (choice.keepFiles) charges.push(FC.backupBilling);
-      if (storage.length) {
-        for (const it of storage) charges.push(FC.cartItemText(it).spec);
-        charges.push(`Storage: ${fmt.storagePrice(cart.oneTime)}.`, FC.storageStopText(choice.keepFiles ? 'keep' : 'end'));
-        if (choice.keepFiles) charges.push('If no host is online, only the computer starts. Review storage later to pay.');
+      const computePrice = pc.free && cards.every((it) => it.free) ? 'Free'
+        : fmt.computePrice(cart.perHour, choice.keepFiles && !pc.free ? cart.withBackupPerHour : null);
+      const charges = [FC.osName(choice.os, edition), computePrice,
+        pc.free ? 'The PC is free. It has no backup PC.' : FC.pcBilling];
+      if (choice.keepFiles && !pc.free) charges.push(FC.backupBilling);
+      if (cards.length) {
+        charges.push(cards.every((it) => it.free) ? FC.gpuJobNote : `${FC.gpuBillingNote} The hourly estimate includes full GPU use.`);
+        for (const it of cards) {
+          const { title, spec } = FC.cartItemText(it);
+          charges.push(`${title} · ${spec}`);
+        }
       }
-      const rules = await FC.askRules(charges);
+      if (choice.computerLimit != null) charges.push(`Computer limit: ${fmt.credits(choice.computerLimit)} credits. Storage is separate.`);
+      const space = storage.find((it) => it.use === 'os');
+      const files = storage.filter((it) => it.use !== 'os');
+      if (space) charges.push(`Extra space: ${FC.cartItemText(space).spec}. ${priceText(space)}.`, FC.spaceNote);
+      if (files.length) {
+        for (const it of files) charges.push(FC.cartItemText(it).spec);
+        if (files.every((it) => it.free)) {
+          charges.push(choice.keepFiles ? 'Free storage renews every 30 days until you stop each copy in My stuff.'
+            : 'Free storage stops with the computer. Download your files first.');
+        } else {
+          charges.push(`Storage: ${fmt.storagePrice(files.reduce((a, it) => a + num(it.oneTime), 0))}.`, FC.storageStopText(choice.keepFiles ? 'keep' : 'end'));
+        }
+        if (choice.keepFiles) charges.push('If no host is online, only the computer starts. Review storage later.');
+      }
+      const replacement = FC.state.hub.version >= 17 && cards.some((it) => it.gpuReplaceable)
+        ? FC.gpuReplacement('assemble-gpu-replace') : null;
+      const rules = await FC.askRules(charges, replacement?.el);
       if (!rules) return;
       if (FC.state.user?.id !== userId || FC.cartOf(FC.state).revision !== cart.revision) {
         FC.toast('warn', 'Your cart changed. Review the prices and try again.');
         return;
       }
+      const currentBlock = assembleBlock(FC.state);
+      if (currentBlock) {
+        FC.toast('warn', currentBlock);
+        return;
+      }
       try {
         await ui.busy(btn, () => FC.call('cart.assemble', {
-          ...choice, edition, useReason, revision: cart.revision, agreeRules: rules,
+          ...choice, edition, useReason, graphics, revision: cart.revision, agreeRules: rules, autoReplace: replacement?.get() ?? false,
         }), 'Building…');
       } catch (_) {
         return;

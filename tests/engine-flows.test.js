@@ -16,6 +16,7 @@ const MACHINE = { cpuModel: 'Test CPU', cores: 8, ramGb: 16, gpuName: null, gpuS
 const machineModule = require.resolve('../engine/machine');
 require.cache[machineModule] = { id: machineModule, filename: machineModule, loaded: true, exports: {
   detectMachine: async () => ({ ...MACHINE }),
+  diskFreeGb: () => 35,
   // A made-up code for each PC (profile), like engine/machine.js gives in local hub mode.
   pcCode: async ({ extra = '' } = {}) => crypto.createHash('sha256').update(`test-pc:${extra}`).digest('hex'),
 } };
@@ -27,6 +28,7 @@ const { startControlServer } = require('../engine/control');
 const { defaultRoot } = require('../engine/profile');
 const { APP_VERSION } = require('../engine/version');
 const { hubError } = require('../engine/hub/errors');
+const { sendStatus } = require('../engine/net/secure-channel');
 const legal = require('../engine/legal');
 
 const { termsVersion: TERMS, rulesVersion: RULES, hostVersion: HOST } = legal.load();
@@ -52,7 +54,7 @@ async function waitFor(fn, ms, what) {
   }
 }
 
-async function mk(profileName) {
+async function mk(profileName, config = {}, bridgeOverrides = {}) {
   const dir = path.join(ROOT, 'profiles', profileName);
   fs.mkdirSync(dir, { recursive: true });
   const settings = path.join(dir, 'settings.json');
@@ -63,10 +65,11 @@ async function mk(profileName) {
     openExternal: async (url) => { seen.opened.push(url); },
     openMail: async (url) => { seen.mails.push(url); },
     installUpdate: async () => {},
+    ...bridgeOverrides,
   };
   const e = new Engine({
     profileName,
-    config: { root: ROOT, hub: { mode: 'local', url: hub.url }, transport: 'tcp', fakeVm: true, resultsDir: path.join(ROOT, 'results') },
+    config: { root: ROOT, hub: { mode: 'local', url: hub.url }, transport: 'tcp', fakeVm: true, resultsDir: path.join(ROOT, 'results'), ...config },
     bridge,
     log: (line) => seen.logs.push(line),
   });
@@ -123,6 +126,7 @@ test('a new account gets 200 free credits and one welcome, not a new welcome eve
   assert.equal(rita.toasts.filter((t) => t.text === WELCOME).length, 1);
   const wallet = await rita.call('wallet.history');
   assert.deepEqual(wallet.ledger.map((l) => [l.amount, l.unit, l.reason]), [[200, 'credits', 'signup_bonus']]);
+  assert.deepEqual((await rita.call('wallet.earnings')).map((d) => d.credits), [0, 0, 0, 0, 0, 0, 0]);
 
   // The app is closed and opened again: it carries on as rita by itself.
   await rita.stop();
@@ -133,6 +137,34 @@ test('a new account gets 200 free credits and one welcome, not a new welcome eve
   assert.deepEqual(rita.toasts.filter((t) => t.text === WELCOME), [], 'rita was already welcomed on this PC');
   const again = await rita.call('wallet.history');
   assert.equal(again.ledger.filter((l) => l.reason === 'signup_bonus').length, 1, 'the bonus is given once');
+});
+
+test('private candidate keeps rentals on this PC and serves GPU help without internet or router setup', async () => {
+  const e = await mk('private-host', { packaged: true, loopbackOnly: true, updates: false, hotfix: false },
+    { relayStart: async () => { throw new Error('unexpected relay window'); } });
+  await e.signInDev('private-host', AGREE);
+  await waitFor(() => e.hubHasLinks(), 5000, 'the hub version');
+  await e.call('sharing.update', { kind: 'minipc', enabled: true, agreeHost: HOST, cores: 1, ramGb: 2, diskGb: 2 });
+  await waitFor(() => e.hostRole.address, 5000, 'local listener');
+  e.relay.setEnabled(true);
+  assert.equal(e.relay.portmap, null);
+  assert.deepEqual(Object.keys(e.publishedAddress()), ['tcp']);
+  assert.match(e.publishedAddress().tcp, /^127\.0\.0\.1:\d+$/);
+  for (const address of [{ tcp: '192.0.2.1:1234' }, { tcp: '127.0.0.1:1234', onion: 'example.onion' }]) {
+    await assert.rejects(e.renterRole.openTunnel({ host: { pubkey: 'test', address } }, { kind: 'gpu' }), /on this PC/);
+  }
+  const port = await e.renterRole.ensureProxy();
+  assert.equal(e.renterRole.proxy.ownAddresses, null);
+  const get = (target) => new Promise((resolve, reject) => {
+    require('node:http').get({ host: '127.0.0.1', port, path: target }, (res) => {
+      res.resume();
+      resolve(res.statusCode);
+    }).on('error', reject);
+  });
+  assert.equal(await get('http://example.invalid/'), 403);
+  assert.equal(await get('http://gpu.fastcompute.internal/fcgpu.py'), 200);
+  await e.call('sharing.update', { kind: 'minipc', enabled: false });
+  await e.stop();
 });
 
 test('turning sharing on needs the host promise every time, and the share shows in the market', async () => {
@@ -231,6 +263,200 @@ test('a share turned off right after it was first turned on is off at the hub to
   assert.equal(pc.state().sharing.minipc.enabled, false);
 });
 
+test('GPU rentals: a second WebGPU card is opt-in and neither rental falls back to the other card', async (t) => {
+  const config = { packaged: false, multiGpu: true };
+  const primary = 'Test GPU';
+  const extra = { key: 'a0123456789abcdef', name: 'Test second GPU' };
+  const toggles = [];
+  const jobs = [];
+  let scanned = false;
+  let unplugged = false;
+  const host = await mk('gpu-host', { ...config, multiAdapter: true }, {
+    gpuInfo: async () => ({ supported: true, name: primary }),
+    gpuAdapters: async () => { scanned = true; return [extra]; },
+    gpuAdapter: async (key, enabled) => {
+      toggles.push([key, enabled]);
+      return enabled ? extra : null;
+    },
+    gpuRun: async ({ demo }, unit) => {
+      jobs.push(unit);
+      if (unit && unplugged) throw new Error('The second GPU is unavailable.');
+      return { text: `${demo} on ${unit ? extra.name : primary}`, gpuSeconds: 0 };
+    },
+  });
+  const renter = await mk('gpu-renter', config);
+  t.after(async () => {
+    await renter.stop();
+    await host.stop();
+  });
+  await host.signInDev('gpu-host', AGREE);
+  await renter.signInDev('gpu-renter', AGREE);
+  await host.checkHub();
+  assert.ok(host.hubInfo?.hub >= 16, 'extra cards need hub v16');
+  assert.ok(!('gpuTime' in host.state().sharing));
+  const market = async () => (await renter.call('market.list', { kind: 'gpu' }))
+    .filter((o) => o.host === `Host #${host.identity.deviceAlias}`);
+  const offer = (name) => waitFor(async () => (await market()).find((o) => o.online && o.gpuName === name),
+    20000, `${name} in the market`);
+
+  await host.call('sharing.update', { kind: 'gpu', enabled: true, agreeHost: HOST, gpuTimePct: 50, prices: { gpuMinute: 0.6 } });
+  assert.ok(!('gpuTimePct' in host.state().sharing.gpu));
+  const main = await offer(primary);
+  await host.call('gpu.listAdapters', {});
+  assert.ok(scanned);
+  assert.deepEqual((await market()).map((o) => o.offerId), [main.offerId], 'scanning does not share a card');
+  await host.call('gpu.shareAdapter', { key: extra.key, enabled: true });
+  const second = await offer(extra.name);
+  assert.notEqual(second.offerId, main.offerId);
+
+  for (const o of [main, second]) assert.ok(!('gpuTimePct' in o));
+  await assert.rejects(renter.call('rent.gpu', { offerId: main.offerId, expectedGpuName: extra.name }), /graphics card changed/i);
+  const firstRental = await renter.call('rent.gpu', { offerId: main.offerId, expectedGpuName: primary });
+  const secondRental = await renter.call('rent.gpu', { offerId: second.offerId, expectedGpuName: extra.name });
+  await host.freshSync();
+  await renter.freshSync();
+  const choice = ({ rentalId }, listed) => {
+    const card = renter.state().rentals.find((r) => r.id === rentalId);
+    assert.equal(card.gpuName, listed.gpuName);
+    assert.ok(!('gpuTimePct' in card));
+    assert.ok(card.gpuDemo?.device);
+    assert.equal(card.gpuDemo.price, listed.prices.gpuMinute);
+    assert.equal(card.gpuDemo.payWith, 'platform');
+    return card.gpuDemo;
+  };
+  const a = choice(firstRental, main);
+  const b = choice(secondRental, second);
+  assert.notEqual(a.device, b.device);
+  const run = (selection) => renter.call('gpu.runDemo', { demo: 'speedtest', ...selection });
+  assert.equal((await run(a)).text, `speedtest on ${primary}`);
+  assert.equal((await run(b)).text, `speedtest on ${extra.name}`);
+  unplugged = true;
+  await assert.rejects(run(b), /unavailable/);
+  assert.deepEqual(jobs, [undefined, extra.key, extra.key], 'no retry on the primary GPU');
+
+  await renter.call('rental.end', { rentalId: secondRental.rentalId });
+  await host.freshSync();
+  await host.call('gpu.shareAdapter', { key: extra.key, enabled: false });
+  assert.deepEqual(toggles, [[extra.key, true], [extra.key, false]]);
+  await renter.freshSync();
+  await assert.rejects(run(b), /no longer available/, 'a stale selection cannot run on the remaining rental');
+  assert.equal((await run(a)).text, `speedtest on ${primary}`);
+  assert.deepEqual(jobs, [undefined, extra.key, extra.key, undefined]);
+  await renter.call('rental.end', { rentalId: firstRental.rentalId });
+  await host.freshSync();
+  assert.deepEqual((await market()).map((o) => o.offerId), [main.offerId]);
+  await host.call('sharing.update', { kind: 'gpu', enabled: false });
+  assert.deepEqual(await market(), []);
+});
+
+for (const departure of ['notice', 'offline']) {
+  test(`GPU rentals: a host leaves (${departure}); the next job can use a second approved host`, async (t) => {
+    const jobs = [];
+    const extra = { key: 'a1123456789abcdef', name: 'Second host extra GPU' };
+    const config = { packaged: false, multiGpu: true };
+    const start = async (name, bridge) => {
+      const e = await mk(`gpu-${departure}-${name}`, { ...config, multiAdapter: name === 'b' }, bridge);
+      t.after(() => e.stop());
+      await e.signInDev(`gpu-${departure}-${name}`, AGREE);
+      await e.checkHub();
+      return e;
+    };
+    const renter = await start('renter');
+    const share = async (name, gpuMinute) => {
+      const host = await start(name, {
+        gpuInfo: async () => ({ supported: true, name: `GPU ${name}` }),
+        gpuAdapters: async () => [extra],
+        gpuAdapter: async (key, enabled) => enabled ? extra : null,
+        gpuRun: async ({ demo }, unit) => {
+          jobs.push([name, unit]);
+          await sleep(90); // the real host and client both cap billed seconds at elapsed time
+          return { text: `${demo} on ${name}`, gpuSeconds: name === 'a' ? 0.03 : 0.06 };
+        },
+      });
+      await host.call('sharing.update', { kind: 'gpu', enabled: true, agreeHost: HOST, prices: { gpuMinute } });
+      await waitFor(() => host.hostRole.ready('gpu'), 10000, `GPU ${name} ready`);
+      if (name === 'b') {
+        await host.call('gpu.listAdapters');
+        await host.call('gpu.shareAdapter', { key: extra.key, enabled: true });
+      }
+      const offer = await waitFor(async () => (await renter.call('market.list', { kind: 'gpu' })).find((o) =>
+        o.online && o.host === `Host #${host.identity.deviceAlias}` && o.gpuName === (name === 'b' ? extra.name : `GPU ${name}`)),
+      10000, `GPU ${name} offer`);
+      const { rentalId } = await renter.call('rent.gpu', { offerId: offer.offerId, expectedPrices: offer.prices });
+      await host.freshSync();
+      await renter.freshSync();
+      const card = () => renter.state().rentals.find((r) => r.id === rentalId);
+      const quote = card().gpuDemo;
+      assert.equal(quote.price, gpuMinute);
+      assert.equal(quote.payWith, 'platform');
+      return { host, rentalId, offer, card, quote, run: () => renter.call('gpu.runDemo', { demo: 'speedtest', ...quote }) };
+    };
+    const a = await share('a', 0.6);
+    const b = await share('b', 1.2);
+    const before = await micro(renter.user.id);
+    const row = async (id) => (await hub.db.query('select * from rentals where id = $1', [id])).rows[0];
+    if (departure === 'notice') {
+      const notice = await a.host.call('sharing.stopWithNotice', { kind: 'gpu', minutes: 10 });
+      await renter.freshSync();
+      assert.equal(a.card().quitAt && Date.parse(a.card().quitAt), Date.parse(notice.stoppingAt));
+      assert.equal(a.card().moving, false);
+      assert.match(a.card().notice, /rental ends/i);
+      assert.match(a.card().notice, /jobs do not move/i);
+    }
+    assert.equal((await a.run()).text, 'speedtest on a');
+    await waitFor(async () => Number((await row(a.rentalId)).gpu_renter_s) === 0.03, 5000, 'first GPU confirmation');
+    if (departure === 'notice') {
+      // No periodic report: the last job must settle when the host sees the end.
+      await hub.db.query(`update rentals set quit_notice_at = now() - interval '10 minutes', quit_at = now() where id = $1`, [a.rentalId]);
+      await a.host.freshSync();
+    } else {
+      await a.host.hostRole.reportAll();
+      await a.host.stop(); // default card: stop heartbeats and the listener without giving up the lease
+      await hub.db.query(`update devices set last_seen = now() - interval '3 minutes' where id = $1`, [a.host.identity.deviceId]);
+      await renter.freshSync();
+      await renter.renterRole.checkFailovers();
+      assert.equal((await row(a.rentalId)).state, 'active', 'a brief outage keeps the lease');
+      assert.equal(a.card().state, 'error', 'do not show a disconnected GPU as running');
+      assert.match(a.card().message, /offline/i);
+    }
+    await renter.freshSync();
+    assert.equal(a.card().gpuDemo, null);
+    await assert.rejects(a.run(), /no longer available/);
+    assert.deepEqual(b.card().gpuDemo, b.quote);
+    assert.equal((await b.run()).text, 'speedtest on b');
+    await waitFor(async () => Number((await row(b.rentalId)).gpu_renter_s) === 0.06, 5000, 'second GPU confirmation');
+    if (departure === 'offline') {
+      await hub.db.query(`update devices set last_seen = now() - interval '16 minutes' where id = $1`, [a.host.identity.deviceId]);
+      await renter.renterRole.checkFailovers();
+    }
+    assert.equal((await row(a.rentalId)).end_reason, departure === 'offline' ? 'host_lost' : 'host_left');
+    await renter.freshSync();
+    assert.equal(a.card().state, 'ended');
+    assert.equal(a.card().notice, null);
+    assert.deepEqual(b.card().gpuDemo, b.quote);
+    await b.host.call('gpu.shareAdapter', { key: extra.key, enabled: false });
+    await renter.freshSync();
+    await assert.rejects(b.run(), /no longer available/);
+    assert.ok(!renter.state().rentals.some((r) => r.gpuDemo), 'the unapproved default card is not a replacement');
+    assert.deepEqual(jobs, [['a', undefined], ['b', extra.key]]);
+
+    for (const [part, seconds, cost] of [[a, 0.03, 300], [b, 0.06, 1200]]) {
+      await waitFor(async () => Number((await row(part.rentalId)).gpu_host_s) > 0, 5000, 'final GPU report');
+      const r = await row(part.rentalId);
+      assert.equal(r.state, 'ended');
+      assert.deepEqual([r.host_device, r.host_offer, r.epoch, r.standby_device], [part.host.identity.deviceId, part.offer.offerId, 1, null]);
+      assert.equal(r.prices.gpu_min, part.quote.price * 1e6);
+      assert.deepEqual([r.gpu_host_s, r.gpu_renter_s, r.gpu_billed_s].map(Number), [seconds, seconds, seconds]);
+      assert.equal(Number(r.charged_micro), cost);
+      assert.equal((await hub.db.query('select used from offers where id = $1', [r.host_offer])).rows[0].used.slots, 0);
+      const { rows } = await hub.db.query('select * from ledger where rental_id = $1 order by id', [r.id]);
+      assert.deepEqual(rows.map((l) => [l.user_id, l.reason, Number(l.delta_micro)]),
+        [[renter.user.id, 'rent', -cost], [part.host.user.id, 'earn', cost / 2]]);
+    }
+    assert.equal(before - await micro(renter.user.id), 1500);
+  });
+}
+
 test('renting, paying and ending: the wallet adds up and no credits appear or vanish', async () => {
   const host = await dbUser('dora');
   const hostDev = await dbDevice(host, 'dora-pc');
@@ -274,11 +500,141 @@ test('renting, paying and ending: the wallet adds up and no credits appear or va
   assert.equal(s.user.credits, Math.round(after.rita / 1e4) / 100);
   const ended = s.rentals.find((x) => x.id === r.rentalId);
   assert.equal(ended.state, 'ended');
-  assert.equal(ended.spentCredits, Math.round(charged / 1e4) / 100);
+  assert.equal(ended.spentCredits, charged / 1e6);
   const wallet = await rita.call('wallet.history');
   const total = wallet.ledger.reduce((sum, l) => sum + l.amount, 0);
+  assert.equal(Math.round(total * 1e6), after.rita, 'Wallet history keeps every microcredit');
   assert.equal(Math.round(total * 100) / 100, s.user.credits, 'the wallet page adds up to the balance');
   assert.ok(wallet.ledger.some((l) => l.reason === 'rent' && l.amount < 0 && l.unit === 'credits'));
+});
+
+test('PC admission: editing hours never enables sharing and a request starts only after Home approves', async (t) => {
+  const host = await mk('ask-host');
+  const renter = await mk('ask-renter');
+  t.after(async () => {
+    await renter.stop();
+    await host.stop();
+  });
+  await host.signInDev('ask-host', AGREE);
+  await renter.signInDev('ask-renter', AGREE);
+  const change = (p) => host.call('sharing.update', { kind: 'minipc', ...p });
+  const pc = () => host.state().sharing.minipc;
+  assert.deepEqual([pc().requireApproval, pc().dailyWindow], [false, null]);
+  await assert.rejects(change({ dailyWindow: { start: '10:00', end: '10:00' } }), /start and end/);
+  await assert.rejects(change({ requireApproval: 'false' }), /whether to approve/);
+  await assert.rejects(change({ kind: 'storage', requireApproval: true }), /only to whole PCs/);
+  const info = host.hubInfo;
+  host.hubInfo = { ...info, host_controls: false };
+  await assert.rejects(change({ requireApproval: true }), /newer hub/);
+  host.hubInfo = info;
+  const time = (n) => new Date(Date.now() + n * 3600_000).toTimeString().slice(0, 5);
+  const closed = { start: time(3), end: time(5) };
+  await change({ dailyWindow: closed, requireApproval: true });
+  assert.equal(pc().enabled, false);
+  assert.ok(!(await offerOf(host))?.active);
+  await assert.rejects(change({ enabled: true }), /host rules/);
+  await change({ enabled: true, agreeHost: HOST, cores: 2, ramGb: 2, diskGb: 10, slots: 2 });
+  const offer = await waitFor(async () => {
+    const o = await offerOf(host);
+    return o?.active && o;
+  }, 20000, 'sharing with a closed window');
+  assert.deepEqual(offer.daily_window, { ...closed, zone: Intl.DateTimeFormat().resolvedOptions().timeZone });
+  const listed = async () => (await renter.call('market.list', { kind: 'minipc', limit: 50 })).find((o) => o.offerId === offer.id);
+  assert.equal(await listed(), undefined);
+  await change({ dailyWindow: null });
+  const open = await listed();
+  assert.equal(open.requireApproval, true);
+  assert.equal(open.dailyWindow, undefined);
+  const pick = { offerId: open.offerId, os: 'alpine', cores: 1, ramGb: 1, diskGb: 5, backup: false, agreeRules: RULES,
+    expectedPrices: open.prices, expectedApproval: true };
+  await change({ requireApproval: false });
+  await assert.rejects(renter.call('rent.minipc', pick), /approval changed/);
+  await change({ requireApproval: true });
+  const { rentalId, state } = await renter.call('rent.minipc', pick);
+  assert.equal(state, 'requested');
+  await Promise.all([host.freshSync(), renter.freshSync()]);
+  const mine = () => renter.state().rentals.find((r) => r.id === rentalId);
+  const request = host.state().hosting.find((r) => r.id === rentalId);
+  assert.deepEqual([request.state, request.free, request.payWith, pc().guests], ['requested', false, 'platform', 0]);
+  assert.equal(request.requestExpiresAt, mine().requestExpiresAt);
+  assert.match(mine().message, /Waiting for host approval/);
+  assert.deepEqual([mine().startedAt, mine().start, mine().login, mine().internet, mine().spentCredits], [null, null, null, null, 0]);
+  assert.equal(host.hostRole.vms.has(rentalId), false);
+  assert.equal(renter.renterRole.sessions.has(rentalId), false);
+  await assert.rejects(host.call('rental.answer', { rentalId, accept: 'false' }), /Yes or No/);
+  assert.equal((await host.call('rental.answer', { rentalId, accept: true })).state, 'starting');
+  await renter.freshSync();
+  await waitFor(() => mine()?.state === 'active', 20000, 'the approved fake mini-PC');
+  assert.equal(mine().os, 'alpine');
+  assert.ok(await listed(), 'a second place is still free');
+  await change({ dailyWindow: closed });
+  await host.freshSync();
+  assert.equal(await listed(), undefined);
+  assert.match(pc().status.text, /Outside sharing hours/);
+  assert.equal(pc().guests, 1);
+  assert.equal(host.hostRole.vms.has(rentalId), true);
+  assert.equal(mine().state, 'active');
+  await renter.call('rental.end', { rentalId });
+  await host.freshSync();
+  await change({ enabled: false });
+  await change({ dailyWindow: null, requireApproval: false });
+  assert.equal((await offerOf(host)).active, false);
+});
+
+test('renting Ubuntu again: an early hub sync cannot boot Terminal before the selected edition is saved', async (t) => {
+  const host = await mk('edition-host');
+  const renter = await mk('edition-renter');
+  t.after(async () => {
+    await renter.stop();
+    await host.stop();
+  });
+  await host.signInDev('edition-host', AGREE);
+  await renter.signInDev('edition-renter', AGREE);
+  await host.hostRole.ensureUbuntu('ubuntu2604');
+  await host.hostRole.ensureUbuntu('ubuntu2604-server');
+  await host.call('sharing.update', { kind: 'minipc', enabled: true, agreeHost: HOST, cores: 2, ramGb: 2, diskGb: 10 });
+  await host.freshSync();
+  const offer = await waitFor(async () => {
+    const list = await renter.call('market.list', { kind: 'minipc' });
+    return list.find((o) => o.host === `Host #${host.identity.deviceAlias}` && o.online);
+  }, 20000, 'the Ubuntu host');
+  assert.equal(offer.desktops.ubuntu2604.state, 'ready');
+  assert.equal(offer.servers.ubuntu2604.state, 'ready');
+
+  // A scheduled sync can already see the committed rental while the create response is in flight.
+  const rpc = renter.hub.rpc.bind(renter.hub);
+  let syncedIds;
+  renter.hub.rpc = async (fn, args) => {
+    const result = await rpc(fn, args);
+    if (fn === 'device_sync') syncedIds = result.renting.map((r) => r.rental_id);
+    if (fn === 'create_rental') {
+      await host.freshSync();
+      await renter.freshSync();
+      assert.ok(syncedIds.includes(result.rental_id), 'the hub already returned the rental');
+      assert.ok(!renter.state().rentals.some((r) => r.id === result.rental_id), 'no placeholder Terminal card');
+      assert.equal(renter.renterRole.sessions.has(result.rental_id), false, 'no connection before the OS is known');
+    }
+    return result;
+  };
+  const spec = { offerId: offer.offerId, cores: 1, ramGb: 2, diskGb: 5 };
+  for (const edition of ['server', 'desktop']) {
+    const pick = { os: 'ubuntu2604', edition, agreeRules: RULES };
+    let id;
+    if (edition === 'server') {
+      id = (await renter.call('rent.minipc', { ...spec, ...pick, backup: false })).rentalId;
+    } else {
+      const cart = await renter.call('cart.add', { ...spec, kind: 'pc' });
+      [id] = (await renter.call('cart.assemble', { ...pick, revision: cart.revision, keepFiles: false })).rentalIds;
+    }
+    await renter.freshSync();
+    const ready = await waitFor(() => renter.state().rentals.find((r) => r.id === id && r.state === 'active'), 30000, edition);
+    assert.deepEqual([ready.os, ready.edition], [pick.os, edition]);
+    const saved = renter.renterRole.vaultRecord({ rental_id: id });
+    assert.deepEqual([saved.os, saved.edition], [pick.os, edition]);
+    assert.equal(host.hostRole.vms.get(id).image, edition === 'server' ? 'ubuntu2604-server' : 'ubuntu2604');
+    await renter.call('rental.end', { rentalId: id });
+    await host.freshSync();
+  }
 });
 
 test('a mini-PC that moves to its backup host: every credit the renter pays reaches a host or the platform fee', async () => {
@@ -290,7 +646,8 @@ test('a mini-PC that moves to its backup host: every credit the renter pays reac
   const monaOffer = await offer(mona, monaDev, { cpu_core_h: 1_000_000, ram_gb_h: 0, disk_gb_day: 0, net_gb: 0 });
   const bart = await dbUser('bart'); // the most trusted PC online: picked as the backup host (v15: not by price)
   const bartDev = await dbDevice(bart, 'bart-pc');
-  await offer(bart, bartDev, { cpu_core_h: 1, ram_gb_h: 1, disk_gb_day: 1, net_gb: 1 });
+  // v17: after the move his own price counts (20% more, so the renter is not asked)
+  await offer(bart, bartDev, { cpu_core_h: 1_200_000, ram_gb_h: 0, disk_gb_day: 0, net_gb: 0 });
   await hub.db.query('update profiles set trust_minipc = 90 where id = $1', [bart]);
   const all = async () => new Map((await hub.db.query('select id, credits_micro from profiles')).rows.map((p) => [p.id, Number(p.credits_micro)]));
   const before = await all();
@@ -309,12 +666,36 @@ test('a mini-PC that moves to its backup host: every credit the renter pays reac
   assert.ok(first.standby_device, 'a backup host was reserved');
   const backupOwner = await ownerOf(first.standby_device);
   assert.equal(backupOwner, bart);
-  // v15: mona's app (V0.0.2.1+) says when bart's PC saved its copy; the +25% starts only then
-  await hub.db.call(mona, 'backup_received', { p_rental: rentalId });
-  await report(rentalId, 3600); // 1 core for an hour at 1 credit: 1 credit + 25% for the backup host
-  assert.equal(before.get(rita.user.id) - await micro(rita.user.id), 1_250_000);
+  // the page "Rented": who hosts, who is the backup and what a move would cost
+  await rita.freshSync();
+  const rented = () => rita.state().rented.find((r) => r.id === rentalId);
+  const start = rented();
+  assert.deepEqual([start.role, start.state, start.pricePerHour, start.pay, start.free, start.ask, start.switches],
+    ['renter', 'starting', 1, 'platform', false, null, []]);
+  assert.deepEqual([start.spec, start.backup.on, start.backup.why, start.backup.pricePerHour, start.backup.over, start.backup.ready],
+    [{ cores: 1, ramMb: 1024, diskGb: 1, gpuName: '' }, true, '', 1.2, false, false]);
+  assert.ok(start.host.name && start.backup.name && start.host.name !== start.backup.name);
+  // The +15% starts when both PCs name the same copy, and the page shows it in the price.
+  const copy = { p_rental: rentalId, p_copy: `${'a'.repeat(64)}:1000` };
+  await hub.db.call(mona, 'backup_received', copy);
+  await rita.freshSync();
+  assert.deepEqual([rented().pricePerHour, rented().backup.extraPerHour, rented().backup.ready], [1, 0, false]);
+  await hub.db.call(bart, 'backup_received', copy);
+  await rita.freshSync();
+  assert.deepEqual([rented().pricePerHour, rented().backup.extraPerHour, rented().backup.ready], [1.15, 0.15, true]);
+  const inMyStuff = () => rita.state().rentals.find((r) => r.id === rentalId).ratePerHour;
+  assert.equal(inMyStuff(), 1.15, 'My stuff says the same');
+  // A PC rented before 15% came keeps the 25% it agreed to, and both pages say so.
+  await hub.db.query('update rentals set backup_extra = null where id = $1', [rentalId]);
+  await rita.freshSync();
+  assert.deepEqual([rented().pricePerHour, rented().backup.extraPct, inMyStuff()], [1.25, 25, 1.25]);
+  await hub.db.query('update rentals set backup_extra = 0.15 where id = $1', [rentalId]);
+  await rita.freshSync();
+  assert.equal(rented().backup.extraPct, 15);
+  await report(rentalId, 3600); // 1 core for an hour at 1 credit: 1 credit + 15% for the backup copy
+  assert.equal(before.get(rita.user.id) - await micro(rita.user.id), 1_150_000);
   assert.equal(await micro(mona) - before.get(mona), 500_000, 'the host keeps half');
-  assert.equal(await micro(bart) - before.get(bart), 125_000, 'the backup host keeps half of the 25%');
+  assert.equal(await micro(bart) - before.get(bart), 125_000, 'the backup host earns 12.5% of the price, as much as when a copy cost 25%');
 
   // mona's PC disappears (bart's app is still online); rita's app notices and asks for the move (renter.js checkFailovers).
   await hub.db.query("update devices set last_seen = now() - interval '10 minutes' where id = $1", [monaDev]);
@@ -328,16 +709,21 @@ test('a mini-PC that moves to its backup host: every credit the renter pays reac
   assert.equal(moved.epoch, 2);
   await waitFor(async () => {
     await rita.freshSync();
-    return rita.toasts.some((t) => t.text === 'Your host went offline. Moving your mini-PC to its backup host…');
+    return rita.toasts.some((t) => t.text === 'Your host went offline. Moving your mini-PC to its backup host… It costs 1.2 credits per hour there instead of 1.');
   }, 10000, 'rita to be told');
   assert.equal(rita.state().rentals.find((r) => r.id === rentalId).state, 'failover');
+  const { at, copyAt, ...move } = rented().switches[0];
+  assert.deepEqual(move, { fromName: start.host.name, toName: start.backup.name, reason: 'offline', priceBefore: 1, priceAfter: 1.2 });
+  for (const time of [at, copyAt]) assert.ok(Math.abs(Date.parse(time) - Date.now()) < 60e3, time);
+  assert.deepEqual([rented().state, rented().host.name, rented().pricePerHour, rented().ask, rented().startedAt],
+    ['failover', start.backup.name, 1.2, null, start.startedAt]);
 
   await report(rentalId, 1800); // half an hour more, now on bart's PC
   await rita.call('rental.end', { rentalId });
   const ended = await row(rentalId);
   assert.equal(ended.state, 'ended');
   const charged = Number(ended.charged_micro);
-  assert.ok(charged >= 1_750_000 && charged <= 1_875_000, `charged ${charged}`);
+  assert.ok(Math.abs(charged - 1_750_000) <= 2, `charged ${charged}: an hour at 1.15, then half an hour at bart's 1.2`);
 
   // Every account in the hub: credits changed only through ledger rows, and nobody but the renter paid.
   const after = await all();
@@ -353,34 +739,225 @@ test('a mini-PC that moves to its backup host: every credit the renter pays reac
   assert.equal(Number(sums.paid), charged, 'the renter paid exactly what the rental charged');
   assert.equal(sums.other, 0);
   const earned = Number(sums.earned);
-  assert.ok(earned <= charged / 2 && earned >= charged / 2 - 4, `hosts earned ${earned} of ${charged}: half, the rest is the fee`);
+  const pay = (charged - 150_000) / 2 + 125_000;
+  assert.ok(earned <= pay && earned >= pay - 4, `hosts earned ${earned} of ${charged}: half of the PC's price and the backup's 12.5%, the rest is the fee`);
   assert.equal(before.get(rita.user.id) - after.get(rita.user.id), charged);
   await rita.freshSync();
   const s = rita.state().rentals.find((r) => r.id === rentalId);
   assert.equal(s.state, 'ended');
-  assert.equal(s.spentCredits, Math.round(charged / 1e4) / 100);
+  assert.equal(s.spentCredits, charged / 1e6);
+});
+
+test('a backup PC that costs a lot more: nothing starts or costs anything before the renter says yes to that price', async (t) => {
+  const dear = await mk('dear-host');
+  await dear.signInDev('dear-host', AGREE);
+  t.after(() => dear.stop());
+  await dear.call('sharing.update', { kind: 'minipc', enabled: true, agreeHost: HOST, cores: 4, ramGb: 4, diskGb: 10,
+    prices: { cpuCoreHour: 4, ramGbHour: 0, diskGbDay: 0 } });
+  await dear.freshSync();
+  const dora = await dbUser('dora');
+  const doraDev = await dbDevice(dora, 'dora-pc');
+  const offer = await hub.db.call(dora, 'upsert_offer', { p_device: doraDev, p_kind: 'minipc', p_active: true, p_cap: { cores: 4, ram_gb: 8, disk_gb: 50 },
+    p_prices: { cpu_core_h: 1_000_000, ram_gb_h: 0, disk_gb_day: 0, net_gb: 0 }, p_internet: true, p_agreed_host: HOST });
+  // Everybody else is away, or (when their app is running) too small for 3 cores.
+  await hub.db.query("update devices set last_seen = now() - interval '10 minutes' where not (id = any($1))",
+    [[doraDev, dear.identity.deviceId, rita.identity.deviceId, hank.identity.deviceId]]);
+  const { rentalId } = await rita.call('rent.minipc', { offerId: offer.id, cores: 3, ramGb: 1, diskGb: 1, backup: true, agreeRules: RULES });
+  t.after(() => rita.call('rental.end', { rentalId }).catch(() => {}));
+  const rented = (e) => e.state().rented.find((r) => r.id === rentalId);
+  const row = async () => (await hub.db.query('select * from rentals where id = $1', [rentalId])).rows[0];
+  const told = (e, text) => waitFor(async () => {
+    await e.freshSync();
+    return e.toasts.some((x) => x.text === text);
+  }, 10000, text);
+
+  await told(rita, 'Your backup PC costs 12 credits per hour instead of 3. You only pay that if your host leaves, and we ask you first.');
+  assert.deepEqual([rented(rita).pricePerHour, rented(rita).backup.pricePerHour, rented(rita).backup.over, rented(rita).ask], [3, 12, true, null]);
+  await dear.freshSync();
+  const job = rented(dear);
+  assert.deepEqual([job.role, job.name, /^Host #/.test(job.host.name), job.pricePerHour, job.backup.pricePerHour, job.switches], ['backup', '', true, null, null, []],
+    'the backup PC only learns whose backup it is and for how long');
+  assert.ok(Date.parse(job.backup.until) - Date.parse(job.backup.since) === 30 * 60e3);
+
+  await hub.db.query("update devices set last_seen = now() - interval '10 minutes' where id = $1", [doraDev]);
+  await rita.freshSync();
+  await rita.renterRole.checkFailovers();
+  await told(rita, 'Your host went offline. The next PC costs 12 credits per hour instead of 3. You pay nothing until you say yes on the Rented page.');
+  assert.deepEqual([rented(rita).state, rented(rita).ask], ['failover', { before: 3, after: 12 }]);
+  assert.equal(rented(rita).switches.length, 1);
+  assert.match(rita.state().rentals.find((r) => r.id === rentalId).message, /You pay nothing until you say yes/);
+  await dear.freshSync();
+  assert.deepEqual([rented(dear).role, rented(dear).ask], ['host', { before: null, after: 12 }]);
+  // The new host's app doesn't start it, not even when a changed renter app asks for it.
+  assert.equal(await dear.hostRole.authorize(rita.identity.device.public, { kind: 'ssh', rental: rentalId, epoch: 2 }),
+    'the renter has not said yes to the new price yet');
+  assert.deepEqual([dear.hostRole.vms.has(rentalId), rita.renterRole.sessions.has(rentalId)], [false, false]);
+
+  for (const price of [3, 11.99, 12.01, '12', null, undefined]) {
+    await assert.rejects(rita.call('rental.acceptPrice', { id: rentalId, price }), /The price is different now/, String(price));
+  }
+  await assert.rejects(dear.call('rental.acceptPrice', { id: rentalId, price: 12 }), /already ended/);
+  assert.deepEqual([Number((await row()).price_ask_micro), Number((await row()).charged_micro)], [12_000_000, 0]);
+
+  assert.deepEqual(await rita.call('rental.acceptPrice', { id: rentalId, price: 12 }), {});
+  assert.deepEqual([(await row()).price_ask_micro, rented(rita).ask, rented(rita).pricePerHour], [null, null, 12]);
+  assert.deepEqual(await rita.call('rental.acceptPrice', { id: rentalId, price: 12 }), {}, 'a second tap changes nothing');
+  await waitFor(() => rita.state().rentals.find((r) => r.id === rentalId).state === 'active', 30000, 'the mini-PC on the new PC');
+  assert.equal(dear.hostRole.vms.has(rentalId), true);
+  await told(dear, 'The renter said yes to your price. Their mini-PC is starting on your PC.');
+});
+
+test('a backup copy counts only while the backup PC can show that it still has all of it', async (t) => {
+  const share = async (name) => {
+    const e = await mk(name);
+    t.after(() => e.stop());
+    await e.signInDev(name, AGREE);
+    await e.call('sharing.update', { kind: 'minipc', enabled: true, agreeHost: HOST, cores: 4, ramGb: 4, diskGb: 10,
+      prices: { cpuCoreHour: 1, ramGbHour: 0, diskGbDay: 0 } });
+    await e.freshSync();
+    return e;
+  };
+  const main = await share('copy-main');
+  const back = await share('copy-back');
+  await hub.db.query("update devices set last_seen = now() - interval '10 minutes' where not (id = any($1))",
+    [[main, back, rita, hank].map((e) => e.identity.deviceId)]);
+  const { rentalId } = await rita.call('rent.minipc', { offerId: (await offerOf(main)).id, cores: 3, ramGb: 1, diskGb: 1, backup: true, agreeRules: RULES });
+  t.after(() => rita.call('rental.end', { rentalId }).catch(() => {}));
+  await waitFor(() => rita.state().rentals.find((r) => r.id === rentalId)?.state === 'active', 30000, 'the mini-PC');
+  await main.freshSync();
+  const host = main.hostRole;
+  host.stopBackups(); // (this test makes every tick itself)
+  host.proofAfterMs = [[0, 0], [0, 0]];
+  const pc = host.vms.get(rentalId);
+  const kept = back.hostRole.backupFile(rentalId);
+  const row = async () => (await hub.db.query('select * from rentals where id = $1', [rentalId])).rows[0];
+  const counts = (want, what) => waitFor(async () => !!(await row()).backup_ok_at === want, 10000, what);
+  const send = async () => {
+    pc.backupAt = 0;
+    host.backupTick();
+    await waitFor(() => pc.backupAt && !pc.backingUp, 20000, 'the copy');
+    await waitFor(async () => (await row()).backup_got, 10000, 'the backup PC to say which copy it got');
+  };
+  const ask = async () => {
+    const c = pc.backupCheck;
+    host.backupTick();
+    assert.equal(c.asking, true);
+    await waitFor(() => !c.asking, 20000, 'the answer');
+  };
+
+  await send();
+  assert.equal((await row()).backup_ok_at, null, 'not before the backup PC showed it');
+  assert.equal(fs.existsSync(path.join(main.profile.folder('vm-backups-out'), `${rentalId}.qcow2`)), false);
+  const { accept } = back.hostRole;
+  back.hostRole.accept = (socket) => socket.destroy();
+  await ask();
+  back.hostRole.accept = accept;
+  assert.deepEqual([pc.backupCheck.tries, pc.backupCheck.left.length], [1, 2], 'a broken connection: asked again later');
+  await ask();
+  await counts(true, 'the copy to count');
+  await ask();
+  assert.equal(pc.backupCheck, null, 'both questions were answered');
+  assert.ok((await row()).backup_ok_at);
+
+  const oldApp = async (stream) => { // what V0.0.2.1 answers
+    sendStatus(stream, { ok: false, message: 'bad backup' });
+    stream.end();
+  };
+  for (const [what, cheat] of [
+    ['a changed copy', () => fs.appendFileSync(kept, 'x')],
+    ['a deleted copy', () => fs.rmSync(kept)],
+    ['an app that does not know the question', () => { back.hostRole.answerProof = oldApp; }],
+    ['nobody answers', () => { back.hostRole.accept = (socket) => socket.destroy(); }],
+  ]) {
+    await send();
+    await ask();
+    await counts(true, `the copy to count before: ${what}`);
+    cheat();
+    for (let i = 0; i < 5 && pc.backupCheck; i++) await ask();
+    await counts(false, `the copy to count no more: ${what}`);
+    assert.equal(pc.backupCheck, null, what);
+    Object.assign(back.hostRole, { accept });
+    delete back.hostRole.answerProof;
+  }
+  assert.equal((await row()).standby_device, back.identity.deviceId, 'nobody else is there: it keeps the job without pay');
+});
+
+test('the page "Rented" with a hub that does not know it yet, or that leaves things out', () => {
+  const real = rita.sync;
+  try {
+    rita.sync = { ...real, rented: undefined };
+    assert.deepEqual(rita.state().rented, []);
+    rita.sync = { ...real, rented: [null, {}, { id: 'r', role: 'renter', kind: 'minipc', state: 'active', host: { name: 'a\u0000\nb', cpu: null }, spec: { cores: 'x' } }] };
+    assert.deepEqual(rita.state().rented, [{
+      id: 'r', role: 'renter', kind: 'minipc', name: '', state: 'starting', startedAt: null, readyAt: null, leavesAt: null, // (my app is not in yet)
+      spec: { cores: null, ramMb: null, diskGb: null, gpuName: '' },
+      renter: { name: '', avatar: rita.state().rented[0].renter.avatar },
+      host: { name: rita.state().rented[0].host.name, avatar: '', since: null, goneSince: null, pc: { cpuModel: '', cores: null, ramMb: null, diskGb: null, gpuName: '' } },
+      pricePerHour: null, pay: '', free: false,
+      backup: { on: false, why: '', name: '', avatar: '', since: null, until: null, ready: false, copyAt: null,       pricePerHour: null, extraPerHour: null, extraPct: null, over: false },
+      storage: null, ask: null, switches: [],
+    }]);
+    assert.ok(!/[\u0000\n]/.test(rita.state().rented[0].host.name));
+    rita.sync = { ...real, rented: [{ id: 'c', role: 'renter', kind: 'gpu', state: 'active' }, { id: 's', role: 'host', kind: 'storage', state: 'active' }] };
+    assert.deepEqual(rita.state().rented.map((r) => r.state), ['active', 'active'], 'graphics cards and storage never say "ready"');
+  } finally {
+    rita.sync = real;
+  }
+});
+
+test('a backup PC that only gets ready again keeps its share for 5 minutes, a real "off" goes out at once', async (t) => {
+  const real = { rpc: hank.hub.rpc, sync: hank.sync, ready: hank.hostRole.ready };
+  const sharing = hank.profile.settings.sharing.minipc;
+  const was = { ...sharing };
+  t.after(() => {
+    Object.assign(hank.hub, { rpc: real.rpc });
+    hank.sync = real.sync;
+    hank.hostRole.ready = real.ready;
+    Object.assign(sharing, was);
+    clearTimeout(hank.gettingReadyTimer);
+    hank.gettingReady.clear();
+  });
+  const sent = [];
+  hank.hub.rpc = async (fn, args) => {
+    if (fn !== 'upsert_offer') return real.rpc.call(hank.hub, fn, args);
+    if (args.p_kind === 'minipc') sent.push(args.p_active);
+    return { id: 'x', active: args.p_active };
+  };
+  const as = async (hosting, more = {}) => {
+    sent.length = 0;
+    hank.sync = { ...real.sync, hosting, offers: [{ kind: 'minipc', share_as: 'pc', active: true }] };
+    Object.assign(sharing, { enabled: true, stoppingAt: null }, more);
+    hank.hostRole.ready = () => false;
+    await hank.publishOffers();
+    return [...sent];
+  };
+  const job = [{ rental_id: 'r', role: 'standby', kind: 'minipc', state: 'active' }];
+  assert.deepEqual(await as(job), [], 'not ready yet: nothing is sent');
+  assert.deepEqual(await as([]), [false], 'without a backup job it goes off at once, as before');
+  assert.deepEqual(await as(job, { enabled: false }), [false], 'switched off by the owner');
+  await as(job);
+  hank.gettingReady.set('minipc:pc', Date.now() - 6 * 60e3);
+  assert.deepEqual(await as(job), [false], 'after 5 minutes');
 });
 
 test('the state has every field the UI contract documents (app/shared/contract.js)', async (t) => {
-  // hank hosts someone's mini-PC so his "hosting" list has an entry; rita has her rental from the last test.
+  // Populate both lists with the same lease, even when this test is run in isolation.
   await hank.call('sharing.update', { kind: 'minipc', enabled: true, agreeHost: HOST, cores: 2, ramGb: 2, diskGb: 10 });
   const offer = await waitFor(async () => {
     const o = await offerOf(hank);
     return o?.active ? o : null;
   }, 20000, "hank's share");
-  const guest = await dbUser('gus');
-  const guestDev = await dbDevice(guest, 'gus-pc');
-  const rental = await hub.db.call(guest, 'create_rental', {
-    p_offer: offer.id, p_renter_device: guestDev, p_spec: { cores: 1, ram_gb: 1, disk_gb: 1 }, p_backup: false, p_agreed_rules: RULES,
+  const { rentalId } = await rita.call('rent.minipc', {
+    offerId: offer.id, cores: 1, ramGb: 1, diskGb: 1, backup: false, agreeRules: RULES,
   });
   t.after(async () => {
-    await hub.db.call(guest, 'end_rental', { p_rental: rental.rental_id }).catch(() => {});
+    await rita.call('rental.end', { rentalId });
     await hank.call('sharing.update', { kind: 'minipc', enabled: false }).catch(() => {});
   });
   await waitFor(async () => {
-    await hank.freshSync();
-    return hank.state().hosting.length > 0;
-  }, 20000, "hank's hosting list");
+    await Promise.all([hank.freshSync(), rita.freshSync()]);
+    return hank.state().hosting.some((h) => h.id === rentalId) && rita.state().rentals.some((r) => r.id === rentalId);
+  }, 20000, 'the same rental on both sides');
 
   const contract = path.join(__dirname, '..', 'app', 'shared', 'contract.js');
   const shape = contractShape(contract, 'State (pushed with');
@@ -391,9 +968,7 @@ test('the state has every field the UI contract documents (app/shared/contract.j
     assert.deepEqual(undocumented, [], `${who}: state fields the contract does not mention`);
     assert.ok(s.accounts.length > 0 && s.user);
   }
-  assert.ok(rita.state().rentals.length > 0, 'rentals were checked');
-  assert.ok(hank.state().hosting.length > 0, 'hosting was checked');
-  assert.equal(hank.state().hosting[0].renter.startsWith('Renter #'), true);
+  assert.match(hank.state().hosting.find((h) => h.id === rentalId).renter, /^Renter #/);
 });
 
 test('a new account\'s earnings from sharing wait 24 hours: "on hold" in the wallet, then added by themselves', async (t) => {
@@ -428,8 +1003,14 @@ test('a new account\'s earnings from sharing wait 24 hours: "on hold" in the wal
   // 24 hours later (a made-up time): the next sync adds them by itself.
   const { rows: due } = await hub.db.query(
     "update ledger set hold_until = now() - interval '1 second' where user_id = $1 and hold_state = 'held' returning delta_micro", [hank.user.id]);
+  const heldMicro = due.reduce((sum, r) => sum + Number(r.delta_micro), 0);
+  assert.equal(rows.reduce((sum, r) => sum + Math.round(r.amount * 1e6), 0), heldMicro);
+  assert.equal(held.heldCredits, heldMicro / 1e6);
+  assert.equal(hank.state().hosting.find((r) => r.id === rental.rental_id).earnedCredits, heldMicro / 1e6);
+  assert.equal(hank.state().sharing.earnedTotal, heldMicro / 1e6);
+  assert.equal((await hank.call('wallet.earnings')).at(-1).credits, heldMicro / 1e6);
   await hank.freshSync();
-  assert.equal(await micro(hank.user.id) - before.micro, due.reduce((sum, r) => sum + Number(r.delta_micro), 0), 'the held credits were added');
+  assert.equal(await micro(hank.user.id) - before.micro, heldMicro, 'the held credits were added');
   assert.equal(hank.state().user.heldCredits, 0);
   assert.ok((await hank.call('wallet.history')).ledger.some((l) => l.hold === 'released'));
 });
@@ -662,7 +1243,20 @@ test('links: only https web pages open, and "Email us" only puts a real ticket n
   ]);
 });
 
-test('sharing amounts must fit this PC, and prices stay between 0 and 100 credits', async (t) => {
+test('the shared files limit follows its own drive, not the Ubuntu disk limit', async () => {
+  const folder = path.join(ROOT, 'file-store');
+  const e = await mk('two-drives', {}, { pickFolder: async () => folder });
+  assert.equal(e.shareMax().storage.gb, 195);
+  await e.chooseStorageFolder();
+  assert.equal(e.shareMax().storage.gb, 30);
+  assert.equal(e.shareMax().minipc.diskGb, 190);
+  assert.equal(e.profile.settings.sharing.storage.enabled, false);
+  e.machine.diskFreeGb = 6;
+  assert.equal(e.shareMax().minipc.diskGb, 0);
+  assert.equal(e.shareMax().storage.gb, 30);
+});
+
+test('sharing amounts must fit this PC, and prices stay within the unit limits', async (t) => {
   t.after(async () => {
     for (const p of [{ kind: 'minipc' }, { kind: 'storage' }]) {
       await hank.call('sharing.update', { ...p, enabled: false }).catch(() => {});
@@ -681,7 +1275,7 @@ test('sharing amounts must fit this PC, and prices stay between 0 and 100 credit
 
   const tooHigh = { message: 'That price is too high. The most is 100 credits.' };
   await assert.rejects(hank.call('sharing.update', { kind: 'minipc', prices: { ramGbHour: 100.01 } }), tooHigh);
-  await assert.rejects(hank.call('sharing.update', { kind: 'gpu', prices: { gpuMinute: 5000 } }), tooHigh);
+  await assert.rejects(hank.call('sharing.update', { kind: 'gpu', prices: { gpuMinute: 5000 } }), /most is 250 credits per GPU-hour/);
   await assert.rejects(hank.call('sharing.update', { kind: 'storage', prices: { storageGb: 101 } }), tooHigh);
   const sharing = await hank.call('sharing.update', { kind: 'minipc', prices: { cpuCoreHour: 1.234, ramGbHour: 100, diskGbDay: -1 } });
   assert.deepEqual([sharing.minipc.prices.cpuCoreHour, sharing.minipc.prices.ramGbHour, sharing.minipc.prices.diskGbDay], [1.23, 100, 0]);
@@ -689,7 +1283,10 @@ test('sharing amounts must fit this PC, and prices stay between 0 and 100 credit
   assert.notEqual(storage.storage.acceptCashHours, true, 'storage is paid with credits only');
   assert.deepEqual(storage.storage.prices, { storageGb: 3 }, 'storage: credits per GB, paid once');
   // the hub gets micro-credits per GB, and gb_day (a tenth) for hubs older than v10
-  const { rows: [st] } = await hub.db.query("select prices from offers where device_id = $1 and kind = 'storage'", [hank.identity.deviceId]);
+  const st = await waitFor(async () => {
+    const { rows } = await hub.db.query("select prices from offers where device_id = $1 and kind = 'storage' and active", [hank.identity.deviceId]);
+    return rows[0];
+  }, 20000, "hank's storage share to be published");
   assert.equal(Number(st.prices.gb_day ?? st.prices.gb / 10), 300_000);
 });
 
@@ -703,8 +1300,10 @@ test('renting checks what it can before asking the hub', async () => {
   try {
     const rent = (p) => rita.call('rent.minipc', { cores: 1, ramGb: 1, diskGb: 1, agreeRules: RULES, ...p });
     await assert.rejects(rent({ payWith: 'bitcoin' }), { message: 'Pick credits or Bonus hours.' });
-    await assert.rejects(rent({ os: 'ubuntu', ramGb: 1 }), { message: 'The Ubuntu desktop needs at least 2 GB of RAM.' });
-    await assert.rejects(rent({ os: 'windows' }), { message: 'Pick Terminal, Ubuntu Linux or Alpine Linux.' });
+    await assert.rejects(rent({ os: 'ubuntu2604', ramGb: 1 }), { message: 'The Ubuntu desktop needs at least 2 GB of RAM.' });
+    for (const os of ['windows', 'ubuntu']) { // ('ubuntu' = 24.04: gone since V0.0.3.0)
+      await assert.rejects(rent({ os, ramGb: 4 }), { message: 'Pick Terminal, Ubuntu Linux or Alpine Linux.' });
+    }
     await assert.rejects(rent({ cores: 0 }), { message: 'Cores must be between 1 and 64' });
     await assert.rejects(rent({ diskGb: 4096 }), { message: 'Disk must be between 1 and 2048' });
     await assert.rejects(rita.call('rent.storage', { gb: 1, payWith: 'cash_hours', agreeRules: RULES }), { message: 'Storage is paid with credits only.' });

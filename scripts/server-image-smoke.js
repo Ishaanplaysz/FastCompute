@@ -68,8 +68,9 @@ async function main() {
   check(`${sys.name} image ready`, fs.existsSync(image),
     `${path.basename(image)}, ${(fs.statSync(image).size / 2 ** 20).toFixed(0)} MiB, ${meta.packages?.length || '?'} packages, ${((Date.now() - t0) / 1000).toFixed(0)} s`);
   const has = (name) => (meta.packages || []).some((p) => String(p).startsWith(`${name}-`));
-  check('no desktop packages in the image', !['xfce4-session', 'tigervnc-standalone-server', 'firefox', 'xfwm4'].some(has),
-    ['xfce4-session', 'tigervnc-standalone-server', 'firefox'].map((p) => `${p}: ${has(p) ? 'yes' : 'no'}`).join(', '));
+  const desktopPackages = ['xfce4-session', 'tigervnc-standalone-server', 'firefox', 'xfwm4', 'gdebi'];
+  check('no desktop packages in the image', !desktopPackages.some(has),
+    desktopPackages.map((p) => `${p}: ${has(p) ? 'yes' : 'no'}`).join(', '));
 
   const renter = newSshKey('server-smoke-renter');
   const fcnet = newSshKey('server-smoke-fcnet');
@@ -87,8 +88,8 @@ async function main() {
     fc = await connect(vm.sshPort, 'fc', renter.private);
     let r = await exec(fc, 'id -un; hostname; . /etc/os-release; echo "$PRETTY_NAME"');
     check('ssh as fc', r.code === 0 && r.stdout.startsWith('fc\nminipc'), r.stdout.replace(/\n/g, ' | '));
-    r = await exec(fc, 'for c in Xvnc startxfce4 firefox fc-desktop xfwm4; do command -v $c >/dev/null && echo "$c"; done; echo end');
-    check('no desktop (no Xvnc, XFCE, Firefox or fc-desktop)', r.stdout === 'end', r.stdout.replace(/\n/g, ' '));
+    r = await exec(fc, 'for c in Xvnc startxfce4 firefox fc-desktop xfwm4 gdebi-gtk; do command -v $c >/dev/null && echo "$c"; done; echo end');
+    check('no desktop (no Xvnc, XFCE, Firefox, GDebi or fc-desktop)', r.stdout === 'end', r.stdout.replace(/\n/g, ' '));
     r = await exec(fc, 'grep -c "no desktop" /etc/motd || true');
     check('the welcome text says Ubuntu Server', r.stdout.trim() === '1', `motd lines: ${r.stdout}`);
     r = await exec(fc, 'sudo -n /usr/local/sbin/fc-unlock', { stdin: `${PASS}\n` });

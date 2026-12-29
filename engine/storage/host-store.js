@@ -6,6 +6,8 @@
 // hashed (to check the name), written, read back and deleted. Each rental has its own quota.
 // indexFile (JSON in the profile) remembers which folder each rental uses, so choosing a new
 // shared folder later only affects new rentals.
+// A rental "Give my rented PC more space" (use: 'os') takes no files: its folder holds one virtual disk for one mini-PC
+// of the same renter (engine/vm/extra-disk.js).
 const fs = require('node:fs');
 const path = require('node:path');
 const { readJson, writeJson } = require('../util');
@@ -17,6 +19,7 @@ const RENTAL_ID = /^[A-Za-z0-9_-]{1,64}$/;
 const DEVICE_NAME = /^(con|prn|aux|nul|com\d|lpt\d)$/i; // reserved by Windows, can't be folder names
 const BLOB_NAME = /^[0-9a-f]{64}\.blob$/;
 const PREFIX = /^[0-9a-f]{2}$/;
+const SPACE_DISK = 'extra.qcow2';
 
 const isRentalId = (s) => typeof s === 'string' && RENTAL_ID.test(s) && !DEVICE_NAME.test(s);
 
@@ -69,7 +72,7 @@ class HostStore {
     const rentals = raw && raw.rentals && typeof raw.rentals === 'object' ? raw.rentals : {};
     for (const [id, rec] of Object.entries(rentals)) {
       if (isRentalId(id) && rec && typeof rec.folder === 'string' && path.isAbsolute(rec.folder)) {
-        index.rentals[id] = { folder: rec.folder, since: rec.since || null };
+        index.rentals[id] = { folder: rec.folder, since: rec.since || null, ...(rec.use === 'os' ? { use: 'os', pc: rec.pc } : {}) };
       }
     }
     return index;
@@ -89,8 +92,39 @@ class HostStore {
     return Object.keys(this.index.rentals);
   }
 
+  // The virtual disk of a rental that gives a mini-PC more space (null: the rental keeps files).
+  spaceDisk(rentalId) {
+    const rec = this.index.rentals[rentalId];
+    return rec?.use === 'os' ? path.join(rec.folder, rentalId, SPACE_DISK) : null;
+  }
+
+  // The rentals that give this mini-PC (pc: its rental id) more space.
+  spacesOf(pc) {
+    return this.rentals().filter((id) => this.index.rentals[id].use === 'os' && this.index.rentals[id].pc === pc);
+  }
+
+  // From now on this rental gives a mini-PC more space and takes no files. Returns where its disk goes. Only for a
+  // rental without files, and for one mini-PC.
+  giveSpace(rentalId, pc) {
+    checkRentalId(rentalId);
+    checkRentalId(pc);
+    const r = this.open(rentalId);
+    const rec = this.index.rentals[rentalId];
+    if (rec.use === 'os') {
+      if (rec.pc !== pc) throw hostError('OTHER_PC', 'this storage already gives another PC more space');
+    } else {
+      if (r.deleted) throw hostError('GONE', 'this storage rental has ended');
+      if (r.used > 0 || r.busy.size > 0) throw hostError('HAS_FILES', 'this storage already has files in it');
+      Object.assign(rec, { use: 'os', pc });
+      this.saveIndex();
+    }
+    return this.spaceDisk(rentalId);
+  }
+
   usedBytes(rentalId) {
     if (!isRentalId(rentalId) || !this.index.rentals[rentalId]) return 0;
+    const disk = this.spaceDisk(rentalId);
+    if (disk) return fs.statSync(disk, { throwIfNoEntry: false })?.size || 0;
     try {
       return this.open(rentalId).used;
     } catch (e) {
@@ -179,6 +213,7 @@ class HostStore {
   }
 
   async put(r, quota, id, data) {
+    if (this.spaceDisk(r.id)) throw hostError('NO_FILES', 'this storage gives a rented PC more space, so it takes no files');
     if (!data.length) throw hostError('BAD_REQUEST', 'empty chunk');
     if (data.length > MAX_CHUNK) throw hostError('BAD_REQUEST', 'chunk too large');
     if (sha256hex(data) !== id) throw hostError('BAD_HASH', 'chunk id does not match its content');

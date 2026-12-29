@@ -1,12 +1,13 @@
 'use strict';
 // Local control server: lets the `fc` command line and tests drive a running engine.
 // On Windows it is HTTP over a named pipe (\\.\pipe\fastcompute-<profile>-<random>), not a TCP port: a program running
-// with low rights (QEMU runs a mini-PC with low rights, engine/vm/lowrights.js) can still READ control.json and open
-// 127.0.0.1 ports, but Windows does not let it write to a pipe a normal program made, so it can not call this server.
+// with low rights (QEMU runs a mini-PC with low rights, engine/vm/lowrights.js) can open 127.0.0.1 ports, and without the
+// second lock (engine/vm/jail.js) also READ control.json, but Windows does not let it write to a pipe a normal program
+// made, so it can not call this server.
 // Elsewhere (developer machines) HTTP on 127.0.0.1 with a Host check against DNS-rebinding pages.
 // A random bearer token is saved with it in control.json in the profile folder ({ pipe, token, pid }; older apps wrote
-// { port, token, pid } and clients still understand that). Same methods as the app window (contract allowlist); events
-// come as Server-Sent Events.
+// { port, token, pid } and clients still understand that). App methods except interactive GPU-PV operations and deleting
+// the account; events come as Server-Sent Events.
 const crypto = require('node:crypto');
 const http = require('node:http');
 const path = require('node:path');
@@ -15,6 +16,9 @@ const { writeJson } = require('./util');
 
 const MAX_BODY = 8 << 20;
 const ALLOWED = new Set(METHOD_NAMES);
+ALLOWED.delete('settings.enableGpuPv');
+ALLOWED.delete('account.delete'); // (only the app window asks "for good?" first)
+for (const method of METHOD_NAMES) if (method.startsWith('gpuPv.')) ALLOWED.delete(method);
 
 // A new name every start; the profile name only makes it easier to recognise.
 function pipeName(file) {

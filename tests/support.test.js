@@ -19,14 +19,28 @@ const write = (file, data) => {
 };
 test.after(() => fs.rmSync(ROOT, { recursive: true, force: true }));
 
-test('help.txt: version and the 35 questions', () => {
+test('help.txt: the bundled questions and multi-line answers are readable', () => {
   const help = S.loadHelp();
-  assert.equal(help.version, 11);
-  assert.equal(help.faq.length, 35);
+  assert.equal(help.version, 19);
+  assert.equal(help.faq.length, 57);
+  assert.equal(new Set(help.faq.map(({ q }) => q)).size, help.faq.length);
+  assert.match(help.faq.find(({ q }) => q === 'How do I find the same host again?')?.a, /heart.*Favorites.*on this PC for your account.*price.*system/);
+  const timer = help.faq.find(({ q }) => q === 'How can I stop a computer later?')?.a;
+  assert.match(timer, /Stop timer.*local date.*remove the timer.*\n.*app is closed.*paid storage keeps renewing/);
+  assert.match(timer, /host is online.*full 30-day share.*no refund/);
   assert.match(help.faq.find(({ q }) => q === 'How much does storage cost?')?.a, /every 30 days.*all copies due soon.*stop each copy/);
   assert.match(help.faq.find(({ q }) => q === 'Which system should I pick?')?.a, /Server needs 1 GB.*light desktop needs 2 GB.*full Ubuntu Desktop needs at least 4 GB/);
+  assert.match(help.faq.find(({ q }) => q === 'Can the host see my IP address?')?.a, /off by default.*\nTor can also run as a backup/);
+  assert.match(help.faq.find(({ q }) => q === 'How do I stop spending at a limit?')?.a, /Wallet limit.*storage purchases and renewals.*\n.*computer limit.*not storage/);
   assert.match(help.faq.find(({ q }) => q === 'What if my desktop disconnects?')?.a, /press Reconnect/);
-  assert.match(help.faq.find(({ q }) => q === 'How do I know if my mini-PC switched to its backup?')?.a, /VM Backup History/);
+  assert.match(help.faq.find(({ q }) => q === 'How do I copy text between this PC and Ubuntu?')?.a,
+    /Send to Ubuntu.*Ctrl\+Shift\+V.*\n.*Copy to this PC.*preview clears/);
+  const transfer = help.faq.find(({ q }) => q === 'How do I copy a file between this PC and Ubuntu?')?.a;
+  assert.match(transfer, /Send to Ubuntu.*parts of up to 50 GB.*one file.*Home > data.*\n.*Refresh.*Save as/);
+  assert.match(transfer, /Cancel transfer.*never replaced.*\n.*stopping the rental deletes/);
+  assert.match(help.faq.find(({ q }) => q === 'Why does my desktop feel slow?')?.a,
+    /Ping.*rented PC and back.*\n.*picture takes extra time.*Fast view.*privacy/);
+  assert.match(help.faq.find(({ q }) => q === 'How do I know if my mini-PC switched to its backup?')?.a, /Backup history/);
   assert.equal(help.faq[0].q, 'What is FastCompute?');
   assert.match(help.faq[0].a, /^FastCompute lets people share/);
   for (const { q, a } of help.faq) {
@@ -35,6 +49,20 @@ test('help.txt: version and the 35 questions', () => {
     assert.doesNotMatch(a, /^A:|\nQ:/);
   }
   assert.match(help.faq.at(-1).a, /Support\.FastCompute@gmail\.com/);
+});
+
+test('docs/terms.html: the website shows the same Terms as the app, word for word', () => {
+  const read = (name) => fs.readFileSync(path.join(__dirname, '..', name), 'utf8');
+  const words = (text) => text.replace(/\s+/g, ' ').trim();
+  const page = /<div id="terms-text">([\s\S]*?)<\/div>/.exec(read('docs/terms.html'))[1]
+    .replace(/<\/?(?:strong|a|code)\b[^>]*>/g, '').replace(/<[^>]+>/g, ' ')
+    .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+  assert.equal(words(page), words(read('legal/terms.txt').replace(/^ {2}- /gm, '')));
+  for (const name of ['index', 'privacy', 'delete-account']) {
+    const html = read(`docs/${name}.html`);
+    assert.match(html, /href="terms\.html"/, name);
+    assert.doesNotMatch(html, /legal\/terms\.txt/, name);
+  }
 });
 
 test('help: multi-line answers, CRLF, cache per path and a clear error when missing', () => {

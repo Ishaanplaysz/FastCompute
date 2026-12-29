@@ -1,9 +1,16 @@
 package com.fastcompute.app
 
+import com.fastcompute.app.ads.AdLoadGate
+import com.fastcompute.app.ads.AdReward
+import com.fastcompute.app.ads.ConsentManager
+import com.fastcompute.app.ads.RewardedAds
 import com.fastcompute.app.data.AdAnswer
 import com.fastcompute.app.data.AdState
 import com.fastcompute.app.data.Format
 import com.fastcompute.app.data.Profile
+import com.google.android.gms.ads.AdRequest
+import com.google.android.gms.ads.MobileAds
+import com.google.android.ump.FormError
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -11,9 +18,121 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** Hub v9 ad safety: ad_status / claim_ad_reward / profile.ad, and the Wallet's timers. */
+/** Rewarded ad lifecycle, hub policy, and the Wallet's timers. No network or ad SDK calls. */
 class AdSafetyTest {
     private fun state(json: String) = AdState.parse(JSONObject(json))!!
+
+    @Test
+    fun aChangeOfAccountDuringInitializationLoadsOnlyTheNewRequest() {
+        var starts = 0
+        lateinit var ready: () -> Unit
+        val loads = AdLoadGate {
+            starts++
+            ready = it
+        }
+        val requests = mutableListOf<String>()
+        loads.load { requests += "old" }
+        loads.invalidate()
+        loads.load { requests += "new" }
+        assertTrue(requests.isEmpty())
+        ready()
+        assertEquals(listOf("new"), requests)
+        loads.load { requests += "next" }
+        assertEquals(listOf("new", "next"), requests)
+        assertEquals(1, starts)
+    }
+
+    @Test
+    fun revokingConsentCancelsQueuedLoadsAndInvalidatesInFlightResponses() {
+        lateinit var ready: () -> Unit
+        val loads = AdLoadGate { ready = it }
+        var request: Int? = null
+        loads.load { request = it }
+        loads.invalidate()
+        ready()
+        assertNull(request)
+        loads.load { request = it }
+        assertEquals(loads.generation, request)
+        loads.invalidate()
+        assertFalse(request == loads.generation)
+    }
+
+    @Test
+    fun verificationStartsOnceAfterBothCallbacksInEitherOrder() {
+        for (closeFirst in listOf(false, true)) {
+            var checks = 0
+            val reward = AdReward(waitForClose = true) { checks++ }
+            if (closeFirst) reward.onClosed() else reward.onReward()
+            assertEquals(0, checks)
+            reward.onClosed()
+            reward.onReward()
+            reward.onClosed()
+            assertEquals(1, checks)
+        }
+    }
+
+    @Test
+    fun clientClaimsNeedTheRewardCallbackButDoNotWaitForDismissal() {
+        var claims = 0
+        AdReward(waitForClose = false) { claims++ }.onClosed()
+        assertEquals(0, claims)
+        val reward = AdReward(waitForClose = false) { claims++ }
+        reward.onReward()
+        assertEquals(1, claims)
+        reward.onReward()
+        reward.onClosed()
+        assertEquals(1, claims)
+    }
+
+    @Test
+    fun currentTermsAndKnownAgeAreRequiredForTheAudience() {
+        val p = Profile.parse(JSONObject("""{"terms_version":"v1","age_group":"adult"}"""))
+        fun audience(profile: Profile) = RewardedAds.audienceFor(profile, "v1", legacyHub = false)
+        assertEquals(RewardedAds.Audience.Standard, audience(p))
+        assertEquals(RewardedAds.Audience.UnderAge, audience(p.copy(ageGroup = "minor_with_parent")))
+        assertNull(audience(p.copy(termsVersion = "earlier")))
+        assertNull(audience(p.copy(ageGroup = null)))
+        assertNull(audience(p.copy(ageGroup = "unexpected")))
+        assertNull(RewardedAds.audienceFor(p, null, legacyHub = false))
+        val missing = Profile.parse(JSONObject())
+        assertNull(audience(missing))
+        assertEquals(RewardedAds.Audience.Standard, RewardedAds.audienceFor(missing, "v1", legacyHub = true))
+    }
+
+    @Test
+    fun missingOrConflictingVerificationSettingsNeverAllowAClientClaim() {
+        val client = state("""{"status":"allowed","ssv":false}""")
+        val server = state("""{"status":"allowed","ssv":true}""")
+        assertEquals(false, client.serverVerificationForAd(client))
+        assertEquals(true, server.serverVerificationForAd(null))
+        assertNull(client.serverVerificationForAd(server))
+        assertNull(server.serverVerificationForAd(client))
+        assertNull(state("""{"status":"allowed"}""").serverVerificationForAd(client))
+        assertNull(state("""{"status":"allowed","ssv":"invalid"}""").serverVerificationForAd(null))
+        assertNull(state("""{"status":"pending","ssv":false}""").serverVerificationForAd(client))
+        assertNull(state("""{"status":"cooldown_active","ssv":false}""").serverVerificationForAd(client))
+    }
+
+    @Test
+    fun neitherAGrowingBalanceNorACooldownProvesAnAdWasRecorded() {
+        val before = state("""{"status":"allowed","ads_in_window":5,"credits_micro":100,"ssv":true}""")
+        val after = state("""{"status":"cooldown_active","ads_in_window":5,"credits_micro":200,"ssv":true}""")
+        assertFalse(after.recordedAdSince(before))
+        assertFalse(after.copy(adsInWindow = 0).recordedAdSince(before))
+        assertFalse(after.copy(adsInWindow = null).recordedAdSince(before))
+        assertFalse(after.recordedAdSince(before.copy(adsInWindow = null)))
+        assertFalse(after.recordedAdSince(null))
+        assertTrue(after.copy(adsInWindow = 6).recordedAdSince(before))
+    }
+
+    @Test
+    fun unrelatedAdapterCodesAreNotReportedAsBadAdMobConfiguration() {
+        val invalid = AdRequest.ERROR_CODE_INVALID_REQUEST
+        assertTrue(RewardedAds.loadProblem(MobileAds.ERROR_DOMAIN, invalid).contains("set up"))
+        assertFalse(RewardedAds.loadProblem("other.adapter", invalid).contains("set up"))
+        assertTrue(RewardedAds.loadProblem(MobileAds.ERROR_DOMAIN, AdRequest.ERROR_CODE_NETWORK_ERROR).contains("connection"))
+        assertTrue(ConsentManager.formProblem(FormError.ErrorCode.INTERNET_ERROR).contains("connection"))
+    }
 
     @Test
     fun aHubAnswerIsReadCompletely() {
@@ -34,7 +153,7 @@ class AdSafetyTest {
         assertEquals(3, s.windowHours)
         assertEquals(300, s.cooldownSeconds)
         assertEquals(1, s.strikes)
-        assertTrue(s.ssv)
+        assertEquals(true, s.ssv)
     }
 
     @Test
@@ -47,7 +166,7 @@ class AdSafetyTest {
         val s = state("""{"status":"cooldown_active","notice":"","retry_after_seconds":-4}""")
         assertNull(s.notice)
         assertEquals(0L, s.retryAfterSeconds)
-        assertFalse(s.ssv)
+        assertNull(s.ssv)
     }
 
     @Test

@@ -45,6 +45,15 @@
 /* The small picture in front of each row (CPU cores, Memory, Disk space, People, Folder, Graphics card) */
 .share-card .share-row-icon { flex: none; display: grid; place-items: center; width: 32px; height: 32px; margin-right: -4px; border: 1px solid var(--border-muted); border-radius: var(--radius); background: var(--surface-2); color: var(--muted); transition: color .15s var(--ease); }
 .share-card.is-on .share-row-icon { color: var(--fg); }
+/* "Graphics card" under CPU and RAM: its news and button go below the name; the picture and the switch stay at the top. */
+.share-card .gpu-pc-row { align-items: flex-start; }
+.share-card .gpu-pc-row > .field-texts { align-items: flex-start; gap: 4px; }
+.share-card .gpu-pc-row .status-box { align-self: stretch; margin-top: 6px; }
+.share-card .gpu-pc-row .btn { margin-top: 4px; }
+.gpu-pc-name { font-weight: 600; overflow-wrap: anywhere; }
+/* The rows around it are hidden while this PC can't share its CPU and RAM: then it is a box of its own. */
+.share-card .card-body > .field-row[hidden] + .gpu-pc-row { margin-top: 0; border-top-left-radius: var(--radius-md); border-top-right-radius: var(--radius-md); }
+.share-card .card-body > .gpu-pc-row:has(+ .field-row[hidden]) { border-bottom-left-radius: var(--radius-md); border-bottom-right-radius: var(--radius-md); }
 .share-card .field-value { min-width: 0; font-weight: 600; overflow-wrap: anywhere; }
 .share-card .folder-path { margin-top: 2px; }
 /* "Each person gets up to ..." and "People pay this once ..." belong to the box right above them. */

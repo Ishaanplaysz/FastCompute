@@ -65,4 +65,7 @@ object AppLog {
 
     @Synchronized
     fun isEmpty(): Boolean = lines.isEmpty()
+
+    @Synchronized
+    fun clear() = lines.clear()
 }

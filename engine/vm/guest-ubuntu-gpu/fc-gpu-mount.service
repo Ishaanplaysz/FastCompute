@@ -1,0 +1,14 @@
+[Unit]
+Description=Graphics card of the host (driver folders, check, settings for apps)
+ConditionKernelCommandLine=fchv=1
+Wants=fc-hv-modules.service
+After=fc-hv-modules.service local-fs.target
+
+[Service]
+# Not "oneshot": Windows may need up to a minute, and nothing in the start of this PC waits for it.
+Type=exec
+ExecStart=/usr/local/sbin/fc-gpu-mount
+TimeoutStopSec=10
+
+[Install]
+WantedBy=multi-user.target

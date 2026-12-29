@@ -1,8 +1,10 @@
 Before you share this PC
-Version 1
+Version 2
 
 By clicking "Agree", I agree that:
   - this is my own PC, or its owner said yes in writing. It is not a school, college or work PC.
   - it has good cooling and power, and I keep an eye on it while it is shared.
+  - if I share CPU and RAM with everyone, my PC can also be picked as a backup for another person's PC. It then keeps a locked copy of that person's files. One turn takes 30 minutes, and I get credits for it.
+  - leaving a backup turn early costs me 3 Trust Score points, or 10 from the third time in a row. So I keep my PC on until the turn is over. If my internet is gone for up to 5 minutes, that costs nothing.
 
 I understand that I am responsible for my PC, and that FastCompute is not responsible for heat, power or hardware problems.

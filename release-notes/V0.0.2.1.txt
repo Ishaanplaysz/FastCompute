@@ -60,8 +60,6 @@ Safer and fairer:
 
 Fixed:
 
-- Full Screen resizes Ubuntu itself. Move to the top center to
-  exit. The viewer loads while Ubuntu starts.
 - The desktop retries dropped connections. Direct connections send
   mouse movements sooner.
 - The first backup waits for the disk to finish unlocking.

@@ -322,8 +322,8 @@ async function main() {
     if (!(cart.oneTime > 0)) throw new Error('expected a 30-day storage payment');
     cart = await bob.call('cart.add', { kind: 'pc', offerId: pcOffer.offerId, cores: 1, ramGb: 1, diskGb: 3 });
     if (cart.items.filter((i) => i.kind === 'pc').length !== 1 || cart.items.find((i) => i.kind === 'pc').diskGb !== 3) throw new Error('a second PC must replace the first');
-    await assertRejects(bob.call('cart.assemble', { revision: cart.revision, os: 'ubuntu', keepFiles: true, agreeRules: RULES }), /at least 2 GB/, 'Ubuntu with 1 GB of memory');
-    const built = await bob.call('cart.assemble', { revision: cart.revision, os: 'alpine', keepFiles: true, agreeRules: RULES });
+    await assertRejects(bob.call('cart.assemble', { revision: cart.revision, os: 'ubuntu2604', graphics: 'jobs', keepFiles: true, agreeRules: RULES }), /at least 2 GB/, 'Ubuntu with 1 GB of memory');
+    const built = await bob.call('cart.assemble', { revision: cart.revision, os: 'alpine', graphics: 'jobs', keepFiles: true, agreeRules: RULES });
     const parts = () => bob.state().rentals.filter((r) => r.computerId === built.computerId);
     const steps = new Set();
     const pcPart = await waitFor(() => {

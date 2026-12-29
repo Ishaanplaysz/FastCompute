@@ -30,7 +30,7 @@ const { isPrivateV4 } = require('./portmap');
 const { noteOwnAddress } = require('../vm/netproxy');
 
 // Tunnels that go through the relay. Storage and backups (big files) stay on Tor, so the free relay GB last.
-const RELAY_KINDS = new Set(['ssh', 'console', 'system', 'gpu']);
+const RELAY_KINDS = new Set(['ssh', 'console', 'system', 'space', 'gpu']);
 const LINK_MS = 25000;               // a new link: pass + setup + the other PC's answer + connecting
 const OPEN_MS = 10000;               // a new channel on an open link
 const FAIL_PAUSE_MS = 2 * 60 * 1000; // after a link failed, that PC is reached through Tor for a while
@@ -43,7 +43,7 @@ const BACKEND_MS = 15000;
 const LIVE = new Set(['starting', 'active', 'failover']);
 
 // Tunnels that may use the direct line: all of them (it costs nothing), also big files and the main host's backups.
-const P2P_KINDS = new Set(['ssh', 'console', 'system', 'gpu', 'storage', 'backup']);
+const P2P_KINDS = new Set(['ssh', 'console', 'system', 'space', 'gpu', 'storage', 'backup']);
 // Free public STUN servers (no account): they answer "your internet address is ..." and nothing else.
 const STUN_SERVERS = [{ urls: ['stun:stun.cloudflare.com:3478', 'stun:stun.l.google.com:19302'] }];
 const P2P_FAIL_PAUSE_MS = 10 * 60 * 1000; // a router blocked the direct line: don't make every new tunnel wait again
@@ -570,7 +570,7 @@ class Relay extends EventEmitter {
 
   /** The app can run relay links (the app window, or a test backend). Headless engines can't. */
   canRun() {
-    return !!this.backend || typeof this.engine.bridge?.relayStart === 'function';
+    return !this.engine.config?.loopbackOnly && (!!this.backend || typeof this.engine.bridge?.relayStart === 'function');
   }
 
   /** This PC can answer renters through the relay (the host publishes { relay: 1 } in its address). */

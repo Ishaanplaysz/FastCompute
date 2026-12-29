@@ -22,6 +22,8 @@ function createStandaloneBridge({ log = () => {} } = {}) {
     protector: null,
     async gpuRun() { throw new Error('GPU jobs need the FastCompute app window'); },
     async gpuInfo() { return { supported: false, name: null }; },
+    async checkGpuPv() { throw new Error('Check GPU sharing in the FastCompute desktop app.'); },
+    async enableGpuPv() { throw new Error('Set up GPU-PV in the FastCompute desktop app.'); },
     async setLoginItem() {},
     async openMail(url) {
       log(`mail: ${url}`);
@@ -77,8 +79,14 @@ function createParentPortBridge(port) {
       protect: (text) => call('protect', { text }, 15000),
       unprotect: (blob) => call('unprotect', { blob }, 15000),
     },
-    gpuRun: (job) => call('gpuRun', job, 5 * 60 * 1000),
+    gpuRun: (job, unit) => unit === undefined
+      ? call('gpuRun', job, 5 * 60 * 1000)
+      : call('gpuRunAdapter', { key: unit, job }, 5 * 60 * 1000),
     gpuInfo: () => call('gpuInfo', {}, 30000),
+    checkGpuPv: () => call('checkGpuPv', {}, 40000),
+    enableGpuPv: () => call('enableGpuPv'),
+    gpuAdapters: () => call('gpuAdapters', {}, 30000),
+    gpuAdapter: (key, enabled) => call('gpuAdapter', { key, enabled }, 75000),
     setLoginItem: (enabled) => call('setLoginItem', { enabled }),
     openMail: (url) => call('openMail', { url }),
     installUpdate: ({ installer, version }) => call('installUpdate', { installer, version }, 30000),

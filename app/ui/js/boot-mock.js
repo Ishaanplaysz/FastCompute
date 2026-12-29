@@ -1,11 +1,11 @@
 'use strict';
 // Demo engine add-on (mock-api.js, window.fcMockAddOns): rental.bootConsole and rental.useAlpine for the "Starting your
-// computer" window. boot.html?mock=1&id=demo-alpine | demo-ubuntu | demo-ubuntu2604 | demo-ubuntu2610 | demo-fail | demo-old [&at=<seconds>] plays a made-up
+// computer" window. boot.html?mock=1&id=demo-alpine | demo-ubuntu2604 | demo-ubuntu2610 | demo-fail | demo-old [&at=<seconds>] plays a made-up
 // start (alpine ~12 s; ubuntu ~20 s: first "Getting Ubuntu ready" with the host's download and setup numbers, 2-10 s);
 // at= freezes it at that second (for screenshots).
 // demo-fail stops with an error at 6 s; demo-old is a host too old to show its screen. Other ids use the demo's rentals.
 (function () {
-  const NAME = { ubuntu: 'Ubuntu 24.04', ubuntu2604: 'Ubuntu 26.04', ubuntu2610: 'Ubuntu 26.10' };
+  const NAME = { ubuntu2604: 'Ubuntu 26.04', ubuntu2610: 'Ubuntu 26.10' };
   const isDesk = (os) => typeof os === 'string' && os.startsWith('ubuntu');
   // The login of a demo computer (rental.login): username fc and its own password; demo-old is a host too old to set one.
   const PASSWORD = 'k7pm-3xqd-9rtw';
@@ -39,12 +39,11 @@
   ];
   // Each Ubuntu's own kernel, systemd and login line, as in FastCompute's real image builds (fc-ubuntu*.build.log).
   const BOOT_INFO = {
-    ubuntu: { kernel: '6.8.0-147-generic', build: 'buildd@lcy02-amd64-081', n: 147, systemd: '255.4-1ubuntu8.18', login: 'Ubuntu 24.04.5 LTS' },
     ubuntu2604: { kernel: '7.0.0-44-generic', build: 'buildd@lcy02-amd64-068', n: 44, systemd: '259.9-0ubuntu0.1', login: 'Ubuntu 26.04.1 LTS' },
     ubuntu2610: { kernel: '7.3.0-11-generic', build: 'buildd@lcy02-amd64-053', n: 11, systemd: '261.3-0ubuntu3', login: 'Ubuntu 26.10' },
   };
   const ubuntuBoot = (os) => {
-    const b = BOOT_INFO[os] || BOOT_INFO.ubuntu;
+    const b = BOOT_INFO[os] || BOOT_INFO.ubuntu2604;
     return [
       'SeaBIOS (version rel-1.16.3)',
       'Booting from Hard Disk...',
@@ -77,7 +76,7 @@
   // the download, then the setup), with the host's own progress (prep), like a host that has never made it before.
   function plan(os) {
     if (isDesk(os)) {
-      return { total: 20, bootFrom: 10, bootTo: 18, imageFrom: 2, imageTo: 10, steps: [[0, 'asking', 5, 'Asking the host'], [1, 'disk', 20, 'Making your disk'], [2, 'image', 20, `Getting ${NAME[os]} ready`], [10, 'booting', 70, 'Starting'], [18, 'connecting', 95, 'Connecting']] };
+      return { total: 20, bootFrom: 10, bootTo: 18, imageFrom: 2, imageTo: 10, steps: [[0, 'asking', 5, 'Asking the host'], [1, 'disk', 20, 'Making your disk'], [2, 'image', 20, `Getting ${NAME[os] || 'Ubuntu'} ready`], [10, 'booting', 70, 'Starting'], [18, 'connecting', 95, 'Connecting']] };
     }
     return { total: 12, bootFrom: 3, bootTo: 10, steps: [[0, 'asking', 5, 'Asking the host'], [1, 'disk', 20, 'Making your disk'], [3, 'booting', 70, 'Starting'], [10, 'connecting', 95, 'Connecting']] };
   }
@@ -85,8 +84,8 @@
     'FCB:35:installing the desktop',
     '0 upgraded, 153 newly installed, 0 to remove and 96 not upgraded.',
     'Need to get 91.1 MB of archives.',
-    'Get:1 http://archive.ubuntu.com/ubuntu noble/main amd64 xfwm4 amd64 4.18.0-1 [622 kB]',
-    'Get:2 http://archive.ubuntu.com/ubuntu noble/main amd64 thunar amd64 4.18.8-1build4 [1,371 kB]',
+    'Get:1 http://archive.ubuntu.com/ubuntu resolute/main amd64 xfwm4 amd64 4.18.0-1 [622 kB]',
+    'Get:2 http://archive.ubuntu.com/ubuntu resolute/main amd64 thunar amd64 4.18.8-1build4 [1,371 kB]',
     'Fetched 91.1 MB in 46s (1,961 kB/s)',
     'Selecting previously unselected package xfwm4.',
     'Unpacking xfwm4 (4.18.0-1) ...',
@@ -132,7 +131,7 @@
 
     const consoleOf = ({ rentalId } = {}) => {
       const id = String(rentalId || '');
-      const demo = /^demo-(alpine|ubuntu|ubuntu2604|ubuntu2610|fail|old)$/.exec(id);
+      const demo = /^demo-(alpine|ubuntu2604|ubuntu2610|fail|old)$/.exec(id);
       const real = (getState().rentals || []).find((r) => r.id === id && r.kind === 'minipc');
       if (!demo && !real) {
         return { found: false, state: 'ended', ready: false, start: null, os: null, host: '', hostName: null, message: 'This computer is not in your list any more.', startedAt: null, screen: 'none', lines: [], spentCredits: 0, canUseAlpine: false };

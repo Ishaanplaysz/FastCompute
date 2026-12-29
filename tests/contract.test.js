@@ -79,6 +79,14 @@ test('every method the app window may call is handled by the engine', async () =
   assert.match((await dispatchError('cart.selfDestruct')).message, /^unknown method cart\.selfDestruct$/);
 });
 
+test('only a confirmed setup request can reach the fixed GPU-PV bridge operation', async () => {
+  const enable = 'settings.enableGpuPv';
+  for (const params of [{}, { confirmed: false }, { confirmed: 'true' }, { confirmed: true, command: 'extra' }]) {
+    assert.match((await dispatchError(enable, params)).message, /Confirm GPU-PV/);
+  }
+  assert.equal((await dispatchError(enable, { confirmed: true })).reached, true);
+});
+
 test('every method the engine handles is in the allowlist, so nothing is unreachable or undocumented', () => {
   const handled = [
     ...casesOf(path.join(ENGINE_DIR, 'engine.js'), 'async dispatch(method'),
@@ -221,7 +229,9 @@ test('the control server runs only allowlisted methods and returns results and e
   assert.deepEqual((await call({ method: 'app.getState' })).json, { result: { method: 'app.getState', params: {} } });
   assert.deepEqual((await call({ method: 'notices.dismiss', params: { id: 'x' } })).json, { result: null });
   assert.deepEqual((await call({ method: 'rental.end', params: {} })).json, { error: 'That rental already ended.' });
-  for (const method of ['engine.stop', 'constructor', '__proto__', 'toString', 'hasOwnProperty', 'APP.GETSTATE', '', 42]) {
+  assert.deepEqual((await call({ method: 'settings.enableGpuPv', params: { confirmed: true } })).json,
+    { error: 'unknown method settings.enableGpuPv' });
+  for (const method of ['account.delete', 'gpuPv.share', 'gpuPv.rent', 'gpuPv.open', 'gpuPv.stop', 'engine.stop', 'constructor', '__proto__', 'toString', 'hasOwnProperty', 'APP.GETSTATE', '', 42]) {
     assert.deepEqual((await call({ method })).json, { error: `unknown method ${method}` }, String(method));
   }
   assert.deepEqual(engine.calls.map(([m]) => m), ['market.list', 'app.getState', 'notices.dismiss', 'rental.end']);

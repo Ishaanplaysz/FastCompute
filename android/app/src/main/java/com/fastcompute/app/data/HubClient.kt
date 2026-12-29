@@ -158,6 +158,16 @@ class HubClient(private val configProvider: () -> HubConfig, val store: AccountS
     suspend fun forget(account: Account): Account? = lockFor(account.key).withLock { store.remove(account.key) }
 
     /**
+     * Deletes [account] on the hub for good. The phone forgets it only after the hub's OK; after any other answer this
+     * throws and the account stays.
+     */
+    suspend fun deleteMyAccount(account: Account) {
+        val answer = rpc("delete_my_account", account = account) as? JSONObject
+        if (answer?.bool("ok") != true) throw HubException("Your account was not deleted. Please try again.", detail = errorMessage(answer))
+        forget(account)
+    }
+
+    /**
      * Best effort: ends this phone's session on the hub. scope=local signs out only this phone; GoTrue's default
      * (global) would also sign the user out of FastCompute on their PC.
      */

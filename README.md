@@ -9,8 +9,8 @@
 
 ### Share your computer's spare power. Rent more when you need it.
 
-Like a torrent, but for computer power: rent parts from other people and build your own computer,<br>
-or share your PC and earn credits. Free for Windows and Android.
+Use credits to rent a Linux PC, or earn them by sharing your spare CPU, memory, graphics card or storage.<br>
+Free to download for Windows and Android.
 
 [![Latest release](https://img.shields.io/github/v/release/Ishaanplaysz/FastCompute?label=latest%20release&color=2f81f7)](https://github.com/Ishaanplaysz/FastCompute/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/Ishaanplaysz/FastCompute/total?label=downloads&color=2ea043)](https://github.com/Ishaanplaysz/FastCompute/releases)
@@ -27,7 +27,7 @@ or share your PC and earn credits. Free for Windows and Android.
 ## Alpha and safety
 
 > [!IMPORTANT]
-> **Alpha (V0.0.2.1):** FastCompute is an early test version. Things may break, and credits may be reset before
+> **Alpha (V0.0.2.0):** FastCompute is an early test version. Things may break, and credits may be reset before
 > the official release. We will make the official release once at least **1,000 people** use FastCompute.
 
 > [!WARNING]
@@ -38,7 +38,7 @@ or share your PC and earn credits. Free for Windows and Android.
 
 | 1. Sign in | 2. Fill your cart | 3. Build it and use it |
 | :-- | :-- | :-- |
-| Sign in with Google and get **200 free credits**. | On the **Rent** page, press **Add to cart** on a PC, a graphics card or storage. | Open **My cart**, press **Assemble** and pick a system. Then open your computer's terminal or desktop. |
+| Sign in with Google. Most new accounts get **200 free credits** after they say yes to the Terms. | On the **Rent** page, press **Add to cart** on a PC, a graphics card or storage. | Open **My cart**, press **Assemble** and pick a system. Then open your computer's terminal or desktop. |
 
 Got a PC that does nothing most of the day? **Share your PC** and earn credits when people rent it.
 
@@ -55,9 +55,8 @@ Want a short tour first? See [the website](https://ishaanplaysz.github.io/FastCo
 <details>
 <summary><b>Install tips</b></summary>
 
-* **Windows** may say "Windows protected your PC" (the setup file is not code-signed yet). Click **More info**,
-  then **Run anyway**.
-* **Android** Play Protect may say it hasn't seen this app. Tap **More details**, then **Install anyway**.
+* The Windows installer is not yet code-signed. Download only from the official release and check the checksum.
+  Leave Windows protection and Android Play Protect on. Stop if you see a warning or are unsure.
 * If Android says "App not installed", uninstall the old test version first. Then try again.
 
 </details>
@@ -78,20 +77,31 @@ Want a short tour first? See [the website](https://ishaanplaysz.github.io/FastCo
 
 * **Rent parts:** a PC (cores, memory and disk), a graphics card or storage. Put them in your cart and press
   **Assemble** to build one computer.
-* **Pick a system:** Terminal, Alpine Linux, or an Ubuntu desktop (24.04, 26.04 LTS or 26.10). You are the admin
-  of your rented PC: the user `fc` gets a new password every time.
-* **Ubuntu Full Screen:** the desktop resizes to fit the viewer. Move to the top center to show the controls.
-* **Share your PC:** pick how much to share and your prices. Hosting a mini-PC requires Windows Hypervisor Platform.
-* **Storage:** new copies renew every 30 days. Download your files before stopping each copy in My stuff.
-* **Credits:** 200 free (once per PC or phone). Earn more by sharing, or watch an ad in the phone app for 50.
+* **Pick a system:** Terminal, Alpine Linux, or Ubuntu 26.04 LTS or 26.10 as a Desktop or a Server. You are the
+  admin of your rented PC: the user `fc` gets a new password every time.
+* **Share your PC:** pick how much to share and your prices, and earn credits when people use it.
+* **Credits:** you can get the welcome gift once per Google account and once per PC or phone. Earn more by sharing.
+  The phone app also gives 50 credits for each ad that counts.
 * **Bonus hours:** free rental hours that you earn by sharing.
-* **Backup host:** pay 25% more, and your rented PC moves to another PC if its host goes offline.
-* **Hide my IP:** Private mode connects through Tor, so nobody sees your internet address.
+* **Backup PC:** another PC keeps a locked copy of your `~/data` folder, made about every 10 minutes. If your host
+  leaves, it takes over by itself and you pay its own price. If that costs over 25% more, the app asks you first.
+  "Keep my data safe" costs 15% extra on the PC. A move can lose recent work or start with a new disk. Free PCs have no backup.
+* **Rented page:** every running rental you are part of: the parts, the time, the price, the backup PC and every move
+  to another PC. It never shows what is done inside the PC.
+* **A friend's graphics card (new):** a friend can let you use their real graphics card inside the Ubuntu 26.04 or 26.10 PC
+  you rent from them, for free. They turn on **Graphics card** in the CPU and RAM box on the Share page first. Cards from
+  other people only run short jobs. We tested this on one PC so far, with Windows 11 Enterprise and Intel Arc graphics.
+* **Hide my IP:** off at first. A direct connection can show your internet address (IP) to the other PC. Turn this
+  on before you rent or share to use Tor or a private relay. The hub can still see the address you use to reach it.
+* **My safe files:** upload files to storage you rent. Delete one file, a few or all of them.
 * **Phone app:** your wallet, ads for credits, and who shares and rents right now.
+* **Delete my account:** at the bottom of **Settings** on the PC, or in **Me** on the phone. Your account, files and
+  credits are then gone for good. A scrambled code stays, so nobody can take the free gift twice.
 
 ## Help and ideas
 
 * **How do I...?** In the app press **Help**. It answers the most common questions.
+* **Chat and free credit giveaways:** press **Join our Discord** on Home
 * **Questions and ideas** (you can vote for ideas): [Discussions](https://github.com/Ishaanplaysz/FastCompute/discussions)
 * **Something is broken:** [report a problem](https://github.com/Ishaanplaysz/FastCompute/issues/new/choose), or in
   the app press **Help**, then **Report a problem**
@@ -100,7 +110,7 @@ Want a short tour first? See [the website](https://ishaanplaysz.github.io/FastCo
 
 ## Layers of protection
 
-1. **Hide my IP** (Private mode) connects through Tor, so neither PC sees the other's internet address.
+1. **Hide my IP** (Private mode, off at first) uses Tor or a private relay. Then the other PC can't see your IP.
 2. An encrypted tunnel between the two apps, with a quantum-safe key exchange.
 3. The rented PC is a separate virtual computer. It can't reach the host's files, home network or internet:
    its internet comes from the renter's own PC.

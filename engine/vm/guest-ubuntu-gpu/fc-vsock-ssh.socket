@@ -1,0 +1,9 @@
+[Unit]
+Description=SSH to this PC through a Hyper-V socket (it has no network card)
+ConditionKernelCommandLine=fchv=1
+
+[Socket]
+ListenStream=vsock::50022
+
+[Install]
+WantedBy=sockets.target

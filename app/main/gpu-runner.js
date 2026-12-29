@@ -20,7 +20,7 @@ const crypto = require('node:crypto');
 const path = require('node:path');
 const { fileURLToPath } = require('node:url');
 const { app, BrowserWindow, session } = require('electron');
-const { checkJob: checkCustomJob, GPU_STOPPED } = require('../../engine/gpu/protocol');
+const { checkJob: checkCustomJob, GPU_STOPPED, ownBytes } = require('../../engine/gpu/protocol');
 
 const GPU_DIR = path.join(__dirname, '..', 'gpu');
 const JOB_TIMEOUT_MS = 60 * 1000;
@@ -34,9 +34,6 @@ const PARTITION = 'fc-gpu-worker'; // in-memory session, separate from the app U
 const AFTER_STOP_MS = 60 * 1000;
 const GPU_RESTART_GAP_MS = 2 * 60 * 1000; // at most one GPU process restart this often
 const GPU_RESTART_WAIT_MS = 3000;
-
-// a Uint8Array that owns its whole memory, so sending it never copies more than its own bytes
-const ownBytes = (u) => (u.byteOffset === 0 && u.byteLength === u.buffer.byteLength ? u : new Uint8Array(u));
 
 function checkJob(job) {
   if (!job || typeof job !== 'object') throw new Error('Unknown GPU job.');
@@ -91,7 +88,7 @@ function isInsideGpuDir(url) {
   return file.startsWith(dir + path.sep);
 }
 
-function createGpuRunner({ log = () => {}, jobTimeoutMs = JOB_TIMEOUT_MS } = {}) {
+function createGpuRunner({ log = () => {}, jobTimeoutMs = JOB_TIMEOUT_MS, pinned = false } = {}) {
   let slot = null; // { win, ready: Promise } for the live worker window
   let current = null; // { id, resolve, reject } for the job inside the window right now
   let queue = Promise.resolve();
@@ -129,6 +126,7 @@ function createGpuRunner({ log = () => {}, jobTimeoutMs = JOB_TIMEOUT_MS } = {})
   function dropWindow(reason, kill = false, stopped = false) {
     const s = slot;
     slot = null;
+    s?.priority?.close();
     if (current) {
       const c = current;
       current = null;
@@ -243,9 +241,14 @@ function createGpuRunner({ log = () => {}, jobTimeoutMs = JOB_TIMEOUT_MS } = {})
     clearTimeout(idleTimer);
     if (closed) throw new Error('The GPU runner is closed.');
     await app.whenReady();
+    if (closed) throw new Error('The GPU runner is closed.');
     const s = slot || openWindow();
     try {
       await s.ready;
+      if (slot === s && process.platform === 'win32' && job.type !== 'info') {
+        s.priority ||= require('./gpu-adapters').createGpuPriority(app, log, pinned);
+        await s.priority.begin();
+      }
       if (slot !== s) throw new Error('The GPU worker was closed.');
       const id = nextId++;
       return await new Promise((resolve, reject) => {
@@ -272,6 +275,7 @@ function createGpuRunner({ log = () => {}, jobTimeoutMs = JOB_TIMEOUT_MS } = {})
         s.win.webContents.send('fc-gpu:job', { id, job: recent ? { ...job, afterStop: true } : job });
       });
     } finally {
+      await s.priority?.end();
       if (!closed) scheduleIdleClose();
     }
   }
@@ -313,7 +317,8 @@ function createGpuRunner({ log = () => {}, jobTimeoutMs = JOB_TIMEOUT_MS } = {})
     try {
       return await enqueue(job, timeoutMs);
     } catch (e) {
-      if (!(e && e.gpuGone) || !(await restartGpuProcess())) throw mapError(e);
+      // A replacement GPU process has not proved its adapter identity.
+      if (pinned || !(e && e.gpuGone) || !(await restartGpuProcess())) throw mapError(e);
     }
     try {
       return await enqueue(job, timeoutMs);

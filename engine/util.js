@@ -4,11 +4,17 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const MICRO = 1_000_000;
+// "Keep my data safe": what a copy on a backup PC costs on top of the PC's own price. It must match the hub (_backup_extra).
+const BACKUP_EXTRA = 0.15;
 
 const toCredits = (micro) => Math.round(Number(micro || 0) / MICRO * 100) / 100;
 const toMicro = (credits) => Math.round(Number(credits || 0) * MICRO);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const newId = (bytes = 8) => crypto.randomBytes(bytes).toString('hex');
+
+// One line of plain text (no control or direction characters), for the log and the screen.
+const oneLine = (s, max = 300) => String(s).replace(/[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]+/g, ' ')
+  .replace(/ {2,}/g, ' ').trim().slice(0, max);
 
 function readJson(file, fallback) {
   try {
@@ -58,4 +64,4 @@ function every(ms, fn) {
   };
 }
 
-module.exports = { MICRO, toCredits, toMicro, sleep, newId, readJson, writeJson, debounce, clamp, every };
+module.exports = { MICRO, BACKUP_EXTRA, toCredits, toMicro, sleep, newId, oneLine, readJson, writeJson, debounce, clamp, every };

@@ -1,0 +1,417 @@
+#!/usr/bin/python3 -I
+# Gives this PC the host's graphics card: mounts the host's driver folders, checks that the card answers and writes
+# the settings that make apps use it.
+#   fc-gpu-mount            do all that (fc-gpu-mount.service, at every start with the kernel argument fchv=1)
+#   fc-gpu-mount --wait 20  only wait until that is finished, 20 seconds at most (fc-gpu-wait.service)
+#
+# Windows shares the folders read-only with the Plan 9 protocol, on Hyper-V socket port 50001. The kernel arguments
+# say what is shared: fcdrv=<folder>[,<folder>] (shares drv0, drv1, ...), fclxss=1 (share lxss: the card maker's
+# libraries) and fclib=1 (share fclib: Microsoft's Direct3D 12 libraries). They are placed as in WSL:
+#   /usr/lib/wsl/drivers/<folder>   one driver folder each
+#   /usr/lib/wsl/lib                fclib on top of lxss
+#
+# A problem must never stop the PC: the reason goes to /run/fc-gpu.json and the journal, and the exit code is 0.
+# Results, all readable by everybody:
+#   /run/fc-gpu.json       state "ready", "off", "none" or "failed", the reason, every mount, every card, and who
+#                          draws OpenGL
+#   /run/fc-gpu/env        settings for apps: the card, or the CPU when the card can't be used after all
+#   /run/fc-gpu/shell.env  settings for GNOME Shell itself, which always stays on the CPU
+#
+# The mount options and the order of the libraries come from App Sandbox (tools/linux/agent/appsandbox-agent.c),
+# MIT License, Copyright (c) 2026 James Stringer: the above copyright notice and the MIT permission notice apply to
+# those parts; the software is provided "as is", without warranty of any kind.
+import ctypes
+import glob
+import json
+import os
+import re
+import select
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+STATE = '/run/fc-gpu.json'
+RUN = '/run/fc-gpu'
+WSL = '/usr/lib/wsl'
+LIB = WSL + '/lib'
+# The maker's own libraries come first, as in WSL. The driver folders come last, because Intel's holds another copy of
+# the compiler that the OpenCL and Level Zero packages bring along in /usr/local/lib.
+CONF_LIB = '/etc/ld.so.conf.d/fc-gpu-lib.conf'
+CONF_DRIVERS = '/etc/ld.so.conf.d/zz-fc-gpu-drivers.conf'
+NVIDIA_SMI = '/usr/local/bin/nvidia-smi'
+SWITCHES = '/etc/default/fc-gpu'
+PROBE = '/usr/local/libexec/fc-gpu-probe'
+LAUNCH = '/usr/local/libexec/fc-gpu-launch'
+
+UBUNTU_MESA = '/usr/lib/x86_64-linux-gnu'
+# Ubuntu's version with FastCompute's repairs for Intel cards. It has no llvmpipe and no video driver.
+OUR_MESA = '/opt/fc-mesa'
+OTHER_MESA = '/opt/wsl-mesa'
+CPU = {'GALLIUM_DRIVER': 'llvmpipe', 'GIO_LAUNCH_DESKTOP': LAUNCH}
+
+HOST = 2  # VMADDR_CID_HOST
+PORT = 50001
+SHARES_SECONDS = 60
+ANSWER_SECONDS = 10
+# A busy host can make a good card answer very slowly. The shares and two questions have to fit into the 240 seconds
+# that the app waits (checkCard in engine/roles/renter.js).
+PROBE_SECONDS = 90
+
+MS_RDONLY, MS_NOSUID, MS_NODEV, MS_BIND, MNT_DETACH = 1, 2, 4, 4096, 2
+
+libc = ctypes.CDLL(None, use_errno=True)
+libc.mount.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_ulong, ctypes.c_char_p]
+started = time.monotonic()
+state = {'state': 'starting', 'reason': None}
+
+
+def log(text, bad=False):
+    print(('<4>' if bad else '<6>') + text, file=sys.stderr, flush=True)
+
+
+def write(path, text):
+    with open(path + '.new', 'w', encoding='utf-8') as f:
+        f.write(text)
+    os.chmod(path + '.new', 0o644)
+    os.replace(path + '.new', path)
+
+
+def save(**changes):
+    state.update(changes)
+    state['seconds'] = round(time.monotonic() - started, 1)
+    write(STATE, json.dumps(state, indent=2) + '\n')
+
+
+def finish(result, reason=None):
+    save(state=result, reason=reason)
+    log('graphics card: %s%s' % (result, ' (%s)' % reason if reason else ''), bad=result == 'failed')
+    sys.exit(0)
+
+
+def switches():
+    """FC_GPU and FC_GPU_MESA from /etc/default/fc-gpu, for example to try another OpenGL driver."""
+    values = {'FC_GPU': 'auto', 'FC_GPU_MESA': 'auto'}
+    try:
+        with open(SWITCHES, encoding='utf-8') as f:
+            for key, value in re.findall(r'^\s*(\w+)=["\']?([\w-]*)', f.read(), re.M):
+                values[key] = value
+    except OSError:
+        pass
+    return values
+
+
+def mount(source, target, kind, options='', flags=MS_RDONLY | MS_NOSUID | MS_NODEV):
+    if libc.mount(source.encode(), target.encode(), kind.encode(), flags, options.encode()) != 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+
+
+def mount_share(share, target, cid, seconds):
+    """Mounts one share. Returns None, or what went wrong. The kernel waits forever for a host that takes the
+    connection but does not answer, so the work happens in a child that can be stopped."""
+    os.makedirs(target, exist_ok=True)
+    s = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
+    result, told = os.pipe()
+    child = os.fork()
+    if child == 0:
+        why = ''
+        try:
+            step = 'the host does not answer'
+            s.connect((cid, PORT))
+            step = 'the host does not give the share'
+            mount('none', target, '9p', 'trans=fd,rfdno=%d,wfdno=%d,version=9p2000.L,aname=%s,access=any,'
+                  'msize=65536,cache=loose' % (s.fileno(), s.fileno(), share))
+        except OSError as e:
+            why = '%s: %s' % (step, e.strerror or e)
+        os.write(told, why.encode())
+        os._exit(0)
+    os.close(told)
+    try:
+        if select.select([result], [], [], seconds)[0]:
+            why = os.read(result, 1000).decode()
+            os.waitpid(child, 0)
+            return why or None
+        os.kill(child, signal.SIGKILL)
+        try:
+            s.shutdown(socket.SHUT_RDWR)  # a mount that waits for the host can't be killed before this
+        except OSError:
+            pass
+        for _ in range(20):
+            if os.waitpid(child, os.WNOHANG)[0]:
+                break
+            time.sleep(0.05)
+        return 'the host did not answer in time'
+    finally:
+        os.close(result)
+        s.close()
+
+
+def undo():
+    """Removes what an earlier start left behind (a new driver on the host has another folder name)."""
+    for name in (RUN + '/env', RUN + '/shell.env'):
+        if os.path.exists(name):
+            os.unlink(name)
+    with open('/proc/self/mounts', encoding='utf-8') as f:
+        mounted = [line.split(' ')[1] for line in f]
+    for target in reversed(mounted):
+        if target.startswith((WSL + '/', RUN + '/')):
+            libc.umount2(target.encode(), MNT_DETACH)
+    if os.path.islink(NVIDIA_SMI) and os.readlink(NVIDIA_SMI).startswith(LIB):
+        os.unlink(NVIDIA_SMI)
+    stale = [conf for conf in (CONF_LIB, CONF_DRIVERS) if os.path.exists(conf)]
+    for conf in stale:
+        os.unlink(conf)
+    return bool(stale)
+
+
+def ldconfig():
+    try:
+        # -X: the shares are read-only, so ldconfig could not make its links there anyway.
+        done = subprocess.run(['/usr/sbin/ldconfig', '-X'], capture_output=True, text=True, timeout=60)
+        return None if done.returncode == 0 else (done.stderr.strip() or 'exit code %d' % done.returncode)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return str(e)
+
+
+def ask(command, settings=None):
+    """Runs a program that loads the driver, in its own process with a time limit. Returns (its output, its last
+    error message, why it was stopped)."""
+    child = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             text=True, errors='replace', env={**os.environ, **(settings or {})})
+    try:
+        out, err = child.communicate(timeout=PROBE_SECONDS)
+    except subprocess.TimeoutExpired:
+        child.kill()  # and don't wait: a process stuck inside the driver can't be stopped
+        return '', '', 'no answer in %d seconds' % PROBE_SECONDS
+    crash = 'crashed (%s)' % signal.Signals(-child.returncode).name if child.returncode < 0 else None
+    return out, (err.strip().splitlines() or ['no answer'])[-1], crash
+
+
+def probe():
+    """Asks Direct3D 12 for the cards. Returns (cards, problem, sure): not sure means that the question itself
+    failed, which says nothing about the card."""
+    out, err, stopped = ask([PROBE])
+    if stopped:
+        return [], 'Direct3D 12: ' + stopped, True
+    try:
+        answer = json.loads(out)
+        cards, error = answer['adapters'], answer['error']
+    except (ValueError, KeyError):
+        return [], 'could not check the card: ' + err, False
+    if error:
+        return cards, error, True
+    real = [card for card in cards if card['hardware']]
+    if not real:
+        return cards, 'Direct3D 12 sees no graphics card', True
+    if not any(card['d3d12'] == 'ok' for card in real):
+        return cards, 'Direct3D 12 can not use %s (%s)' % (real[0]['name'], real[0]['d3d12']), True
+    return cards, None, True
+
+
+def opengl(settings):
+    """Draws nothing, but starts OpenGL the way apps do. Returns (who draws, problem)."""
+    out, err, stopped = ask(['/usr/bin/eglinfo', '-B', '-p', 'surfaceless'], settings)
+    renderer = re.search(r'^OpenGL core profile renderer: (.*)$', out, re.M)
+    if stopped or not renderer:
+        return None, stopped or err
+    return renderer[1], None if renderer[1].startswith('D3D12') else 'it is drawn by ' + renderer[1]
+
+
+def app_settings(mesa):
+    """Settings that make apps draw and compute on the card."""
+    own = {'fastcompute': OUR_MESA, 'appsandbox': OTHER_MESA}.get(mesa)
+    drivers = (OTHER_MESA + '/lib/x86_64-linux-gnu/dri') if mesa == 'appsandbox' else (UBUNTU_MESA + '/dri')
+    env = {
+        # Mesa's Direct3D 12 driver. Without a display device (there is none here) Mesa reads GALLIUM_DRIVER, and
+        # with one it reads MESA_LOADER_DRIVER_OVERRIDE.
+        'GALLIUM_DRIVER': 'd3d12',
+        'MESA_LOADER_DRIVER_OVERRIDE': 'd3d12',
+        '__GLX_VENDOR_LIBRARY_NAME': 'mesa',
+        # For apps that open libcuda.so or libnvidia-encode.so without a version number: ldconfig only knows .so.1.
+        'LD_LIBRARY_PATH': LIB,
+        # GTK would pick Vulkan first. Mesa's Vulkan on Direct3D 12 is not finished, its OpenGL is well tested.
+        'GDK_DISABLE': 'vulkan',
+        # Also for apps that are started by other apps, see fc-gpu-launch.
+        'GIO_LAUNCH_DESKTOP': LAUNCH,
+    }
+    if own:
+        env['LD_LIBRARY_PATH'] = '%s/lib/x86_64-linux-gnu:%s' % (own, LIB)
+    vulkan = [OTHER_MESA + '/share/vulkan/icd.d/dzn_icd.x86_64.json', '/usr/share/vulkan/icd.d/lvp_icd.json']
+    if os.path.exists(vulkan[0]):
+        env['VK_DRIVER_FILES'] = ':'.join(name for name in vulkan if os.path.exists(name))
+    if os.path.exists(drivers + '/d3d12_drv_video.so'):
+        env['LIBVA_DRIVER_NAME'] = 'd3d12'
+        env['LIBVA_DRIVERS_PATH'] = drivers
+    return env
+
+
+def shares(flags):
+    """What to mount where: [{'share', 'path', 'state', 'error'}], and the names that are refused."""
+    wanted, refused = [], []
+    for number, folder in enumerate(filter(None, flags.get('fcdrv', '').split(','))):
+        if re.fullmatch(r'[A-Za-z0-9._-]+', folder) and folder not in ('.', '..'):
+            wanted.append(('drv%d' % number, '%s/drivers/%s' % (WSL, folder)))
+        else:
+            refused.append(folder)
+    lib = [name for name, flag in (('fclib', 'fclib'), ('lxss', 'fclxss')) if flags.get(flag) == '1']
+    for name in lib:
+        # Two shares end up in one folder, one share is mounted there directly.
+        wanted.append((name, LIB if len(lib) == 1 else '%s/%s' % (RUN, name)))
+    return [{'share': s, 'path': p, 'state': 'waiting', 'error': None} for s, p in wanted], refused
+
+
+def mount_all(mounts, cid, until):
+    waiting = list(mounts)
+    while waiting:
+        for m in waiting:
+            left = until - time.monotonic()
+            m['error'] = mount_share(m['share'], m['path'], cid, min(ANSWER_SECONDS, max(1, left)))
+            if m['error'] is None:
+                m['state'] = 'mounted'
+                log('%s is at %s' % (m['share'], m['path']))
+        waiting = [m for m in waiting if m['state'] != 'mounted']
+        if time.monotonic() >= until:
+            for m in waiting:
+                m['state'] = 'failed'
+                log('%s: %s' % (m['share'], m['error']), bad=True)
+            break
+        save()
+        if waiting:
+            time.sleep(0.5)
+
+
+def join_libraries(mounts):
+    """Puts fclib on top of lxss at /usr/lib/wsl/lib."""
+    have = [m['path'] for m in mounts if m['share'] in ('fclib', 'lxss') and m['state'] == 'mounted']
+    if not have or have == [LIB]:
+        return None
+    os.makedirs(LIB, exist_ok=True)
+    try:
+        if len(have) == 2:
+            mount('overlay', LIB, 'overlay', 'lowerdir=' + ':'.join(have))
+        else:
+            mount(have[0], LIB, 'none', flags=MS_BIND)
+    except OSError as e:
+        return 'could not join the libraries at %s: %s' % (LIB, e.strerror)
+    return None
+
+
+def write_settings(name, values):
+    write('%s/%s' % (RUN, name), ''.join('%s=%s\n' % item for item in values.items()))
+
+
+def setup(cid):
+    os.makedirs(RUN, exist_ok=True)
+    save(state='mounting')
+    changed = undo()
+    with open('/proc/cmdline', encoding='utf-8') as f:
+        flags = dict(part.partition('=')[::2] for part in f.read().split())
+    switch = switches()
+    if flags.get('fcgpu') != '1' or switch['FC_GPU'] == 'off':
+        if changed:
+            ldconfig()
+        if flags.get('fcgpu') != '1':
+            finish('none', 'this PC was started without a graphics card')
+        finish('off', 'turned off in ' + SWITCHES)
+
+    # Until the card is ready everything is drawn by the CPU (Mesa would try the card by itself as soon as the
+    # libraries are there). Apps started later still get the card, see fc-gpu-launch.
+    write_settings('shell.env', CPU)
+    write_settings('env', CPU)
+    until = started + SHARES_SECONDS
+    mounts, refused = shares(flags)
+    save(mounts=mounts)
+    for folder in refused:
+        log('refused the folder name %r' % folder, bad=True)
+    mount_all(mounts, cid, until)
+    problems = ['refused the folder name %r' % folder for folder in refused]
+    failed = {m['share']: m['error'] for m in mounts if m['state'] == 'failed'}
+    for error in dict.fromkeys(failed.values()):
+        problems.append('%s: %s' % (', '.join(name for name in failed if failed[name] == error), error))
+    joined = join_libraries(mounts)
+    if joined:
+        problems.append(joined)
+    drivers = [m['path'] for m in mounts if m['share'].startswith('drv') and m['state'] == 'mounted']
+    if os.path.ismount(LIB):
+        write(CONF_LIB, '# Written by fc-gpu-mount\n%s\n' % LIB)
+    if drivers:
+        write(CONF_DRIVERS, '# Written by fc-gpu-mount\n%s\n' % '\n'.join(drivers))
+    if changed or os.path.ismount(LIB) or drivers:
+        trouble = ldconfig()
+        if trouble:
+            problems.append('ldconfig: ' + trouble)
+    if os.path.exists(LIB + '/nvidia-smi') and not os.path.lexists(NVIDIA_SMI):
+        os.symlink(LIB + '/nvidia-smi', NVIDIA_SMI)
+    save(problems=problems)
+
+    missing = [name for name in ('libdxcore.so', 'libd3d12.so', 'libd3d12core.so')
+               if not os.path.exists('%s/%s' % (LIB, name))]
+    if missing and not joined and 'fclib' not in failed:
+        problems.append('missing in %s: %s' % (LIB, ', '.join(missing)))
+    if not drivers or missing:
+        finish('failed', '; '.join(problems or ['no driver folder is shared']))
+    # The card shows up a moment after the start, like the shares.
+    while not os.path.exists('/dev/dxg'):
+        if time.monotonic() >= until:
+            finish('failed', 'Windows gave this PC no graphics card (/dev/dxg is missing)')
+        time.sleep(0.2)
+    save(state='checking')
+    cards, problem, sure = probe()
+    save(cards=cards)
+    if problem and sure and switch['FC_GPU'] != 'on':
+        finish('failed', problem)
+
+    chosen = switch['FC_GPU_MESA']
+    if chosen == 'auto':
+        # (no answer about the cards: it may be an Intel card)
+        intel = not cards or any(card['hardware'] and card.get('vendor') == '0x8086' for card in cards)
+        chosen = 'fastcompute' if intel and os.path.isdir(OUR_MESA) else 'ubuntu'
+    settings, results = app_settings(chosen), {}
+    if switch['FC_GPU'] != 'on':
+        # Mesa has no way back to the CPU once it is told to use the card, so try it before the apps do. The other
+        # two can make an Intel card hang, so they never stand in for ours.
+        for mesa in (chosen,) if chosen == 'fastcompute' else dict.fromkeys((chosen, 'ubuntu', 'appsandbox')):
+            renderer, trouble = opengl(app_settings(mesa))
+            results[mesa] = trouble or renderer
+            if not trouble:
+                settings = app_settings(mesa)
+                break
+        else:
+            problem = 'OpenGL stays on the CPU: ' + results[chosen]
+            settings = app_settings('ubuntu')
+            del settings['MESA_LOADER_DRIVER_OVERRIDE']
+            settings.update(CPU)
+        save(opengl=results)
+    write_settings('env', settings)
+    finish('ready', problem)
+
+
+def wait(seconds):
+    until = time.monotonic() + seconds
+    while time.monotonic() < until:
+        try:
+            with open(STATE, encoding='utf-8') as f:
+                if json.load(f)['state'] in ('ready', 'off', 'none', 'failed'):
+                    return
+        except (OSError, ValueError, KeyError):
+            pass
+        time.sleep(0.2)
+    log('the graphics card is not ready after %d seconds; the desktop starts without it' % seconds, bad=True)
+
+
+def main():
+    if len(sys.argv) == 3 and sys.argv[1] == '--wait':
+        return wait(int(sys.argv[2]))
+    if os.geteuid() != 0:
+        sys.exit('fc-gpu-mount: only root can mount folders')
+    # Only the tests use another number: 1 is this PC itself.
+    cid = int(sys.argv[2]) if len(sys.argv) == 3 and sys.argv[1] == '--cid' else HOST
+    try:
+        setup(cid)
+    except Exception as e:  # whatever happens, the PC has to start and the reason has to be readable
+        finish('failed', '%s: %s' % (type(e).__name__, e))
+
+
+main()

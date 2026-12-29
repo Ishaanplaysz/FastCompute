@@ -10,9 +10,18 @@
 // Default out folder: %LOCALAPPDATA%\FastCompute\dev\ui-shots. Quits by itself; hard timeout 7 minutes (--timeout ms).
 // --only step1,step2 runs some steps only. Steps that don't open their own page need signed-out and, for the
 // signed-in steps, sign-in. --only backup-history --hidden checks both demo cards by itself, off screen.
+// --only rented,rented-small,rented-live,rented-ask,rented-more --hidden shows the page "Rented" from every side.
+// --only gpu-farm --hidden is a standalone, opt-in tour of two rented GPUs and Blender frames at 920x620.
+// --only gpu-handoff --hidden checks the GPU picker when the selected rental ends during a demo.
+// --only safe-files --hidden tidies up "My safe files": clear failed uploads, hold a file with a real mouse, clear all.
+// --only extra-space --hidden shows "Give my rented PC more space" from the question to both ends, as if it is switched on.
+// --only gpu-pv --hidden exercises the private Share -> Rent controls with mock replies, never a VM.
+// --only gpu-setup --hidden shows the question "Set up GPU-PV for me" on Share your PC and in Settings (demo, Windows is never asked),
+// then the "Graphics card" switch under CPU and RAM in every state, and "Join our Discord" on Home.
 // --width/--height set the window size in CSS pixels (default 1100x760); --scale 2 saves sharper 2x screenshots;
 // --boxes also writes <name>.json per screenshot (visible buttons, inputs, headings, cards, labels and their boxes).
 const path = require('node:path');
+const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const Module = require('node:module');
@@ -148,6 +157,26 @@ async function rentView(v) {
   await sleep(300);
 }
 const clearToasts = () => js(`document.querySelectorAll('.toast').forEach((t) => t.remove())`);
+// Messages over an open window must cover none of its buttons and fields: one, several, and a long one.
+async function checkMessages(where) {
+  for (const text of ['Saved.', 'Copied. You can paste it now.', 'Your host went offline. Moving your mini-PC to its backup host… It costs 1.2 credits per hour there instead of 1.']) {
+    await js(`FC.toast('info', ${q(text)})`);
+    await sleep(250);
+    const covered = await js(`(() => {
+      const found = new Set();
+      for (const message of document.querySelectorAll('.toast')) {
+        const r = message.getBoundingClientRect();
+        for (let x = r.left + 1; x < r.right; x += 5) for (let y = r.top + 1; y < r.bottom; y += 5) {
+          const below = document.elementsFromPoint(x, y).find((el) => !el.closest('.toasts'));
+          const control = below?.closest('button, a, input, select, textarea, label');
+          if (control) found.add(control.id || control.textContent.trim());
+        }
+      }
+      return [...found].join(', ');
+    })()`);
+    if (covered) problem(`${where}: a message covers ${covered}`);
+  }
+}
 async function closeOverlays() {
   for (let i = 0; i < 4; i++) {
     await js(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
@@ -171,6 +200,7 @@ function pageAudit() {
   else if (visibleNow('#block-layer').length && !document.body.classList.contains('block-raised')) roots = visibleNow('#block-layer .block-card');
   else if (visibleNow('#terminal-layer').length) roots = visibleNow('#terminal-layer');
   else if (visibleNow('.dialog-backdrop:not(.leaving) .dialog').length) roots = visibleNow('.dialog-backdrop:not(.leaving) .dialog').slice(-1);
+  else if (visibleNow('#desktop-layer').length) roots = visibleNow('#desktop-layer');
   else roots = visibleNow('#app, #boot').concat(visibleNow('.popover:not(.leaving)')); // #boot: the "Starting your computer" window
   roots = roots.concat(visibleNow('#toasts'));
   res.layer = roots.map((r) => r.id || r.className.split(' ')[0]).join('+');
@@ -266,11 +296,12 @@ function pageAudit() {
     res.primary.push(`${(b.textContent || '').trim().slice(0, 40)} @y${Math.round(r.top)}-${Math.round(r.bottom)}${r.bottom > fold + 1 ? ' BELOW-FOLD' : ''}${b.disabled ? ' disabled' : ''}`);
   }
   const ctrls = Array.from(document.querySelectorAll('button, input, select, .pill, .badge, .chip')).filter(shown);
-  // A control half scrolled out of the page only counts where it can be seen (inside the scrolling page area).
+  // Controls scrolled behind a fixed dialog footer or outside the panel only count where they are visible.
   const seenRect = (el) => {
     const r = el.getBoundingClientRect();
-    if (!pr || !panelsEl.contains(el)) return r;
-    return { left: r.left, right: r.right, top: Math.max(r.top, pr.top), bottom: Math.min(r.bottom, pr.bottom) };
+    const clip = el.closest('.dialog-body')?.getBoundingClientRect() || (panelsEl?.contains(el) ? pr : null);
+    if (!clip) return r;
+    return { left: r.left, right: r.right, top: Math.max(r.top, clip.top), bottom: Math.min(r.bottom, clip.bottom) };
   };
   for (let i = 0; i < ctrls.length; i++) {
     for (let j = i + 1; j < ctrls.length; j++) {
@@ -453,29 +484,13 @@ async function emojiColor(sel) {
   return Math.round(best * 100) / 100;
 }
 
-// The real Terms, rules and host rules texts (legal/*.txt) for the demo engine's legal.get.
-function legalTexts() {
-  try {
-    const dir = path.join(__dirname, '..', 'legal');
-    const termsText = fs.readFileSync(path.join(dir, 'terms.txt'), 'utf8');
-    const titled = (file) => {
-      // Like the engine (engine/legal.js): the first line is the title; "Version ..." lines are not part of the text.
-      const lines = fs.readFileSync(path.join(dir, file), 'utf8').replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').trim().split('\n');
-      return [lines[0].trim(), lines.slice(1).filter((l) => !/^Version\s/.test(l)).join('\n').trim()];
-    };
-    const [rulesTitle, rulesText] = titled('rules.txt');
-    const out = { termsText, rulesTitle, rulesText };
-    if (fs.existsSync(path.join(dir, 'host.txt'))) [out.hostTitle, out.hostText] = titled('host.txt');
-    return out;
-  } catch (_) {
-    return null;
-  }
-}
-const LEGAL = legalTexts();
+const LEGAL = require('../engine/legal').load();
+const { loadHelp, SUPPORT_EMAIL } = require('../engine/support');
+const HELP = { faq: loadHelp().faq, email: SUPPORT_EMAIL };
 
 async function open(scenario) {
   await win.loadURL(`fc://app/index.html?mock=1${scenario ? `&scenario=${scenario}` : ''}`);
-  if (LEGAL) await js(`window.fcMockLegal = ${q(LEGAL)}`);
+  await js(`window.fcMockLegal = ${q(LEGAL)}; window.fcMockHelp = ${q(HELP)}; void 0`);
   if (scenario !== 'loading') await waitFor(`document.body.dataset.ready === '1'`, 'app ready', 15000);
   await sleep(400);
 }
@@ -495,7 +510,7 @@ async function agreeRules(shotName, note) {
   if (shotName) await shot(shotName, note);
   await click('#btn-rules-agree');
 }
-// V0.0.2.1: before a PC starts, "Desktop or Server?" (an Ubuntu on a PC that can make Ubuntu Server) and "Why are you
+// Before a PC starts, "Desktop or Server?" (any Ubuntu) and "Why are you
 // renting this?" come before the rules. Answers them (when they come); then the rules are next.
 async function answerAsks({ edition = 'desktop', reason = 'skip' } = {}) {
   const shown = (sel) => `(() => { const el = document.querySelector(${q(sel)}); return !!el && el.getClientRects().length > 0; })()`;
@@ -523,6 +538,633 @@ async function termType(line, expect) {
   await js(`(() => { const ta = document.querySelector('#term-host .xterm-helper-textarea'); ta.focus();
     ta.dispatchEvent(new InputEvent('input', { data: ${q(`${line}\r`)}, inputType: 'insertText', bubbles: true })); })()`);
   await waitFor(`FC.terminalText().includes(${q(expect)})`, `terminal output "${expect}"`, 5000);
+}
+
+// Hold only the mock reply, not the renderer.
+async function holdGpuSpeed() {
+  await js(`(() => {
+    const call = fcMock.call;
+    fcMock.call = function (method, params) {
+      const reply = call.call(this, method, params);
+      if (method !== 'gpu.runDemo') return reply;
+      fcMock.call = call;
+      return reply.then(result => new Promise(resolve => {
+        window.releaseSpeed = () => { resolve(result); return { ...params, text: result.text, credits: result.credits }; };
+      }));
+    };
+  })()`);
+  await click('#gpu-demo-speed');
+  await waitFor(`window.releaseSpeed && ${isShown('#gpu-result[data-mode="working"] .spinner')}
+    && document.querySelector('#gpu-demo-speed:disabled') && document.querySelector('#gpu-demo-device:disabled')`, 'speed test in progress');
+}
+
+async function previewGpuHandoff() {
+  await open('gpu-farm');
+  await tab('mystuff');
+  await waitShown('#gpu-demo-device');
+  const [a, b] = await js(`FC.state.rentals.filter(r => r.gpuDemo)`);
+  const stop = (r) => js(`fcMock.call('rental.end', { rentalId: ${q(r.id)} })`);
+  await setValue('#gpu-demo-device', a.gpuDemo.device);
+  await holdGpuSpeed();
+  await stop(a);
+  await waitFor(`document.querySelector('#gpu-demo-device:enabled')?.value === '' && document.querySelector('#gpu-demo-speed:disabled')`,
+    'explicit choice of the remaining GPU while the old reply is pending');
+  await setValue('#gpu-demo-device', b.gpuDemo.device);
+  await click('#gpu-demo-speed');
+  await waitShown('#gpu-result[data-mode="text"]');
+  const late = await js('window.releaseSpeed()');
+  const current = report.checks.gpuHandoff = await js(`({
+    device: document.getElementById('gpu-demo-device').value, text: document.getElementById('gpu-result').innerText,
+    spent: FC.state.rentals.find(r => r.id === ${q(b.id)}).spentCredits,
+    cost: document.getElementById('gpu-cost').innerText, jobs: fcMock.debug.calls.filter(m => m === 'gpu.runDemo').length,
+  })`);
+  if (late.device !== a.gpuDemo.device || current.device !== b.gpuDemo.device || !current.text.includes(b.host)
+    || !current.spent || Number(current.cost.match(/estimated ([\d.]+) credits/i)?.[1]) !== current.spent || current.jobs !== 2)
+    problem('A late GPU reply replaced the new result or its price, or a job was replayed');
+  await stop(b);
+  await waitShown('#gpu-demo-rent');
+  if (!await js(`/no rented GPU is ready/i.test(document.getElementById('gpu-demo-note').innerText)
+    && !${isShown('#gpu-result')} && !${isShown('#gpu-cost')} && !${isShown('#gpu-demo-speed')}`))
+    problem('A stale GPU result, charge or action remained without a rented GPU');
+}
+
+async function previewGpuPv() {
+  await open('fresh');
+  // Drive the same controls as a release build. Deliver RPC replies separately
+  // from engine events so both orders, including a withdrawn offer, are tested.
+  const userId = await js(`(() => {
+    if (!window.fcMock || FC.api !== fcMock || FC.state.gpuPvDesktop || document.getElementById('share-pv')) throw new Error('Expected the ordinary demo');
+    const { user, sharing, machine } = FC.state;
+    const patch = { machine: { ...machine, gpuName: 'Intel Arc', accel: 'whpx' } };
+    const pv = window.pvTest = {
+      send(pc, max = sharing.max.minipc, owner = user.id) {
+        patch.user = { ...user, id: owner };
+        patch.sharing = { ...sharing, max: { ...sharing.max, minipc: max } };
+        patch.gpuPvDesktop = { configurable: true, release: true, ...pc };
+        FC.patchState(patch);
+      },
+    };
+    fcMock.on('state', () => FC.patchState(patch));
+    const call = fcMock.call;
+    fcMock.call = (method, params) => {
+      if (method === 'settings.checkGpuPv') {
+        const query = pv.needsPermission ? 'denied' : 'checked';
+        return { setup: 'installed', partitionQuery: query, hcsRunning: true, hcsQuery: query,
+          cards: [{ name: 'Intel Arc', listed: pv.needsPermission ? null : true, privateArc: true }] };
+      }
+      if (!method.startsWith('gpuPv.')) return call(method, params);
+      if (pv.pending) throw new Error('Unexpected second private request: ' + method);
+      return new Promise(resolve => {
+        pv.pending = { method, params };
+        pv.reply = result => { pv.pending = null; resolve(result); };
+      });
+    };
+    return user.id;
+  })()`);
+  const idle = { state: 'idle' };
+  const send = (pc, max, owner) => js(`pvTest.send(${q(pc)}, ${q(max)}, ${q(owner)})`);
+  const reply = async (method, params, result = {}) => {
+    await waitFor('pvTest.pending', method);
+    assert.deepEqual(await js('pvTest.pending'), { method, params });
+    await js(`pvTest.reply(${q(result)})`);
+  };
+  const regular = () => js(`['cores', 'ram', 'disk'].map(k => document.getElementById('share-' + k).value)`);
+  const original = await regular();
+  const amounts = () => js(`['cpu', 'ram', 'storage'].map(k => +document.getElementById('share-pv-' + k).value)`);
+  const controls = async (arc) => {
+    const fields = await js(`(() => {
+      const card = document.getElementById('share-minipc-card');
+      const visible = ['pv', 'pv-edition', 'pv-cpu', 'pv-ram', 'pv-storage', 'cores', 'ram', 'disk']
+        .filter(k => card.querySelector('#share-' + k)?.getClientRects().length);
+      return { title: card.querySelector('.card-title').innerText, gpu: card.querySelector('#share-pv').value, visible };
+    })()`);
+    assert.deepEqual(fields, { title: 'CPU and RAM', gpu: arc ? 'arc' : 'none',
+      visible: arc ? ['pv', 'pv-edition', 'pv-cpu', 'pv-ram', 'pv-storage'] : ['pv', 'cores', 'ram', 'disk'] });
+    assert.deepEqual(await regular(), original);
+  };
+  await click('#btn-settings');
+  await waitShown('#gpu-pv-note');
+  const note = () => js(`document.getElementById('gpu-pv-note').textContent`);
+  assert.match(await note(), /Short jobs.*friend.*share this PC and its graphics card/);
+  const unavailable = { state: 'unavailable', message: 'GPU-PV is unavailable on this PC. The required Ubuntu disks are missing.' };
+  await send(unavailable);
+  await waitFor(`document.getElementById('gpu-pv-note').textContent === ${q(unavailable.message)}`, 'missing disks in Settings');
+  await send({ state: 'blocked' });
+  await waitFor(`document.getElementById('gpu-pv-note').textContent.includes('paused')`, 'paused test in Settings');
+  assert.doesNotMatch(await note(), /Turn it on/);
+  await send(idle);
+  await waitFor(`document.getElementById('gpu-pv-note').textContent.includes('Desktop or Server')`, 'Ubuntu choices in Settings');
+  assert.match(await note(), /Share your PC.*CPU and RAM.*Desktop or Server.*Confirm in Rent/);
+  await click('#btn-settings-done');
+  await waitGone('.dialog-settings');
+  await send(unavailable);
+  await tab('share');
+  await waitShown('#share-pv:disabled');
+  await controls(false);
+  assert.equal(await js(`document.getElementById('share-pv-note').textContent`), unavailable.message);
+  await tab('rent');
+  await send(idle, { cores: 2, ramGb: 4, diskGb: 3 });
+  await click('#pv-go-share');
+  await waitShown('#share-pv-toggle:disabled');
+  assert.equal(await js('document.activeElement.id'), 'share-pv');
+  assert.equal(await js(`document.getElementById('share-pv-storage').options.length`), 0);
+  await send(idle, { cores: 2, ramGb: 4, diskGb: 7 });
+  await waitShown('#share-pv-toggle:enabled');
+  assert.deepEqual(await amounts(), [2, 4, 7]);
+  await send(idle);
+  await waitFor(`document.querySelector('#share-pv-storage option:last-child').value === '64'`, 'private disk limit');
+  const size = { cores: 3, ramGb: 9, diskGb: 48 };
+  await setValue('#share-pv-cpu', size.cores);
+  await setValue('#share-pv-ram', size.ramGb);
+  await setValue('#share-pv-storage', size.diskGb);
+  await controls(true);
+  await setValue('#share-pv', 'none');
+  await controls(false);
+  await setValue('#share-pv', 'arc');
+  await controls(true);
+  assert.deepEqual(await amounts(), [3, 9, 48]);
+  assert.deepEqual(await js(`[...document.querySelectorAll('#share-pv-edition option')].map(o => o.text)`), ['Desktop', 'Server']);
+  const choice = await js(`document.getElementById('share-minipc-card').innerText`);
+  assert.match(choice, /Desktop.*apps and windows/);
+  assert.match(choice, /Server.*terminal/);
+  assert.doesNotMatch(choice, /\b(?:GNOME|XFCE)\b/i);
+  await shot('pv-share', 'Desktop or Server and the private budget under CPU and RAM');
+  const checks = report.checks.gpuPv = [];
+  for (const desktop of ['gnome', 'server']) {
+    const server = desktop === 'server';
+    const edition = server ? 'Server' : 'Desktop';
+    const shareId = `offer-${desktop}`, rentalId = `pc-${desktop}`;
+    const offer = { state: 'shared', share: { id: shareId, desktop, ...size } };
+    await setValue('#share-pv-edition', desktop);
+    await js(`pvTest.needsPermission = ${desktop === 'gnome'}`);
+    await click('#share-pv-toggle');
+    await waitShown('#host-intro');
+    const intro = await js(`document.getElementById('host-intro').innerText`);
+    assert.match(intro, desktop === 'gnome' ? /permission to check.*Intel Arc/ : /Windows lists Intel Arc/);
+    assert.ok(intro.includes(`Ubuntu ${edition}`));
+    assert.doesNotMatch(intro, /\b(?:GNOME|XFCE)\b/i);
+    await agreeHost();
+    if (desktop === 'gnome') await send(offer);
+    await reply('gpuPv.share', { userId, agreeHost: LEGAL.hostVersion, desktop, ...size }, { shareId });
+    if (server) await send(offer);
+    await waitShown('#pv-rent');
+    assert.ok(await js(`['minipc', 'gpu'].every(k => document.getElementById('share-' + k + '-toggle').disabled)`));
+    await click('#pv-rent');
+    await waitShown('#checkout-summary');
+    if (desktop === 'gnome') {
+      await send({ ...offer, share: { ...offer.share, desktop: 'server' } });
+      await agreeRules();
+      await waitGone('#btn-rules-agree');
+      assert.ok(!await js('pvTest.pending'), 'changed edition was accepted');
+      await send(offer);
+      await click('#pv-rent');
+      await waitShown('#checkout-summary');
+    }
+    const review = await js(`document.getElementById('checkout-summary').innerText`);
+    assert.ok(review.includes(`Ubuntu ${edition}`) && review.includes('3 CPU cores, 9 GB RAM and 48 GB storage'));
+    assert.doesNotMatch(review, /\b(?:GNOME|XFCE)\b/i);
+    await agreeRules();
+    const ready = { state: 'ready', rentalId, choice: { desktop, ...size } };
+    if (server) await send(ready);
+    await reply('gpuPv.rent', { userId, shareId, desktop, agreeRules: LEGAL.rulesVersion }, { rentalId });
+    if (!server) await send(ready);
+    await click('#pv-start-open');
+    if (server) {
+      await waitFor(`pvTest.pending?.method === 'gpuPv.open'`, 'private terminal request');
+      // Substitute the frame's transport before releasing a dummy token. No server, VM or network.
+      await js(`(() => {
+        const frame = document.querySelector('#terminal-layer iframe').contentWindow;
+        if (frame.fcDesktop || !frame.fcServerSocket) throw new Error('Expected the terminal frame, not noVNC');
+        pvTest.connections = 0;
+        frame.WebSocket = class {
+          constructor() {
+            pvTest.connections++;
+            this.readyState = 1;
+            queueMicrotask(() => {
+              this.onopen();
+              this.onmessage({ data: new frame.TextEncoder().encode('Ubuntu Server (demo)\\r\\n$ ').buffer });
+            });
+          }
+          send(bytes) {
+            const data = new Uint8Array(bytes);
+            const view = new DataView(data.buffer);
+            const size = view.getUint32(0, true);
+            if (!size) pvTest.resized = data.length === 8 && !!view.getUint16(4, true) && !!view.getUint16(6, true);
+            else if (size === data.length - 4) pvTest.input = new TextDecoder().decode(data.subarray(4));
+          }
+          close() { pvTest.closed = true; }
+        };
+      })()`);
+      await reply('gpuPv.open', { rentalId }, { graphics: 'hyperv-gpu-pv', terminal: true, url: `ws://127.0.0.1:1/${'x'.repeat(32)}` });
+    } else {
+      await reply('gpuPv.open', { rentalId }, { graphics: 'hyperv-gpu-pv', fixedPixels: true });
+    }
+    await send({ ...ready, state: 'open' });
+    if (server) {
+      await waitFor(`pvTest.resized && document.querySelector('#term-host .xterm-rows')?.textContent.includes('Ubuntu Server')`, 'terminal output');
+      await js(`FC.patchState({ hub: { ...FC.state.hub, connected: false } })`);
+      assert.ok(!await js(`${isShown('#desktop-layer')} || ${isShown('#term-cmd-bar')} || ${isShown('#term-ping')}`));
+      await js(`document.querySelector('#term-host .xterm-helper-textarea').dispatchEvent(
+        new InputEvent('input', { data: 'echo mock', inputType: 'insertText', bubbles: true }))`);
+      await waitFor(`pvTest.input === 'echo mock'`, 'framed terminal input');
+      await shot('pv-server', 'Ubuntu Server on the private terminal connection');
+      await click('#term-hide');
+      await waitGone('#terminal-layer');
+      await click('#pv-open');
+      await waitShown('#term-host .xterm-rows');
+      assert.equal(await js('pvTest.connections'), 1);
+    } else {
+      await waitShown('#desktop-demo');
+    }
+    const title = await js(`document.getElementById('${server ? 'term' : 'desktop'}-title').textContent`);
+    assert.equal(title, `Ubuntu ${edition} on Intel Arc`);
+    await click(server ? '#term-close' : '#desktop-close');
+    await reply('gpuPv.stop', { rentalId });
+    if (server) {
+      assert.ok(await js('pvTest.closed'));
+      await js(`FC.patchState({ hub: { ...FC.state.hub, connected: true } })`);
+    }
+    await send(idle);
+    await tab('share');
+    await controls(true);
+    checks.push({ title, intro, review });
+  }
+  await click('#share-pv-toggle');
+  await waitShown('#btn-host-agree');
+  await send(idle, undefined, 'other');
+  await agreeHost();
+  await controls(false);
+  await setValue('#share-pv', 'arc');
+  assert.deepEqual(await amounts(), [4, 8, 20]);
+  assert.ok(!await js(`pvTest.pending || fcMock.debug.calls.some(m => /^(sharing\\.update|terminal\\.|desktop\\.|rental\\.ping)/.test(m))`),
+    'stale or regular sharing, desktop or terminal request');
+}
+
+async function previewGpuSetup() {
+  const buttons = () => js(`Array.from([...document.querySelectorAll('.dialog-actions')].at(-1).querySelectorAll('button'), (b) => b.textContent.trim())`);
+  const question = ['Cancel', 'Set up GPU-PV for me'];
+  await open('gpu-pc-setup');
+  await tab('share');
+  await js(`FC.patchState({})`);
+  await waitShown('#gpu-pv-setup-go');
+  assert.deepEqual(await buttons(), question);
+  await shot('26-gpu-setup-share', 'Share your PC: the question opens by itself, once');
+  await click('#gpu-pv-setup-cancel');
+  await waitGone('#gpu-pv-setup-go');
+  await js(`FC.patchState({})`);
+  assert.equal(await js('FC.dialogCount()'), 0);
+  await js(`document.getElementById('panels').scrollTop += document.getElementById('share-gpu-pc').getBoundingClientRect().top - 300`);
+  await shot('26a-gpu-setup-later', 'after Cancel: the card keeps its button');
+
+  await open('gpu-pc-off');
+  const windows = (state) => js(`(() => {
+    const send = window.sendWindows = () => FC.patchState({ gpuPc: { ...FC.state.gpuPc, windows: { state: ${q(state)}, reason: null } } });
+    if (!window.windowsHook) window.windowsHook = fcMock.on('state', () => window.sendWindows()) || true;
+    send();
+  })()`);
+  await windows('setup');
+  await click('#btn-settings');
+  await waitShown('#btn-gpu-pv-go');
+  assert.equal(await js(`document.getElementById('gpu-pv-on').textContent`), "GPU-PV isn't set up yet.");
+  await js(`document.getElementById('gpu-pv-on').scrollIntoView({ block: 'center' })`);
+  await shot('26b-gpu-setup-settings', 'Settings: GPU-PV is not set up yet, nothing is shared');
+  await click('#btn-gpu-pv-go');
+  await waitShown('#gpu-pv-setup-go');
+  assert.deepEqual(await buttons(), question);
+  await shot('26c-gpu-setup-settings-question', 'Settings: the same question');
+  await click('#gpu-pv-setup-cancel');
+  for (const [state, line] of [['on', 'GPU-PV is on.'], ['restart', 'Restart Windows once.']]) {
+    await windows(state);
+    await waitFor(`document.getElementById('gpu-pv-on').textContent === ${q(line)}`, line);
+    await waitGone('#btn-gpu-pv-go');
+  }
+  await shot('26d-gpu-setup-settings-restart', 'Settings: restart Windows once');
+  await closeOverlays();
+  await previewGpuCard();
+  await previewDiscord();
+}
+
+// The "Graphics card" switch under CPU and RAM: a friend can use this PC's card in the PC they rent.
+async function previewGpuCard() {
+  const says = (text) => waitFor(`document.getElementById('share-gpu-pc').innerText.includes(${q(text)})`, `the graphics card row says "${text}"`);
+  const show = async (scenario) => {
+    await open(scenario);
+    await tab('share');
+    await js(`document.getElementById('panels').scrollTop += document.getElementById('share-gpu-pc').getBoundingClientRect().top - 260`);
+  };
+  await open('gpu-pc-none');
+  await tab('share');
+  assert.ok(await js(`document.getElementById('share-gpu-pc').hidden`), 'a PC without a graphics card has no such row');
+  await shot('26e-gpu-card-none', 'Share your PC: no graphics card, no "Graphics card" row');
+  for (const [state, text, note] of [
+    ['no', 'too old', 'this PC cannot do it: the switch is locked and says why'],
+    ['building', 'Getting ready', 'getting ready, with a bar'],
+    ['ready', 'Ready!', 'ready for the friend'],
+  ]) {
+    await show(`gpu-pc-${state}`);
+    await says(text);
+    await shot(`26f-gpu-card-${state}`, `Graphics card: ${note}`);
+  }
+  await show('gpu-pc-off');
+  await shot('26g-gpu-card-off', 'Graphics card: off');
+  await click('#share-gpu-pc-toggle');
+  await waitShown('#share-gpu-pc-on');
+  await shot('26h-gpu-card-friend', 'Graphics card: which friend, and what that means');
+  await click('#share-gpu-pc-on');
+  await agreeHost();
+  await waitGone('#share-gpu-pc-on');
+  await says('Only @KaiBuilds can use it.');
+  await says('Ready!');
+  await shot('26i-gpu-card-on', 'Graphics card: on, and ready for that friend');
+
+  // Everyone instead of one friend (state.gpuPc.canAll).
+  await show('gpu-pc-all');
+  await says('For everyone who rents this PC.');
+  await says('Ready!');
+  await shot('26k-gpu-card-all', 'Graphics card: ready for everyone');
+  await click('#share-gpu-pc-toggle');
+  await says('Turn this on to let people use it');
+  await click('#share-gpu-pc-toggle');
+  await waitShown('#share-gpu-pc-who-all');
+  await shot('26l-gpu-card-who', 'Graphics card: Everyone or Only a friend');
+  await click('#share-gpu-pc-who-all');
+  await waitShown('#share-gpu-pc-on');
+  await shot('26m-gpu-card-everyone', 'Graphics card: what "Everyone" means, with the honest warning');
+  await click('#share-gpu-pc-on');
+  await waitGone('#share-gpu-pc-on');
+  await says('For everyone who rents this PC.');
+  await js(`FC.sharingUpdate('gpu', { enabled: false })`);
+  await says('Turn on "Graphics card" below too.');
+  await shot('26n-gpu-card-missing', 'Graphics card: for everyone, but the card itself is not shared');
+}
+
+async function previewDiscord() {
+  for (const [scenario, name, note] of [['', 'signed-out', 'before the sign-in'], ['fresh', 'signed-in', 'after the sign-in']]) {
+    await open(scenario);
+    await tab('home');
+    await waitShown('#home-discord');
+    await js(`document.getElementById('home-discord').scrollIntoView({ block: 'end' })`);
+    await shot(`26j-discord-${name}`, `Home: Join our Discord, ${note}`);
+  }
+}
+
+async function previewSafeFiles() {
+  const rows = () => js(`document.querySelectorAll('#files-list .file').length`);
+  const buttons = async (when, ...wanted) => {
+    const got = await js(`[...document.querySelectorAll('.file-tools .btn')].filter((el) => el.getClientRects().length).map((el) => el.innerText.trim())`);
+    if (got.join() !== wanted.join()) problem(`My safe files, ${when}: the buttons are "${got.join(', ')}", not "${wanted.join(', ')}"`);
+  };
+  const answerYes = async (name, left) => {
+    await waitShown('#btn-confirm-yes');
+    await shot(name);
+    await click('#btn-confirm-yes');
+    await waitFor(`document.querySelectorAll('#files-list .file').length === ${left}`, `${left} files left`);
+  };
+  const openFiles = async (scenario) => {
+    await open(scenario);
+    await tab('mystuff');
+    await waitShown('#files-list .file');
+    await clearToasts();
+    await scrollTo('.card:has(#files-list)');
+  };
+
+  await openFiles('files-failed');
+  await buttons('only failed uploads', 'Select', 'Clear failed uploads', 'Clear all');
+  await shot('files-1-failed', 'eight failed uploads, no rented storage');
+  await click('#files-clear-failed');
+  await waitGone('#files-list .file');
+  await buttons('nothing left');
+  await shot('files-2-cleared');
+
+  await openFiles('files-mixed');
+  await buttons('all kinds of files', 'Select', 'Clear failed uploads', 'Clear all');
+  await shot('files-3-mixed', 'uploading, waiting, failed, ended and stored files');
+  const total = await rows();
+  const at = await js(`(() => { const el = document.querySelector('#files-list .file:last-child'); el.scrollIntoView({ block: 'end' });
+    const r = el.getBoundingClientRect(); return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }; })()`);
+  const mouse = (type) => win.webContents.sendInputEvent({ type, ...at, button: 'left', clickCount: 1 });
+  mouse('mouseDown');
+  await sleep(800);
+  mouse('mouseUp');
+  await sleep(200);
+  await buttons('after holding a file', 'Cancel', 'Delete (1)');
+  await click('#files-list .file:nth-last-child(3)');
+  await buttons('after one more tap', 'Cancel', 'Delete (2)');
+  await shot('files-4-picking', 'two files picked at the end of a long list');
+  await click('#files-delete-picked');
+  await answerYes('files-5-delete-picked', total - 2);
+  await click('#files-select');
+  await buttons('after Select', 'Cancel', 'Delete (0)');
+  await scrollTo('.card:has(#files-list)');
+  await shot('files-6-select', 'nothing picked yet');
+  await closeOverlays();
+  await buttons('after Escape', 'Select', 'Clear failed uploads', 'Clear all');
+  await click('#files-clear-failed');
+  await waitFor(`document.querySelectorAll('#files-list .file').length === ${total - 5}`, 'only failed and ended files cleared');
+  await buttons('no failed uploads left', 'Select', 'Clear all');
+  await click('#files-clear-all');
+  await answerYes('files-7-clear-all', 0);
+  await buttons('empty');
+}
+
+// More space for the rented PC (engine/extra-space.js) as if it is switched on.
+async function previewExtraSpace() {
+  await open('fresh');
+  await js('fcMock.debug.extraSpace()');
+  await tab('rent');
+  await waitFor(`document.querySelectorAll('#rent-results .offer').length > 5`, 'offers');
+  const text = (sel) => js(`document.querySelector(${q(sel)}).innerText.replace(/\\s+/g, ' ')`);
+  const askAgain = () => click('#rent-results .offer[data-kind="storage"]:not(.is-offline) [data-act="add"]');
+  const both = `Promise.all(['minipc', 'storage'].map((kind) => fcMock.call('market.list', { kind }))).then(([pcs, st]) =>
+    pcs.filter((p) => p.online && !p.friendOnly).map((p) => ({ id: p.offerId, storage: st.some((s) => s.online && s.host === p.host) })))`;
+  const pcs = await js(both);
+  const addPc = async (storage) => {
+    await click(`#rent-results .offer[data-offer="${pcs.find((p) => p.storage === storage).id}"] [data-act="add"]`);
+    if (await js(isShown('#btn-confirm-yes'))) await click('#btn-confirm-yes');
+    await click('#cart-add-confirm');
+    await waitGone('.dialog-backdrop');
+  };
+  await askAgain();
+  await waitFor(`/Put a PC in your cart first/.test(document.getElementById('use-os').innerText)`, 'the reason without a PC');
+  await shot('space-1-no-pc', 'no PC in the cart: grey, and why');
+  await click('#use-back');
+  if (pcs.some((p) => !p.storage)) {
+    await addPc(false);
+    await askAgain();
+    await waitFor(`/does not share storage/.test(document.getElementById('use-os').innerText)`, 'the reason on another PC');
+    await shot('space-2-other-pc', 'the PC in the cart shares no storage: grey, and why');
+    await click('#use-back');
+  }
+  await addPc(true);
+  await askAgain();
+  await waitFor(`document.getElementById('use-os').getAttribute('aria-disabled') === 'false'`, 'the choice');
+  await sleep(200);
+  await shot('space-3-question', 'both choices');
+  await click('#use-os');
+  await waitShown('#cart-add-space-note');
+  await waitFor(`!document.getElementById('cart-add-confirm').disabled`, 'the price');
+  await shot('space-4-amount', 'how much, one copy, and what happens to it');
+  await click('#cart-add-confirm');
+  await waitGone('.dialog-backdrop');
+  await clearToasts();
+  await tab('cart');
+  await shot('space-5-cart', 'the cart: the PC and its extra space');
+  await click('#cart-assemble');
+  await waitFor(`${isShown('#sys-terminal')} || ${isShown('#assemble-anyway')}`, 'Assemble');
+  if (await js(isShown('#assemble-anyway'))) await click('#assemble-anyway');
+  await click('#sys-ubuntu2604');
+  await click('#assemble-build');
+  await answerAsks();
+  await waitShown('#checkout-summary');
+  report.checks.extraSpaceCharges = await js(`document.getElementById('checkout-summary').innerText`);
+  await agreeRules('space-6-charges', 'the last look: price and what happens to the extra space');
+  await waitFor(`document.body.dataset.tab === 'mystuff'`, 'My stuff');
+  await waitFor(`FC.state.rentals.some((r) => r.space && r.space.state === 'waiting')`, 'the extra space waiting');
+  await clearToasts();
+  await shot('space-7-starting', 'the PC starts');
+  await waitFor(`FC.state.rentals.some((r) => r.space && r.space.state === 'ready')`, 'the extra space ready', 20000);
+  await clearToasts();
+  await sleep(1200);
+  await shot('space-8-ready', 'the PC with its extra space');
+  await click('.computer [data-act="stop"]');
+  await waitShown('#btn-confirm-yes');
+  report.checks.extraSpaceStopPc = await text('#dialog-layer .dialog');
+  await shot('space-9-stop-pc', 'stopping the PC says that the extra space goes too');
+  await click('#btn-confirm-no');
+  await waitGone('.dialog-backdrop');
+  await click('.computer [data-act="stop-copy"]');
+  await waitShown('#btn-confirm-yes');
+  report.checks.extraSpaceStop = await text('#dialog-layer .dialog');
+  await shot('space-10-stop', 'stopping only the extra space');
+  await click('#btn-confirm-yes');
+  await waitFor(`FC.state.rentals.some((r) => r.kind === 'minipc' && r.state === 'active' && !r.space)`, 'the PC without extra space');
+  await clearToasts();
+  await shot('space-11-gone', 'the PC goes on without it');
+  await tab('home');
+  await shot('space-12-home');
+}
+
+async function previewGpuFarm() {
+  const compactShot = async (name, note) => {
+    await shot(name, note);
+    const overflow = await js(`[...document.querySelectorAll('#panels, .card:has(#gpu-demo-device), #gpu-result, .dialog-farm, .dialog-farm .dialog-body, .farm-grid, .farm-frame')]
+      .filter(el => el.clientWidth && el.scrollWidth > el.clientWidth + 1).map(el => el.id || el.className)`);
+    if (overflow.length) problem(`${name}: horizontal overflow in ${overflow.join(', ')}`);
+  };
+  fitContent(920, 620);
+  try {
+    await open('gpu-farm');
+    await tab('mystuff');
+    await waitShown('#gpu-demo-device');
+    await clearToasts();
+    const checks = report.checks.gpuFarm = await js(`(() => {
+      const s = FC.state, gpu = s.sharing.gpu, picker = document.getElementById('gpu-demo-device');
+      const cards = s.rentals.filter(r => r.kind === 'gpu' && r.state === 'active' && r.gpuDemo?.payWith === 'platform' && r.blender);
+      const devices = [...picker.options].filter(o => !o.disabled).map(o => o.value);
+      if (FC.api !== window.fcMock || !s.user || !s.multiGpu || !s.gpuFarm || !gpu.enabled || gpu.extraAdapters?.length !== 0
+        || cards.length !== 2 || cards[0].host === cards[1].host || cards[0].gpuDemo.device === cards[1].gpuDemo.device
+        || devices.length !== 2 || !devices.includes(picker.value)
+        || cards.some(r => r.gpuDemo.device !== r.blender.device || !devices.includes(r.gpuDemo.device)))
+        throw new Error('Expected two ready credit GPUs on distinct hosts in the farm demo');
+      return { size: [innerWidth, innerHeight], hosts: cards.map(r => r.host), initial: picker.value,
+        other: cards.find(r => r.gpuDemo.device !== picker.value).gpuDemo };
+    })()`);
+    if (checks.size[0] > 921 || checks.size[1] > 621) problem(`Not a compact GPU preview: ${checks.size.join('x')}`);
+    await setValue('#gpu-demo-device', checks.other.device);
+    await scrollTo('#gpu-demo-device');
+    await holdGpuSpeed();
+    await compactShot('25a-gpu-working', 'Speed test on the other rented GPU, controls locked');
+    const run = checks.speed = await js('window.releaseSpeed()');
+    if (run.demo !== 'speedtest' || run.device !== checks.other.device || run.price !== checks.other.price || run.payWith !== 'platform')
+      problem('Speed test did not use the selected GPU and quote');
+    await waitShown('#gpu-result[data-mode="text"]');
+    await waitShown('#gpu-cost');
+    checks.cost = await js(`document.getElementById('gpu-cost').innerText`);
+    if (!run.text || !await js(`document.getElementById('gpu-result').innerText.includes(${q(run.text)})
+      && document.querySelector('#gpu-demo-device:enabled')?.value === ${q(run.device)}`)
+      || Number(checks.cost.match(/estimated ([\d.]+) credits/i)?.[1]) !== run.credits) problem('Wrong speed test result or credit estimate');
+    await compactShot('25b-gpu-speed', 'Speed result and estimated cost on the selected GPU');
+
+    await scrollTop();
+    const closeResults = async () => {
+      await click('.dialog-farm:has(#farm-results) .dialog-actions .btn-primary');
+      await waitGone('.dialog-farm');
+    };
+    const chooseFrames = async () => {
+      // Focus the second field in the opening tick, before the dialog's delayed initial focus.
+      await js(`document.getElementById('farm-open').click(); document.getElementById('farm-last').focus()`);
+      await setValue('#farm-last', 9);
+      if (!await js(`document.activeElement?.id === 'farm-last' && document.querySelector('#farm-start:disabled') !== null`))
+        problem('The dialog moved focus while editing the last frame or accepted nine frames');
+      await setValue('#farm-last', 2);
+      checks.quote = await js(`(() => {
+        const hosts = [...document.querySelectorAll('#farm-cards input[type="checkbox"]')];
+        const start = document.getElementById('farm-start');
+        if (hosts.length !== 2 || !${q(checks.hosts)}.every(host => hosts.some(h => h.labels[0].innerText.includes(host))))
+          throw new Error('Expected one checkbox for each farm host');
+        for (const h of hosts) if (h.checked) h.click();
+        if (!start.disabled) throw new Error('Farm can start without a host');
+        for (const h of hosts) h.click();
+        if (start.disabled || hosts.some(h => !h.checked)) throw new Error('Cannot select both farm hosts');
+        return start.closest('.dialog').querySelector('.estimate').innerText;
+      })()`);
+    };
+    await chooseFrames();
+    if (!checks.quote.includes('2 frames on 2 cards')) problem(`Wrong farm quote: ${checks.quote}`);
+    await compactShot('25c-farm-hosts', 'Frames 1 and 2, both hosts selected and maximum cost');
+    // Cancel as soon as the progress dialog appears, before the mock can finish the batch.
+    await js(`(() => {
+      const observer = new MutationObserver(() => {
+        const cancel = document.querySelector('#farm-cancel:enabled');
+        if (!cancel?.getClientRects().length) return;
+        observer.disconnect();
+        window.farmProgress = cancel.closest('.dialog').querySelector('[role="status"]').innerText;
+        cancel.click();
+      });
+      observer.observe(document.getElementById('dialog-layer'), { childList: true, subtree: true });
+      document.getElementById('farm-start').click();
+    })()`);
+    await waitShown('#farm-results');
+    checks.progress = await js('window.farmProgress');
+    if (!checks.progress?.includes('1 to 2') || !await js(`fcMock.debug.calls.includes('gpu.cancelBlender')
+      && document.getElementById('farm-results').closest('.dialog').querySelector('.dialog-title').innerText.includes('stopped')
+      && ${q([checks.initial, checks.other.device])}.every(id => FC.state.rentals.some(r => r.gpuDemo?.device === id && r.blender))`))
+      problem('Farm cancellation did not stop just the batch');
+    await closeResults();
+
+    await chooseFrames();
+    await click('#farm-start');
+    await waitShown('#farm-results');
+    checks.summary = await js(`document.querySelector('#farm-results .dialog-text').innerText`);
+    if (!/2 of 2 frames ready.*estimated [\d.]+ credits/i.test(checks.summary)) problem(`Wrong farm result: ${checks.summary}`);
+    await waitFor(`[...document.querySelectorAll('#farm-results img')].every(img => img.complete)`, 'farm previews loaded');
+    checks.frames = await js(`[...document.querySelectorAll('#farm-results a[data-frame]')].map(a => {
+      const img = a.closest('.farm-frame').querySelector('img');
+      return { frame: Number(a.dataset.frame), file: a.download, png: !!a.getClientRects().length &&
+        a.href.startsWith('data:image/png;base64,') && a.href === img.src && img.naturalWidth > 0 };
+    })`);
+    if (checks.frames.length !== 2 || checks.frames.some((f, i) => f.frame !== i + 1 || !f.png || !f.file.endsWith(`-${f.frame}.png`)))
+      problem(`Expected ordered, downloadable frame PNGs: ${JSON.stringify(checks.frames)}`);
+    await js(`document.querySelector('#farm-results a[data-frame]')?.scrollIntoView({ block: 'nearest' })`);
+    await compactShot('25d-farm-results', 'Individual PNG previews and downloads in frame order');
+    await closeResults();
+
+    await tab('share');
+    await click('#share-gpu-find');
+    const extra = '#share-gpu-adapters button';
+    await click(extra);
+    await click('#share-gpu-cancel');
+    if (await js(`FC.state.sharing.gpu.extraAdapters.length || fcMock.debug.calls.includes('gpu.shareAdapter')`))
+      problem('Scanning or cancelling shared an extra GPU');
+    await click(extra);
+    await click('#share-gpu-confirm');
+    await waitFor(`FC.state.sharing.gpu.extraAdapters.length === 1 && document.querySelector(${q(extra)}).innerText.includes('Stop sharing')`,
+      'confirmed extra GPU');
+    await click(extra);
+    await waitFor(`FC.state.sharing.gpu.enabled && !FC.state.sharing.gpu.extraAdapters.length`, 'only the extra GPU stopped');
+  } finally {
+    fitContent(WIDTH, HEIGHT);
+  }
 }
 
 // ---------------------------------------------------------------- the tour
@@ -605,8 +1247,9 @@ async function tour() {
     await setValue('#test-login-name', 'Sam Rivera');
     await shot('05-test-login', 'local hub test login dialog');
     await click('#btn-test-login-go');
-    await agreeTerms('adult', '05a-terms', 'Terms and Privacy before signing in: two age choices, Agree is off until one is picked');
+    await agreeTerms('adult', '05a-terms', 'Terms and Privacy before signing in: Agree requires an eligible age choice');
     await waitShown('#credits-pill');
+    if (!await js(`FC.state.user.gift?.given && FC.state.user.credits === 200`)) problem('No first-account welcome gift');
     await tab('home');
     report.checks.avatarSignedIn = await js(`(() => { const i = document.querySelector('#avatar-btn img'); return { dataUrl: i.src.startsWith('data:image/png'), width: i.naturalWidth }; })()`);
     await shot('06-home-signed-in', 'Home after sign in + welcome toast');
@@ -626,6 +1269,7 @@ async function tour() {
     await agreeTerms('minor');
     // State arrives before the account-change render, which closes any open menu.
     await waitFor(`FC.state.user?.name === 'Jordan Lee' && document.querySelector('#avatar-btn .account-row-name').textContent === 'Jordan Lee'`, 'added account is current');
+    if (!await js(`FC.state.user.gift?.note === 'pc_used' && FC.state.user.credits === 0`)) problem('Second account got a duplicate device gift');
     await waitGone('#test-login-name');
     await waitGone('#switch-cover', 8000);
     await clearToasts();
@@ -695,6 +1339,38 @@ async function tour() {
     await scrollTop();
   });
 
+  await step('favorites', async () => {
+    await tab('rent');
+    const favorite = '#rent-results [data-offer="minipc-A7F3"] [data-act="favorite"]';
+    await waitShown(favorite);
+    if (await js(`document.querySelector(${q(favorite)}).getAttribute('aria-pressed') === 'true'`)) await click(favorite);
+    await click(favorite);
+    await click('label[for="rent-f-favorites"]');
+    const savedRows = `[...document.querySelectorAll('#rent-results .offer')]`;
+    if (!await js(`${savedRows}.length === 3 && ${savedRows}.every(r => r.dataset.offer.endsWith('-A7F3')
+      && r.querySelector('[data-act="favorite"]').getAttribute('aria-pressed') === 'true')`)) problem('Favorites should collect the same PC, GPU and storage host');
+    await click('#rent-refresh');
+    await waitFor(`!document.querySelector('#rent-refresh').disabled`, 'favorites refreshed');
+    await shot('11a-favorites', 'One saved host, filtered across PC, storage and GPU');
+    for (const name of ['Jordan Lee', 'Sam Rivera']) {
+      await click('#avatar-btn');
+      await click('#account-switch-list .account-switch-row');
+      await waitFor(`FC.state.user?.name === ${q(name)}`, `switched to ${name}`);
+      await waitGone('#switch-cover', 8000);
+      await tab('rent');
+      await waitShown(favorite);
+      if (!await js(`!document.getElementById('rent-f-favorites').checked &&
+        document.querySelector(${q(favorite)}).getAttribute('aria-pressed') === '${name === 'Sam Rivera'}'`)) problem(`Wrong saved hosts for ${name}`);
+    }
+    await click('label[for="rent-f-favorites"]');
+    await click('#rent-recommended-list [data-act="favorite"]');
+    await waitFor(`${savedRows}.length === 0 && /Press the heart/.test(document.querySelector('#rent-pane-market .empty').innerText)`, 'last favorite removed');
+    await click('#rent-f-clear');
+    await waitFor(`${savedRows}.length > 5`, 'full market restored');
+    await clearToasts();
+    await scrollTop();
+  });
+
   await step('rent', async () => {
     await tab('rent');
     await waitFor(`document.querySelectorAll('#rent-results .offer').length > 5`, 'offers');
@@ -720,25 +1396,25 @@ async function tour() {
     await click('#rent-f-clear');
     await click('#rent-cat-all');
     await sleep(300);
-    // "Ubuntu" badges, and a host that has not made its 24.04 desktop yet (still allowed, it just takes longer).
+    // "Ubuntu" badges, and a host that has not made its Ubuntu 26.04 yet (still allowed, it just takes longer).
     report.checks.desktopBadges = await js(`[...document.querySelectorAll('#rent-results .offer')].filter((r) => [...r.querySelectorAll('.badge')].some((b) => /^Ubuntu/.test(b.textContent.trim()))).map((r) => r.dataset.offer)`);
     await click('#rent-results .offer[data-offer="minipc-B2C9"] [data-act="rent"]');
     await waitShown('#rent-os');
-    report.checks.ubuntuSlowHost = await js(`({ disabled: document.getElementById('rent-os-ubuntu').disabled, sub: document.querySelector('label[for="rent-os-ubuntu"] .os-sub').textContent })`);
-    await shot('15a-rent-desktop-not-ready', 'host still making Ubuntus: 24.04 allowed (getting ready), 26.04 waits its turn, 26.10 ready');
+    report.checks.ubuntuSlowHost = await js(`({ disabled: document.getElementById('rent-os-ubuntu2604').disabled, sub: document.querySelector('label[for="rent-os-ubuntu2604"] .os-sub').textContent })`);
+    await shot('15a-rent-desktop-not-ready', 'host still making Ubuntu 26.04: it can be picked (getting ready), 26.10 is ready');
     await click('#rent-cancel');
     await waitGone('.dialog-backdrop');
-    // What kind of PC? Terminal and the 3 Ubuntus (26.04 picked; 26.10 is getting ready there).
+    // What kind of PC? Terminal and the 2 Ubuntus (26.04 picked; 26.10 is getting ready there).
     await click('#rent-results .offer[data-offer="minipc-C4B8"] [data-act="rent"]');
     await waitShown('#rent-os');
     await click('label[for="rent-os-ubuntu2604"]');
-    report.checks.rentFourChoices = await js(`[...document.querySelectorAll('#rent-os .os-choice')].map((c) => c.querySelector('.os-title').textContent
+    report.checks.rentChoices = await js(`[...document.querySelectorAll('#rent-os .os-choice')].map((c) => c.querySelector('.os-title').textContent
       + (c.querySelector('input').disabled ? ' (off)' : '') + (c.querySelector('input').checked ? ' (picked)' : '') + ': ' + c.querySelector('.os-sub').textContent)`);
     await setValue('#rent-ram', '1');
     if (!await js(`document.getElementById('rent-ram').value === '2' && document.querySelector('#rent-ram option[value="1"]').disabled`)) {
       problem('Rent allowed a desktop-only host to start with 1 GB');
     }
-    await shot('15b-rent-four-choices', 'What kind of PC? Terminal, Ubuntu 24.04, 26.04 (picked) and 26.10 (getting ready)');
+    await shot('15b-rent-choices', 'What kind of PC? Terminal, Ubuntu 26.04 (picked) and 26.10 (getting ready)');
     await click('#rent-cancel');
     await waitGone('.dialog-backdrop');
     await click('#rent-results .offer[data-offer="minipc-E5D2"] [data-act="rent"]');
@@ -748,8 +1424,8 @@ async function tour() {
     await shot('16-rent-dialog', 'rent a mini-PC: cores/RAM/disk dropdowns, backup, estimate');
     // This host has a Server image too, so keep the renter's 1 GB selection.
     await setValue('#rent-ram', '1');
-    await click('label[for="rent-os-ubuntu"]');
-    report.checks.ubuntuChoice = await js(`({ os: document.getElementById('rent-os-ubuntu').checked, ram: document.getElementById('rent-ram').value,
+    await click('label[for="rent-os-ubuntu2604"]');
+    report.checks.ubuntuChoice = await js(`({ os: document.getElementById('rent-os-ubuntu2604').checked, ram: document.getElementById('rent-ram').value,
       note: document.getElementById('rent-ram-note').textContent, oneGbOff: document.querySelector('#rent-ram option[value="1"]').disabled })`);
     if (report.checks.ubuntuChoice.ram !== '1' || report.checks.ubuntuChoice.oneGbOff) problem('Rent raised memory when Server fits');
     await click('#rent-confirm');
@@ -820,6 +1496,113 @@ async function tour() {
     if (!report.checks.desktopViewer || report.checks.desktopViewer.ok !== true) problem(`desktop viewer did not load: ${JSON.stringify(report.checks.desktopViewer)}`);
   });
 
+  await step('rent-again', async () => {
+    await open('fresh');
+    // No Server metadata, as on an older host or hub. Neither route may infer an edition or preselect Terminal.
+    const offer = '#rent-results .offer[data-offer="minipc-C4B8"]';
+    for (const route of ['rent', 'add']) {
+      await tab('rent');
+      await click(`${offer} [data-act="${route}"]`);
+      if (route === 'rent') {
+        if (await js(`!!document.querySelector('#rent-os :checked') || !document.getElementById('rent-confirm').disabled`)) {
+          problem('Rent now can start without picking a system');
+        }
+        await click('label[for="rent-os-ubuntu2604"]');
+        await click('#rent-confirm');
+      } else {
+        await click('#cart-add-confirm');
+        await waitGone('.dialog-backdrop');
+        await tab('cart');
+        await click('#cart-assemble');
+        await waitShown('#sys-ubuntu2604');
+        if (await js(`!!document.querySelector('.sys-card[aria-checked="true"]') || !document.getElementById('assemble-build').disabled`)) {
+          problem('Assemble can start without picking a system');
+        }
+        await click('#sys-ubuntu2604');
+        await click('#assemble-build');
+      }
+      await waitFor(`${isShown('#edition-pick')} || ${isShown('#reason-skip')}`, 'edition before rental reason');
+      if (!await js(isShown('#edition-pick'))) {
+        problem(`${route}: skipped Desktop or Server on a desktop-only host`);
+      } else {
+        if (!await js(`document.getElementById('edition-server').getAttribute('aria-disabled') === 'true'
+          && document.getElementById('edition-desktop').getAttribute('aria-disabled') === 'false'`)) problem(`${route}: wrong available editions`);
+        if (route === 'rent') await shot('18y-desktop-only', 'Ubuntu Desktop available, Server not offered');
+        await js(`document.getElementById('edition-server').click()`);
+        if (!await js(isShown('#edition-pick'))) throw new Error('Unavailable Server accepted');
+        await click('#edition-back');
+        await waitGone('#edition-pick');
+        const next = route === 'rent' ? '#rent-confirm' : '#assemble-build';
+        const selected = route === 'rent' ? '#rent-os-ubuntu2604:checked' : '#sys-ubuntu2604[aria-checked="true"]';
+        await waitShown(next);
+        if (!await js(`!!document.querySelector(${q(selected)}) && !document.querySelector(${q(next)}).disabled`)) {
+          throw new Error(`${route}: Back lost the chosen Ubuntu version`);
+        }
+        await click(next);
+        await waitShown('#edition-pick');
+        await click('#edition-desktop');
+      }
+      await click('#reason-skip');
+      await waitShown('#checkout-summary');
+      if (!await js(`document.getElementById('checkout-summary').innerText.includes('Ubuntu 26.04 Desktop')`)) problem(`${route}: no edition on confirmation`);
+      await agreeRules();
+      await waitFor(`document.body.dataset.tab === 'mystuff'`, 'My stuff');
+      await waitShown('#mystuff-rentals [data-state="active"] [data-act="desktop"]', 15000);
+      if (!await js(`FC.state.rentals.some(r => r.state === 'active' && r.os === 'ubuntu2604' && r.edition === 'desktop')`)) problem(`${route}: wrong system started`);
+      await click('#mystuff-rentals [data-state="active"] [data-act="stop"]');
+      await click('#btn-confirm-yes');
+      await waitFor(`!FC.state.rentals.some(r => r.state === 'active')`, 'PC stopped');
+    }
+  });
+
+  await step('full-desktop', async () => {
+    // E5D2 has the full 26.10 image but not the light one. Server remains an explicit choice.
+    for (const route of ['rent', 'add']) {
+      await open('fresh');
+      await tab('rent');
+      await click(`#rent-results .offer[data-offer="minipc-E5D2"] [data-act="${route}"]`);
+      if (route === 'rent') {
+        await click('label[for="rent-os-ubuntu2610"]');
+        await setValue('#rent-ram', '2');
+        await click('#rent-confirm');
+        await waitShown('#edition-pick');
+        if (!await js(`document.getElementById('edition-desktop').getAttribute('aria-disabled') === 'true'
+          && document.getElementById('edition-desktop').textContent.includes('4 GB')
+          && document.getElementById('edition-server').getAttribute('aria-disabled') === 'false'`)) {
+          problem('With 2 GB only Server should fit when the light desktop is missing');
+        }
+        await click('#edition-back');
+        await waitGone('#edition-pick');
+        await setValue('#rent-ram', '4');
+        await click('#rent-confirm');
+      } else {
+        await setValue('#cart-add-ram', '4');
+        await click('#cart-add-confirm');
+        await waitGone('.dialog-backdrop');
+        await tab('cart');
+        await click('#cart-assemble');
+        await click('#sys-ubuntu2610');
+        await click('#assemble-build');
+      }
+      await waitShown('#edition-pick');
+      if (!await js(`document.getElementById('edition-desktop').getAttribute('aria-disabled') === 'false'
+        && document.getElementById('edition-desktop').textContent.includes('full Ubuntu Desktop')
+        && document.getElementById('edition-server').getAttribute('aria-disabled') === 'false'`)) {
+        throw new Error(`${route}: missing full Desktop or Server with 4 GB`);
+      }
+      await click('#edition-desktop');
+      await click('#reason-skip');
+      await waitShown('#checkout-summary');
+      if (!await js(`document.getElementById('checkout-summary').innerText.includes('Ubuntu 26.10 Desktop')`)) {
+        problem(`${route}: full Desktop missing from confirmation`);
+      }
+      await agreeRules();
+      await waitFor(`FC.state.rentals.some(r => r.state === 'active' && r.os === 'ubuntu2610'
+        && r.edition === 'desktop' && r.spec.ramGb === 4)`, `${route}: full Desktop with 4 GB`, 15000);
+    }
+    report.checks.fullDesktop = true;
+  });
+
   await step('wallet', async () => {
     await tab('rent');
     await waitFor(`document.querySelectorAll('#rent-recommended-list .rec-card').length > 0`, 'recommended hosts');
@@ -829,6 +1612,7 @@ async function tour() {
     // Rent a mini-PC with Bonus hours ("Rent now"): it waits for the host to say yes.
     await click('#rent-results .offer[data-offer="minipc-A7F3"] [data-act="rent"]');
     await waitShown('#rent-pay');
+    await click('label[for="rent-os-terminal"]');
     report.checks.payChoices = await js(`[...document.querySelectorAll('#rent-pay option')].map((o) => o.value + (o.disabled ? ' (disabled)' : ''))`);
     await setValue('#rent-pay', 'cash_hours');
     report.checks.cashHoursDialog = await js(`({ estimate: document.getElementById('rent-estimate').textContent,
@@ -850,7 +1634,7 @@ async function tour() {
     // Wallet: credits, Bonus hours with the meter, how to get more, Trust Score, history.
     await click('#btn-wallet');
     await waitShown('#wallet-credits');
-    await waitFor(`!/Loading/.test(document.getElementById('wallet-history').textContent)`, 'wallet history');
+    await waitShown('#wallet-history .wallet-row');
     report.checks.walletText = await js(`['wallet-credits', 'wallet-earned', 'wallet-hours', 'wallet-hours-progress', 'wallet-backup-minutes', 'wallet-trust'].map((id) => (document.getElementById(id) || {}).textContent)`);
     report.checks.walletPhoneNote = await js(`/phone app/.test(document.getElementById('wallet-phone-note').textContent)`);
     report.checks.walletNoCashCredits = await js(`!/Cash credits|Platform credits|Get paid in/i.test(document.querySelector('.dialog-wallet').textContent)`);
@@ -858,6 +1642,9 @@ async function tour() {
     await shot('18d-wallet', 'wallet: credits, Bonus hours + meter, how to get more, Trust Score');
     await scrollTo('#wallet-history-block');
     report.checks.walletHistory = await js(`[...document.querySelectorAll('#wallet-history .wallet-row')].map((r) => r.innerText.replace(/\\s+/g, ' ')).slice(0, 8)`);
+    for (const amount of ['-0.0058 credits', '+0.0035 credits', '-0.5 Bonus hours']) {
+      if (!report.checks.walletHistory.some((row) => row.endsWith(amount))) problem(`Wallet history missing ${amount}`);
+    }
     await shot('18e-wallet-history', 'wallet history (credits and Bonus hours rows)');
     await click('#wallet-close');
     await waitGone('.dialog-backdrop');
@@ -871,6 +1658,30 @@ async function tour() {
     await shot('18f-share-cash-hours', 'Share: prices, "Let people pay with Bonus hours", renters use their own internet');
     await scrollTop();
     await tab('mystuff');
+  });
+
+  await step('earnings', async () => {
+    await open('busy');
+    await click('#btn-wallet');
+    await waitFor(`document.querySelectorAll('#wallet-week .wallet-day').length === 7`, 'seven days of earnings');
+    await scrollTo('#wallet-week-block');
+    await clearToasts();
+    await shot('18g-sharing-week', 'Seven days of sharing credits, with a zero day and a small GPU payment');
+    if (!await js(`document.querySelectorAll('#wallet-week .wallet-day .num')[5].textContent === '0.0035'
+      && document.querySelectorAll('#wallet-week .progress-fill')[1].style.width === '0%'`)) problem('Missing daily earnings precision or zero');
+    await click('#wallet-close');
+    await waitGone('.dialog-backdrop');
+    await open('fresh');
+    await click('#btn-wallet');
+    await waitFor(`/No credits earned/.test(document.getElementById('wallet-week')?.textContent)`, 'empty sharing earnings');
+    await click('#wallet-close');
+    await waitGone('.dialog-backdrop');
+    await js(`fcMock.debug.failNext('wallet.earnings', 'Offline')`);
+    await click('#btn-wallet');
+    await waitShown('#wallet-history .wallet-row');
+    await waitFor(`/Offline/.test(document.getElementById('wallet-week')?.textContent)`, 'independent earnings error');
+    await click('#wallet-close');
+    await waitGone('.dialog-backdrop');
   });
 
   // The cart: Add to cart on the Rent page, My cart, Assemble (a bit small, Pick a system, rules) and the new
@@ -893,6 +1704,11 @@ async function tour() {
     await click('#rent-results .offer[data-offer="gpu-A7F3"] [data-act="add"]');
     await waitFor(`FC.state.cart && FC.state.cart.items.length === 2`, 'graphics card in the cart');
     await click('#rent-results .offer[data-offer="storage-C4B8"] [data-act="add"]');
+    await waitShown('#use-files');
+    await sleep(250);
+    report.checks.storageUse = await js(`[...document.querySelectorAll('#use-pick .sys-card')].map((c) => c.innerText.replace(/\\s+/g, ' '))`);
+    await shot('32b2-storage-use', 'What is this storage for? Keep my own files here, or more space for the rented PC');
+    await click('#use-files');
     await waitShown('#cart-add-confirm');
     await setValue('#cart-add-gb', '20');
     await click('#cart-add-confirm');
@@ -917,28 +1733,37 @@ async function tour() {
     await setValue(`#${ram}`, '1');
     await waitFor(`FC.state.cart.warnings.some((w) => w.level === 'warn')`, 'a warning');
     await click('#cart-assemble');
+    await waitShown('#assemble-gpu-back');
+    const gpuChoice = await js(`document.getElementById('assemble-gpu-back').closest('.dialog').innerText`);
+    if (!gpuChoice.includes('graphics card inside your computer') || !gpuChoice.includes('short remote jobs only')) problem(`Missing GPU choices: ${gpuChoice}`);
+    await click('#assemble-gpu-back');
+    await waitGone('.dialog-backdrop');
+    if (await js(`fcMock.debug.calls.includes('cart.assemble') || FC.state.cart.items.length !== 3`)) problem('Cancelling the GPU choice changed the cart');
+    await click('#cart-assemble');
+    await click('#assemble-gpu-jobs');
     await waitShown('#assemble-anyway');
     report.checks.smallWarnings = await js(`[...document.querySelectorAll('#assemble-warnings li')].map((li) => li.textContent)`);
     await shot('34-cart-a-bit-small', 'Your computer is a bit small: Add more / Build it anyway');
     await click('#assemble-anyway');
     await waitShown('#sys-terminal');
-    report.checks.ubuntuOffWith1Gb = await js(`document.getElementById('sys-ubuntu').getAttribute('aria-disabled')`);
+    report.checks.ubuntuOffWith1Gb = await js(`document.getElementById('sys-ubuntu2604').getAttribute('aria-disabled')`);
     await click('#assemble-back');
     await waitGone('.dialog-backdrop');
     await setValue(`#${ram}`, '8');
     await waitFor(`!FC.state.cart.warnings.some((w) => w.level === 'warn')`, 'no warning');
     await click('#cart-assemble');
+    await click('#assemble-gpu-jobs');
     await waitShown('#sys-terminal');
     // Keyboard focus shows the info box; so does the mouse (wait for the dialog's own first focus).
     await sleep(250);
     await js(`document.getElementById('sys-alpine').focus()`);
     await sleep(150);
     report.checks.sysInfoOnFocus = await js(`document.getElementById('sys-info').innerText.replace(/\\s+/g, ' ')`);
-    await click('#sys-ubuntu');
-    await js(`document.getElementById('sys-ubuntu').dispatchEvent(new MouseEvent('mouseenter'))`);
+    await click('#sys-ubuntu2604');
+    await js(`document.getElementById('sys-ubuntu2604').dispatchEvent(new MouseEvent('mouseenter'))`);
     await sleep(150);
     report.checks.sysInfoOnHover = await js(`document.getElementById('sys-info').innerText.replace(/\\s+/g, ' ')`);
-    await shot('35-cart-pick-system', 'Pick a system: 5 cards (Terminal, Alpine; Ubuntu 24.04, 26.04, 26.10), the info box, Keep my files');
+    await shot('35-cart-pick-system', 'Pick a system: 4 cards (Terminal, Alpine, Ubuntu 26.04, 26.10), the info box, Keep my files');
     await click('#assemble-build');
     // V0.0.2.1: this PC can make Ubuntu Server, so "Desktop or Server?" comes next (two big choices, Back).
     await waitShown('#edition-server');
@@ -946,13 +1771,13 @@ async function tour() {
     report.checks.editionChoices = await js(`[...document.querySelectorAll('#edition-pick .sys-card')].map((c) => c.innerText.replace(/\\s+/g, ' ')
       + (c.getAttribute('aria-disabled') === 'true' ? ' (off)' : ''))`);
     await shot('35b-cart-desktop-or-server', 'Desktop or Server? Desktop (windows, mouse and apps) or Server (just the terminal), Back');
-    // Back goes to Pick a system again, with Ubuntu 24.04 still picked.
+    // Back goes to Pick a system again, with Ubuntu 26.04 still picked.
     await click('#edition-back');
     await waitShown('#sys-terminal');
     await sleep(250);
-    report.checks.backKeepsPick = await js(`document.getElementById('sys-ubuntu').getAttribute('aria-checked')`);
-    // Ubuntu 26.04 on a PC that is still making the full Ubuntu Desktop: "Light desktop for now".
-    await click('#sys-ubuntu2604');
+    report.checks.backKeepsPick = await js(`document.getElementById('sys-ubuntu2604').getAttribute('aria-checked')`);
+    if (report.checks.backKeepsPick !== 'true') problem('Assemble: Back lost Ubuntu 26.04');
+    // This PC is still making the full Ubuntu Desktop: "Light desktop for now".
     await click('#assemble-build');
     await waitShown('#edition-desktop');
     await sleep(250);
@@ -968,23 +1793,55 @@ async function tour() {
     report.checks.reasonTip = await js(`new Promise((r) => setTimeout(() => r([...document.querySelectorAll('#toasts .toast-text')].map((t) => t.textContent)), 300))`);
     await waitShown('#checkout-summary');
     const charges = report.checks.cartCharges = await js(`document.getElementById('checkout-summary').innerText`);
-    if (!['KaiBuilds: 44.00', 'nova_rigs: 50.00', '94.00 credits now and every 30 days', '15 minutes', '+25%', 'Stop each copy'].every((s) => charges.includes(s))) {
+    if (!['short remote jobs only', 'KaiBuilds: 44.00', 'nova_rigs: 50.00', '94.00 credits now and every 30 days', '15 minutes', '15% more', 'Stop each copy'].every((s) => charges.includes(s))) {
       problem(`Cart: missing costs or renewal terms: ${charges}`);
     }
     await agreeRules('35e-cart-charges', 'Check the charges for both storage copies, PC and backup before agreeing');
     await waitFor(`document.body.dataset.tab === 'mystuff'`, 'My stuff');
     report.checks.cartEmptyAfter = await js(`FC.state.cart.items.length === 0`);
     report.checks.assembledEdition = await js(`(FC.state.rentals.find((r) => r.kind === 'minipc' && r.computerId) || {}).edition || null`);
+    if (report.checks.assembledEdition !== 'desktop') problem('Assemble: did not start the chosen Desktop');
     await waitFor(`FC.state.rentals.some((r) => r.start && r.start.pct >= 35)`, 'start progress', 8000);
     await clearToasts();
     await shot('36-computer-starting', 'the new computer starting: one card, progress bar with the step');
-    await waitFor(`(() => { const b = document.querySelector('#mystuff-rentals .computer [data-act="desktop"]'); return !!b && b.getClientRects().length > 0; })()`, 'computer ready', 15000);
+    await waitFor(`(() => { const b = document.querySelector('#mystuff-rentals .computer [data-act="desktop"]'); return !!b && !b.disabled && b.getClientRects().length > 0; })()`, 'computer ready', 15000);
     await clearToasts();
     await shot('37-computer-ready', 'ready: one computer card listing its parts, Open desktop');
     if (!await js(`document.querySelectorAll('.computer [data-act="stop-copy"]').length === 2
       && FC.state.rentals.filter(r => r.kind === 'storage' && r.storageRenewsAt).reduce((s,r) => s + r.spentCredits, 0) === 94`)) {
       problem('Cart: the two paid copies do not match the confirmed quote');
     }
+    const timer = '.computer [data-act="timer"]';
+    await click(timer);
+    await waitShown('#stop-timer-at');
+    if (!await js(`document.querySelector('#dialog-layer .dialog').innerText.includes('renew every 30 days')`)) {
+      problem('Timer: missing reminder for storage that stays on');
+    }
+    await shot('37c-stop-timer', 'Stop timer: choose a local time and see which files stay');
+    const time = await js(`new Date(document.querySelector('#stop-timer-at').value).toISOString()`);
+    await click('#stop-timer-save');
+    await waitGone('#stop-timer-at');
+    await waitFor(`FC.state.rentals.some(r => r.kind === 'minipc' && r.stopAt === ${q(time)})
+      && document.querySelector(${q(timer)}).innerText.includes('Stops')`, 'local time saved and shown');
+    await click(timer);
+    await waitShown('#stop-timer-at');
+    const changed = await js(`(() => { const input = document.querySelector('#stop-timer-at'); input.stepUp(15);
+      return new Date(input.value).toISOString(); })()`);
+    if (Date.parse(changed) - Date.parse(time) !== 900000) problem('Timer: saved time did not reopen in local time');
+    await js(`fcMock.debug.failNext('rental.setTimer', 'Could not save this timer')`);
+    await click('#stop-timer-save');
+    await waitFor(`document.querySelector('#toasts').innerText.includes('Could not save this timer')
+      && FC.state.rentals.some(r => r.stopAt === ${q(time)})`, 'failed change leaves the original timer in place');
+    await click('#stop-timer-save');
+    await waitGone('#stop-timer-at');
+    await waitFor(`FC.state.rentals.some(r => r.stopAt === ${q(changed)})`, 'changed stop time');
+    await click(timer);
+    await click('#stop-timer-remove');
+    await waitGone('#stop-timer-at');
+    await waitFor(`!FC.state.rentals.some(r => r.stopAt) && document.querySelector(${q(timer)}).innerText.includes('Stop timer')`,
+      'timer removed without stopping the PC');
+    report.checks.cartTimer = true;
+    await clearToasts();
     await click('.computer [data-act="stop"]');
     await waitShown('#btn-confirm-yes');
     report.checks.stopWithStorage = await js(`document.querySelector('#dialog-layer .dialog-text').innerText`);
@@ -1000,6 +1857,8 @@ async function tour() {
     await js('fcMock.debug.noStorageHosts(true)');
     const before = await js('FC.state.user.credits');
     await click('#cart-assemble');
+    await click('#assemble-gpu-jobs');
+    await click('#sys-terminal');
     await click('#assemble-build');
     await answerAsks();
     await agreeRules();
@@ -1017,7 +1876,7 @@ async function tour() {
   });
 
   // V0.0.2.1: an Ubuntu Server (no desktop) in 1 GB of memory: Pick a system says only the Server fits, Desktop is off
-  // in "Desktop or Server?", Skip the reason, and My stuff shows "Ubuntu 24.04 Server" with Open terminal only.
+  // in "Desktop or Server?", Skip the reason, and My stuff shows "Ubuntu 26.04 Server" with Open terminal only.
   await step('cart-server', async () => {
     await open('fresh');
     await tab('rent');
@@ -1037,8 +1896,8 @@ async function tour() {
     await click('#assemble-anyway');
     await waitShown('#sys-terminal');
     await sleep(250);
-    report.checks.serverOnlyCard = await js(`document.getElementById('sys-ubuntu').getAttribute('aria-disabled')`);
-    await click('#sys-ubuntu');
+    report.checks.serverOnlyCard = await js(`document.getElementById('sys-ubuntu2604').getAttribute('aria-disabled')`);
+    await click('#sys-ubuntu2604');
     await sleep(150);
     report.checks.serverOnlyInfo = await js(`document.getElementById('sys-info').innerText.replace(/\\s+/g, ' ')`);
     await click('#assemble-build');
@@ -1050,13 +1909,16 @@ async function tour() {
     await click('#edition-server');
     await waitShown('#reason-skip');
     await click('#reason-skip');
+    await waitShown('#checkout-summary');
+    if (!await js(`document.getElementById('checkout-summary').innerText.includes('Ubuntu 26.04 Server')`)) problem('Server missing from confirmation');
     await agreeRules();
     await waitFor(`document.body.dataset.tab === 'mystuff'`, 'My stuff');
-    await waitFor(`(() => { const c = document.querySelector('#mystuff-rentals .computer'); const b = c && c.querySelector('[data-act="terminal"]'); return !!b && b.getClientRects().length > 0; })()`, 'server ready', 15000);
+    await waitFor(`(() => { const c = document.querySelector('#mystuff-rentals .computer'); const b = c && c.querySelector('[data-act="terminal"]'); return !!b && !b.disabled && b.getClientRects().length > 0; })()`, 'server ready', 15000);
     await clearToasts();
     report.checks.serverCard = await js(`(() => { const c = document.querySelector('#mystuff-rentals .computer'); const d = c.querySelector('[data-act="desktop"]');
       return { text: c.innerText.split('\\n')[0], desktopButton: !!d && d.getClientRects().length > 0 }; })()`);
-    await shot('37b-computer-server-ready', 'an Ubuntu 24.04 Server computer ready: Open terminal, no Open desktop');
+    if (report.checks.serverCard.desktopButton || !report.checks.serverCard.text.includes('Server')) problem('Server should have a terminal only');
+    await shot('37b-computer-server-ready', 'an Ubuntu 26.04 Server computer ready: Open terminal, no Open desktop');
   });
 
   await step('cart-nopc', async () => {
@@ -1108,6 +1970,7 @@ async function tour() {
     await click('#rent-cat-storage');
     await sleep(300);
     await click('#rent-results .offer[data-offer="storage-C4B8"] [data-act="rent"]');
+    await click('#use-files');
     await waitShown('#rent-confirm');
     const before = await js('FC.state.user.credits');
     await shot('20-rent-storage-dialog', 'rent storage dialog');
@@ -1148,10 +2011,41 @@ async function tour() {
     await click('#gpu-demo-fractal');
     await waitFor(`document.querySelector('#gpu-result').dataset.mode === 'image'`, 'fractal image', 10000);
     report.checks.fractalImage = await js(`(document.querySelector('.gpu-image') || {}).naturalWidth || 0`);
+    report.checks.fractalCost = await js(`document.getElementById('gpu-cost').innerText`);
+    if (!report.checks.fractalCost.includes('estimated 0.0028 credits')) problem(`Wrong GPU estimate: ${report.checks.fractalCost}`);
     await clearToasts();
     await scrollTo('#gpu-result');
     await shot('25-gpu-demo', 'GPU demo result in My stuff');
     await scrollTop();
+  });
+
+  if (ONLY) await step('gpu-handoff', previewGpuHandoff);
+  if (ONLY) await step('gpu-pv', previewGpuPv);
+  if (ONLY) await step('gpu-setup', previewGpuSetup);
+  if (ONLY) await step('gpu-farm', previewGpuFarm);
+  if (ONLY) await step('safe-files', previewSafeFiles);
+  if (ONLY) await step('extra-space', previewExtraSpace);
+
+  await step('privacy', async () => {
+    await open('fresh');
+    await click('#privacy-pill');
+    await waitShown('.dialog-settings');
+    const checkOff = async () => {
+      await waitFor(`document.querySelector('#set-private').getAttribute('aria-checked') === 'false'
+        && document.querySelector('#set-private-status').dataset.mode === 'off'
+        && document.querySelector('#privacy-pill .privacy-state').textContent === 'Off'`, 'Private mode off');
+      const title = await js(`document.querySelector('#privacy-pill').title`);
+      if (!/private mode is off/i.test(title) || /hidden|private mode is on|starting|could not/i.test(title)) {
+        problem(`Conflicting Private mode status: ${title}`);
+      }
+    };
+    await checkOff();
+    await click('#set-private');
+    await waitFor(`document.querySelector('#privacy-pill').dataset.mode === 'ready'
+      && document.querySelector('#set-private-status').dataset.mode === 'ready'`, 'Private mode on', 15000);
+    await click('#set-private');
+    await checkOff();
+    await closeOverlays();
   });
 
   await step('settings', async () => {
@@ -1199,6 +2093,14 @@ async function tour() {
     await js(`document.getElementById('about-version').scrollIntoView({ block: 'center' })`);
     await sleep(200);
     await shot('30e-settings-about', 'Settings > About: version, Check for updates, rules, licenses, email, Help');
+    await js(`document.getElementById('btn-settings-email').scrollIntoView({ block: 'nearest' })`);
+    await waitFor(`['btn-settings-email', 'btn-settings-done'].every(id => {
+      const el = document.getElementById(id);
+      const r = el.getBoundingClientRect();
+      return el.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
+    })`, 'support email and Done to be independently clickable');
+    await click('#btn-settings-done');
+    await waitGone('.dialog-settings');
     await closeOverlays();
     await clearToasts();
   });
@@ -1208,13 +2110,13 @@ async function tour() {
     await click('#rent-cat-all');
     await js(`window.fcMock.debug.failNext('rent.minipc', 'Not enough credits. Share your PC to earn more.')`);
     await click('#rent-results .offer[data-kind="minipc"]:not(.is-offline) [data-act="rent"]');
+    await click('label[for="rent-os-terminal"]');
     await click('#rent-confirm');
     await answerAsks();
     await agreeRules();
     await waitShown('.toast-error');
     await shot('31-error-toast', 'a failed call shows its error message');
-    await closeOverlays();
-    await clearToasts();
+    await open('busy'); // (here something is rented)
     await tab('mystuff');
     await click('#mystuff-rentals [data-state="active"] [data-act="stop"]');
     await waitShown('#btn-confirm-yes');
@@ -1222,11 +2124,260 @@ async function tour() {
     await click('#btn-confirm-yes');
   });
 
+  // The very bottom of Settings: Delete my account. "Keep my account" and a failure change nothing.
+  await step('delete-account', async () => {
+    await open('fresh');
+    const hosts = await js(`(() => { const key = 'fc.favoriteHosts.' + FC.state.hub.mode + '.' + FC.state.user.id; localStorage.setItem(key, '["A7F3"]'); return key; })()`);
+    const hostsKept = () => js(`localStorage.getItem(${q(hosts)}) !== null`);
+    await click('#btn-settings');
+    await waitShown('.dialog-settings');
+    await js(`document.getElementById('btn-delete-account').scrollIntoView({ block: 'end' })`);
+    await sleep(200);
+    if (!await js(`(() => { const rows = [...document.querySelectorAll('.dialog-settings button')].filter((b) => b.closest('.dialog-body') && b.getClientRects().length);
+      return rows[rows.length - 1].id === 'btn-delete-account'; })()`)) problem('Delete my account is not the last button in Settings');
+    await shot('30f-settings-delete', 'Settings, the very bottom: Delete my account (red)');
+    await checkMessages('Settings');
+    await shot('30j-settings-message', 'a message over Settings: beside the X, no button covered');
+    await clearToasts();
+    await click('#btn-delete-account');
+    await waitShown('#btn-confirm-yes');
+    await sleep(200);
+    report.checks.deleteQuestion = await js(`document.getElementById('btn-confirm-yes').closest('.dialog').innerText.replace(/\\s+/g, ' ')`);
+    if (!await js(`document.activeElement.id === 'btn-confirm-no'`)) problem('Delete my account: the safe answer should be picked first');
+    await shot('30g-settings-delete-question', 'one clear question: Keep my account / Delete everything');
+    await checkMessages('The delete question');
+    await shot('30k-settings-question-message', 'a message over the question: no button covered');
+    await clearToasts();
+    await click('#btn-confirm-no');
+    await waitGone('#btn-confirm-yes');
+    if (await js(`fcMock.debug.calls.includes('account.delete')`)) problem('Keep my account still asked to delete it');
+    const before = await js(`JSON.stringify([FC.state.user.id, FC.state.user.credits])`);
+    await js(`fcMock.debug.failNext('account.delete', 'This works after the next online update.')`);
+    await click('#btn-delete-account');
+    await click('#btn-confirm-yes');
+    await waitFor(`document.getElementById('set-delete-error').textContent === 'This works after the next online update.'`, 'the reason it failed');
+    if (await js(`JSON.stringify([FC.state.user.id, FC.state.user.credits])`) !== before) problem('A failed delete changed the account');
+    if (!await hostsKept()) problem('A failed delete lost the favorite hosts');
+    await js(`document.getElementById('btn-delete-account').scrollIntoView({ block: 'end' })`);
+    await shot('30h-settings-delete-failed', 'it did not work: the reason, everything stays as it was');
+    await click('#btn-delete-account');
+    await click('#btn-confirm-yes');
+    await waitGone('.dialog-settings');
+    await waitFor(`!FC.state.user && !FC.state.accounts.length`, 'signed out and gone from this PC');
+    if (await hostsKept()) problem('The favorite hosts of a deleted account stay on this PC');
+    await shot('30i-account-deleted', 'the account is gone: signed out');
+    await clearToasts();
+  });
+
   await step('fresh', async () => {
     await open('fresh');
     await tab('mystuff');
     await shot('40-mystuff-empty', 'signed in, nothing rented or shared');
     await scrollTop();
+  });
+
+  await step('home-actions', async () => {
+    // A standalone run needs a live renderer before the first emulation command.
+    if (!win.webContents.getURL()) await open('loading');
+    const dbg = win.webContents.debugger;
+    dbg.attach('1.3');
+    try {
+      await dbg.sendCommand('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] });
+      await open('cloud');
+      await waitShown('#home-google');
+      await waitFor(`matchMedia('(prefers-reduced-motion: reduce)').matches`, 'reduced motion');
+      if (await js(`document.querySelector('#home-welcome').getAnimations({ subtree: true }).length`))
+        problem('Welcome still animates with reduced motion');
+      await open('fresh');
+      await waitShown('#home-signed-in');
+      await shot('40a-dashboard', 'Home with no rentals or sharing');
+      await click('#home-share');
+      await waitShown('#rent-pane-share-pc');
+      await tab('home');
+      await click('#home-rent');
+      await waitShown('#rent-pane-market');
+      for (const kind of ['storage', 'gpu', 'minipc']) {
+        await tab('home');
+        await click(`#home-share-${kind}`);
+        await waitFor(`document.activeElement.id === 'share-${kind}-card'`, `Home opens ${kind} settings`);
+        if (!await js(`(() => {
+          const r = document.getElementById('share-${kind}-toggle').getBoundingClientRect();
+          return r.top >= document.getElementById('panels').getBoundingClientRect().top && r.bottom <= innerHeight;
+        })()`)) problem(`Home: ${kind} switch out of view`);
+      }
+      if (!await js(`!FC.state.rentals.length && ['minipc', 'storage', 'gpu'].every(k => !FC.state.sharing[k].enabled)`))
+        problem('Home navigation started a rental or enabled sharing');
+      await tab('home');
+      await click('#home-wallet');
+      await waitShown('#wallet-credits');
+      await click('#wallet-close');
+      report.checks.homeNotices = await js(`(() => {
+        const note = document.querySelector('.home-wallet-note');
+        const render = user => {
+          FC.tabs.home.update({ ...FC.state, user: { ...FC.state.user, ...user } });
+          return note.hidden ? null : note.innerText;
+        };
+        return [render({ lowCredits: true }), render({ walletLimit: 70, walletLeft: 0.000001 }),
+          render({ walletLimit: 70, walletLeft: 0 }), render({})];
+      })()`);
+      const [low, left, stopped, reset] = report.checks.homeNotices;
+      if (!low?.includes('Low balance') || !left?.includes('0.000001') || !stopped?.includes('limit reached') || reset !== null)
+        problem('Home lost a warning, rounded away the last credit fraction or kept an old limit');
+      await click('#home-view-mystuff');
+      await waitShown('#panel-mystuff');
+    } finally {
+      await dbg.sendCommand('Emulation.setEmulatedMedia', { features: [] });
+      dbg.detach();
+    }
+  });
+
+  await step('stop-timer', async () => {
+    await open('busy');
+    await tab('mystuff');
+    const button = '#mystuff-rentals .rental[data-state="active"] [data-act="timer"]:not([hidden])';
+    const pc = await js(`document.querySelector(${q(button)}).closest('.rental').fcRental.id`);
+    if (await js(`!!document.querySelector('.rental[data-state="requested"] [data-act="timer"]:not([hidden])')`)) {
+      problem('Timer: an unanswered request showed a stop timer');
+    }
+    await click(button);
+    await waitShown('#stop-timer-at');
+    await click('#stop-timer-save');
+    await waitGone('#stop-timer-at');
+    await waitFor(`FC.state.rentals.some(r => r.id === ${q(pc)} && !!r.stopAt)`, 'single PC timer set');
+    await js(`fcMock.call('rental.setTimer', { rentalId: ${q(pc)}, stopAt: new Date(Date.now() + 1000).toISOString() })`);
+    await waitFor(`FC.state.rentals.some(r => r.id === ${q(pc)} && r.state === 'ended')
+      && document.querySelector('#mystuff-rentals').innerText.includes('Stopped by your timer.')`, 'timer stop reason');
+    report.checks.singlePcTimer = true;
+  });
+
+  await step('storage-timer', async () => {
+    await open('cart');
+    await tab('cart');
+    await click('#cart-assemble');
+    await click('#assemble-gpu-jobs');
+    await click('#sys-terminal');
+    await click('label[for="assemble-keep-files"]');
+    await click('#assemble-build');
+    await answerAsks();
+    await waitShown('#checkout-summary');
+    const disclosure = (text) => ['online', 'full 30-day share', 'no refund'].every((s) => text.includes(s));
+    if (!disclosure(await js(`document.getElementById('checkout-summary').innerText`))) problem('Checkout: missing early storage stop cost');
+    await agreeRules();
+    const timer = '.computer [data-act="timer"]';
+    await waitShown(timer);
+    await click(timer);
+    await waitShown('#stop-timer-at');
+    const note = report.checks.storageTimer = await js(`document.querySelector('#dialog-layer .dialog').innerText`);
+    if (!disclosure(note) || !note.includes('renew before')) problem('Timer: missing prepaid storage terms');
+    await shot('37d-storage-timer', 'Stop timer: storage ends with the PC, including the online host payment');
+    await click('#stop-timer-save');
+    await waitGone('#stop-timer-at');
+    const copies = `[...document.querySelectorAll('.computer-part[data-kind="storage"]')]`;
+    await waitFor(`${copies}.length === 2 && ${copies}.every(el => el.innerText.includes('Stops with PC') && !el.innerText.includes('Renews'))`,
+      'no renewal shown for copies stopping before renewal');
+    await click(timer);
+    await click('#stop-timer-remove');
+    await waitGone('#stop-timer-at');
+    await waitFor(`${copies}.every(el => el.innerText.includes('Renews') && !el.innerText.includes('Stops with PC'))`, 'renewals restored');
+    await click('.computer [data-act="stop-copy"]');
+    await waitShown('#btn-confirm-no');
+    if (!disclosure(await js(`document.querySelector('#dialog-layer .dialog-text').innerText`))) problem('Stop copy: missing refund terms');
+    await click('#btn-confirm-no');
+  });
+
+  await step('fullscreen', async () => {
+    await open('busy');
+    await tab('mystuff');
+    await click('#mystuff-rentals [data-state="active"] [data-act="desktop"]:not([hidden])');
+    await waitShown('#desktop-demo');
+    const full = `document.fullscreenElement === document.getElementById('desktop-layer')`;
+    const label = `document.getElementById('desktop-fullscreen').textContent.trim()`;
+    const enter = async () => {
+      await click('#desktop-fullscreen');
+      await waitFor(`${full} && ${label} === 'Exit full screen'`, 'desktop to enter full screen', 4000);
+      await waitFor(`document.getElementById('desktop-stage').offsetWidth === innerWidth && document.getElementById('desktop-stage').offsetHeight === innerHeight`,
+        'Ubuntu stage to fill the window');
+    };
+    await enter();
+    await click('#desktop-fullscreen');
+    await waitFor(`!document.fullscreenElement && ${label} === 'Full screen'`, 'desktop to exit full screen');
+    await enter();
+    await click('#desktop-close');
+    await waitGone('#desktop-layer');
+    await waitFor(`!document.fullscreenElement && ${label} === 'Full screen'`, 'Close to restore the window');
+    report.checks.desktopFullscreen = true;
+  });
+
+  await step('clipboard', async () => {
+    await open('busy');
+    await tab('mystuff');
+    const desktop = '#mystuff-rentals [data-state="active"] [data-act="desktop"]:not([hidden])';
+    await click(desktop);
+    await waitShown('#desktop-demo');
+    await shot('37e-desktop', 'Ubuntu viewer controls');
+    // Keep preview tests away from the tester's real clipboard.
+    await js(`window.copies = []; FC.copyText = async text => { copies.push(text); return true; }; void 0`);
+    await click('#desktop-fullscreen');
+    await click('#desktop-clipboard');
+    await waitFor(`document.fullscreenElement?.contains(document.querySelector('#clipboard-out')) &&
+      document.activeElement.id === 'clipboard-out' && document.getElementById('clipboard-copy').disabled`, 'empty clipboard in full screen');
+    const sample = 'Hello from FastCompute!\nLine two';
+    await setValue('#clipboard-out', sample);
+    await click('#clipboard-send');
+    await waitGone('#clipboard-out');
+    await click('#desktop-clipboard');
+    await waitFor(`document.getElementById('clipboard-in').value === ${q(sample)} && !copies.length`, 'review text before copying');
+    await shot('37f-clipboard', 'Only send or copy the text you choose');
+    await click('#clipboard-copy');
+    await waitFor(`copies.length === 1 && copies[0] === ${q(sample)}`, 'one explicit copy');
+    await click('#desktop-layer .dialog-x');
+    await click('#desktop-close');
+    await waitGone('#desktop-layer');
+    await click(desktop);
+    await waitShown('#desktop-demo');
+    await click('#desktop-clipboard');
+    await waitFor(`!document.getElementById('clipboard-in').value && !document.getElementById('clipboard-out').value &&
+      document.getElementById('clipboard-copy').disabled`, 'no clipboard history after closing');
+    await click('#desktop-layer .dialog-x');
+    await click('#desktop-close');
+    report.checks.desktopClipboard = true;
+  });
+
+  await step('desktop-files', async () => {
+    await open('busy');
+    await tab('mystuff');
+    await click('#mystuff-rentals [data-state="active"] [data-act="desktop"]:not([hidden])');
+    await waitShown('#desktop-demo');
+    await click('#desktop-fullscreen');
+    await click('#desktop-files');
+    const rows = `document.querySelectorAll('#desktop-file-list .file').length`;
+    const message = `document.getElementById('desktop-file-status').textContent`;
+    await waitFor(`document.fullscreenElement?.contains(document.querySelector('#desktop-file-list')) &&
+      document.activeElement.id === 'desktop-file-choose' && ${rows} === 1`, 'file controls in full screen');
+    const drop = (names) => js(`(() => {
+      const dataTransfer = new DataTransfer();
+      for (const name of ${q(names)}) dataTransfer.items.add(new File(['Example data'], name));
+      document.getElementById('desktop-file-drop').dispatchEvent(new DragEvent('drop', { dataTransfer, cancelable: true }));
+    })()`);
+    await drop(['one.txt', 'two.txt']);
+    await waitFor(`${message}.includes('one file') && ${rows} === 1`, 'one file only');
+    await drop(['School project.blend']);
+    await waitFor(`document.getElementById('desktop-file-name').textContent.includes('School project.blend') &&
+      ${rows} === 1 && !document.getElementById('desktop-file-send').disabled`, 'review a file before sending');
+    await shot('37g-files', 'Choose or drop a file, then confirm before sending it');
+    await click('#desktop-file-send');
+    await waitFor(`${rows} === 2 && ${message}.includes('Sent')`, 'file added to the Ubuntu list');
+    await drop(['School project.blend']);
+    await click('#desktop-file-send');
+    await waitFor(`${rows} === 2 && ${message}.includes('already')`, 'no overwrite');
+    await click('#desktop-file-refresh');
+    await waitFor(`${rows} === 2 && !${message} && !document.getElementById('desktop-file-refresh').disabled`, 'refresh after a duplicate');
+    await click('#desktop-file-list button');
+    await waitFor(`${message}.includes('cancelled')`, 'cancel Save as');
+    await click('#desktop-layer .dialog-x');
+    await click('#desktop-close');
+    await waitGone('#desktop-layer');
+    report.checks.desktopFiles = true;
   });
 
   await step('backup-history', async () => {
@@ -1242,7 +2393,7 @@ async function tour() {
         { ...pc, id: 'brain', computerId: 'group', backupHistory: moved ? [old] : undefined },
       ] });
       const visible = () => [...document.querySelectorAll('#mystuff-rentals details')].filter(d =>
-        d.querySelector('summary').textContent.trim() === 'VM Backup History' && d.getClientRects().length);
+        d.querySelector('summary').textContent.trim() === 'Backup history' && d.getClientRects().length);
       render(false);
       if (visible().length) throw new Error('Empty history is visible');
       render(true);
@@ -1271,32 +2422,294 @@ async function tour() {
       FC.live.add(preview);
       return shown;
     })()`);
-    await shot('41-mystuff-backup-history', 'VM Backup History on a standalone mini-PC and an assembled computer');
-    if (!report.shots.at(-1).audit?.texts?.some(t => t.text === 'VM Backup History')) problem('Backup history missing from preview');
+    await shot('41-mystuff-backup-history', 'Backup history on a standalone mini-PC and an assembled computer');
+    if (!report.shots.at(-1).audit?.texts?.some(t => t.text === 'Backup history')) problem('Backup history missing from preview');
   });
 
-  await step('fullscreen', async () => {
-    await open('busy');
-    await tab('mystuff');
-    await click('#mystuff-rentals [data-state="active"] [data-act="desktop"]:not([hidden])');
-    await waitShown('#desktop-demo');
-    const full = `document.fullscreenElement === document.getElementById('desktop-layer')`;
-    const label = `document.getElementById('desktop-fullscreen').textContent.trim()`;
-    const enter = async () => {
-      await click('#desktop-fullscreen');
-      await waitFor(`${full} && ${label} === 'Exit full screen'`, 'desktop to enter full screen', 4000);
-      await waitFor(`document.getElementById('desktop-stage').offsetWidth === innerWidth && document.getElementById('desktop-stage').offsetHeight === innerHeight`,
-        'Ubuntu stage to fill the window');
+  // The page "Rented" from every side (each step opens its own demo, so --only rented works alone).
+  const rentedCard = async (i) => {
+    await js(`document.querySelectorAll('.rented-card')[${i}].scrollIntoView({ block: 'start' })`);
+    await sleep(300);
+  };
+  // Nothing may stick out of its box or lie on top of something else.
+  const rentedLayout = (size) => js(`(() => {
+    const bad = [];
+    for (const card of document.querySelectorAll('.rented-card')) {
+      const role = card.dataset.role;
+      const box = (el) => el.getBoundingClientRect();
+      const frame = box(card);
+      const nodes = ['.rented-stats', '.rented-renter', '.rented-host', '.rented-backup', '.rented-moves'].map((s) => [s, card.querySelector(s)]);
+      for (const [s, el] of nodes) {
+        const a = box(el);
+        if (a.left < frame.left - 1 || a.right > frame.right + 1 || a.bottom > frame.bottom + 1) bad.push(role + ' ' + s + ' sticks out');
+        if (el.scrollWidth > el.clientWidth + 1) bad.push(role + ' ' + s + ' is too wide inside');
+        for (const [s2, el2] of nodes) {
+          const b = box(el2);
+          if (s < s2 && a.left < b.right - 1 && b.left < a.right - 1 && a.top < b.bottom - 1 && b.top < a.bottom - 1) bad.push(role + ' ' + s + ' overlaps ' + s2);
+        }
+      }
+      if (box(card.querySelector('.rented-wire')).width < 60) bad.push(role + ' has too little room for the line');
+      // The line starts at the renter and ends where the rented parts are collected.
+      const mid = (r) => r.top + r.height / 2;
+      const beam = box(card.querySelector('.rented-beam'));
+      const rail = box(card.querySelector('.rented-rail'));
+      const ends = [...card.querySelectorAll('.rented-part[data-on="1"] .rented-branch')].map(box);
+      const near = (what, a, b) => { if (Math.abs(a - b) > 0.6) bad.push(role + ': ' + what + ' ' + a.toFixed(1) + ' / ' + b.toFixed(1)); };
+      near('line and renter', beam.left, box(card.querySelector('.rented-renter')).right);
+      near('line and picture height', mid(beam), mid(box(card.querySelector('.rented-renter .avatar-img'))));
+      if (ends.length) {
+        near('line and upright line', beam.right, rail.left);
+        near('upright line and parts', rail.right, ends[0].left);
+        near('parts and host', ends[0].right, box(card.querySelector('.rented-host')).left);
+        for (const y of [beam, ...ends]) if (y.top < rail.top - 0.6 || y.bottom > rail.bottom + 0.6) bad.push(role + ': the upright line misses ' + mid(y).toFixed(1));
+      }
+    }
+    return bad;
+  })()`).then((bad) => bad.forEach((b) => problem(`Rented at ${size}: ${b}`)));
+
+  await step('rented', async () => {
+    await open('rented');
+    await tab('rented');
+    await sleep(500);
+    await shot('42-rented-1-renter', 'I rent it: one switch, a backup, a graphics card');
+    report.checks.rented = await js(`[...document.querySelectorAll('.rented-card')].map((c) => [c.dataset.role, c.dataset.backup,
+      ...['.rented-title', '.rented-text', '.rented-clock', '.rented-price', '.rented-steps'].map((s) => c.querySelector(s).innerText.replace(/\\s+/g, ' '))].join(' | '))`);
+    if (report.checks.rented.length !== 4) problem('Rented: expected four cards');
+    if (await js("document.getElementById('tab-rented-count').textContent") !== '4') problem('Rented: wrong number in the sidebar');
+    await rentedLayout('the normal size');
+    // What the moving lines cost, in percent of the whole processor. A hidden window draws nothing by itself, so every
+    // frame is asked for; with --disable-gpu this is the worst case.
+    let frames = 0;
+    win.webContents.beginFrameSubscription(() => { frames += 1; });
+    app.getAppMetrics();
+    await sleep(3000);
+    report.checks.rentedCpu = `${app.getAppMetrics().map((p) => `${p.type} ${p.cpu.percentCPUUsage.toFixed(1)}`).join(', ')} (${Math.round(frames / 3)} frames a second)`;
+    win.webContents.endFrameSubscription();
+    for (const [i, name] of [[1, '2-free'], [2, '3-host'], [3, '4-backup']]) {
+      await rentedCard(i);
+      await shot(`42-rented-${name}`, `Rented: ${name.slice(2)}`);
+    }
+  });
+
+  await step('rented-small', async () => {
+    try {
+      await fitContent(920, 620);
+      await open('rented');
+      await tab('rented');
+      await sleep(500);
+      await rentedLayout('920x620');
+      for (const [i, name] of [[0, '1-renter'], [1, '2-free'], [2, '3-host'], [3, '4-backup']]) {
+        if (i) await rentedCard(i);
+        await shot(`43-rented-small-${name}`, `Rented in the smallest window: ${name.slice(2)}`);
+      }
+    } finally {
+      await fitContent(WIDTH, HEIGHT);
+    }
+  });
+
+  // The host leaves while the page is open: the pictures show the line letting go and the backup moving up.
+  await step('rented-live', async () => {
+    await open('rented-live');
+    await tab('rented');
+    await sleep(500);
+    await shot('44-rented-live-0-before', 'Before the switch');
+    await js('fcMock.debug.switchHost()');
+    await waitFor("document.querySelector('.rented-card').dataset.flow === 'moving'", 'the move');
+    await shot('44-rented-live-1-leaving', 'The host left');
+    await waitFor("document.querySelector('.rented-ghost')", 'the switch animation');
+    report.checks.rentedSwitch = [];
+    for (const [i, at] of [150, 550, 1000, 1500, 2100].entries()) {
+      // A picture of the middle of the animation (shot() would finish it first).
+      await js(`document.getAnimations().filter((a) => !a.animationName).forEach((a) => { a.pause(); a.currentTime = ${at}; })`);
+      await sleep(80);
+      fs.writeFileSync(path.join(OUT, `44-rented-live-2-${i + 1}.png`), (await win.webContents.capturePage()).toPNG());
+      report.checks.rentedSwitch.push(await js(`(() => {
+        const [now, old] = ['.rented-host:not(.rented-ghost)', '.rented-ghost'].map((s) => document.querySelector(s));
+        const seen = (el) => Number(getComputedStyle(el).opacity).toFixed(2);
+        const wide = (s) => Math.round(document.querySelector(s).getBoundingClientRect().width);
+        return '${at} ms: old host ' + seen(old) + ', new host ' + seen(now) + ' and ' + Math.round(now.getBoundingClientRect().top - now.parentNode.getBoundingClientRect().top)
+          + ' px down, line ' + wide('.rented-beam') + ' of ' + wide('.rented-wire') + ' px, next backup ' + seen(document.querySelector('.rented-backup'));
+      })()`));
+    }
+    await js("document.getAnimations().filter((a) => !a.animationName).forEach((a) => a.finish())");
+    await waitGone('.rented-ghost');
+    await shot('44-rented-live-3-after', 'After the switch, looking for the next backup PC');
+    report.checks.rentedMoves = await js("document.querySelector('.rented-steps').innerText.replace(/\\s+/g, ' ')");
+    if (!/Moved to KaiBuilds because nova_rigs went offline/.test(report.checks.rentedMoves)) problem('Rented: the switch is missing in the list');
+  });
+
+  await step('rented-ask', async () => {
+    await open('rented-ask');
+    await waitShown('.rented-ask-dialog');
+    await shot('45-rented-ask-dialog', 'The backup PC costs more: the question on another page');
+    await closeOverlays();
+    await sleep(1500);
+    if (await js("!!document.querySelector('.rented-ask-dialog')")) problem('Rented: the question came twice');
+    await clearToasts();
+    await tab('rented');
+    await sleep(400);
+    await shot('45-rented-ask-card', 'The same question on the page');
+    await rentedLayout('the question');
+    await click('.rented-ask .btn-primary');
+    await waitFor("document.querySelector('.rented-ask').hidden", 'the answer');
+    report.checks.rentedAnswer = await js("document.querySelector('.rented-price').textContent");
+    await shot('45-rented-ask-yes', 'After "Go on"');
+  });
+
+  await step('rented-more', async () => {
+    for (const [scenario, name] of [['rented-over', 'over'], ['rented-starting', 'starting'], ['computer', 'old-hub'], ['fresh', 'empty']]) {
+      await open(scenario);
+      await tab('rented');
+      await sleep(500);
+      await shot(`46-rented-${name}`, `Rented: ${name}`);
+      await rentedLayout(name);
+    }
+    // What leaving a backup job costs, at the end of the wallet's history.
+    await click('#btn-wallet');
+    await waitShown('#wallet-history .wallet-row');
+    report.checks.rentedTrust = await js("[...document.querySelectorAll('#wallet-history .wallet-row')].map((r) => r.innerText.replace(/\\s+/g, ' ')).filter((x) => /backup job/.test(x))");
+    if (report.checks.rentedTrust.length !== 2) problem('Wallet: the reasons for leaving a backup job are missing');
+    await js("document.getElementById('wallet-history').lastElementChild.scrollIntoView({ block: 'end' })");
+    await shot('46-rented-trust', 'Wallet history: "Left a backup job" and "Left backup jobs again and again"');
+    await closeOverlays();
+    const dbg = win.webContents.debugger;
+    dbg.attach('1.3');
+    try {
+      await dbg.sendCommand('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] });
+      await open('rented-live');
+      await tab('rented');
+      await sleep(500);
+      report.checks.rentedStill = await js("document.querySelector('.rented-list').getAnimations({ subtree: true }).length");
+      if (report.checks.rentedStill) problem('Rented: something moves with "reduce motion"');
+      await shot('46-rented-still', 'Reduce motion: everything stands still');
+      await dbg.sendCommand('Emulation.setEmulatedMedia', { features: [] });
+    } finally {
+      dbg.detach();
+    }
+  });
+
+  // Only the owner and mods have this page, and a mod gets only the buttons for their own rights.
+  await step('mods', async () => {
+    const allowed = async (who, want) => {
+      const got = await js("[...new Set([...document.querySelectorAll('#mods-person [data-action]')].map((b) => b.dataset.action))].join(' ')");
+      if (got !== want) problem(`Mod: ${who} sees the buttons "${got}", expected "${want}"`);
     };
-    await enter();
-    await shot('49x-desktop-fullscreen', 'Full desktop stage with the controls tucked away');
-    await click('#desktop-fullscreen');
-    await waitFor(`!document.fullscreenElement && ${label} === 'Full screen'`, 'desktop to exit full screen');
-    await enter();
-    await click('#desktop-close');
-    await waitGone('#desktop-layer');
-    await waitFor(`!document.fullscreenElement && ${label} === 'Full screen'`, 'Close to restore the window');
-    report.checks.desktopFullscreen = true;
+    const find = async (who, sel) => {
+      await setValue('#mods-who', who);
+      await click('#mods-find');
+      await waitShown(sel);
+      await sleep(200);
+    };
+    const answer = async (action, sel) => {
+      await click(`#mods-person [data-action="${action}"]`);
+      await waitShown('#mods-ask-yes');
+      if (sel) await sel();
+    };
+    const badges = () => js("[...document.querySelectorAll('.mod-badge')].filter((b) => b.getClientRects().length).map((b) => b.dataset.role + ' ' + getComputedStyle(b).color).join(' | ')");
+
+    await open('mod-owner');
+    report.checks.modBadgeOwner = await badges();
+    await shot('47-mod-1-badge', 'The owner: a gold MOD badge next to the name, and the page Mod');
+    for (const [sel, box, name] of [['#avatar-btn', '#account-menu', 'menu'], ['#btn-settings', '.settings-account-main', 'settings']]) {
+      await click(sel);
+      await waitShown(`${box} .mod-badge`);
+      await sleep(200);
+      await shot(`47-mod-1-${name}`, `The badge in the ${name}`);
+      await closeOverlays();
+    }
+    await tab('mods');
+    await waitShown('#mods-log .list-row');
+    await shot('47-mod-2-owner', 'The owner: search, the mods, what happened');
+    await click('#mods-more');
+    if (await js("document.querySelectorAll('#mods-log .list-row').length") !== 11) problem('Mod: "Show more" does not show everything');
+    await find('zzz', '#mods-result .empty');
+    await shot('47-mod-3-nobody', 'Nobody found');
+    await find('jordan', '#mods-people');
+    await shot('47-mod-4-two', 'Two people with the same name');
+    await click('.mods-pick');
+    await waitShown('#mods-person');
+    await allowed('the owner', 'ban add_credits remove_credits set_rights stop_rental stop_share');
+    await shot('47-mod-5-person', 'One person: every button');
+    await answer('ban', async () => {
+      await click('#mods-ask-yes');
+      if (!(await js("!!document.getElementById('mods-ask-yes')"))) problem('Mod: a ban without a reason went through');
+      await shot('47-mod-6-ban', 'Ban: one question, with a reason');
+      await click('#mods-ask-no');
+    });
+    await answer('remove_credits', async () => {
+      await setValue('#mods-credits', 5000);
+      await click('#mods-ask-yes');
+      await waitShown('#mods-ask-error');
+      await shot('47-mod-7-credits', 'Take credits: the hub says no in the same window');
+      await setValue('#mods-credits', 12);
+      await click('#mods-ask-yes');
+      await waitGone('#mods-ask-yes');
+      await waitFor("document.querySelector('.mods-credits').textContent === '400.50 credits'", 'the new credits');
+    });
+    await answer('stop_share', async () => {
+      await shot('47-mod-8-stop', 'Stop a share');
+      await click('#mods-ask-yes');
+      await waitGone('#mods-ask-yes');
+      await waitFor("document.querySelectorAll('#mods-person [data-action=stop_share]').length === 1", 'the stopped share');
+    });
+    await answer('set_rights', async () => {
+      await click('#mods-ask-yes');
+      await waitShown('#mods-ask-error');
+      await click('#mods-right-stop_share');
+      await clearToasts();
+      await shot('47-mod-9-make', 'Make mod: one switch for each right');
+      await click('#mods-ask-yes');
+      await waitGone('#mods-ask-yes');
+      await waitFor("document.querySelectorAll('#mods-team .list-row').length === 2", 'the new mod in the list');
+    });
+    await clearToasts();
+    await shot('47-mod-10-after', 'After it: a mod now, one share stopped');
+    await find('alex', '#mods-people');
+    await click('.mods-pick:last-of-type');
+    await waitShown('#mods-person');
+    await shot('47-mod-11-long', 'A very long name');
+
+    await open('mod-few');
+    report.checks.modBadgeMod = await badges();
+    await tab('mods');
+    await find('jordan', '#mods-people');
+    await click('.mods-pick');
+    await waitShown('#mods-person');
+    await allowed('a mod with few rights', 'ban stop_rental');
+    if (await js("!!document.querySelector('.mods-credits')")) problem('Mod: a mod without the right sees the credits');
+    await shot('48-mod-few-1', 'A mod who may only ban and stop rents');
+    await answer('stop_rental', async () => {
+      await click('#mods-ask-yes');
+      await waitGone('#mods-ask-yes');
+      await waitShown('#mods-log .list-row');
+    });
+    for (const [who, name] of [['alex kim', 'the owner'], ['mia', 'another mod'], ['sam', 'themselves']]) {
+      await find(who, '#mods-hands-off');
+      await allowed(`a mod, for ${name},`, '');
+    }
+    await clearToasts();
+    await shot('48-mod-few-2', 'Nobody can change their own account');
+    // The hub takes the rights away while the page is open.
+    await js("fcMock.debug.setRole(null, [])");
+    await waitFor("document.body.dataset.tab === 'home'", 'back to Home');
+    if (await js("document.getElementById('mods-person')")) problem('Mod: the person stays on a page nobody may see');
+
+    await open('fresh');
+    await js("FC.goTab('mods')");
+    report.checks.modNormal = await js("[document.getElementById('tab-mods').getClientRects().length, document.body.dataset.tab]");
+    if (report.checks.modNormal.join() !== '0,home' || await badges()) problem('Mod: a normal person sees the page or the badge');
+    await shot('49-mod-normal', 'A normal person: no badge, no page Mod');
+    try {
+      await fitContent(920, 620);
+      await open('mod-owner');
+      await tab('mods');
+      await find('jordan', '#mods-people');
+      await click('.mods-pick');
+      await waitShown('#mods-person');
+      await shot('49-mod-small', 'The smallest window');
+    } finally {
+      await fitContent(WIDTH, HEIGHT);
+    }
   });
 
   await step('busy', async () => {
@@ -1333,7 +2746,7 @@ async function tour() {
     await scrollTo('#share-minipc-desktop-box');
     report.checks.busyUbuntus = await js(`[...document.querySelectorAll('#share-minipc-desktop .share-desk-row')].map((r) => r.innerText.replace(/\\s+/g, ' '))`);
     await clearToasts();
-    await shot('53a-share-ubuntus', 'Share: Ubuntu 24.04 and 26.04 ready, 26.10 getting ready (live bar)');
+    await shot('53a-share-ubuntus', 'Share: Ubuntu 26.04 ready, 26.10 getting ready (live bar)');
     await scrollTop();
     // Three accounts on this PC. Switching stops this account's rentals here, so it asks first.
     await tab('home');
@@ -1399,6 +2812,17 @@ async function tour() {
     await clearToasts();
   });
 
+  await step('gift-limit', async () => {
+    await open('giftlimit');
+    await click('#home-google');
+    await agreeTerms('adult');
+    await waitFor(`FC.state.user?.gift?.note === 'ip_used'`, 'shared internet gift limit');
+    const ledger = await js(`window.fcMock.call('wallet.history').then(w => w.ledger)`);
+    if (ledger.some((l) => l.reason === 'signup_bonus') || await js('FC.state.user.credits') !== 0) problem('Gift shown for a limited account');
+    const messages = await js(`[...document.querySelectorAll('.toast-text')].map(t => t.textContent).join(' ')`);
+    if (!messages.includes('internet connection') || messages.includes('You got 200')) problem(`Wrong gift notice: ${messages}`);
+  });
+
   // Signed in, but the account has not agreed to this version of the Terms: a dialog that can't be closed.
   await step('terms', async () => {
     await open('terms');
@@ -1409,6 +2833,9 @@ async function tour() {
     report.checks.termsLayout = await js(`(() => { const t = document.querySelector('.dialog-terms-blocking #terms-text'); return { version: document.querySelector('.dialog-terms-blocking #terms-version').textContent,
       headings: t.querySelectorAll('.legal-heading').length, subheadings: [...t.querySelectorAll('.legal-subheading')].map((p) => p.textContent),
       bullets: t.querySelectorAll('.legal-list > li').length, nested: t.querySelectorAll('.legal-sublist > li').length }; })()`);
+    if (report.checks.termsLayout.version !== `Version ${LEGAL.termsVersion}` || await js('FC.state.legal.termsVersion') !== LEGAL.termsVersion) {
+      problem('The Terms dialog and demo consent version must match the bundled Terms');
+    }
     await shot('68-terms-blocking', 'signed in without agreeing to this version: Agree or Sign out, no way around it');
     await click('label[for="terms-age-adult"]');
     await click('.dialog-terms-blocking #btn-terms-agree');
@@ -1659,6 +3086,7 @@ async function tour() {
     await click('.dialog-help .faq-q');
     report.checks.helpFaq = await js(`({ questions: document.querySelectorAll('.dialog-help .faq-q').length, open: document.querySelector('.dialog-help .faq-q').getAttribute('aria-expanded'),
       answer: !document.querySelector('.dialog-help .faq-a').hidden, email: document.getElementById('help-email').textContent })`);
+    if (report.checks.helpFaq.questions !== HELP.faq.length || !report.checks.helpFaq.answer) problem('The bundled Help questions did not open');
     await shot('88-help', 'Help: questions and answers, Report a problem, Email us');
     await click('#btn-help-report');
     await waitShown('#help-problem-text');
@@ -1754,12 +3182,12 @@ async function tour() {
       report.checks.bootFree = await js(`document.getElementById('boot-free').textContent`);
       if (!report.checks.bootFree.includes('15 minutes')) problem('Boot screen omitted the billing cutoff');
       await shot('91-boot-screen', 'Alpine starting: progress, time left, billing cutoff, its screen');
-      await bootPage('demo-ubuntu', 4);
+      await bootPage('demo-ubuntu2604', 4);
       report.checks.bootUbuntuEta = await js(`document.getElementById('boot-eta').textContent`);
       report.checks.bootUbuntuDetail = await js(`document.getElementById('boot-detail').textContent`);
       report.checks.bootUbuntuChoices = await js(`[document.getElementById('boot-alpine'), document.getElementById('boot-cancel')].map((b) => !b.hidden)`);
       await shot('92-boot-ubuntu-setup', 'Ubuntu: the host downloads Ubuntu (one time): real MB, Use Alpine instead, Cancel computer');
-      await bootPage('demo-ubuntu', 8);
+      await bootPage('demo-ubuntu2604', 8);
       report.checks.bootUbuntuInstalling = await js(`document.getElementById('boot-detail').textContent`);
       await shot('92a-boot-ubuntu-installing', 'Ubuntu: the host sets Ubuntu up: parts installed, its setup screen');
       await bootPage('demo-old', 7);

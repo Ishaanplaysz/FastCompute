@@ -27,11 +27,11 @@ const GUEST_FILES = [
 ];
 const BUILD_TIMEOUT_MS = 30 * 60_000;
 
-const imagePath = () => path.join(paths.imagesDir(), `${VERSION}.qcow2`);
-const metaPath = () => path.join(paths.imagesDir(), `${VERSION}.json`);
-const verifiedPath = () => path.join(paths.imagesDir(), `${VERSION}.verified.json`);
-const lockPath = () => path.join(paths.imagesDir(), `${VERSION}.lock`);
-const workDir = () => path.join(paths.imagesDir(), `${VERSION}.build`);
+const imagePath = () => path.join(paths.alpineImagesDir(), `${VERSION}.qcow2`);
+const metaPath = () => path.join(paths.alpineImagesDir(), `${VERSION}.json`);
+const verifiedPath = () => path.join(paths.alpineImagesDir(), `${VERSION}.verified.json`);
+const lockPath = () => path.join(paths.alpineImagesDir(), `${VERSION}.lock`);
+const workDir = () => path.join(paths.alpineImagesDir(), `${VERSION}.build`);
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -144,6 +144,16 @@ async function verifySource(log) {
   return src;
 }
 
+// A retry can poll before QEMU has opened (and truncated) the previous VM's log.
+// Keep that attempt for diagnostics, but never read its completion or error markers.
+async function rotateBuildLog(file) {
+  try {
+    await fsp.rename(file, `${file}.previous`);
+  } catch (e) {
+    if (e.code !== 'ENOENT') throw e;
+  }
+}
+
 /**
  * Boots the builder VM and waits until it has provisioned itself and powered off.
  * steps: the "FCB:<percent>" values provision.sh prints, in order. With them, progress also moves INSIDE a step every
@@ -153,15 +163,17 @@ async function verifySource(log) {
  */
 async function runBuilder(opts) {
   await lowrights.prepare({ exe: paths.qemuSystemExe(), dirs: [path.dirname(opts.root)], log: opts.log || (() => {}) });
-  return runBuilderNow(opts);
+  await rotateBuildLog(opts.serialLog);
+  const netLog = opts.steps ? opts.serialLog.replace(/\.log$/i, '.net.log') : null;
+  if (netLog) await rotateBuildLog(netLog);
+  return runBuilderNow(opts, netLog);
 }
 
 function runBuilderNow({ accel, root, cidata, serialLog, log, progress, memMb = 1536, timeoutMs = BUILD_TIMEOUT_MS, what = 'base-image',
-  stallMs = 12 * 60_000, steps = null }) {
+  stallMs = 12 * 60_000, steps = null }, netLog) {
   return new Promise((resolve, reject) => {
     // With steps (the Ubuntu build): a second serial port where the guest says how many bytes it has downloaded, once a
     // second ("FCNET:<bytes>", guest-ubuntu/provision.sh), so the bar moves during long downloads too.
-    const netLog = steps ? serialLog.replace(/\.log$/i, '.net.log') : null;
     const args = [
       '-nodefaults', '-no-user-config', '-display', 'none', '-vga', 'none', '-monitor', 'none',
       '-L', paths.qemuDataDir(),
@@ -354,7 +366,7 @@ async function build(log, onProgress) {
     log(`[${pct}%] ${text}`);
     try { onProgress(pct, text); } catch { /* caller's problem */ }
   };
-  const dir = paths.imagesDir();
+  const dir = paths.alpineImagesDir();
   const work = workDir();
   await fsp.mkdir(dir, { recursive: true });
   await fsp.rm(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
@@ -439,7 +451,7 @@ function ensureBaseImage({ log = () => {}, onProgress = () => {} } = {}) {
   if (!inflight) {
     inflight = (async () => {
       if (await verifyExisting(log)) return imagePath();
-      await fsp.mkdir(paths.imagesDir(), { recursive: true });
+      await fsp.mkdir(paths.alpineImagesDir(), { recursive: true });
       await withLock(log, async () => {
         if (await verifyExisting(log)) return;
         await build(log, onProgress);
@@ -454,4 +466,4 @@ function baseImageInfo() {
   return readJson(metaPath());
 }
 
-module.exports = { ensureBaseImage, baseImageInfo, imagePath, VERSION, runBuilder, hashFile };
+module.exports = { ensureBaseImage, baseImageInfo, imagePath, VERSION, runBuilder, rotateBuildLog, hashFile };

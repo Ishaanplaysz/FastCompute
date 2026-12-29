@@ -13,5 +13,5 @@ fun PrivacyChoicesRow(vm: AppViewModel) {
     val consent = vm.ads.consent
     if (!consent.privacyOptionsRequired) return
     val activity = LocalActivity.current ?: return
-    NavRow("Privacy choices", "Change your choices about ads", R.drawable.ic_shield, "open_privacy_choices", { consent.showPrivacyOptions(activity) })
+    NavRow("Privacy choices", "Change your choices about ads", R.drawable.ic_shield, "open_privacy_choices", { vm.showPrivacyOptions(activity) })
 }

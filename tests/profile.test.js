@@ -72,6 +72,39 @@ test('settings saved by an older version are upgraded once, keeping what the per
   assert.deepEqual(new Profile({ name: 'fresh', root: ROOT }).loadSettings(MACHINE).sharing.storage.prices, { storageGb: 2 });
 });
 
+test('old GPU percentages are removed on disk without changing sharing, price or stop time', () => {
+  const p = new Profile({ name: 'gpu-time', root: ROOT });
+  const defaults = p.loadSettings(MACHINE).sharing.gpu;
+  assert.ok(!('gpuTimePct' in defaults));
+  for (const [enabled, gpuTimePct] of [[true, 50], [false, 75], [true, null]]) {
+    const expected = { ...defaults, enabled, prices: { gpuMinute: 0.4 }, stoppingAt: enabled ? 'later' : null };
+    p.updateSettings({ sharing: { gpu: { ...expected, gpuTimePct } } });
+    assert.deepEqual(p.loadSettings(MACHINE).sharing.gpu, expected);
+    assert.deepEqual(readJson(p.path('settings.json')).sharing.gpu, expected);
+  }
+});
+
+test('saved sharing rates follow account usage and hardware without raising a price or changing the audience', () => {
+  const p = new Profile({ name: 'offer-limits', root: ROOT });
+  p.loadSettings(MACHINE);
+  p.updateSettings({ sharing: {
+    minipc: { shareMode: 'friend', prices: { cpuCoreHour: 80, ramGbHour: 100, diskGbDay: 0 } },
+    gpu: { prices: { gpuMinute: 50 } },
+  } });
+  p.limitSavedPrices({ ...MACHINE, gpuName: 'NVIDIA GeForce RTX 4090', ramType: 'DDR5' }, { use_days: 7 });
+  const rates = () => readJson(p.path('settings.json')).sharing;
+  assert.equal(rates().minipc.prices.cpuCoreHour, 50);
+  assert.equal(rates().minipc.prices.ramGbHour, 100);
+  assert.equal(rates().gpu.prices.gpuMinute, 8.333333);
+  p.limitSavedPrices({ ...MACHINE, gpuName: 'AMD Radeon RX 7900', ramType: 'DDR4' }, { use_days: 6 });
+  const { minipc, gpu } = rates();
+  assert.equal(minipc.shareMode, 'friend');
+  assert.deepEqual(minipc.prices, { cpuCoreHour: 20, ramGbHour: 50, diskGbDay: 0, netGb: 0.5 });
+  assert.equal(gpu.prices.gpuMinute, 4.166666);
+  p.limitSavedPrices(MACHINE, { use_days: 7 });
+  assert.deepEqual(rates().minipc, minipc);
+});
+
 test('V0.0.2.0: Private mode that was on before is switched off once (faster response time); a later choice stays', () => {
   const p = new Profile({ name: 'private', root: ROOT });
   fs.writeFileSync(p.path('settings.json'), JSON.stringify({ privateMode: true }));

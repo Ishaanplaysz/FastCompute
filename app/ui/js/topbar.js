@@ -3,7 +3,7 @@
 // "Continue as" rows for accounts saved on this PC), test login, add another account, switch account,
 // remove a saved account and sign out.
 (function () {
-  const { h, setText, show, num, clamp, fmt, ui } = FC;
+  const { h, setText, show, num, fmt, ui } = FC;
   const BLANK_AVATAR = 'assets/avatar-blank.svg';
   // Only raster data: URLs (the Google picture arrives as one). Never load remote images.
   const SAFE_AVATAR = /^data:image\/(?:png|jpe?g|gif|webp);base64,[a-z0-9+/=\s]+$/i;
@@ -34,13 +34,16 @@
     return ((s && s.accounts) || []).filter((a) => !a.current && a.id !== me);
   }
 
-  // Leaving an account (switch, add another, sign out) stops its rentals from this PC; stored files stay.
-  // The engine counts them in the current account's stopsRentals. '' when nothing stops (then no confirm).
+  // Leaving an account (switch, add another, sign out) stops its rentals from this PC; stored files stay. The engine
+  // counts them in the current account's stopsRentals. It also stops sharing, and leaving a backup job early costs
+  // Trust Score. '' when nothing stops (then no confirm).
   function stopsText(s, verb) {
     const me = ((s && s.accounts) || []).find((a) => a.current);
     const n = me ? Math.round(num(me.stopsRentals)) : 0;
-    if (n < 1) return '';
-    return `${verb} stops ${fmt.plural(n, 'rental', 'rentals')} you started on this PC. Your stored files stay.`;
+    return [
+      n > 0 ? `${verb} stops ${fmt.plural(n, 'rental', 'rentals')} you started on this PC. Your stored files stay.` : '',
+      FC.backupLeaveWarning(s),
+    ].filter(Boolean).join(' ');
   }
 
   function confirmStop(title, text, yes, okId, cancelId) {
@@ -86,11 +89,12 @@
 
     const avatarImg = h('img', { class: 'avatar-img', src: BLANK_AVATAR, alt: '' });
     const accountName = h('span', { class: 'account-row-name' });
+    const modBadge = FC.modBadge();
     const credits = h('span', { class: 'account-row-credits', id: 'credits-pill', hidden: true });
     const accountSub = h('span', { class: 'account-row-sub' });
     const avatar = h('button', { class: 'account-row', type: 'button', id: 'avatar-btn', aria: { label: 'Account', haspopup: 'dialog', expanded: 'false' } },
       avatarImg,
-      h('span', { class: 'account-row-texts' }, accountName, credits, accountSub));
+      h('span', { class: 'account-row-texts' }, h('span', { class: 'account-row-top' }, accountName, modBadge.el), credits, accountSub));
     avatar.addEventListener('click', () => {
       if (pending) return;
       if (FC.state && FC.state.user) toggleAccountMenu();
@@ -110,37 +114,14 @@
       h('div', { class: 'switch-cover-box' }, h('span', { class: 'spinner', aria: { hidden: 'true' } }), coverText));
     document.querySelector('.main').appendChild(cover);
 
-    els = { privacy, privacyState, avatar, avatarImg, accountName, accountSub, credits, signedOut, testLogin, walletAmount, cover, coverText };
+    els = { privacy, privacyState, avatar, avatarImg, accountName, modBadge, accountSub, credits, signedOut, testLogin, walletAmount, cover, coverText };
   }
 
   function paintPrivacy(s) {
-    const p = s.privacy;
-    const tor = p.tor || {};
-    let mode;
-    let label;
-    if (!p.privateMode || tor.state === 'off' || !tor.state) {
-      mode = 'off';
-      label = 'Off';
-    } else if (tor.state === 'ready') {
-      mode = 'ready';
-      label = 'On';
-    } else if (tor.state === 'error') {
-      mode = 'error';
-      label = 'Problem';
-    } else {
-      mode = 'starting';
-      label = `${Math.round(clamp(num(tor.progress), 0, 100))}%`;
-    }
+    const { mode, label, text } = FC.privacyStatus(s);
     if (els.privacy.dataset.mode !== mode) els.privacy.dataset.mode = mode;
     setText(els.privacyState, label);
-    const titles = {
-      off: 'Private mode is off: faster response time',
-      ready: 'Private mode is on. Your IP address is hidden.',
-      starting: 'Turning on private mode…',
-      error: 'Private mode has a problem',
-    };
-    const title = tor.message ? `${titles[mode]} ${tor.message}` : titles[mode];
-    if (els.privacy.title !== title) els.privacy.title = title;
+    if (els.privacy.title !== text) els.privacy.title = text;
   }
 
   // What the app is busy with while accounts change, or null: our switch (pending), the engine's switching flag,
@@ -175,11 +156,15 @@
     show(els.testLogin, !user && !target && s.hub.mode === 'local');
     show(els.accountSub, !user || !!target);
     setText(els.accountName, user ? user.name || 'You' : target ? target.name : 'Not signed in');
-    setText(els.accountSub, target ? 'Switching…' : user ? '' : 'Get 200 free credits');
+    els.modBadge.set(user && !target ? user.role : null);
+    setText(els.accountSub, target ? 'Switching…' : user ? '' : 'Sign in with Google');
     if (user) setText(els.credits, `${fmt.credits(user.credits)} credits`);
     const tip = user ? [user.name, user.email].filter(Boolean).join('\n') : '';
     if (els.avatar.title !== tip) els.avatar.title = tip;
     setText(els.walletAmount, user ? fmt.credits(user.credits) : '');
+    const warn = !!user && (user.lowCredits || user.walletLeft === 0);
+    els.walletAmount.classList.toggle('is-low', !!warn);
+    els.walletAmount.title = warn ? (user.walletLeft === 0 ? 'Wallet limit reached' : 'Low balance') : '';
     if (FC.updateWallet) FC.updateWallet(s);
     if (FC.checkTerms) FC.checkTerms(s);
     if (FC.checkHostNeeded) FC.checkHostNeeded(s);
@@ -326,7 +311,7 @@
       saved.el,
       hasSaved ? h('div', { class: 'or-line', text: 'or' }) : null,
       google,
-      h('p', { class: 'dialog-note', text: 'New accounts get 200 free credits.' }),
+      h('p', { class: 'dialog-note', text: `${FC.welcomeGift} Once per Google account and device. Shared internet limits apply.` }),
       local ? h('button', { class: 'link-btn', type: 'button', id: 'btn-prompt-test-login', text: 'Use a test login instead',
         on: { click: () => d.close('test') } }) : null);
     d = FC.dialog({
@@ -414,7 +399,7 @@
     const body = h('div', { class: 'register-prompt' },
       h('p', { class: 'dialog-text', text: `Sign in with another account. ${nameOf(s.user)} stays saved on this PC, so you can switch back any time.` }),
       google,
-      h('p', { class: 'dialog-note', text: 'New accounts get 200 free credits.' }),
+      h('p', { class: 'dialog-note', text: 'The 200-credit gift is limited to one per Google account and device.' }),
       local ? h('button', { class: 'link-btn', type: 'button', id: 'btn-add-account-test', text: 'Use a test login instead',
         on: { click: () => d.close('test') } }) : null);
     d = FC.dialog({
@@ -528,7 +513,8 @@
       h('div', { class: 'account-head' },
         h('img', { class: 'account-avatar', src: FC.avatarSrc(u), alt: '' }),
         h('div', { class: 'account-names' },
-          h('div', { class: 'account-name', id: 'account-menu-name', text: u.name || 'You', title: u.name || '' }),
+          h('div', { class: 'account-name-line' },
+            h('div', { class: 'account-name', id: 'account-menu-name', text: u.name || 'You', title: u.name || '' }), FC.modBadge(u.role).el),
           u.email ? h('div', { class: 'account-email', text: u.email, title: u.email }) : null)),
       h('div', { class: 'menu-rows' },
         h('div', { class: 'menu-row' }, h('span', { class: 'muted', text: 'Credits' }), h('strong', { class: 'num', id: 'account-menu-credits', text: fmt.credits(u.credits) })),

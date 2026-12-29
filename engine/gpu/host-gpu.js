@@ -5,7 +5,7 @@
 //
 //   const gpu = new GpuHost({ bridge, log });
 //   gpu.on('busy', (busy) => ...)       // fires when the GPU starts / stops working
-//   await gpu.handle(stream, { rentalId, renterId })   // never throws; ends the stream when done
+//   await gpu.handle(stream, { rentalId, renterId, unit, canRun, canRender })   // ends the stream when done
 //   gpu.secondsFor(rentalId)            // cumulative billable GPU seconds
 //   gpu.forget(rentalId)                // drop the counter once the rental is settled
 //
@@ -19,15 +19,18 @@
 const { EventEmitter } = require('node:events');
 const { performance } = require('node:perf_hooks');
 const {
-  MAX_REQUEST_BYTES, GPU_STOPPED, fail, readLine, readBytes, writeLine, parseRequest, cleanResult, decodeCode, cleanJobResult,
+  MAX_REQUEST_BYTES, GPU_STOPPED, BLENDER_OFF, BLENDER_BACKENDS, checkScene, fail, readLine, readBytes, writeLine,
+  parseRequest, cleanResult, decodeCode, cleanJobResult,
 } = require('./protocol');
+const { renderScene, sampleScene } = require('./blender');
 const { readJson, writeJson } = require('../util');
 
 const REQUEST_TIMEOUT_MS = 30 * 1000;
 const UPLOAD_MAX_MS = 5 * 60 * 1000;
 const SEND_TIMEOUT_MS = 5 * 60 * 1000;
 const LINGER_MS = 30 * 1000;
-const MAX_JOBS = 3; // jobs accepted at once (the app runs them one after another)
+const MAX_JOBS = 3; // all cards together, including uploads of up to 32 MB each
+const GPU_OFF = 'This host is no longer sharing that graphics card.';
 const MAX_STOPS = 3;
 const STOP_WINDOW_MS = 30 * 60 * 1000;
 const BLOCK_MS = 30 * 60 * 1000;
@@ -41,16 +44,19 @@ const HOST_PAUSE_MS = 30 * 60 * 1000;
 
 class GpuHost extends EventEmitter {
   // stateFile: where the PC-wide stops are kept (optional; without it they live in memory only)
-  constructor({ bridge, log = () => {}, now = Date.now, stateFile = null }) {
+  constructor({ bridge, log = () => {}, now = Date.now, stateFile = null, render = renderScene }) {
     super();
     this.bridge = bridge;
     this.log = log;
     this.now = now;
     this.stateFile = stateFile;
     this.seconds = new Map();
-    this.running = new Set();
+    this.running = new Map(); // rental -> local card, including jobs still uploading
     this.jobs = 0;
     this.uploads = 0; // custom jobs whose bytes are still arriving
+    this.render = render;
+    this.blenderDevice = null;
+    this.blenderTask = null;
     this.stops = new Map(); // renter -> times their programs stopped the graphics card
     this.blocked = new Map(); // renter -> no custom jobs until this time
     this.hostStops = []; // times any renter's program stopped the graphics card (PC-wide)
@@ -59,7 +65,44 @@ class GpuHost extends EventEmitter {
   }
 
   get busy() {
-    return this.jobs > 0;
+    return this.jobs > 0 || this.checkingBlender;
+  }
+
+  get checkingBlender() {
+    return !!this.blenderTask && !this.blenderTask.rentalId;
+  }
+
+  // The opt-in never survives a restart, sign-out or switching off GPU sharing. Only a
+  // successful local render can select a device; a renter can never select a native device ID.
+  async enableBlender(backend) {
+    if (backend !== 'auto' && !BLENDER_BACKENDS.includes(backend)) throw fail('Choose CUDA or oneAPI.');
+    if (this.blenderDevice) throw fail('Turn off Blender before testing another graphics card.');
+    this.checkHostPaused();
+    if (this.busy || this.uploads) throw fail('The graphics card is busy. Try again later.', true);
+    const controller = new AbortController();
+    this.blenderTask = { controller };
+    this.emit('busy', true);
+    try {
+      const { device } = await this.render(sampleScene(), { backend }, controller.signal);
+      if (controller.signal.aborted) throw fail('Blender preview stopped.');
+      if (!device?.id || !BLENDER_BACKENDS.includes(device.backend) || (backend !== 'auto' && device.backend !== backend)) {
+        throw fail('Blender did not confirm the selected graphics card.');
+      }
+      this.blenderDevice = device;
+    } finally {
+      this.blenderTask = null;
+      this.emit('busy', false);
+    }
+  }
+
+  disableBlender() {
+    this.blenderDevice = null;
+    this.blenderTask?.controller.abort();
+  }
+
+  checkBlenderRental() {
+    const task = this.blenderTask;
+    if (task?.rentalId && !task.canRender()) task.controller.abort();
   }
 
   secondsFor(rentalId) {
@@ -67,6 +110,7 @@ class GpuHost extends EventEmitter {
   }
 
   forget(rentalId) {
+    if (this.blenderTask?.rentalId === rentalId) this.blenderTask.controller.abort();
     this.seconds.delete(rentalId);
     // Stops and locks belong to the renter and stay after a rental ends; only old ones go.
     const now = this.now();
@@ -75,18 +119,26 @@ class GpuHost extends EventEmitter {
   }
 
   // renterId: who rents (the renter's key the tunnel checked); without it the rental counts as the renter.
-  async handle(stream, { rentalId, renterId } = {}) {
+  // The host role selects the card and checks that this rental is still live, never the wire request.
+  async handle(stream, { rentalId, renterId, canRender = () => false, unit = '', canRun = () => true } = {}) {
     stream.on('error', (e) => this.log(`gpu tunnel (${rentalId}): ${e.message}`));
     let reply;
     let outputs = [];
     try {
       if (!rentalId) throw fail('Bad GPU request.');
+      if (typeof unit !== 'string' || (unit && !/^a[0-9a-f]{16}$/.test(unit))) throw fail(GPU_OFF);
       const line = await readLine(stream, { maxBytes: MAX_REQUEST_BYTES, timeoutMs: REQUEST_TIMEOUT_MS });
       const req = parseRequest(line);
+      if (!canRun()) throw fail(GPU_OFF);
+      const live = () => !stream.destroyed && canRun();
       if (req.demo) {
-        reply = { ok: true, result: await this.execute(rentalId, req.demo) };
+        reply = { ok: true, result: await this.execute(rentalId, req.demo, unit, live) };
+      } else if (req.blender) {
+        if (unit) throw fail(BLENDER_OFF);
+        this.checkBlocked(renterId || rentalId);
+        reply = { ok: true, result: await this.executeBlender(stream, rentalId, req.blender, () => live() && canRender()) };
       } else {
-        const result = await this.executeJob(stream, rentalId, req.job, renterId || rentalId);
+        const result = await this.executeJob(stream, rentalId, req.job, renterId || rentalId, unit, live);
         outputs = result.outputs;
         reply = { ok: true, result: { text: result.text, gpuSeconds: result.gpuSeconds, outputs: outputs.map((o) => o.length) } };
       }
@@ -111,28 +163,73 @@ class GpuHost extends EventEmitter {
     stream.once('close', () => clearTimeout(timer));
   }
 
-  // Reserves the rental's one job slot; throws when the rental or the GPU is busy.
-  claim(rentalId) {
+  // Each extra card has its own worker. Keep the app's existing queue for the default card.
+  claim(rentalId, unit = '') {
     if (this.running.has(rentalId)) throw fail('Your last GPU job is still running.', true);
-    if (this.jobs + this.uploads >= MAX_JOBS) throw fail('This GPU is busy. Try again in a moment.', true);
-    this.running.add(rentalId);
+    if (this.blenderTask || this.running.size >= MAX_JOBS || (unit && [...this.running.values()].includes(unit))) {
+      throw fail('This GPU is busy. Try again in a moment.', true);
+    }
+    this.running.set(rentalId, unit);
   }
 
-  async execute(rentalId, demo) {
-    this.claim(rentalId);
+  runWebGpu(job, unit) {
+    return unit ? this.bridge.gpuRun(job, unit) : this.bridge.gpuRun(job);
+  }
+
+  async execute(rentalId, demo, unit, canRun) {
+    this.claim(rentalId, unit);
     try {
-      return await this.onGpu(rentalId, demo, () => this.bridge.gpuRun({ demo }), (r) => cleanResult(r, demo));
+      return await this.onGpu(rentalId, demo, () => this.runWebGpu({ demo }, unit), (r) => cleanResult(r, demo), canRun);
     } finally {
+      this.running.delete(rentalId);
+    }
+  }
+
+  async executeBlender(stream, rentalId, head, canRender) {
+    const device = this.blenderDevice;
+    if (!device || device.backend !== head.backend || !canRender()) throw fail(BLENDER_OFF);
+    this.checkHostPaused();
+    if (this.busy || this.uploads) throw fail('This GPU is busy. Try again in a moment.', true);
+    this.claim(rentalId);
+    this.uploads++;
+    const controller = new AbortController();
+    const stop = () => controller.abort();
+    try {
+      const scene = Buffer.alloc(head.size);
+      await readBytes(stream, [scene], { timeoutMs: REQUEST_TIMEOUT_MS, maxMs: UPLOAD_MAX_MS });
+      checkScene(scene);
+      if (stream.destroyed || this.blenderDevice !== device || !canRender()) throw fail(BLENDER_OFF);
+      if (this.busy || this.uploads > 1) throw fail('This GPU is busy. Try again in a moment.', true);
+      this.blenderTask = { rentalId, controller, canRender };
+      stream.once('close', stop);
+      stream.once('end', stop);
+      return await this.onGpu(rentalId, 'blender', async () => {
+        this.checkHostPaused();
+        if (controller.signal.aborted || !canRender()) throw fail(BLENDER_OFF);
+        try {
+          const result = await this.render(scene, device, controller.signal);
+          if (controller.signal.aborted || !canRender()) throw fail(BLENDER_OFF);
+          return result;
+        } catch (e) {
+          this.log(`Blender preview: ${e.message}`);
+          throw fail('The host could not finish the Blender preview.');
+        }
+      }, (r) => cleanResult(r, 'blender'));
+    } finally {
+      stream.off('close', stop);
+      stream.off('end', stop);
+      if (this.blenderTask?.controller === controller) this.blenderTask = null;
+      this.uploads--;
       this.running.delete(rentalId);
     }
   }
 
   // Runs a custom job: reads its bytes (the header in `head` is already checked), runs it, and
   // returns { outputs: Buffer[], text, gpuSeconds }. who: the renter (stops and locks are counted per renter).
-  async executeJob(stream, rentalId, head, who = rentalId) {
+  async executeJob(stream, rentalId, head, who = rentalId, unit, canRun = () => true) {
     this.checkBlocked(who);
     this.checkHostPaused();
-    this.claim(rentalId);
+    this.claim(rentalId, unit);
     this.uploads++;
     let uploading = true;
     try {
@@ -145,6 +242,7 @@ class GpuHost extends EventEmitter {
       });
       this.uploads--;
       uploading = false;
+      if (!canRun()) throw fail(GPU_OFF);
       const job = {
         type: 'custom',
         code: decodeCode(code),
@@ -153,24 +251,29 @@ class GpuHost extends EventEmitter {
         buffers: head.buffers.map((b, i) => (data[i] ? { size: b.size, read: b.read, data: data[i] } : { size: b.size, read: b.read })),
       };
       return await this.onGpu(rentalId, 'custom', async () => {
+        // Another card may have triggered a cooldown during the upload.
+        this.checkBlocked(who);
+        this.checkHostPaused();
         try {
-          return await this.bridge.gpuRun(job);
+          return await this.runWebGpu(job, unit);
         } catch (e) {
           if (e && e.message === GPU_STOPPED) this.noteStop(who, rentalId);
           throw e;
         }
-      }, (r) => cleanJobResult(r, head.buffers));
+      }, (r) => cleanJobResult(r, head.buffers), canRun);
     } finally {
       if (uploading) this.uploads--;
       this.running.delete(rentalId);
     }
   }
 
-  async onGpu(rentalId, label, run, clean) {
+  async onGpu(rentalId, label, run, clean, canRun = () => true) {
     if (++this.jobs === 1) this.emit('busy', true);
-    const started = performance.now();
     try {
+      if (!canRun()) throw fail(GPU_OFF);
+      const started = performance.now();
       const result = clean(await run());
+      if (!canRun()) throw fail(GPU_OFF);
       // bill what the worker measured, but never more than the job really took here
       const wall = (performance.now() - started) / 1000;
       result.gpuSeconds = Math.min(result.gpuSeconds, wall);

@@ -245,30 +245,31 @@ async function seed({ hubUrl, db = null, appUser = 'Alice Test', secondUser = 'B
   ids.frankRequest = await tryStep('Frank asks for the app user\'s laptop with Cash hours',
     () => rent('Frank Renter', frank, aliceOffer, { cores: 1, ram_gb: 1, disk_gb: 5 }, 'cash_hours'));
   ids.ginaRequest = await tryStep('Gina asks too', () => rent('Gina Renter', gina, aliceOffer, { cores: 1, ram_gb: 1, disk_gb: 5 }, 'cash_hours'));
-  ids.aliceWaiting = await tryStep('Alice asks Bob with Cash hours', () => rent(appUser, alice, bobGpu, { slots: 1 }, 'cash_hours'));
-  if (ids.aliceWaiting) {
-    // Test-only: her own request keeps waiting for the whole test run (hosts normally have 10 minutes).
-    await sql('waiting longer', `update rentals set request_expires_at = now() + interval '45 minutes' where id = $1`, [ids.aliceWaiting.rental_id]);
-  }
   const askedCarol = await tryStep('Alice asks Carol with Cash hours', () => rent(appUser, alice, carolPc, { cores: 2, ram_gb: 2, disk_gb: 10 }, 'cash_hours'));
   if (askedCarol && await tryStep('Carol says no', () => api.rpc('Carol Host', 'answer_rental_request', { p_rental: askedCarol.rental_id, p_accept: false }))) {
     ids.aliceDenied = askedCarol;
     await sql('denied times', `update rentals set created_at = now() - interval '52 minutes', ended_at = now() - interval '50 minutes' where id = $1`,
       [askedCarol.rental_id]);
   }
+  // (Finished before she asks Bob for his GPU: a host gets only one waiting request per renter.)
   if (bobRam) {
     const r = await tryStep('Alice asks for Bob\'s RAM part with Cash hours', () => rent(appUser, alice, bobRam, { cores: 1, ram_gb: 8, disk_gb: 1 }, 'cash_hours'));
     if (r && await tryStep('Bob says yes', () => api.rpc('Bob Host', 'answer_rental_request', { p_rental: r.rental_id, p_accept: true }))) {
-      // 25 minutes of use: 1 Cash hour pays for 1 hour, so about 0.42 Cash hours.
+      // 25 minutes of use: 1 Cash hour pays for 1 hour, so about 0.42 Cash hours. (Hub v15: only use after "ready" counts.)
       if (db) {
-        await sql('cash-hours use', `update rentals set started_at = now() - interval '25 minutes', last_report = now() - interval '25 minutes'
-          where id = $1`, [r.rental_id]);
+        await sql('cash-hours use', `update rentals set started_at = now() - interval '25 minutes', ready_at = now() - interval '25 minutes',
+          last_report = now() - interval '25 minutes' where id = $1`, [r.rental_id]);
         await tryStep('Bob reports the use', () => api.rpc('Bob Host', 'report_usage',
           { p_rental: r.rental_id, p_device: bob, p_usage: { cpu_core_s: 1500, ram_gb_s: 8 * 1500, disk_gb_s: 1500, net_gb: 0 } }));
       }
       await stop(appUser, r, 25, 45, 'Alice stops it');
       ids.aliceCashHours = r;
     }
+  }
+  ids.aliceWaiting = await tryStep('Alice asks Bob with Cash hours', () => rent(appUser, alice, bobGpu, { slots: 1 }, 'cash_hours'));
+  if (ids.aliceWaiting) {
+    // Test-only: her own request keeps waiting for the whole test run (hosts normally have 10 minutes).
+    await sql('waiting longer', `update rentals set request_expires_at = now() + interval '45 minutes' where id = $1`, [ids.aliceWaiting.rental_id]);
   }
 
   // The second app account: its own balance and one finished rental.
@@ -290,7 +291,7 @@ async function seed({ hubUrl, db = null, appUser = 'Alice Test', secondUser = 'B
   for (const r of [ids.aliceRental, ids.daveRental, ids.frankGpu]) {
     if (r) {
       await sql('running times', `update rentals set created_at = now() - interval '25 minutes', started_at = now() - interval '25 minutes',
-        last_report = now() - interval '25 minutes' where id = $1`, [r.rental_id]);
+        ready_at = now() - interval '25 minutes', last_report = now() - interval '25 minutes' where id = $1`, [r.rental_id]);
     }
   }
   // Host notice (hubs from v4c): Bob will stop sharing the PC the app user rents in an hour (longer than a full test

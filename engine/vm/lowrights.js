@@ -2,9 +2,9 @@
 // Mini-PCs run with low rights (Windows "low integrity"): QEMU's own file is labelled Low, so Windows starts it at low
 // integrity, and only the folder of a mini-PC (or of an image build) is labelled Low as well. If someone ever broke out
 // of a mini-PC into QEMU, they could not change, delete or add files outside that folder, change Windows settings or
-// touch the host's other programs. (Reading files stays possible at low integrity: the mini-PC itself still has no way
-// to the host's files, LAN or internet.) A file QEMU must write somewhere else (a live backup) is labelled Low only
-// while it writes it (labelFile).
+// touch the host's other programs. (Reading files stays possible at low integrity; the second lock, engine/vm/jail.js,
+// stops that too: there QEMU can only open its own mini-PC's files.) A file QEMU must write somewhere else (a live
+// backup) is labelled Low only while it writes it (labelFile).
 // It never falls back to normal rights (it did until 16 Dec 2026: one failed label switched low rights off for every
 // mini-PC). When a label can't be set, or QEMU's file is not the one FastCompute shipped, that QEMU does not start: the
 // host and the renter see a short reason (LOWRIGHTS_FAILED, QEMU_CHANGED), this PC's log has the details.
@@ -244,5 +244,5 @@ function reset({ asar, qemu } = {}) {
 }
 
 module.exports = {
-  prepare, prepareFolder, checkQemu, labelFile, isLow, reset, LOWRIGHTS_FAILED, QEMU_CHANGED, LOWRIGHTS_CODE, QEMU_CHANGED_CODE,
+  prepare, prepareFolder, checkQemu, labelFile, isLow, installedAsar, reset, LOWRIGHTS_FAILED, QEMU_CHANGED, LOWRIGHTS_CODE, QEMU_CHANGED_CODE,
 };

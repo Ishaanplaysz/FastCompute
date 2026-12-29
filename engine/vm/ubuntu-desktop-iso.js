@@ -2,7 +2,7 @@
 // The REAL Ubuntu Desktop for "Build your PC" (V0.0.2.1: the renter picks "Desktop or Server?"): GNOME with Ubuntu's own
 // look, its apps and snaps, exactly as Ubuntu's installer puts it on a PC, installed unattended from the official
 // desktop ISO that https://ubuntu.com/download offers. The owner chose (15 Dec 2026) Ubuntu 26.04 LTS and 26.10:
-//   'ubuntu2604-desktop' (fc-ubuntu2604-desktop-v1) and 'ubuntu2610-desktop' (fc-ubuntu2610-desktop-v1).
+//   'ubuntu2604-desktop' (fc-ubuntu2604-desktop-v4) and 'ubuntu2610-desktop' (fc-ubuntu2610-desktop-v4).
 // (The Servers and the light XFCE desktops are engine/vm/ubuntu-image.js; its systemById() maps ids to builders.)
 // Both keep every mini-PC rule of the other images (engine/vm/ubuntu-image.js, base-image.js): the users fc and fcnet,
 // the renter's encrypted data disk (fc-unlock, fc-lock), encrypted swap, fc-setpass, fc-seed-apply, fc-init, sudo with
@@ -34,7 +34,7 @@ const paths = require('./paths');
 const qemu = require('./qemu');
 const { Qmp } = require('./qmp');
 const { buildFatImage } = require('./fat');
-const { runBuilder, hashFile } = require('./base-image');
+const { runBuilder, rotateBuildLog, hashFile } = require('./base-image');
 const lowrights = require('./lowrights');
 
 const fsp = fs.promises;
@@ -48,7 +48,7 @@ const gb = (bytes) => (bytes / 1e9).toFixed(1);
 // is never replaced in place.
 const VARIANTS = {
   'ubuntu2604-desktop': {
-    os: 'ubuntu2604-desktop', VERSION: 'fc-ubuntu2604-desktop-v1', name: 'Ubuntu 26.04 Desktop', kind: 'desktop',
+    os: 'ubuntu2604-desktop', VERSION: 'fc-ubuntu2604-desktop-v4', name: 'Ubuntu 26.04 Desktop', kind: 'desktop',
     match: /^Ubuntu 26\.04/, base: 'https://releases.ubuntu.com/26.04',
     // The newest point release on Ubuntu's list (ubuntu-26.04.1-desktop-amd64.iso, 6.48 GB, on 15 Dec 2026).
     isoRe: /^ubuntu-26\.04(?:\.(\d+))?-desktop-amd64\.iso$/,
@@ -59,7 +59,7 @@ const VARIANTS = {
     rootSize: '30G', minRamGb: 4, recommendedRamGb: 4, minDiskGb: 25,
   },
   'ubuntu2610-desktop': {
-    os: 'ubuntu2610-desktop', VERSION: 'fc-ubuntu2610-desktop-v1', name: 'Ubuntu 26.10 Desktop', kind: 'desktop',
+    os: 'ubuntu2610-desktop', VERSION: 'fc-ubuntu2610-desktop-v4', name: 'Ubuntu 26.10 Desktop', kind: 'desktop',
     match: /^Ubuntu 26\.10/, base: 'https://releases.ubuntu.com/26.10',
     // ubuntu-26.10-desktop-amd64.iso (6.62 GB) on 15 Dec 2026; the "-beta-" ISO on the same list never matches.
     isoRe: /^ubuntu-26\.10(?:\.(\d+))?-desktop-amd64\.iso$/,
@@ -88,8 +88,7 @@ const metaPath = (os) => path.join(paths.imagesDir(), `${variantOf(os).VERSION}.
 const verifiedPath = (os) => path.join(paths.imagesDir(), `${variantOf(os).VERSION}.verified.json`);
 /** The folder a build works in (its serial.log / install.log is the setup's screen while it builds). */
 const workDir = (os) => path.join(paths.imagesDir(), `${variantOf(os).VERSION}.build`);
-// Big downloads go to vendor\downloads like the other images. FASTCOMPUTE_DOWNLOADS: another folder (tests).
-const downloadsDir = () => process.env.FASTCOMPUTE_DOWNLOADS || paths.downloadsDir();
+const downloadsDir = paths.downloadsDir;
 
 function readJson(file) {
   try {
@@ -697,6 +696,7 @@ const SPINNER = /Job .+ running \(|A start job is running/;
  */
 async function runInstaller({ accel, work, iso, kernel, initrd, root, cidata, serialLog, memMb, cpus, log, onStage, timeoutMs, stallMs }) {
   await lowrights.prepare({ exe: paths.qemuSystemExe(), dirs: [work], log });
+  await rotateBuildLog(serialLog);
   const qmpPort = await qemu.freePort();
   const v = qemu.optValue;
   const args = [
@@ -709,10 +709,12 @@ async function runInstaller({ accel, work, iso, kernel, initrd, root, cidata, se
     '-kernel', kernel, '-initrd', initrd,
     // No live desktop session (GNOME, the installer's window): the installer's server installs by itself, with less
     // memory and fewer things running.
-    '-append', 'console=tty0 console=ttyS0,115200n8 autoinstall ds=nocloud systemd.unit=multi-user.target ---',
+    '-append', 'console=tty0 console=ttyS0,115200n8 autoinstall ds=nocloud noprompt systemd.unit=multi-user.target ---',
     '-drive', `file=${v(root)},if=none,id=root,format=qcow2,discard=unmap`,
     '-device', 'virtio-blk-pci,drive=root,serial=fcroot,num-queues=1',
-    '-drive', `file=${v(iso)},if=none,id=cd,format=raw,readonly=on,media=cdrom`, '-device', 'ide-cd,drive=cd,bus=ide.0',
+    // Casper still ejects a CD with "noprompt". Keep its live filesystem readable until the VM powers off.
+    '-drive', `file=${v(iso)},if=none,id=live,format=raw,readonly=on`,
+    '-device', 'virtio-blk-pci,drive=live,serial=fclive,num-queues=1',
     '-drive', `file=${v(cidata)},if=none,id=cidata,format=raw,readonly=on`,
     '-device', 'virtio-blk-pci,drive=cidata,serial=fccidata,num-queues=1',
     // Normal networking while it installs: Ubuntu's security updates.
@@ -766,7 +768,7 @@ async function runInstaller({ accel, work, iso, kernel, initrd, root, cidata, se
             bytes = Number(m[2]);
             if (bytes > 0) usedBytes = bytes;
             reported = true;
-          } else if (/FCI-DONE/.test(line)) {
+          } else if (/FCI-DONE$/.test(line)) {
             done = true;
             doneAt = Date.now();
           } else if ((m = /FCI-ERROR:(.*)$/.exec(line))) {
@@ -1176,7 +1178,7 @@ const inflight = new Map(); // os -> promise
  * Path of a verified image of `os` ('ubuntu2604-desktop' or 'ubuntu2610-desktop'), building it first if needed (one
  * build per image at a time in this process; engine/roles/host.js runs one build at a time on a PC). The same use as
  * engine/vm/ubuntu-image.js ensureUbuntuImage. onProgress(pct 0..100, text, { step: download|setup|pack|check, detail }).
- * opts.downloadsDir: where the ISO / cloud image goes (default vendor\downloads); opts.keepSource: keep the desktop
+ * opts.downloadsDir: override the selected downloads folder for a test build; opts.keepSource: keep the desktop
  * ISO after a good build (default: deleted, it is 6.5 GB).
  */
 function ensureUbuntuImage({ os = 'ubuntu2604-desktop', log = () => {}, onProgress = () => {}, ...opts } = {}) {
@@ -1202,6 +1204,6 @@ function buildSpaceBytes(os) {
 
 module.exports = {
   ensureUbuntuImage, ubuntuImageReady, imagePath, metaPath, workDir, VARIANTS, ISO_OSES, variantOf, buildSpaceBytes,
-  // building blocks (scripts/build-ubuntu-desktop-image.js, tests)
-  ensureIso, downloadResumable, verifyUbuntuSignature, IsoReader, UBUNTU_CDIMAGE_KEY, UBUNTU_CLOUD_IMAGE_KEY,
+  // building blocks (scripts/build-ubuntu-desktop-image.js, engine/vm/gpu-image.js, tests)
+  ensureIso, downloadResumable, verifyUbuntuSignature, IsoReader, UBUNTU_CDIMAGE_KEY, UBUNTU_CLOUD_IMAGE_KEY, request,
 };

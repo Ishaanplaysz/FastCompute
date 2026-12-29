@@ -7,8 +7,11 @@
 //   prints, instead of sitting still for minutes.
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { defaultRoot } = require('../engine/profile');
 const { MiniPC } = require('../engine/vm/minipc');
 const { BuildMeter } = require('../engine/vm/build-meter');
 const { mapSetup, BUILD_STEPS } = require('../engine/vm/ubuntu-image');
@@ -31,10 +34,69 @@ test('mini-PC disks use one queue each, so many cores stay under the 64-handle l
   }
 });
 
+test('an extra disk: one more disk with its own name; a missing or broken one never stops the mini-PC', async () => {
+  const { diskBytes, makeExtraDisk } = require('../engine/vm/extra-disk');
+  const dir = path.join(defaultRoot(), 'test', `extra-disk-${process.pid}-${crypto.randomBytes(4).toString('hex')}`);
+  const file = path.join(dir, 'extra.qcow2');
+  const logs = [];
+  const pc = new MiniPC({ id: 'extra', dir: path.join(dir, 'pc'), extraDisk: file, log: (l) => logs.push(l) });
+  const serials = () => devices(pc._qemuArgs('whpx', 2222, 4444)).flatMap((d) => /^virtio-blk-pci,.*serial=(\w+),num-queues=1(?:,|$)/.exec(d)?.[1] || []);
+  try {
+    pc._extra = await pc._readyExtraDisk();
+    assert.deepEqual(serials(), ['fcroot', 'fcdata', 'fcswap', 'fcseed'], 'no disk file: it starts without it');
+    assert.match(logs.join('\n'), /starting without the extra disk/);
+
+    await makeExtraDisk({ file, gb: 5 });
+    pc._extra = await pc._readyExtraDisk();
+    assert.deepEqual(serials(), ['fcroot', 'fcdata', 'fcswap', 'fcseed', 'fcextra']);
+    const info = JSON.parse(await require('../engine/vm/qemu').qemuImg(['info', '--output=json', file]));
+    assert.equal(info['virtual-size'], diskBytes(5));
+    assert.ok(diskBytes(5) < 5e9 && diskBytes(5) > 4.99e9 && diskBytes(5) % 2 ** 20 === 0);
+
+    fs.appendFileSync(file, 'the files of the renter');
+    const before = fs.readFileSync(file);
+    await makeExtraDisk({ file, gb: 9 });
+    assert.ok(fs.readFileSync(file).equals(before), 'a disk that is there is never made again');
+
+    fs.writeFileSync(file, 'not a disk');
+    assert.equal(await pc._readyExtraDisk(), null);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
 test("the mini-PC's own network: no way out of the guest and no IPv6; SSH comes in on 127.0.0.1 only", () => {
   const pc = new MiniPC({ id: 'nettest', dir: path.join(os.tmpdir(), 'fc-minipc-args') });
   const args = pc._qemuArgs('whpx', 2222, 4444);
   assert.equal(args[args.indexOf('-netdev') + 1], 'user,id=n0,restrict=on,ipv6=off,hostfwd=tcp:127.0.0.1:2222-:22');
+  assert.equal(args[args.indexOf('-display') + 1], 'none');
+  assert.ok(!devices(args).some((d) => d.includes('gpu')));
+});
+
+test('guest graphics require a current lease, low rights, WHPX and an offline network', async () => {
+  let live = true;
+  const pc = new MiniPC({ id: 'graphics', dir: path.join(os.tmpdir(), 'fc-minipc-args'), ramGb: 4, checkGraphicsLease: () => live });
+  const args = (accel = 'whpx') => pc._qemuArgs(accel, 2222, 4444);
+  assert.throws(() => args(), /graphics lease/);
+  pc.lowRights = true;
+  assert.throws(() => args('tcg'), /graphics lease/);
+  const enabled = args();
+  assert.equal(enabled[enabled.indexOf('-display') + 1], 'egl-headless');
+  assert.match(enabled[enabled.indexOf('-netdev') + 1], /,restrict=on,ipv6=off,/);
+  assert.equal(devices(enabled).filter((d) => /^virtio-gpu-gl-pci,.*venus=on/.test(d)).length, 1);
+  await assert.rejects(pc.enableInternet({}), /offline/);
+  live = false;
+  assert.throws(() => args(), /graphics lease/);
+});
+
+test('guest proof accepts the one selected Venus adapter, never CPU fallback or a second device', () => {
+  const { isArc } = require('../engine/vm/guest-graphics');
+  const info = 'vendorID = 0x8086\ndeviceID = 0x7d55\ndeviceType = PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU\n'
+    + 'deviceName = Virtio-GPU Venus (Intel(R) Arc(TM) Graphics)';
+  assert.ok(isArc(info));
+  for (const invalid of [info.replace('7d55', '1234'), info.replace('Virtio-GPU Venus', 'llvmpipe'), `${info}\n${info}`, `${info}\nlavapipe`]) {
+    assert.equal(isArc(invalid), false);
+  }
 });
 
 test('Ubuntu setup progress: apt downloads, then parts installed, never backwards; the boot counts console lines', () => {
@@ -131,6 +193,27 @@ test('Ubuntu setup progress: the whole bar is shared out by time, in order, from
   assert.deepEqual(BUILD_STEPS, [...BUILD_STEPS].sort((a, b) => a - b));
 });
 
+test('a builder that exits before opening its console cannot finish on output from a previous attempt', async (t) => {
+  const fs = require('node:fs');
+  const { runBuilder } = require('../engine/vm/base-image');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fc-builder-retry-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const serialLog = path.join(dir, 'serial.log');
+  const netLog = path.join(dir, 'serial.net.log');
+  fs.writeFileSync(serialLog, 'FCB:100:done\n');
+  fs.writeFileSync(netLog, 'FCNET:123456\n');
+  // Node rejects QEMU's options before writing a byte, like a VM that fails to start.
+  t.mock.method(require('../engine/vm/lowrights'), 'prepare', async () => true);
+  t.mock.method(require('../engine/vm/paths'), 'qemuSystemExe', () => process.execPath);
+  await assert.rejects(runBuilder({
+    accel: 'whpx', root: path.join(dir, 'root.qcow2'), cidata: path.join(dir, 'cidata.img'),
+    serialLog, steps: [10, 50], log: () => {}, progress: () => {},
+  }), /before provisioning finished/);
+  assert.equal(fs.existsSync(serialLog), false);
+  assert.equal(fs.existsSync(netLog), false);
+  assert.equal(fs.readFileSync(`${serialLog}.previous`, 'utf8'), 'FCB:100:done\n');
+});
+
 test("the renter is root inside the mini-PC, so a screen log that grows too big is switched off (the host's disk stays safe)", async () => {
   const fs = require('node:fs');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fc-serial-cap-'));
@@ -152,10 +235,10 @@ test("the renter is root inside the mini-PC, so a screen log that grows too big 
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test('three Ubuntu desktops: 24.04, 26.04 and 26.10, each its own image file and official download', () => {
+test('two Ubuntu desktops: 26.04 and 26.10, each its own image file and official download', () => {
   const img = require('../engine/vm/ubuntu-image');
-  assert.deepEqual(img.DESKTOP_OSES, ['ubuntu', 'ubuntu2604', 'ubuntu2610']);
-  assert.deepEqual(img.DESKTOP_OSES.map((os2) => img.variantOf(os2).VERSION), ['fc-ubuntu-v4', 'fc-ubuntu2604-v2', 'fc-ubuntu2610-v2']);
+  assert.deepEqual(img.DESKTOP_OSES, ['ubuntu2604', 'ubuntu2610']);
+  assert.deepEqual(img.DESKTOP_OSES.map((os2) => img.variantOf(os2).VERSION), ['fc-ubuntu2604-v4', 'fc-ubuntu2610-v4']);
   for (const os2 of img.DESKTOP_OSES) {
     const v = img.variantOf(os2);
     assert.match(v.base, /^https:\/\/cloud-images\.ubuntu\.com\/releases\/[a-z]+\/release$/);
@@ -163,7 +246,7 @@ test('three Ubuntu desktops: 24.04, 26.04 and 26.10, each its own image file and
     assert.ok(img.imagePath(os2).endsWith(`${v.VERSION}.qcow2`));
     assert.ok(img.workDir(os2).endsWith(`${v.VERSION}.build`));
   }
-  assert.equal(img.variantOf().os, 'ubuntu', 'no name: Ubuntu 24.04, as before');
+  assert.equal(img.variantOf().os, 'ubuntu2604', 'no name: Ubuntu 26.04');
   assert.throws(() => img.variantOf('ubuntu99'), /no Ubuntu image/);
   assert.equal(require('../engine/vm/base-image').VERSION, 'fc-base-v4');
 });
@@ -426,4 +509,43 @@ test('a backup from another PC with a backing or data file is refused before qem
   assert.deepEqual(used.slice(1).map((a) => a[0]), ['convert', 'resize']);
   for (const args of used.slice(1)) assert.equal(args[args.indexOf('-f') + 1], 'qcow2', args.join(' '));
   assert.equal((await imageInfo(data, { format: 'qcow2' }))['virtual-size'], 2 ** 30);
+});
+
+// The first start after an install can take minutes: the virus scanner reads all of QEMU's files first. That used to
+// count as "this PC can't share mini-PCs" until the PC was restarted (29 Dec 2026).
+test('a QEMU that is only slow to answer does not make this a slow PC', { skip: process.platform !== 'win32' }, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fc-accel-'));
+  const qemuJs = require.resolve('../engine/vm/qemu');
+  const loaded = require.cache[qemuJs];
+  const names = ['FASTCOMPUTE_VENDOR', 'LOCALAPPDATA', 'PROMPT'];
+  const before = names.map((name) => process.env[name]);
+  t.after(() => {
+    require.cache[qemuJs] = loaded;
+    names.forEach((name, i) => {
+      if (before[i] === undefined) delete process.env[name];
+      else process.env[name] = before[i];
+    });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  });
+  // cmd.exe plays QEMU: it runs and waits, and its prompt can be the word QEMU greets with.
+  fs.mkdirSync(path.join(dir, 'qemu'));
+  fs.copyFileSync(path.join(process.env.SystemRoot, 'System32', 'cmd.exe'), path.join(dir, 'qemu', 'qemu-system-x86_64.exe'));
+  Object.assign(process.env, { FASTCOMPUTE_VENDOR: dir, LOCALAPPDATA: dir, PROMPT: '$g' });
+  delete require.cache[qemuJs];
+  const { probeAccel } = require('../engine/machine');
+  const saved = path.join(dir, 'FastCompute', 'accel-probe.json');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+
+  const early = probeAccel(30_000);
+  t.mock.timers.tick(30_000);
+  assert.equal(await early, null, 'the app opens without the answer');
+  const late = probeAccel();
+  t.mock.timers.tick(270_000);
+  assert.equal(await late, 'tcg', 'the same check, not a second one');
+  assert.equal(fs.existsSync(saved), false, 'and it is not remembered');
+
+  process.env.PROMPT = '"QMP"';
+  assert.equal(await probeAccel(), 'whpx', 'the next one who asks gets the real answer');
+  assert.equal(JSON.parse(fs.readFileSync(saved, 'utf8')).accel, 'whpx');
+  t.mock.timers.tick(3000); // (ends the stand-in)
 });

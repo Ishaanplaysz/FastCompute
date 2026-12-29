@@ -258,7 +258,7 @@ fun ActivityItem(
     val detail = when {
         waiting -> what + DOT + if (role == Describe.Role.HOST) "waiting for you to say yes or no" else "waiting for the host to say yes"
         neverRan -> what + DOT + Describe.whyEnded(row.state, row.endReason, role)
-        finished -> what + DOT + Describe.duration(row.minutes) + DOT + Describe.whyEnded(row.state, row.endReason, role)
+        finished -> what + DOT + Describe.duration(row.minutes) + DOT + Describe.whyEnded(row.state, row.endReason, role, priceAsked = row.priceOk == false)
         else -> what + DOT + "for " + Describe.duration(row.minutes)
     }
     val tile = when {

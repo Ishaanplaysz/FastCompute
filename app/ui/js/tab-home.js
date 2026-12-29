@@ -8,23 +8,46 @@
   const toSharePc = () => FC.goTab('rent', { view: 'share-pc' });
   // Rentals and hosting rows in these states no longer run.
   const DONE = ['ended', 'out_of_credit', 'denied'];
-  const LIVE = (x) => !DONE.includes(x.state) && x.state !== 'requested';
+  const LIVE = (x) => !DONE.includes(x.state) && x.state !== 'requested' && x.state !== 'waiting';
   const KIND_NAME = { minipc: 'your PC', storage: 'storage', gpu: 'your graphics card' };
 
-  function row(icon, name, open, id) {
+  function row(kind, icon, name) {
     const label = ui.badge();
     const detail = h('span', { class: 'list-row-detail' });
-    const btn = ui.button('Open', { kind: 'soft', size: 'sm', onClick: open });
-    btn.setAttribute('aria-label', `Open ${name}`);
-    const el = h('div', { class: 'list-row', id },
+    const open = () => {
+      toSharePc();
+      const card = document.getElementById(`share-${kind}-card`);
+      card.focus({ preventScroll: true });
+      card.scrollIntoView({ block: 'start' });
+    };
+    const el = h('button', { class: 'list-row', type: 'button', id: `home-share-${kind}`, on: { click: open } },
       h('span', { class: 'list-row-icon' }, FC.icon(icon)),
-      h('div', { class: 'list-row-texts' }, h('span', { class: 'list-row-title', text: name }), detail),
-      label.el, btn);
+      h('span', { class: 'list-row-texts' }, h('span', { class: 'list-row-title', text: name }), detail),
+      label.el, FC.icon('chevron', 14));
     return { el, label, detail };
   }
 
+  function action(id, icon, label, note, onClick, tag) {
+    const badge = tag ? ui.badge() : null;
+    badge?.set(tag, 'amber');
+    return h('button', { class: 'home-action', id, type: 'button', on: { click: onClick } },
+      h('span', { class: 'home-action-icon' }, FC.icon(icon, 24)),
+      h('span', { class: 'home-action-copy' }, h('strong', { text: label }), h('span', { text: note })),
+      badge?.el, FC.icon('chevron', 18));
+  }
+
+  // "Join our Discord" opens only a real Discord invite (state.discordInvite), nothing else.
+  const inviteLink = (x) => (/^https:\/\/(?:discord\.gg|discord\.com\/invite)\/[A-Za-z0-9-]+$/.test(String(x || '')) ? x : null);
+  function joinDiscord() {
+    const url = inviteLink(FC.state?.discordInvite);
+    if (url) FC.call('app.openExternal', { url }).catch(() => {}); // (a toast says why it did not open)
+  }
+
   function mount(panel) {
-    // Signed out
+    t.heading = panel.querySelector('.page-title');
+    t.onlineCount = h('strong');
+    t.online = h('span', { id: 'home-online', hidden: true }, FC.icon('user', 15), 'Users online on PCs: ', t.onlineCount);
+    t.heading.after(t.online);
     t.welcome = h('section', { class: 'card welcome', id: 'home-welcome' });
     const google = FC.googleButton('home-google', (b) => FC.startRegister(b));
     t.saved = FC.savedAccounts('home-saved-accounts');
@@ -32,55 +55,58 @@
     t.testLogin = h('button', { class: 'link-btn', type: 'button', id: 'home-test-login', text: 'Use a test login instead', hidden: true,
       on: { click: () => FC.openTestLogin() } });
     t.welcome.append(
-      FC.ui.logoPieces({ cls: 'welcome-logo', src: 'img/logo-full.png', width: 280, height: 191 }),
-      h('h2', { class: 'welcome-title', text: 'Share and rent computer power' }),
-      h('p', { class: 'welcome-text', text: 'Earn credits when others use your spare CPU, memory, graphics card or disk. Spend them to rent more power when you need it.' }),
-      h('div', { class: 'welcome-actions' }, t.saved.el, t.or, google),
-      h('p', { class: 'welcome-note' }, FC.icon('sparkle', 14), 'New accounts get 200 free credits.'),
-      t.testLogin,
+      h('div', { class: 'welcome-intro' },
+        ui.logoPieces({ cls: 'welcome-logo', src: 'img/logo-mark.png', width: 72, height: 72 }),
+        h('h2', { class: 'welcome-title' }, 'Rent a PC.', h('span', { text: 'Share yours.' })),
+        h('p', { class: 'welcome-text', text: 'Use credits for a Linux PC. Earn more by sharing spare CPU, RAM, graphics or storage.' })),
+      h('div', { class: 'welcome-actions' },
+        h('h2', { text: 'Sign in' }), t.saved.el, t.or, google,
+        h('p', { class: 'welcome-note' }, FC.icon('sparkle', 16), FC.welcomeGift), t.testLogin),
     );
 
-    // Signed in: the main actions, then the numbers that matter (credits first), then what you share and rent.
     const tile = (id, icon, label, main) => {
       const value = h('div', { class: 'stat-tile-value', id });
       const el = h('div', { class: `stat-tile${main ? ' stat-tile-main' : ''}` },
         h('div', { class: 'stat-tile-label' }, FC.icon(icon, 14), h('span', { text: label })), value);
       return { el, value };
     };
-    // Trust Score and what you earned are in the wallet.
     t.tiles = {
       credits: tile('home-balance', 'coin', 'Credits', true),
       hours: tile('home-hours', 'clock', 'Bonus hours'),
+      earned: tile('home-earned', 'activity', 'Earned today'),
     };
     const walletBtn = ui.button('Open wallet', { kind: 'soft', size: 'sm', icon: 'wallet', id: 'home-wallet', onClick: () => FC.openWallet() });
-    const creditsCard = ui.card({ icon: 'coin', title: 'Your credits', extra: walletBtn });
-    creditsCard.body.append(h('div', { class: 'stat-tiles' }, ...Object.values(t.tiles).map((x) => x.el)));
+    t.walletNote = h('p', { class: 'home-wallet-note', hidden: true });
+    const wallet = h('section', { class: 'card home-wallet', aria: { label: 'Wallet' } },
+      h('div', { class: 'stat-tiles' }, ...Object.values(t.tiles).map((x) => x.el), walletBtn), t.walletNote);
 
-    // Bonus-hours requests waiting for my yes or no
+    // Whole-PC and Bonus-hours requests waiting for my yes or no
     t.requestList = h('div', { class: 'requests', id: 'home-requests' });
-    t.requestsCard = ui.card({ icon: 'inbox', title: 'Requests for you', id: 'home-requests-card',
-      sub: 'Someone wants to pay with Bonus hours. If you say yes, you get Trust Score.' });
+    t.requestsCard = ui.card({ icon: 'inbox', title: 'Rental requests', id: 'home-requests-card',
+      sub: 'Say yes to start a rental or no to release the space.' });
     t.requestsCard.body.append(t.requestList);
 
-    const shareCard = ui.card({ icon: 'activity', title: 'What you share' });
+    const shareCard = ui.card({ title: 'What you share' });
     t.rows = {
-      minipc: row('cpu', 'CPU and RAM', toSharePc, 'home-share-minipc'),
-      storage: row('storage', 'Storage', toSharePc, 'home-share-storage'),
-      gpu: row('gpu', 'Graphics card', toSharePc, 'home-share-gpu'),
+      minipc: row('minipc', 'cpu', 'CPU and RAM'),
+      storage: row('storage', 'storage', 'Storage'),
+      gpu: row('gpu', 'gpu', 'Graphics card'),
     };
     shareCard.body.classList.add('card-list');
     shareCard.body.append(t.rows.minipc.el, t.rows.storage.el, t.rows.gpu.el);
 
-    const rentCard = ui.card({ icon: 'box', title: 'What you rent' });
+    const rentCard = ui.card({ title: 'What you rent', className: 'home-rentals' });
     t.rentText = h('p', { class: 'card-text', id: 'home-rent-summary' });
-    const view = ui.button('View my stuff', { kind: 'soft', size: 'sm', icon: 'box', id: 'home-view-mystuff', onClick: () => FC.goTab('mystuff') });
-    rentCard.body.append(h('div', { class: 'split-row' }, t.rentText, view));
+    const view = ui.button('View my stuff', { kind: 'soft', size: 'sm', id: 'home-view-mystuff', onClick: () => FC.goTab('mystuff') });
+    rentCard.body.append(FC.icon('box', 32), t.rentText, view);
 
-    const rentBtn = ui.button('Find computer power', { kind: 'primary', icon: 'search', id: 'home-rent', onClick: () => FC.goRent('all') });
-    const shareBtn = ui.button('Share your PC', { kind: 'soft', icon: 'share', id: 'home-share', onClick: toSharePc });
+    t.quick = h('div', { class: 'quick-actions' },
+      action('home-rent', 'desktop', 'Rent a PC', 'Spend credits on a PC or parts', () => FC.goRent('all')),
+      action('home-share', 'share', 'Share your PC', 'Earn credits for spare power', toSharePc));
+    t.discord = action('home-discord', 'chat', 'Join our Discord', 'Chat, get help and hear the news', joinDiscord, 'FREE CREDIT GIVEAWAYS');
     t.signedIn = h('div', { class: 'home-grid', id: 'home-signed-in' },
-      h('div', { class: 'quick-actions' }, rentBtn, shareBtn),
-      t.requestsCard.el, creditsCard.el, shareCard.el, rentCard.el);
+      t.quick, t.requestsCard.el, wallet,
+      h('div', { class: 'home-activity' }, rentCard.el, shareCard.el));
 
     panel.append(t.welcome, t.signedIn);
   }
@@ -134,7 +160,8 @@
     }
     const what = KIND_NAME[x.kind] || 'your PC';
     setText(el.fcRefs.title, `${x.renter || 'Someone'} wants to use ${what}`);
-    setText(el.fcRefs.sub, [specLine(x), `Their Trust Score: ${num(x.renterTrust)}`, fmt.timeLeft(x.requestExpiresAt)]
+    const payment = x.payWith === 'cash_hours' ? 'Bonus hours: earn Trust Score instead of credits' : x.free ? 'Free' : 'Pays with credits';
+    setText(el.fcRefs.sub, [payment, specLine(x), `Their Trust Score: ${num(x.renterTrust)}`, fmt.timeLeft(x.requestExpiresAt)]
       .filter(Boolean).join(' · '));
   }
 
@@ -167,19 +194,35 @@
     const add = (n, one, many) => {
       if (n) parts.push(fmt.plural(n, one, many));
     };
-    add(count((r) => r.kind === 'minipc'), 'mini-PC', 'mini-PCs');
+    add(count((r) => r.kind === 'minipc'), 'PC', 'PCs');
     add(count((r) => r.kind === 'gpu'), 'GPU', 'GPUs');
-    add(count((r) => r.kind === 'storage'), 'storage copy', 'storage copies');
-    if (!parts.length) return asking ? `You asked ${fmt.plural(asking, 'host', 'hosts')} to say yes to Bonus hours.` : "You're not renting anything yet.";
+    add(count((r) => r.kind === 'storage' && r.use !== 'os'), 'storage copy', 'storage copies');
+    if (!parts.length) return asking ? `Waiting for ${fmt.plural(asking, 'host', 'hosts')} to approve your request${asking > 1 ? 's' : ''}.` : "You're not renting anything yet.";
     const list = parts.length > 1 ? `${parts.slice(0, -1).join(', ')} and ${parts[parts.length - 1]}` : parts[0];
     return `You rent ${list}.${asking ? ` Waiting for ${fmt.plural(asking, 'host', 'hosts')} to say yes.` : ''}`;
   }
 
   function update(s) {
     const u = s.user;
+    const name = String(u?.name || '').trim().split(/\s+/, 1)[0];
+    setText(t.heading, name ? `Hi, ${name}` : 'Home');
+    const count = s.hub.usersOnline;
+    const known = !!u && s.hub.connected && s.hub.status === 'ok' && Number.isSafeInteger(count) && count >= 0;
+    show(t.online, !!u);
+    setText(t.onlineCount, known ? count.toLocaleString('en-US') : 'Unavailable');
+    t.online.title = known ? 'Each account seen on a PC in the last 90 seconds counts once. View-only versions do not count.'
+      : s.hub.status === 'old' ? 'The online count needs a newer hub.'
+        : 'No recent online count is available from the hub.';
     show(t.welcome, !u);
     show(t.signedIn, !!u);
     show(t.testLogin, !u && s.hub.mode === 'local');
+    // It stands below the two big buttons, or below the sign-in card.
+    show(t.discord, !!inviteLink(s.discordInvite));
+    const place = u ? t.quick : t.welcome;
+    if (t.discordPlace !== place) {
+      t.discordPlace = place;
+      place.after(t.discord);
+    }
     if (!u) {
       t.saved.set(s.accounts);
       show(t.or, !t.saved.el.hidden);
@@ -188,6 +231,13 @@
     const x = t.tiles;
     setText(x.credits.value, fmt.credits(u.credits));
     setText(x.hours.value, String(Math.round(num(u.cashHours) * 100) / 100));
+    show(x.earned.el, s.sharing.earnedToday != null);
+    setText(x.earned.value, fmt.price(s.sharing.earnedToday));
+    const note = u.walletLeft === 0 ? 'Wallet limit reached. Open Wallet to change it.'
+      : ((u.lowCredits ? 'Low balance.' : '') + fmt.walletLeft(u)).trim();
+    setText(t.walletNote, note);
+    show(t.walletNote, !!note);
+    t.walletNote.classList.toggle('is-low', u.walletLeft === 0 || !!u.lowCredits);
     const requests = s.hosting.filter((x) => x.state === 'requested');
     FC.syncList(t.requestList, requests, (x) => x.id, createRequest, updateRequest);
     show(t.requestsCard.el, requests.length > 0);

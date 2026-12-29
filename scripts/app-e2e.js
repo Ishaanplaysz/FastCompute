@@ -3,11 +3,15 @@
 // clicking the actual UI like a person would. Saves screenshots of every step.
 //   node scripts/dev.mjs node scripts/app-e2e.js [--out <folder>] [--tor] [--relay <this PC's LAN IP>|auto] [--router-blocks]
 //     [--router-port] [--private-switch] [--no-gpu] [--gpu-curl]
+//   node scripts/dev.mjs node scripts/app-e2e.js --gpu-only [--out <folder>]
+// --gpu-only: disposable profiles and an in-memory loopback hub. Check Cancel and Continue, rent just the
+// graphics card, run two jobs and check their bill. No Windows setup, mini-PC or update checks.
 // --relay: Bob reaches Alice's mini-PC through the private relay (a local TURN server, node-turn, test-only: see
 // scripts/test-turn.js). The test starts the local hub itself and turns the relay on there (admin_set_relay).
 // The graphics card: Alice also shares her GPU, and Bob puts her mini-PC and her GPU in My cart and presses Assemble
 // (one computer). --gpu-curl: Bob also uses that GPU from inside the mini-PC (curl gpu.fastcompute.internal in his
 // terminal). --no-gpu: no GPU at all (Bob rents the mini-PC with Rent now, as before).
+const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -16,9 +20,12 @@ const { startTestRouter } = require('./test-router');
 const { readRoutes } = require('../engine/net/portmap');
 
 const ROOT = path.join(__dirname, '..');
-const DATA = path.join(process.env.LOCALAPPDATA, 'FastCompute');
+const GPU_ONLY = process.argv.includes('--gpu-only');
+const DEV = path.join(process.env.LOCALAPPDATA, 'FastCompute');
+const RUN = GPU_ONLY && path.join(os.tmpdir(), `fc-app-e2e-${require('node:crypto').randomUUID()}`);
+const DATA = RUN ? path.join(RUN, 'FastCompute') : DEV;
 const outArg = process.argv.indexOf('--out');
-const OUT = outArg > 0 ? process.argv[outArg + 1] : path.join(os.tmpdir(), 'fastcompute-app-e2e');
+const OUT = outArg > 0 ? process.argv[outArg + 1] : RUN ? path.join(RUN, 'shots') : path.join(os.tmpdir(), 'fastcompute-app-e2e');
 const TOR = process.argv.includes('--tor');
 const relayArg = process.argv.indexOf('--relay');
 const RELAY_IP = relayArg > 0 ? process.argv[relayArg + 1] : null;
@@ -37,7 +44,7 @@ const PRIVATE_SWITCH = process.argv.includes('--private-switch');
 const PRIVATE = TOR || !!RELAY_IP;
 const REAL_WAYS = TOR || ROUTER_BLOCKS || PRIVATE_SWITCH;
 const SLOW = REAL_WAYS; // Tor: slower set-up and typing
-const WAY = RELAY_IP ? 'relay' : REAL_WAYS ? 'tor' : 'direct';
+const WAY = GPU_ONLY ? 'tcp' : RELAY_IP ? 'relay' : REAL_WAYS ? 'tor' : 'direct';
 // Turned off during the run when Alice's app says this PC can't share its graphics card.
 let GPU = !process.argv.includes('--no-gpu');
 const GPU_CURL = process.argv.includes('--gpu-curl');
@@ -46,10 +53,11 @@ let testRouter = null; // --router-port
 const t0 = Date.now();
 const stamp = () => `${((Date.now() - t0) / 1000).toFixed(1)}s`;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-fs.mkdirSync(OUT, { recursive: true });
+if (!GPU_ONLY) fs.mkdirSync(OUT, { recursive: true });
 
-async function launch(profile) {
-  const exe = path.join(DATA, 'dev', 'node_modules', 'electron', 'dist', 'electron.exe');
+async function launch(profile, apps) {
+  const deps = process.env.FASTCOMPUTE_DEPS || path.join(DEV, 'dev', 'node_modules');
+  const exe = path.join(deps, 'electron', 'dist', 'electron.exe');
   const settings = path.join(DATA, 'profiles', profile, 'settings.json');
   let saved = {};
   try {
@@ -66,7 +74,19 @@ async function launch(profile) {
   // Test-only switches: keep painting windows that are covered by the other test window (screenshots).
   const args = [ROOT, `--profile=${profile}`, '--force-device-scale-factor=1',
     '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding', '--disable-features=CalculateNativeWinOcclusion'];
+  if (GPU_ONLY) {
+    delete env.FASTCOMPUTE_HUB; // "local" forces port 8787 instead of this run's private hub in config.json.
+    delete env.FASTCOMPUTE_OS_STORAGE;
+    Object.assign(env, {
+      LOCALAPPDATA: RUN, APPDATA: RUN, TEMP: RUN, TMP: RUN, FASTCOMPUTE_ROOT: DATA, NODE_PATH: deps,
+      FASTCOMPUTE_VENDOR: env.FASTCOMPUTE_VENDOR || path.join(DEV, 'vendor'), FASTCOMPUTE_PREPARE_IMAGES: '0',
+      FASTCOMPUTE_IMAGES: path.join(DATA, 'images'), FASTCOMPUTE_DOWNLOADS: path.join(DATA, 'downloads'),
+    });
+    args.push(`--user-data-dir=${path.join(DATA, 'electron', profile)}`, '--disable-background-networking',
+      '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost');
+  }
   const app = await electron.launch({ executablePath: exe, args, env, timeout: 90000 });
+  apps?.push(app);
   const page = await app.firstWindow();
   page.on('pageerror', (e) => console.log(`  [${profile}] pageerror: ${e.message}`));
   page.on('console', (m) => {
@@ -130,6 +150,11 @@ async function agreeHost(w) {
 
 async function signIn(w, name) {
   await waitFor(w, () => !document.body.classList.contains('is-loading'), null, 60000, 'the app to load');
+  if (GPU_ONLY) {
+    await waitFor(w, () => window.FC?.state?.hub?.connected, null, 30000, 'the local test hub');
+    const fresh = await w.page.evaluate(() => !FC.isMock && FC.state.hub.mode === 'local' && !FC.state.user && !FC.state.accounts.length);
+    assert.ok(fresh, 'the GPU test requires the real app and a fresh local profile');
+  }
   // A saved account signs in again by itself at start (the account row says "Switching…" until then).
   await waitFor(w, () => ['#credits-pill', '#btn-test-login'].some((sel) => {
     const el = document.querySelector(sel);
@@ -353,10 +378,17 @@ function routerPortCheck() {
   };
 }
 
+async function gpuOff(w, hub) {
+  const off = await w.page.evaluate(async () => document.getElementById('share-gpu-toggle').getAttribute('aria-checked') === 'false'
+    && FC.state.sharing.gpu.enabled === false && (await window.fc.call('app.getState')).sharing.gpu.enabled === false);
+  assert.ok(off, 'both the graphics card switch and the engine must be off');
+  assert.equal((await hub.db.query("select id from offers where kind = 'gpu' and active")).rows.length, 0, 'unexpected live GPU offer');
+}
+
 // Rent & Share > Share your PC > Graphics card: Alice turns it on (the host rules when asked) and waits until it is
 // ready. Returns the graphics card's name, or null (and says why) when the card says this PC can't share its GPU.
-async function shareGpu(w) {
-  console.log(`=== [${stamp()}] Alice also shares her graphics card (Share your PC > Graphics card)`);
+async function shareGpu(w, hub) {
+  console.log(`=== [${stamp()}] Alice shares her graphics card (Share your PC > Graphics card)`);
   const m = await waitValue(w, () => {
     const s = window.FC.state;
     return s && s.machine && s.machine.gpuSupported !== undefined ? { ok: s.machine.gpuSupported !== false, name: s.machine.gpuName || '' } : null;
@@ -373,10 +405,33 @@ async function shareGpu(w) {
     console.log(`  [${stamp()}] GPU sharing isn't available on this PC. The card says: "${card.no || card.name}"`);
     return null;
   }
+  if (GPU_ONLY) {
+    assert.equal(await w.page.locator('#share-gpu-time, #share-gpu-time-note').count(), 0);
+    assert.equal(await w.page.evaluate(() => 'gpuTimePct' in FC.state.sharing.gpu), false);
+  }
   await click(w, '#share-gpu-toggle');
+  if (GPU_ONLY) {
+    await w.page.locator('.dialog-backdrop:not(.leaving) .dialog-host #btn-host-cancel').waitFor();
+    await gpuOff(w, hub);
+    await shot(w, '01-gpu-host-rules');
+    await click(w, '.dialog-backdrop:not(.leaving) #btn-host-cancel');
+    await w.page.locator('#share-gpu-toggle:enabled[aria-checked="false"]').waitFor();
+    await gpuOff(w, hub);
+    console.log(`  [${stamp()}] Host rules Cancel: switch and engine off, no GPU offer`);
+    await click(w, '#share-gpu-toggle');
+  }
   // A share that is off needs the host rules first (the app asks every time; older engines may not ask).
   const asked = await waitValue(w, () => (document.querySelector('.dialog-backdrop:not(.leaving) .dialog-host #btn-host-agree') ? 'rules'
     : window.FC.state?.sharing?.gpu?.enabled ? 'on' : ''), null, 30000, 'the host rules, or GPU sharing to turn on');
+  if (GPU_ONLY) {
+    assert.equal(asked, 'rules', 'GPU sharing must wait for host consent');
+    const intro = await w.page.locator('#host-intro').innerText();
+    assert.match(intro, /short jobs.*extra priority.*keep using your PC.*slow down/);
+    assert.doesNotMatch(intro, /\d+\s*%/);
+    await gpuOff(w, hub);
+    console.log(`  [${stamp()}] Before Agree: ${intro} Sharing is still off.`);
+    await shot(w, '02a-gpu-host-consent');
+  }
   if (asked === 'rules') await agreeHost(w);
   const ready = await waitValue(w, () => {
     const g = window.FC.state?.sharing?.gpu;
@@ -395,8 +450,26 @@ async function shareGpu(w) {
   return m.name || card.name;
 }
 
+async function findGpuOffer(w, alias) {
+  await click(w, '#rent-cat-gpu');
+  const gpuOffer = w.page.locator('#rent-results .offer[data-kind="gpu"]:not(.is-offline)')
+    .filter({ has: w.page.locator('.market-host', { hasText: `Host #${alias}` }) });
+  for (let i = 0; i < 20 && !(await gpuOffer.count()); i++) {
+    await sleep(3000);
+    await click(w, '#rent-refresh').catch(() => {});
+  }
+  if (!(await gpuOffer.count())) {
+    await shot(w, 'FAIL-bob');
+    throw new Error(`Alice's graphics card (Host #${alias}) is not on Bob's Rent page (GPU)`);
+  }
+  const row = await gpuOffer.first().evaluate((el) => ['.market-spec', '.market-price'].map((s) => (el.querySelector(s)?.textContent || '').trim()).join(', '));
+  console.log(`  [${stamp()}] Bob's Rent page (GPU): ${row}`);
+  await shot(w, '03e-bob-market-gpu');
+  return gpuOffer.first();
+}
+
 // Bob builds ONE computer in My cart: Alice's mini-PC (1 core, 1 GB, 10 GB, the same as the Rent window) and her
-// graphics card, then Assemble: "Your computer is a bit small" (Build it anyway), Pick a system (Terminal), the rules.
+// remote GPU, then Assemble: choose short jobs, Build it anyway, Pick a system (Terminal), skip the reason, the rules.
 async function buildComputer(w, pcOffer, alias) {
   const pcId = await pcOffer.first().getAttribute('data-offer');
   await pcOffer.first().locator('[data-act="add"]').click({ timeout: 20000 });
@@ -415,22 +488,9 @@ async function buildComputer(w, pcOffer, alias) {
   await waitFor(w, (id) => window.FC.cartOf(window.FC.state).items.some((it) => it.kind === 'pc' && it.offerId === id), pcId, 30000, 'the PC in the cart');
   console.log(`  [${stamp()}] Add to cart: Alice's PC (${est.trim()})`);
 
-  await click(w, '#rent-cat-gpu');
-  const gpuOffer = w.page.locator('#rent-results .offer[data-kind="gpu"]:not(.is-offline)')
-    .filter({ has: w.page.locator('.market-host', { hasText: `Host #${alias}` }) });
-  for (let i = 0; i < 20 && !(await gpuOffer.count()); i++) {
-    await sleep(3000);
-    await click(w, '#rent-refresh').catch(() => {});
-  }
-  if (!(await gpuOffer.count())) {
-    await shot(w, 'FAIL-bob');
-    throw new Error(`Alice's graphics card (Host #${alias}) is not on Bob's Rent page (GPU)`);
-  }
-  const gpuId = await gpuOffer.first().getAttribute('data-offer');
-  const row = await gpuOffer.first().evaluate((el) => ['.market-spec', '.market-price'].map((s) => (el.querySelector(s)?.textContent || '').trim()).join(', '));
-  console.log(`  [${stamp()}] Bob's Rent page (GPU): ${row}`);
-  await shot(w, '03e-bob-market-gpu');
-  await gpuOffer.first().locator('[data-act="add"]').click({ timeout: 20000 });
+  const gpuOffer = await findGpuOffer(w, alias);
+  const gpuId = await gpuOffer.getAttribute('data-offer');
+  await gpuOffer.locator('[data-act="add"]').click({ timeout: 20000 });
   await waitFor(w, (id) => window.FC.cartOf(window.FC.state).items.some((it) => it.kind === 'gpu' && it.offerId === id), gpuId, 30000, 'the graphics card in the cart');
 
   await click(w, '#tab-cart');
@@ -444,6 +504,7 @@ async function buildComputer(w, pcOffer, alias) {
   if (cart.n !== 2) throw new Error(`My cart should hold just the PC and the graphics card, not ${cart.n} parts`);
   await shot(w, '03f-bob-cart');
   await click(w, '#cart-assemble');
+  await click(w, '#assemble-gpu-jobs');
   const first = await waitValue(w, () => (document.querySelector('.dialog-backdrop:not(.leaving) #assemble-anyway') ? 'small'
     : document.querySelector('.dialog-cart-system #assemble-build') ? 'pick' : ''), null, 30000, 'Assemble to answer');
   if (first === 'small') {
@@ -455,6 +516,8 @@ async function buildComputer(w, pcOffer, alias) {
   if ((await w.page.getAttribute('#sys-terminal', 'aria-checked')) !== 'true') await click(w, '#sys-terminal');
   await shot(w, '03g-bob-pick-system');
   await click(w, '#assemble-build');
+  await click(w, '#reason-skip');
+  assert.match(await w.page.locator('#checkout-summary').innerText(), /short remote jobs only/);
   await shot(w, '03h-bob-rules');
   await agreeRules(w);
   return gpuId;
@@ -548,7 +611,124 @@ async function gpuCurl(w, gpuName) {
   await shot(w, '07b-bob-gpu-curl');
 }
 
+async function stopSharingGpu(alice) {
+  await waitFor(alice, () => !(window.FC.state?.hosting || []).some((x) => x.kind === 'gpu' && !['ended', 'denied', 'requested'].includes(x.state)), null, 90000, 'Bob to be gone from Alice\'s graphics card');
+  await click(alice, '#share-gpu-toggle');
+  await waitFor(alice, () => window.FC.state?.sharing?.gpu?.enabled === false
+    && document.getElementById('share-gpu-busy')?.textContent === 'Sharing is off.', null, 30000, 'GPU sharing to be off');
+  if (await alice.page.locator('#stop-notice-60').count()) throw new Error('no one uses the graphics card: it should not ask when to stop');
+  console.log(`  [${stamp()}] Alice's graphics card: ${await alice.page.locator('#share-gpu-busy').innerText()}`);
+  await shot(alice, '09b-alice-gpu-off');
+}
+
+async function gpuOnly() {
+  if (!GPU || GPU_CURL || REAL_WAYS || ROUTER_PORT || relayArg > 0) throw new Error('Use --gpu-only by itself or with --out');
+  const { startHub } = require('../hub-local/server');
+  const apps = [];
+  let hub;
+  fs.mkdirSync(RUN);
+  try {
+    fs.mkdirSync(DATA);
+    fs.mkdirSync(OUT, { recursive: true });
+    hub = await startHub({ host: '127.0.0.1', port: 0, dataDir: null });
+    assert.match(hub.url, /^ws:\/\/127\.0\.0\.1:\d+$/);
+    fs.writeFileSync(path.join(DATA, 'config.json'), JSON.stringify({
+      hub: { mode: 'local', url: hub.url, autoStart: false }, transport: 'tcp', loopbackOnly: true, updates: false, hotfix: false,
+    }), { flag: 'wx' });
+    console.log(`=== FastCompute app e2e (GPU only, disposable profiles, local hub ${hub.url})`);
+    const checkTunnels = tunnelCheck();
+    const alice = await launch('test-alice', apps);
+    await signIn(alice, 'Alice');
+    await rentView(alice, 'share-pc');
+    const name = await shareGpu(alice, hub);
+    assert.ok(name, 'no shareable GPU for --gpu-only');
+    const price = await alice.page.evaluate(() => FC.state.sharing.gpu.prices.gpuMinute);
+    assert.ok(Number.isFinite(price) && price > 0, 'expected a metered GPU offer');
+    const alias = await alice.page.evaluate(() => FC.state.user.alias);
+    const address = await waitHubAddress(hub, 'alice@local.test', (a) => !!a.tcp, 30000, 'a loopback GPU host');
+    assert.deepEqual(Object.keys(address), ['tcp']);
+    assert.match(address.tcp, /^127\.0\.0\.1:\d+$/);
+
+    const bob = await launch('test-bob', apps);
+    await signIn(bob, 'Bob');
+    await rentView(bob, 'market');
+    const offer = await findGpuOffer(bob, alias);
+    const retired = /\d+\s*%\s*job time|breaks between jobs/i;
+    const listed = await offer.locator('.market-spec').innerText();
+    assert.ok(listed.includes(name));
+    assert.doesNotMatch(listed, retired);
+    await offer.locator('[data-act="rent"]').click();
+    const checkout = bob.page.locator('.dialog-backdrop:not(.leaving) .dialog-rent');
+    assert.equal(await checkout.locator('.dialog-text').first().innerText(), name);
+    const terms = await checkout.innerText();
+    assert.match(terms, /remote jobs only/);
+    assert.match(terms, /credits per GPU-minute/);
+    assert.doesNotMatch(terms, retired);
+    await shot(bob, '04-bob-gpu-quote');
+    await click(bob, '#rent-confirm');
+    const rental = await waitValue(bob, () => {
+      const r = FC.state.rentals.find((x) => x.kind === 'gpu' && x.state === 'active' && x.gpuDemo);
+      return r && { id: r.id, name: r.gpuName, host: r.host, price: r.gpuDemo.price, paced: 'gpuTimePct' in r };
+    }, null, 60000, 'Bob to rent the graphics card');
+    assert.equal(rental.host, `Host #${alias}`);
+    assert.equal(rental.name, name);
+    assert.equal(rental.price, price);
+    assert.equal(rental.paced, false);
+    const row = `#mystuff-rentals > .rental[data-key="${rental.id}"]`;
+    const spec = bob.page.locator(`${row}[data-state="active"] .rental-spec`);
+    await spec.waitFor({ state: 'visible' });
+    assert.equal(await spec.innerText(), name);
+    console.log(`  [${stamp()}] Bob rented ${name} at ${price} credits per GPU-minute without a job-time setting`);
+    await waitFor(alice, (id) => FC.state.hosting.some((x) => x.kind === 'gpu' && x.id === id), rental.id, 30000, 'Alice to see the GPU rental');
+    await click(bob, '#gpu-demo-speed');
+    const speed = bob.page.locator('#gpu-result:is([data-mode="text"],[data-mode="error"])');
+    await speed.waitFor({ timeout: 60000 });
+    assert.match(await speed.innerText(), /billion math steps per second/);
+    await click(bob, '#gpu-demo-fractal');
+    const result = bob.page.locator('#gpu-result:is([data-mode="image"],[data-mode="error"])');
+    await result.waitFor({ timeout: 60000 });
+    const image = result.locator('img');
+    assert.equal(await image.count(), 1, await result.innerText());
+    const size = await image.evaluate(async (img) => { await img.decode(); return [img.naturalWidth, img.naturalHeight]; });
+    assert.ok(size[0] > 0 && size[0] === size[1], 'expected a decoded square fractal');
+    console.log(`  [${stamp()}] Bob: ${size.join('x')} on ${rental.host}, ${await bob.page.locator('#gpu-cost').innerText()}`);
+    await shot(bob, '07-bob-gpu-fractal');
+    checkTunnels();
+
+    await click(alice, '#share-gpu-toggle');
+    assert.match(await alice.page.locator('.dialog-stop-notice').innerText(), /Running GPU jobs stop when sharing ends/);
+    await click(alice, '#stop-notice-cancel');
+    await alice.page.locator('#share-gpu-toggle:enabled[aria-checked="true"]').waitFor();
+    await click(bob, `${row}[data-state="active"] [data-act="stop"]`);
+    assert.equal(await bob.page.locator('#btn-confirm-yes').innerText(), 'Stop GPU');
+    await click(bob, '#btn-confirm-yes');
+    await waitFor(bob, (id) => FC.state.rentals.some((r) => r.id === id && r.state === 'ended' && !r.gpuDemo),
+      rental.id, 30000, 'Bob to stop the GPU rental');
+    await bob.page.locator(`${row}[data-state="ended"]`).waitFor();
+    assert.equal(await bob.page.locator('#gpu-demo-fractal').isVisible(), false);
+    console.log(`  [${stamp()}] Alice cancelled the stop notice, Bob confirmed Stop GPU: rental ended, demo hidden`);
+    await stopSharingGpu(alice);
+    await gpuOff(alice, hub);
+    const { rows: [bill] } = await hub.db.query(`select state, gpu_renter_s, gpu_billed_s, charged_micro,
+      (select sum(floor((usage ->> 'gpu_s')::numeric * (prices ->> 'gpu_min')::numeric / 60))
+       from usage_reports where rental_id = rentals.id) as measured from rentals where id = $1`, [rental.id]);
+    assert.equal(bill.state, 'ended');
+    assert.ok(Number(bill.gpu_renter_s) > 0 && Number(bill.gpu_billed_s) > 0 && Number(bill.charged_micro) > 0);
+    assert.equal(Number(bill.charged_micro), Number(bill.measured), 'bill only the reported GPU work at the booked rate');
+    console.log(`  [${stamp()}] Settled ${bill.gpu_billed_s} GPU-seconds for ${bill.charged_micro} microcredits`);
+  } finally {
+    try {
+      await Promise.all(apps.map((app) => app.close()));
+    } finally {
+      await hub?.close();
+      fs.rmSync(RUN, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+    }
+  }
+  console.log(`=== [${stamp()}] PASS: GPU consent, two local WebGPU jobs, metered bill, rental ended and sharing off`);
+}
+
 (async () => {
+  if (GPU_ONLY) return gpuOnly();
   if (GPU_CURL && !GPU) throw new Error('--gpu-curl needs the GPU parts: leave out --no-gpu');
   const gpuWords = GPU ? `; GPU: shared and rented with the mini-PC in My cart${GPU_CURL ? ', curl from the mini-PC' : ''}` : '; no GPU';
   const mode = TOR ? 'private mode / Tor' : RELAY_IP ? 'private mode + the private relay'
@@ -658,6 +838,7 @@ async function gpuCurl(w, gpuName) {
         el.dispatchEvent(new Event('change', { bubbles: true }));
       }, [sel, v]);
     }
+    await click(bob, 'label[for="rent-os-terminal"]');
     await click(bob, '#rent-confirm');
     await shot(bob, '03c-bob-rules');
     await agreeRules(bob);
@@ -757,14 +938,7 @@ async function gpuCurl(w, gpuName) {
   await waitFor(alice, () => window.FC.state?.sharing?.minipc?.acceptCashHours === false, null, 30000, 'Bonus hours to be off');
   await sleep(2000);
   await shot(alice, '09-alice-stopped-sharing');
-  if (GPU) {
-    await waitFor(alice, () => !(window.FC.state?.hosting || []).some((x) => x.kind === 'gpu' && !['ended', 'denied', 'requested'].includes(x.state)), null, 90000, 'Bob to be gone from Alice\'s graphics card');
-    await click(alice, '#share-gpu-toggle');
-    await waitFor(alice, () => window.FC.state?.sharing?.gpu?.enabled === false, null, 30000, 'GPU sharing to be off');
-    if (await alice.page.locator('#stop-notice-60').count()) throw new Error('no one uses the graphics card: it should not ask when to stop');
-    console.log(`  [${stamp()}] Alice's graphics card: ${await alice.page.locator('#share-gpu-busy').innerText()}`);
-    await shot(alice, '09b-alice-gpu-off');
-  }
+  if (GPU) await stopSharingGpu(alice);
 
   console.log(`=== [${stamp()}] Bob's wallet: credits, Bonus hours and history`);
   await click(bob, '#btn-wallet');

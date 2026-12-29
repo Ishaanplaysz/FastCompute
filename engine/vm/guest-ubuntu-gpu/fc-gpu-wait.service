@@ -1,0 +1,10 @@
+[Unit]
+Description=Give the graphics card a moment before the desktop starts
+ConditionKernelCommandLine=fchv=1
+ConditionKernelCommandLine=fcgpu=1
+After=fc-gpu-mount.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/fc-gpu-mount --wait 20
+TimeoutStartSec=30

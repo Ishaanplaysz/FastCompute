@@ -3,11 +3,14 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const net = require('node:net');
+const { performance } = require('node:perf_hooks');
+const { duplexPair } = require('node:stream');
 const { secureConnect, secureAccept, sendStatus, readStatus } = require('../engine/net/secure-channel');
 const { newDeviceKey } = require('../engine/identity');
 const { GpuHost } = require('../engine/gpu/host-gpu');
 const { GpuClient } = require('../engine/gpu/client');
 const { JOB_LIMITS, GPU_STOPPED, checkJob } = require('../engine/gpu/protocol');
+const { sampleScene } = require('../engine/gpu/blender');
 
 const PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -66,7 +69,7 @@ async function startHost(onTunnel) {
 
 function fakeBridge(handler) {
   const jobs = [];
-  return { jobs, gpuRun: async (job) => { jobs.push(job); return handler(job); } };
+  return { jobs, gpuRun: async (job, ...route) => { jobs.push(job); return handler(job, ...route); } };
 }
 
 async function hostWith(bridge, options = {}) {
@@ -74,12 +77,97 @@ async function hostWith(bridge, options = {}) {
   const gpu = new GpuHost({ bridge, log: (m) => logs.push(m), ...options });
   const busy = [];
   gpu.on('busy', (b) => busy.push(b));
-  const { openTunnel, purposes } = await startHost((stream, purpose) => gpu.handle(stream, { rentalId: purpose.rental, renterId: options.renterOf?.(purpose.rental) }));
+  const { openTunnel, purposes } = await startHost((stream, purpose) => gpu.handle(stream, {
+    rentalId: purpose.rental, renterId: options.renterOf?.(purpose.rental), canRender: options.canRender,
+    unit: options.unitOf?.(purpose.rental), canRun: options.canRun,
+  }));
   const clientLogs = [];
   return { gpu, busy, purposes, logs, clientLogs, client: new GpuClient({ openTunnel, log: (m) => clientLogs.push(m) }), openTunnel };
 }
 
 const rental = { rental_id: 'r-1', epoch: 2 };
+const EXTRA = 'a0123456789abcdef';
+
+test('a Blender tunnel sends only a checked mesh to the opted-in backend and bills a valid 512px result', async () => {
+  const image = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAgAAAAIAAQAAAADcA+lXAAAANklEQVR4nO3BAQEAAACCIP+vbkhAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB8G4IAAAHSeInwAAAAAElFTkSuQmCC';
+  const device = { backend: 'CUDA', id: 'simulated-card', name: 'Local GPU' };
+  let allowed = true, output = image;
+  const calls = [];
+  const { gpu, client, purposes } = await hostWith(null, {
+    unitOf: (id) => id === 'r-2' ? EXTRA : '',
+    canRender: () => allowed,
+    render: async (scene, selected) => {
+      calls.push(selected);
+      assert.deepEqual(scene, sampleScene());
+      await sleep(25);
+      return { device, image: output, text: 'local details', gpuSeconds: 0.01 };
+    },
+  });
+  const run = (scene = sampleScene()) => client.runBlender({ ...rental, blender: 'CUDA' }, 'CUDA', scene);
+  await assert.rejects(run(), /not sharing/);
+  await assert.rejects(gpu.enableBlender('ONEAPI'), /did not confirm/);
+  await gpu.enableBlender('CUDA');
+  assert.equal(gpu.secondsFor('r-1'), 0, 'the local probe is free');
+  await assert.rejects(client.runBlender({ ...rental, rental_id: 'r-2', blender: 'CUDA' }, 'CUDA', sampleScene()), /not sharing/);
+  const bad = sampleScene();
+  bad.writeFloatLE(Infinity, 8);
+  const before = purposes.length;
+  await assert.rejects(run(bad), /invalid positions/);
+  await assert.rejects(run(Buffer.alloc(4 + 8193 * 48)), /triangles/);
+  assert.equal(purposes.length, before);
+  allowed = false;
+  await assert.rejects(run(), /not sharing/);
+  allowed = true;
+  output = PNG;
+  await assert.rejects(run(), /bad Blender picture|could not finish/);
+  assert.equal(gpu.secondsFor('r-1'), 0);
+  output = image;
+  assert.deepEqual(await run(), { image, gpuSeconds: 0.01, text: 'Blender Cycles (CUDA)' });
+  assert.equal(gpu.secondsFor('r-1'), 0.01);
+  assert.deepEqual(calls, [{ backend: 'ONEAPI' }, { backend: 'CUDA' }, device, device]);
+  gpu.disableBlender();
+  await assert.rejects(run(), /not sharing/);
+});
+
+test('a cancelled Blender tunnel stops the host worker and releases the GPU without charging', { timeout: 5000 }, async () => {
+  const started = Promise.withResolvers(), stopped = Promise.withResolvers();
+  const { gpu, client } = await hostWith(null, {
+    canRender: () => true,
+    render: async (_scene, selected, signal) => {
+      if (!selected.id) return { device: { backend: 'ONEAPI', id: 'simulated-card' } };
+      started.resolve();
+      await new Promise((resolve) => signal.addEventListener('abort', resolve, { once: true }));
+      stopped.resolve();
+      throw new Error('cancelled');
+    },
+  });
+  await gpu.enableBlender('ONEAPI');
+  const controller = new AbortController();
+  const render = client.runBlender({ ...rental, blender: 'ONEAPI' }, 'ONEAPI', sampleScene(), controller.signal);
+  await started.promise;
+  assert.equal(gpu.busy, true);
+  controller.abort();
+  await assert.rejects(render, /preview stopped/);
+  await stopped.promise;
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(gpu.busy, false);
+  assert.equal(gpu.secondsFor('r-1'), 0);
+  assert.equal(gpu.running.size, 0);
+});
+
+test('Blender cancels while connecting and closes a late tunnel without sending the mesh', { timeout: 3000 }, async () => {
+  const opening = Promise.withResolvers();
+  const client = new GpuClient({ openTunnel: () => opening.promise });
+  const controller = new AbortController();
+  const pending = client.runBlender({ ...rental, blender: 'CUDA' }, 'CUDA', sampleScene(), controller.signal);
+  controller.abort();
+  await assert.rejects(pending, /preview stopped/);
+  const late = new net.Socket();
+  opening.resolve(late);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(late.destroyed, true);
+  assert.equal(late.bytesWritten, 0);
+});
 
 test('a renter runs both demos on a host and the GPU time is billed', async () => {
   const bridge = fakeBridge(async (job) => {
@@ -122,6 +210,7 @@ test('the host refuses bad requests without touching the GPU', async () => {
   };
   assert.equal((await ask('{"v":1,"demo":"bitcoin-miner"}\n')).error, 'Unknown GPU job.');
   assert.equal((await ask('{"v":1,"demo":"fractal","size":100000}\n')).error, 'Bad GPU request.');
+  assert.equal((await ask(`{"v":1,"demo":"speedtest","unit":"${EXTRA}"}\n`)).error, 'Bad GPU request.');
   assert.equal((await ask('{"v":7,"demo":"fractal"}\n')).ok, false);
   assert.equal((await ask(`${'x'.repeat(5000)}\n`)).error, 'message too large');
   await assert.rejects(client.run(rental, 'rm -rf'), /Unknown GPU job/);
@@ -153,6 +242,48 @@ test('one job at a time per rental', async () => {
   release();
   assert.equal((await first).text, 'fast');
   assert.equal(bridge.jobs.length, 1);
+});
+
+test('consecutive GPU jobs start without artificial breaks and bill only their own work', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  t.mock.method(performance, 'now', () => Date.now());
+  const starts = [];
+  const bridge = fakeBridge(() => {
+    starts.push(Date.now());
+    t.mock.timers.tick(120);
+    return { text: 'done', gpuSeconds: starts.length === 1 ? 0.04 : 10 };
+  });
+  const gpu = new GpuHost({ bridge, getTimePct: () => 50 }); // Even a legacy caller cannot add a delay.
+  await gpu.execute('first', 'speedtest');
+  await gpu.execute('first', 'speedtest');
+  await gpu.execute('second', 'speedtest');
+  assert.deepEqual(starts, [0, 120, 240]);
+  assert.equal(gpu.secondsFor('first'), 0.16);
+  assert.equal(gpu.secondsFor('second'), 0.12);
+  gpu.forget('first');
+  assert.equal(gpu.secondsFor('first'), 0);
+  assert.equal(gpu.busy, false);
+});
+
+test('a failed dispatch frees the card immediately without admitting cancelled work', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  t.mock.method(performance, 'now', () => Date.now());
+  const bridge = fakeBridge(() => {
+    t.mock.timers.tick(6000);
+    if (bridge.jobs.length === 1) throw new Error('job failed');
+    return { text: 'done', gpuSeconds: 2 };
+  });
+  const gpu = new GpuHost({ bridge });
+  await assert.rejects(gpu.execute('first', 'speedtest', EXTRA), /job failed/);
+  await assert.rejects(gpu.execute('cancelled', 'speedtest', EXTRA, () => false), /no longer sharing/);
+  assert.equal((await gpu.execute('next', 'speedtest', EXTRA)).text, 'done');
+  assert.equal(Date.now(), 12000);
+  assert.equal(bridge.jobs.length, 2);
+  assert.equal(gpu.secondsFor('first'), 0);
+  assert.equal(gpu.secondsFor('cancelled'), 0);
+  assert.equal(gpu.secondsFor('next'), 2);
+  assert.equal(gpu.running.size, 0);
+  assert.equal(gpu.busy, false);
 });
 
 test('the renter rejects a bad answer from a host', async () => {
@@ -203,6 +334,101 @@ function addOne(job) {
   });
   return { outputs, text: `Ran your program ${job.passes} times`, gpuSeconds: 0.02 };
 }
+
+test('the host routes demos and programs to its selected card without changing default bridge calls', async () => {
+  const routes = [];
+  const bridge = fakeBridge((job, ...route) => {
+    routes.push(route);
+    return job.demo ? { text: 'demo', gpuSeconds: 0.01 } : addOne(job);
+  });
+  const { client, gpu } = await hostWith(bridge, { unitOf: (id) => id === 'r-1' ? EXTRA : '' });
+  for (const card of [rental, { ...rental, rental_id: 'r-2' }]) {
+    assert.equal((await client.run(card, 'speedtest')).text, 'demo');
+    const result = await client.runJob(card, { code: WGSL, workgroups: [1], buffers: [{ size: 4 }] });
+    assert.equal(result.outputs[0].readUInt32LE(0), 1);
+    assert.ok(gpu.secondsFor(card.rental_id) > 0);
+  }
+  assert.deepEqual(routes, [[EXTRA], [EXTRA], [], []]);
+  assert.deepEqual(bridge.jobs.slice(0, 2), bridge.jobs.slice(2));
+});
+
+test('a disabled or malformed card never falls back, and jobs cancelled during work are not billed', async () => {
+  let enabled = false, unit = EXTRA;
+  const bridge = fakeBridge((job) => {
+    enabled = false;
+    return job.demo ? { text: 'late result', gpuSeconds: 1 } : addOne(job);
+  });
+  const { client, gpu } = await hostWith(bridge, { unitOf: () => unit, canRun: () => enabled });
+  const demo = () => client.run(rental, 'speedtest');
+  const program = () => client.runJob(rental, { code: WGSL, workgroups: [1], buffers: [{ size: 4 }] });
+  await assert.rejects(demo(), /no longer sharing/);
+  await assert.rejects(program(), /no longer sharing/);
+  enabled = true;
+  for (const bad of [null, [EXTRA], 'a123', EXTRA.toUpperCase()]) {
+    unit = bad;
+    await assert.rejects(demo(), /no longer sharing/);
+  }
+  assert.equal(bridge.jobs.length, 0);
+  unit = EXTRA;
+  for (const run of [demo, program]) {
+    enabled = true;
+    await assert.rejects(run(), /no longer sharing/);
+    assert.equal(gpu.secondsFor('r-1'), 0);
+    assert.equal(gpu.busy, false);
+    assert.equal(gpu.running.size, 0);
+  }
+  assert.equal(bridge.jobs.length, 2);
+});
+
+test('distinct cards run together, but a second rental on a busy card must retry', { timeout: 5000 }, async () => {
+  const started = Promise.withResolvers(), release = Promise.withResolvers();
+  const bridge = fakeBridge(async (job) => {
+    if (!job.demo) return addOne(job);
+    started.resolve();
+    await release.promise;
+    return { text: 'done', gpuSeconds: 0.01 };
+  });
+  const { client, busy } = await hostWith(bridge, { unitOf: (id) => id === 'r-3' ? 'afedcba9876543210' : EXTRA });
+  const run = (id) => client.runJob({ ...rental, rental_id: id }, { code: WGSL, workgroups: [1], buffers: [{ size: 4 }] });
+  const first = client.run(rental, 'speedtest');
+  await started.promise;
+  try {
+    await assert.rejects(run('r-2'), { retry: true });
+    assert.equal((await run('r-3')).outputs[0].readUInt32LE(0), 1);
+    assert.deepEqual(busy, [true]);
+  } finally {
+    release.resolve();
+    await first;
+  }
+  assert.deepEqual(busy, [true, false]);
+  assert.equal((await run('r-2')).outputs[0].readUInt32LE(0), 1);
+});
+
+test('uploads share one host limit and recheck the rental before dispatch', { timeout: 5000 }, async () => {
+  const bridge = fakeBridge(addOne);
+  const gpu = new GpuHost({ bridge });
+  let live = true;
+  const upload = (rentalId, unit) => {
+    const [host, peer] = duplexPair().map(track);
+    const done = gpu.handle(host, { rentalId, unit, canRun: () => live });
+    const head = { v: 1, job: 'custom', codeBytes: Buffer.byteLength(WGSL), workgroups: [1], passes: 1,
+      buffers: [{ size: 4, data: false, read: true }] };
+    peer.write(`${JSON.stringify(head)}\n`);
+    return { peer, reply: done.then(() => JSON.parse(peer.read().toString())) };
+  };
+  const pending = [upload('r-1', EXTRA), upload('r-2', 'afedcba9876543210'), upload('r-3', '')];
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(gpu.uploads, 3);
+  assert.equal((await upload('r-4', 'a1111111111111111').reply).retry, true);
+  live = false;
+  for (const { peer, reply } of pending) {
+    peer.write(WGSL);
+    assert.match((await reply).error, /no longer sharing/);
+  }
+  assert.equal(bridge.jobs.length, 0);
+  assert.equal(gpu.uploads, 0);
+  assert.equal(gpu.running.size, 0);
+});
 
 test('a renter runs a custom GPU program: the bytes go both ways and the GPU time is billed', async () => {
   const bridge = fakeBridge(async (job) => {
@@ -322,6 +548,7 @@ test('the host checks a custom job header before it reads or makes room for the 
   assert.match((await ask({ workgroups: [1, 1, 70000] })).error, /workgroups must be/);
   assert.match((await ask({ passes: 5000 })).error, /passes must be/);
   assert.equal((await ask({ secret: 1 })).error, 'Bad GPU request.');
+  assert.equal((await ask({ unit: EXTRA })).error, 'Bad GPU request.');
   assert.equal((await ask({ buffers: [{ size: 4, data: true, read: true, more: 1 }] })).error, 'Bad GPU request.');
   assert.equal((await ask({ buffers: [{ size: 4, data: 1, read: true }] })).error, 'Bad GPU request.');
   assert.equal((await ask({ job: 'bitcoin-miner' })).error, 'Unknown GPU job.');
@@ -373,7 +600,9 @@ test('the 30-minute lock follows the renter: a new rental does not start it over
     throw new Error(GPU_STOPPED);
   });
   const renters = { 'r-1': 'mia-key', 'r-3': 'mia-key', 'r-2': 'ben-key' };
-  const { gpu, client } = await hostWith(bridge, { now: () => now, renterOf: (id) => renters[id] });
+  const { gpu, client } = await hostWith(bridge, {
+    now: () => now, renterOf: (id) => renters[id], unitOf: (id) => id === 'r-3' ? EXTRA : '',
+  });
   const job = { code: WGSL, workgroups: [1], buffers: [{ size: 4 }] };
   await assert.rejects(client.runJob(rental, job), (e) => e.message === GPU_STOPPED);
   await assert.rejects(client.runJob(rental, job), (e) => e.message === GPU_STOPPED);
@@ -446,7 +675,13 @@ test('the renter checks custom job answers', async () => {
   const short = await answer(`${JSON.stringify({ ok: true, result: { text: 'hi', gpuSeconds: 0.1, outputs: [4] } })}\nab`);
   await assert.rejects(new GpuClient({ openTunnel: short.openTunnel }).runJob(rental, job), /hung up/);
   const busy = await answer(`${JSON.stringify({ ok: false, error: 'This GPU is busy. Try again in a moment.', retry: true })}\n`);
-  await assert.rejects(new GpuClient({ openTunnel: busy.openTunnel }).runJob(rental, job), (e) => /busy/.test(e.message) && e.retry === true);
+  await assert.rejects(new GpuClient({ openTunnel: busy.openTunnel }).runJob(rental, job),
+    { message: 'This GPU is busy. Try again in a moment.', retry: true });
+  const detail = await answer(`${JSON.stringify({ ok: false, error: 'WGSL line 7:\nmissing value\u202e https://host.example/info', retry: true })}\n`);
+  const client = new GpuClient({ openTunnel: detail.openTunnel });
+  for (const run of [() => client.runJob(rental, job), () => client.run(rental, 'fractal')]) {
+    await assert.rejects(run(), { message: 'The GPU host says: WGSL line 7: missing value [link removed]', retry: true });
+  }
   const silent = await startHost((stream) => stream.on('error', () => {}));
   await assert.rejects(new GpuClient({ openTunnel: silent.openTunnel, timeoutMs: 300 }).runJob(rental, job), /did not answer/);
 });

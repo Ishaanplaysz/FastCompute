@@ -20,16 +20,19 @@ A small phone companion for FastCompute (testing build). It shows, in simple wor
   wait), and your free **Bonus hours** with a meter ("120 of 500 credits to your next free Bonus hour") and
   one line: "Every 500 credits you earn by sharing = 1 free Bonus hour." One small line at the bottom says
   what hosts get when someone rents.
-- **Me**: your Google picture, name, e-mail, credits and Bonus hours, your Trust Score (overall and per
-  kind) and why it changed lately ("Stopped sharing with short notice"), what you rent now (and requests
-  waiting for a host's yes; when a host gave notice: "Host #A7F3 is leaving at 14:30. Your PC will move to
-  another host by itself."), what you share and who uses it now, and **Accounts**: every Google account
-  saved on this phone. Tap one to switch, **Add another account**, **Remove** one, or **Sign out** (it asks
-  first: "Sign out of <name>?").
+- **Me**: your Google picture, name (with a **MOD** badge for moderators and the owner), e-mail, credits and Bonus
+  hours, your Trust Score (overall and per kind) and why it changed lately ("Stopped sharing with short notice"), what
+  you rent now (and requests waiting for a host's yes; when a host gave notice: "Host #A7F3 is leaving at 2:30 PM.
+  Your PC moves to another host by itself if one is free. Then that PC's own price counts."; when the next PC costs
+  more: "Say yes or no in the Windows app. You pay nothing until you say yes."), what you share and who uses it now,
+  **Join our Discord** (the hub's `discord_invite`, or the usual invite) and **Accounts**: every Google account saved
+  on this phone. Tap one to switch, **Add another account**, **Remove** one, or **Sign out** (it asks first: "Sign out
+  of <name>?").
 
 Money is Platform credits. Bonus hours (called `cash_hours` on the hub) are free hours earned by sharing
-(1 per 500 credits earned; ads don't count) and by being a backup host (+0.25 for every full hour on
-standby). They pay for time (1 Bonus hour = 1 hour of a rental) on hosts that take them; the host says yes
+(1 per 500 credits earned; ads don't count) and by being a backup host (up to +0.25 for every full hour on
+standby while the renter pays credits).
+They pay for time (1 Bonus hour = 1 hour of a rental) on hosts that take them; the host says yes
 first (within 10 minutes) and earns Trust Score instead of credits. Cash credits are gone (hub v4): the
 app still works with an older hub that had them (it skips Cash-credit offers and history rows and never
 sends Cash-credit arguments), and with a v4 hub without Bonus hours (it hides them).
@@ -55,10 +58,14 @@ the license text (`assets/licenses/`). The list is made at build time from Gradl
 library's POM file (task `generate<Variant>LicenseList` in `app/build.gradle.kts`). Google Mobile Ads and Play
 services are not open source: they are listed apart, with a link to Google's terms.
 
-**Delete my account** (Me): opens https://ishaanplaysz.github.io/FastCompute/delete-account.html
-(`Updates.DELETE_ACCOUNT`, `docs/delete-account.html`), which says how to ask (an email from the sign-in Gmail
-address), what is deleted and what is kept. On a phone without a web browser it opens that email instead. Google
-Play asks every app with sign-in for a way to delete the account from inside the app and on the web.
+**Delete my account** (Me): asks one question first (the account, files and credits are gone for good; a scrambled
+code stays, so nobody can take the free gift twice). **Delete my account** then calls the hub's
+`delete_my_account()`. Only after its OK does the app forget that account on this phone (`HubClient.deleteMyAccount`)
+and sign out; other saved accounts stay. If the hub says no, is offline or doesn't know the function yet, nothing is
+deleted and one sentence says why. **Or use our website** opens
+https://ishaanplaysz.github.io/FastCompute/delete-account.html (`Updates.DELETE_ACCOUNT`, `docs/delete-account.html`),
+or an email on a phone without a web browser. Google Play asks every app with sign-in for a way to delete the account
+from inside the app and on the web.
 
 Renting and sharing themselves still happen in the FastCompute app on a PC. The phone app reads the
 market and your account, answers Bonus-hours requests and claims ad rewards.
@@ -92,7 +99,7 @@ Versions: Gradle 8.12.1 (wrapper, checksum pinned), Android Gradle Plugin 8.10.1
 Compose BOM 2025.10.01, Google Mobile Ads 24.7.0, androidx.browser 1.9.0.
 
 Outside OneDrive the output is under `android\app\build`. [release.json](release.json) supplies the phone version
-**0.2.0**, `versionCode` **20000**, phone release notes and separate hub compatibility version **0.0.2.1**.
+**0.3.0**, `versionCode` **30000**, phone release notes and separate hub compatibility version **0.0.3.0**.
 Every hub call, including Help's connection check, sends that four-part compatibility number as
 `x-fastcompute-version` and `x-fastcompute-platform: phone`. Notice ranges use that same compatibility number.
 
@@ -119,7 +126,7 @@ people who missed a phone release can still get it. See [the release steps](../R
 - **Amazon Appstore — Fire devices only, not an Android phone store.** Amazon ended its Android phone
   Appstore in 2025. For a possible free Fire tablet listing, use the [Amazon Developer Console](https://developer.amazon.com/)
   (free registration) and build `.\gradlew.bat :app:assembleRelease "-Pfastcompute.store=amazon"` from `android`.
-  This produces `FastCompute-V0.2.0-amazon.apk` under
+  This produces `FastCompute-V0.3.0-amazon.apk` under
   `%LOCALAPPDATA%\FastCompute\android-build-amazon\app\outputs\apk\release` in OneDrive checkouts. Amazon,
   not the app, would handle updates. **Fire support is unverified.** Test on the intended Fire OS hardware
   first, especially browser sign-in, consent, rewarded ads and the update link without Google Play services.
@@ -213,31 +220,45 @@ The debug APK is signed with the Android debug key, so it can be installed direc
 ## Ads
 
 **Debug builds** use Google's official **test** ids (app `ca-app-pub-3940256099942544~3347511713`, rewarded
-unit `ca-app-pub-3940256099942544/5224354917`), so the ads say "Test Ad" and earn nobody money; the Wallet shows a
-"Test ads" label. **Release builds** use the real AdMob app `ca-app-pub-5413014537901773~6555602698` and its
-rewarded unit "Get credits" `ca-app-pub-5413014537901773/3943036744` (see `ADMOB.md`). Never tap real ads on your
+unit `ca-app-pub-3940256099942544/5224354917`), so the ads say "Test Ad" and earn nobody money. The Wallet shows
+"Test ads"; use the [local test hub](#testing-with-the-local-test-hub-debug-builds) to watch and claim them.
+Test ads are disabled on the production hub. **Release builds** use AdMob app `ca-app-pub-5413014537901773~7181132074` and
+rewarded unit `ca-app-pub-5413014537901773/8055587869`. Follow the [SSV and consent rollout steps](../ADMOB.md)
+before distributing the APK. Never tap real ads on your
 own phone: add it as a test device in AdMob first. Every ad request
 asks AdMob for non-personalized ads (`npa=1` through `AdMobAdapter`), as the Terms promise. Accounts that agreed as
 "under 18 with a parent" (`age_group` `minor_with_parent`) also get `tagForUnderAgeOfConsent` and the G content
-rating; the settings follow the account in use (an ad loaded for another account is thrown away).
+rating. On current hubs, missing age or unaccepted Terms prevent a load. Switching accounts or changing privacy
+choices discards ready ads and ignores old load callbacks.
 
 Consent (Google UMP 4.0.0, `ads/ConsentManager.kt`): once the account is known, every app start asks Google's
 User Messaging Platform (`requestConsentInfoUpdate`, then `loadAndShowConsentFormIfRequired`), with
 `setTagForUnderAgeOfConsent` for under-18 accounts. No ad loads or shows, and `MobileAds.initialize` does not run,
-until `canRequestAds()` is true. When Google says privacy options are `REQUIRED`, Me shows a "Privacy choices" row
-(`showPrivacyOptionsForm`). The form only appears after the GDPR message is published in AdMob (`ADMOB.md`, step 6).
-To see it in a debug build: `.\gradlew.bat assembleDebug '-Pfastcompute.consentTest=eea'` (also `us` or `other`;
-a real phone also needs `'-Pfastcompute.consentTestDevice=<hashed id from logcat>'`). Release builds ignore both.
+until `canRequestAds()` is true. The first load waits for initialization to finish, then runs on the main thread.
+When Google says privacy options are `REQUIRED`, Me shows a "Privacy choices" row (`showPrivacyOptionsForm`).
+To test geography in debug: `.\gradlew.bat assembleDebug '-Pfastcompute.consentTest=eea'` (also `us` or `other`;
+a real test phone also needs `'-Pfastcompute.consentTestDevice=<hashed id from logcat>'`). Release builds ignore
+both. The sample app cannot verify the owner's published consent message, app readiness or live ad serving;
+check these in AdMob (see [the setup guide](../ADMOB.md)).
 
 Ad safety (hub v9): before an ad is shown the app asks the hub (`ad_status`) and shows the ad only when it says
 `allowed`. The Wallet shows the hub's answer in simple words: a "take a break" hint above the button, "Next ad in
-4:59", the 35-ads-in-3-hours limit with an H:MM:SS countdown, an orange warning, a red 6-hour pause ("Ads come
+4:59", a daily limit (hub v15: 48 rewards per account and 96 per IP in 24 hours), an orange warning, a red 6-hour pause ("Ads come
 back in 5:59:59"), or, for an account blocked for 90 days or for good, the full-screen notice. Timers count from
 when the answer arrived (`elapsedRealtime`), and when one ends the app asks the hub again (ads are never assumed to
-be allowed). Each ad carries the hub's user id for AdMob server-side verification; when the hub says `ssv`, the app
-does not claim the reward itself but shows "Checking your reward..." and asks every 3 seconds (up to 20 seconds)
-until the credits arrive. Without SSV the app claims with `claim_ad_reward` after AdMob reports the reward
-(kept and asked again for up to an hour when offline). Hubs before v9 keep the old way (`next_ad_at`).
+be allowed). A failed check or missing/conflicting verification settings do not authorize an ad or a client claim.
+**Check again** asks for a fresh status, not another payment. **Refresh Wallet** reloads the profile if its
+verification setting disagrees with the hub or the account ID needed for SSV is missing. Only known pre-v9
+hubs without ad status use the old `next_ad_at` path.
+
+For server-side verification (`ssv: true`) the ad carries the account's hub user ID. After the reward and
+dismissal callbacks, the app checks `ad_status` every 3 seconds for about 20 seconds, then refreshes the Wallet.
+An increase in `ads_in_window` means the hub recorded an ad on the account, not that this particular view paid.
+The app never reports an SSV payout from that count, a cooldown or an increase in the balance. Check Wallet
+history for credits. With `ssv: false`, only AdMob's earned-reward callback can trigger `claim_ad_reward`;
+offline claims can retry for up to an hour after rechecking eligibility. The Wallet reports credits added only
+for a positive reward with `ok: true` and, on current hubs, `status: allowed` and `ssv: false`. A `pending`
+reply uses status checks, not another claim.
 
 ## Look and feel
 
@@ -283,6 +304,11 @@ allowed in debug builds and only to `10.0.2.2` and `127.0.0.1`.
 `hub-local/server.js` has a small HTTP API shaped like Supabase for this (`/auth/v1/dev-login`,
 `/auth/v1/token`, `/rest/v1/rpc/<fn>`), next to its WebSocket protocol.
 
+For a device-free check from `android` with dependencies already cached, run
+`.\gradlew.bat :app:testDebugUnitTest --tests com.fastcompute.app.WalletRewardsTest --offline --no-daemon --max-workers=1 "-Pfastcompute.noGoogleClient=true"`.
+This uses a scripted loopback hub and simulated reward callbacks to check the Wallet's actions, timers and
+messages. It does not render the screen, request ads or verify live payouts.
+
 ```powershell
 # 1. Start a local hub with test data (hosts, offers, parts, running and finished rentals, two Bonus-hours
 #    requests waiting for "Alice Test", her own waiting and refused Bonus-hours requests, a rental paid with
@@ -318,7 +344,9 @@ listener closed afterwards), the Terms (before Google sign-in and "Add another a
 three age choices with nothing picked, "I am under 13" with its note and Agree off, Cancel; a new account blocked until
 it agrees, "I am under 13" there only lets it sign out and sends nothing to the hub, the choice saved on the hub,
 reading them again from Me), non-personalized ads, and a small phone (360 x 640 dp) with nothing cut off. It
-also checks that no screen shows emojis or the word "Cash".
+also checks that no screen shows emojis or the word "Cash", the MOD badge, a dearer backup PC waiting for a yes,
+"Join our Discord" opening in the browser, and **Delete my account**: refused for the owner, on an older hub and
+without internet, then really done on the test hub for a new account and for one that rents and shares.
 
 ```powershell
 # an emulator must be running, for example:
@@ -329,6 +357,7 @@ node scripts\dev.mjs node scripts\android-e2e.js --apk <app-debug.apk> --out <fo
 #                     layout checks (48 dp buttons, TalkBack labels, no overlapping or cut-off text)
 #             --ads   ad safety on the Wallet, "Check my connection", and sign-in staying awake for 60+ s
 #             --only-new  Terms update, licenses, bans, version/Help/Report only
+#             --account  MOD badge, price question, Discord and "Delete my account" only
 #             --audit  the layout checks again on a --tour folder's saved screens (no phone needed)
 # text contrast of a --tour folder (WCAG AA, measured on the screenshots):
 python scripts\android-contrast.py <tour folder>

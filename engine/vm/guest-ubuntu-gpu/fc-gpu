@@ -1,0 +1,17 @@
+#!/bin/sh
+# Runs a program on this PC's graphics card:
+#   fc-gpu <program> [arguments]
+# Apps from the dock and programs in a terminal use the card already. This is for everything else, like a command sent
+# over SSH. Without a card the program still runs, on the CPU. -q leaves out that note.
+quiet=
+[ "${1:-}" = -q ] && quiet=1 && shift
+[ $# -gt 0 ] || { echo "usage: fc-gpu <program> [arguments]" >&2; exit 2; }
+if [ -r /run/fc-gpu/env ]; then
+	while IFS= read -r setting; do export "$setting"; done </run/fc-gpu/env
+	unset setting
+fi
+if [ -z "$quiet" ] && ! grep -qs '"state": "ready"' /run/fc-gpu.json; then
+	echo "fc-gpu: this PC has no working graphics card, so $1 runs on the CPU (fc-gpu-report says why)" >&2
+fi
+unset quiet
+exec "$@"

@@ -4,6 +4,7 @@ import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -19,9 +20,11 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
@@ -91,6 +94,7 @@ fun MeScreen(vm: AppViewModel, openDeveloper: (() -> Unit)?, openHistory: () -> 
         reporting = it
     }
     var confirmSignOut by rememberSaveable { mutableStateOf<String?>(null) }
+    var confirmDelete by rememberSaveable { mutableStateOf<String?>(null) }
 
     Column(Modifier.fillMaxSize()) {
         ScreenHeader(
@@ -157,8 +161,16 @@ fun MeScreen(vm: AppViewModel, openDeveloper: (() -> Unit)?, openHistory: () -> 
                     TermsRow(vm.termsVersion, profile?.termsAcceptedAt, openTerms)
                     PrivacyChoicesRow(vm)
                     NavRow("Help", "Questions and answers, report a problem, write to us", R.drawable.ic_help, "open_help", openHelp)
+                    NavRow("Join our Discord", null, R.drawable.ic_chat, "join_discord", { openDiscord(context, vm.discordInvite) }, badge = "FREE CREDIT GIVEAWAYS")
                     NavRow("Open-source licenses", "The programs FastCompute is built with", R.drawable.ic_code, "open_licenses", openLicenses)
-                    NavRow("Delete my account", "How to delete your account and its data", R.drawable.ic_delete, "open_delete_account", { openDeleteAccount(context, vm.supportEmail) }, iconColor = Fc.Danger)
+                    NavRow(
+                        "Delete my account", "Your account, files and credits go away for good", R.drawable.ic_delete, "open_delete_account",
+                        onClick = {
+                            vm.clearDeleteAccountError()
+                            confirmDelete = vm.current?.key
+                        },
+                        iconColor = Fc.Danger,
+                    )
                 }
             }
             item {
@@ -200,6 +212,10 @@ fun MeScreen(vm: AppViewModel, openDeveloper: (() -> Unit)?, openHistory: () -> 
             },
         )
     }
+
+    val deleting = confirmDelete?.takeIf { it == vm.current?.key }?.let { vm.current }
+    LaunchedEffect(deleting == null) { if (deleting == null) confirmDelete = null }
+    if (deleting != null) DeleteAccountDialog(vm, deleting, onClose = { confirmDelete = null })
 
     val removing = confirmRemove?.let { key -> vm.accounts.firstOrNull { it.key == key } }
     // The account went away by itself (for example signed out elsewhere): forget the question.
@@ -243,15 +259,21 @@ private fun ProfileCard(current: Account?, profile: Profile?) {
             Avatar(profile?.avatarUrl ?: current?.avatarUrl, name)
             Spacer(Modifier.width(14.dp))
             Column(Modifier.weight(1f)) {
-                Text(
-                    name ?: "Loading...",
-                    style = MaterialTheme.typography.titleLarge,
-                    color = Fc.Text,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    onTextLayout = logIfCut(name ?: ""),
-                    modifier = Modifier.testTag("profile_name"),
-                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        name ?: "Loading...",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = Fc.Text,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        onTextLayout = logIfCut(name ?: ""),
+                        modifier = Modifier.weight(1f, fill = false).testTag("profile_name"),
+                    )
+                    if (!profile?.modPermissions.isNullOrEmpty()) {
+                        Spacer(Modifier.width(Gap.Small))
+                        Pill("MOD", Fc.Accent, Modifier.testTag("mod_badge"))
+                    }
+                }
                 email?.let {
                     Text(
                         it,
@@ -395,7 +417,52 @@ private fun TermsRow(version: String?, agreedAt: Long?, onOpen: () -> Unit) {
     NavRow("Terms and Privacy", line.ifEmpty { null }, R.drawable.ic_document, "open_terms", onOpen, first = true)
 }
 
-/** App stores ask for this: the website page that says how to delete your account. No web browser: the email instead. */
+/** One question before the account goes for good. The hub deletes it; the website page is the second way. */
+@Composable
+private fun DeleteAccountDialog(vm: AppViewModel, account: Account, onClose: () -> Unit) {
+    val context = LocalContext.current
+    val state = vm.deleteAccount
+    AlertDialog(
+        modifier = DialogTags,
+        onDismissRequest = { if (!state.deleting) onClose() },
+        containerColor = Fc.Raised,
+        titleContentColor = Fc.Text,
+        textContentColor = Fc.Muted,
+        shape = Corners.Dialog,
+        title = { Text("Delete your account for good?", modifier = Modifier.testTag("delete_account_title")) },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                Text(account.email ?: account.displayName, color = Fc.Text)
+                Spacer(Modifier.height(Gap.Small))
+                Text("Your account, files and credits will be gone for good. What you rent or share stops.")
+                Spacer(Modifier.height(Gap.Small))
+                Text("A scrambled code stays, so nobody can take the free gift twice.")
+                state.error?.let {
+                    Spacer(Modifier.height(Gap.Medium))
+                    Banner(it, Fc.Danger, Modifier.testTag("delete_account_error"))
+                }
+                QuietButton(
+                    "Or use our website",
+                    onClick = { openDeleteAccount(context, vm.supportEmail) },
+                    enabled = !state.deleting,
+                    modifier = Modifier.testTag("delete_account_website"),
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { vm.deleteMyAccount() }, enabled = !state.deleting, modifier = Modifier.heightIn(min = 48.dp).testTag("confirm_delete_account")) {
+                Text(if (state.deleting) "Deleting..." else "Delete my account", color = Fc.DangerText, style = MaterialTheme.typography.labelLarge)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onClose, enabled = !state.deleting, modifier = Modifier.heightIn(min = 48.dp).testTag("keep_account")) {
+                Text("Keep my account", color = Fc.Text, style = MaterialTheme.typography.labelLarge)
+            }
+        },
+    )
+}
+
+/** Our website's page about deleting an account (app stores ask for one too). No web browser: an email instead. */
 private fun openDeleteAccount(context: Context, supportEmail: String) {
     try {
         openCustomTab(context, Updates.DELETE_ACCOUNT)
@@ -409,6 +476,15 @@ private fun openDeleteAccount(context: Context, supportEmail: String) {
         } catch (noMailApp: ActivityNotFoundException) {
             // No browser and no email app: Help shows the email address to write to.
         }
+    }
+}
+
+/** Not in a Custom Tab: this way the Discord app opens the invite when it is installed. */
+private fun openDiscord(context: Context, link: String) {
+    try {
+        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(link)))
+    } catch (noBrowser: ActivityNotFoundException) {
+        Toast.makeText(context, "No web browser was found on this phone.", Toast.LENGTH_LONG).show()
     }
 }
 
@@ -545,7 +621,7 @@ private fun TrustCard(profile: Profile, events: List<TrustEvent>?) {
                 ) {
                     Column(Modifier.weight(1f)) {
                         Text(
-                            Describe.trustReason(e.reason, e.delta),
+                            Describe.trustReason(e.reason, e.delta, e.text),
                             style = MaterialTheme.typography.bodyMedium,
                             color = Fc.Text,
                             modifier = Modifier.testTag("trust_event_reason"),
@@ -612,17 +688,25 @@ private fun RentingCard(r: RentingItem, onReport: (String) -> Unit) {
             if (r.quitAt != null && r.state != "failover" && States.isLive(r.state)) {
                 Spacer(Modifier.height(Gap.Small))
                 Text(
-                    Describe.quitNotice(r.host, r.quitAt, Describe.Role.RENTER, moves = Describe.movesWhenHostLeaves(r.kind, r.purpose), hostName = r.hostName),
+                    Describe.quitNotice(r.host, r.quitAt, Describe.Role.RENTER, moves = Describe.movesWhenHostLeaves(r.kind, r.purpose), hostName = r.hostName, payWith = r.payWith),
                     style = MaterialTheme.typography.bodyMedium,
                     color = Fc.Warning,
                     modifier = Modifier.testTag("quit_notice"),
                 )
             }
             // The pill says the state; waiting and "moving to another host" need more words.
-            if (r.state == "failover" || States.isWaiting(r.state)) {
+            if (r.priceOk == false) {
                 Spacer(Modifier.height(Gap.Tiny))
                 Text(
-                    Describe.rentalState(r.state),
+                    Describe.priceQuestion(r.priceBeforeMicro, r.priceAfterMicro),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = Fc.Warning,
+                    modifier = Modifier.testTag("price_question"),
+                )
+            } else if (r.state == "failover" || States.isWaiting(r.state)) {
+                Spacer(Modifier.height(Gap.Tiny))
+                Text(
+                    Describe.rentalState(r.state, r.payWith),
                     style = MaterialTheme.typography.bodyMedium,
                     color = stateColor(r.state),
                     modifier = Modifier.testTag("rental_state"),

@@ -5,7 +5,7 @@
 // checks it: SSH as fc, fc-unlock, no direct internet (only the renter's proxy), sudo with the fc-setpass password,
 // and for the desktop: the GNOME session, the private VNC screen (screenshots), typing into it, resizing it, idle RAM.
 //   node scripts/dev.mjs node scripts/build-ubuntu-desktop-image.js [--os ubuntu2604-desktop|ubuntu2610-desktop|
-//     ubuntu2604-server|ubuntu2610-server|ubuntu-server] [--only desktop|server] [--dir <test folder>]
+//     ubuntu2604-server|ubuntu2610-server] [--only desktop|server] [--dir <test folder>]
 //     [--shots <folder for screenshots and report.json>] [--ram <GB for the desktop>] [--no-build] [--keep]
 // The test folder (default %LOCALAPPDATA%\FastCompute\test\desktop-iso) holds images\, downloads\ (the ISO is kept
 // there) and vms\; the app's own images and downloads are never used.
@@ -261,31 +261,55 @@ async function screenshot(conn, file) {
 }
 
 const KEYSYM = { Escape: 0xff1b, Return: 0xff0d, ctrl: 0xffe3, alt: 0xffe9, shift: 0xffe1 };
-async function typeKeys(conn, steps) {
-  const s = await rfb(conn);
-  try {
-    for (const step of steps) {
-      if (typeof step === 'number') {
-        await sleep(step);
-      } else if (step.startsWith('type:')) {
-        for (const chr of step.slice(5)) {
-          const shifted = /[A-Z~!@#$%^&*()_+{}|:"<>?]/.test(chr);
-          if (shifted) await s.key(KEYSYM.shift, true);
-          await s.key(chr.codePointAt(0), true);
-          await s.key(chr.codePointAt(0), false);
-          if (shifted) await s.key(KEYSYM.shift, false);
-        }
-      } else {
-        const keys = step.split('+').map((k) => KEYSYM[k] || k.codePointAt(0));
-        for (const k of keys) await s.key(k, true);
-        for (const k of keys.reverse()) await s.key(k, false);
+async function typeKeys(s, steps, pause) {
+  for (const step of steps) {
+    if (typeof step === 'number') {
+      await pause(step);
+    } else if (step.startsWith('type:')) {
+      for (const chr of step.slice(5)) {
+        const shifted = /[A-Z~!@#$%^&*()_+{}|:"<>?]/.test(chr);
+        if (shifted) await s.key(KEYSYM.shift, true);
+        await s.key(chr.codePointAt(0), true);
+        await s.key(chr.codePointAt(0), false);
+        if (shifted) await s.key(KEYSYM.shift, false);
       }
-      await sleep(150);
+    } else {
+      const keys = step.split('+').map((k) => KEYSYM[k] || k.codePointAt(0));
+      for (const k of keys) await s.key(k, true);
+      for (const k of keys.reverse()) await s.key(k, false);
     }
-    await sleep(1000);
-  } finally {
-    s.close();
+    await pause(150);
   }
+}
+
+async function keyboardSmoke(s, desktop, inspect, pause = sleep) {
+  // Ptyxis can run for tens of seconds before it draws a window. Wait for a new foreground (+)
+  // shell on a real PTY and a change in the middle of the screen, not just a new dock icon.
+  const processes = () => inspect('ps -u fc -o pid=,tty=,stat=,comm=');
+  const shells = (ps) => Array.from(ps.stdout.matchAll(/^\s*(\d+)\s+pts\/\d+\s+\S*\+\s+bash$/gm), (m) => m[1]);
+  const existing = new Set(shells(await processes()));
+  await typeKeys(s, ['ctrl+alt+t'], pause);
+  let waitingFor = 'Ptyxis';
+  for (let i = 0; i < 90; i += 1) {
+    await pause(1000);
+    const ps = await processes();
+    if (!/\sptyxis$/m.test(ps.stdout)) continue;
+    waitingFor = 'a new foreground shell';
+    if (!shells(ps).some((pid) => !existing.has(pid))) continue;
+    waitingFor = 'the terminal window to appear on the screen';
+    const middle = looks(s.width, s.height, await s.frame()).middle;
+    if (middle.mean === desktop.mean && middle.bright === desktop.bright) continue;
+
+    // Only the keys sent over RFB can create this run's marker. SSH merely checks and removes it.
+    const marker = `/home/fc/.fc-vnc-typed-${crypto.randomBytes(4).toString('hex')}`;
+    await typeKeys(s, [`type:touch ${marker}`, 'Return'], pause);
+    for (let poll = 0; poll < 20; poll += 1) {
+      if ((await inspect(`test -f ${marker} && rm ${marker}`)).code === 0) return { ok: true, detail: 'typed' };
+      await pause(500);
+    }
+    return { ok: false, detail: 'terminal visible but no marker after Return' };
+  }
+  return { ok: false, detail: `timed out waiting for ${waitingFor}` };
 }
 
 async function resizeScreen(conn, w, h) {
@@ -388,9 +412,9 @@ async function rental(os, file) {
 
     if (desktop) await desktopChecks(v, R, fc, vm);
     else {
-      r = await exec(fc, 'command -v gnome-shell Xvnc snap; dpkg -l | grep -c ^ii; df -BM --output=used / | tail -1; free -m | awk "/Mem:/ {print \\$3}"');
+      r = await exec(fc, 'command -v gnome-shell Xvnc gdebi-gtk snap; dpkg -l | grep -c ^ii; df -BM --output=used / | tail -1; free -m | awk "/Mem:/ {print \\$3}"');
       R.serverInfo = r.stdout;
-      check(`${v.name}: terminal only (no desktop, no snaps)`, !/gnome-shell|Xvnc|\/snap/.test(r.stdout), r.stdout.replace(/\n/g, ' | '));
+      check(`${v.name}: terminal only (no desktop, no snaps)`, !/gnome-shell|Xvnc|gdebi-gtk|\/snap/.test(r.stdout), r.stdout.replace(/\n/g, ' | '));
     }
 
     fc.end();
@@ -416,6 +440,8 @@ async function rental(os, file) {
 
 async function desktopChecks(v, R, fc, vm) {
   const name = v.name;
+  const gdebi = await exec(fc, "command -v gdebi-gtk && dpkg-query -W -f='${Status}' gdebi");
+  check(`${name}: GDebi Package Installer`, gdebi.code === 0 && gdebi.stdout.endsWith('install ok installed'), gdebi.stdout || gdebi.stderr);
   let t = Date.now();
   let r = await exec(fc, '/usr/local/bin/fc-desktop start 1280x800', { timeoutMs: 120_000 });
   R.desktopStartMs = Date.now() - t;
@@ -438,19 +464,13 @@ async function desktopChecks(v, R, fc, vm) {
   R.sessions = r.stdout;
   check(`${name}: GNOME session (Wayland, headless) for fc`, /wayland user/.test(r.stdout) && /shell-up/.test(r.stdout), r.stdout.split('\n').filter((l) => /wayland|shell/.test(l)).join(' | '));
   check(`${name}: no first-run wizard`, !/gnome-initial-setup/.test(r.stdout), r.stdout.split('\n').find((l) => /initial/.test(l)) || 'none');
-  // Typing into it: Ctrl+Alt+T opens Ubuntu's terminal, then a command that leaves a file. The first terminal of a
-  // session can take several seconds to appear: type once its process is there (else the keys reach the desktop).
-  await exec(fc, 'rm -f /tmp/fc-vnc-typed');
-  let tries = 0;
-  for (; tries < 2; tries += 1) {
-    await typeKeys(fc, ['ctrl+alt+t']);
-    for (let i = 0; i < 30 && (await exec(fc, 'pgrep -u fc -x ptyxis >/dev/null && echo up')).stdout !== 'up'; i += 1) await sleep(1000);
-    await sleep(tries ? 8000 : 5000);
-    await typeKeys(fc, ['type:touch /tmp/fc-vnc-typed', 'Return', 1500]);
-    if ((await exec(fc, 'test -f /tmp/fc-vnc-typed && echo typed')).stdout === 'typed') break;
+  const screen = await rfb(fc);
+  try {
+    const keyboard = await keyboardSmoke(screen, shot.middle, (command) => exec(fc, command));
+    check(`${name}: keyboard through the screen (terminal opened, command typed)`, keyboard.ok, keyboard.detail);
+  } finally {
+    screen.close();
   }
-  r = await exec(fc, 'test -f /tmp/fc-vnc-typed && echo typed; pgrep -u fc -a ptyxis | head -1');
-  check(`${name}: keyboard through the screen (terminal opened, command typed)`, /typed/.test(r.stdout), `${r.stdout.replace(/\n/g, ' | ')} (try ${tries + 1})`);
   shot = await screenshot(fc, path.join(SHOTS, `${v.os}-2-terminal.png`));
   R.terminalShot = shot;
   // Resizing the window: the screen and GNOME's monitor follow.
@@ -537,4 +557,4 @@ if (require.main === module) {
 }
 
 // (for quick checks of a changed guest file on an image that is already built)
-module.exports = { connect, exec, rfb, screenshot, desktopChecks, check, results, report };
+module.exports = { connect, exec, rfb, screenshot, keyboardSmoke, desktopChecks, check, results, report };

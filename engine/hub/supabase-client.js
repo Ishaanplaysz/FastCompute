@@ -2,13 +2,20 @@
 // Client for the real hub on Supabase. Same interface as LocalHubClient.
 const { EventEmitter } = require('node:events');
 const { APP_VERSION } = require('../version');
-const { hubError } = require('./errors');
+const { hubError, plainWords } = require('./errors');
 
 // Sent with every hub request: the hub refuses apps that are too old ("out of support").
 const APP_HEADERS = { 'x-fastcompute-version': APP_VERSION, 'x-fastcompute-platform': 'pc' };
 
 // PostgREST's "the sign-in token is too old" answers (PGRST301 in older versions, PGRST303 in newer ones).
 const isExpiredToken = (e) => /jwt expired/i.test(e.message || '') || ((e.code === 'PGRST301' || e.code === 'PGRST303') && /expired/i.test(e.message || ''));
+
+// Two calls that got in each other's way (a deadlock, or a serialization failure): the database stopped this one and
+// took all of it back, so it can simply be sent again.
+const isCollision = (e) => e.code === '40P01' || e.code === '40001';
+
+// A sign-in error that only means the hub can't be reached (or has a problem): the sign-in itself may still be good.
+const isOffline = (e) => e.name === 'AuthRetryableFetchError' || !e.status || e.status >= 500;
 
 // When a sign-in token runs out (milliseconds since 1970), or 0 if it can't be read.
 function jwtExpiresAt(jwt) {
@@ -20,12 +27,13 @@ function jwtExpiresAt(jwt) {
 }
 
 class SupabaseHubClient extends EventEmitter {
-  constructor({ url, anonKey, store }) {
+  constructor({ url, anonKey, store, timeoutMs = 20000 }) {
     super();
     this.mode = 'supabase';
     this.url = url;
     this.anonKey = anonKey;
     this.store = store; // { get(): object, set(object) } persisted (encrypted) by the engine
+    this.timeoutMs = timeoutMs; // for each request, its answer included
     this.userId = null;
     this.connected = false;
     this.ready = false;
@@ -47,9 +55,13 @@ class SupabaseHubClient extends EventEmitter {
         this.store.set(data);
       },
     };
+    const fetchInTime = (input, init = {}) => {
+      const limit = AbortSignal.timeout(this.timeoutMs);
+      return fetch(input, { ...init, signal: init.signal ? AbortSignal.any([init.signal, limit]) : limit });
+    };
     this.client = createClient(this.url, this.anonKey, {
       auth: { storage, persistSession: true, autoRefreshToken: true, detectSessionInUrl: false },
-      global: { headers: APP_HEADERS },
+      global: { headers: APP_HEADERS, fetch: fetchInTime },
     });
     this.client.auth.onAuthStateChange((event, session) => {
       const uid = session?.user?.id || null;
@@ -110,8 +122,8 @@ class SupabaseHubClient extends EventEmitter {
     try {
       const { data, error } = await this.client.auth.setSession({ access_token: blob.access_token, refresh_token: blob.refresh_token });
       if (error || !data?.session) {
-        const offline = !!error && (error.name === 'AuthRetryableFetchError' || !error.status || error.status >= 500);
-        throw Object.assign(new Error(error?.message || 'this account needs to sign in again'), { needsSignIn: !offline });
+        const offline = !!error && isOffline(error);
+        throw Object.assign(new Error(plainWords(error?.message) || 'this account needs to sign in again'), { needsSignIn: !offline });
       }
       this.userId = data.session.user.id;
       this.subscribe();
@@ -155,7 +167,7 @@ class SupabaseHubClient extends EventEmitter {
     if (mode !== 'google') throw new Error('this hub only supports Google sign-in');
     await this.whenReady();
     const { data, error } = await this.client.auth.signInWithIdToken({ provider: 'google', token: idToken, nonce });
-    if (error) throw new Error(error.message);
+    if (error) throw new Error(plainWords(error.message));
     this.userId = data.user.id;
     this.subscribe();
     return { userId: this.userId };
@@ -185,12 +197,21 @@ class SupabaseHubClient extends EventEmitter {
   async rpc(fn, args = {}) {
     await this.whenReady();
     if (!this.userId) throw new Error('please sign in first');
+    // Renews a sign-in that is about to run out. If the hub can't be reached for that, the call ends here:
+    // supabase-js would still send it, but as if nobody were signed in.
+    const { error: signInError } = await this.client.auth.getSession();
+    if (signInError && isOffline(signInError)) throw hubError(null, signInError.message);
     let { data, error } = await this.client.rpc(fn, args);
     // The hub says the sign-in token is too old (supabase-js renews it by this PC's clock, which may run slow):
     // renew it now and try once more.
     if (error && isExpiredToken(error)) {
       const { error: renewError } = await this.client.auth.refreshSession();
       if (!renewError) ({ data, error } = await this.client.rpc(fn, args));
+      else if (isOffline(renewError)) error = renewError;
+    }
+    for (let more = 2; error && isCollision(error) && more > 0; more--) {
+      await new Promise((r) => setTimeout(r, 50 + Math.random() * 250)); // (not both at the same moment again)
+      ({ data, error } = await this.client.rpc(fn, args));
     }
     if (error) throw hubError(error.code, error.message, error.hint);
     return data;

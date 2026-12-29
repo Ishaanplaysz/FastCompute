@@ -13,6 +13,7 @@ import androidx.lifecycle.viewModelScope
 import com.fastcompute.app.BuildConfig
 import com.fastcompute.app.FastComputeApp
 import com.fastcompute.app.MainActivity
+import com.fastcompute.app.ads.AdReward
 import com.fastcompute.app.ads.RewardedAds
 import com.fastcompute.app.auth.GoogleAuthRequest
 import com.fastcompute.app.auth.GoogleClient
@@ -40,7 +41,6 @@ import com.fastcompute.app.data.Notice
 import com.fastcompute.app.data.OutOfSupportException
 import com.fastcompute.app.data.UpdateManifest
 import com.fastcompute.app.data.Updates
-import com.fastcompute.app.data.Format
 import com.fastcompute.app.data.HubConfig
 import com.fastcompute.app.data.HubException
 import com.fastcompute.app.data.HubNeedsUpdateException
@@ -54,11 +54,10 @@ import com.fastcompute.app.data.Profile
 import com.fastcompute.app.data.PublicName
 import com.fastcompute.app.data.SignedOutException
 import com.fastcompute.app.data.TermsDoc
-import com.fastcompute.app.data.Times
 import com.fastcompute.app.data.TooOldToRentShareException
 import com.fastcompute.app.data.TrustEvent
-import com.fastcompute.app.data.bool
-import com.fastcompute.app.data.long
+import com.fastcompute.app.data.adStatus
+import com.fastcompute.app.data.claimAdRewardIfAllowed
 import com.fastcompute.app.data.str
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -136,6 +135,9 @@ data class ActionState(
 /** Me > "Show a username instead of my ID": saving now, or what went wrong (the hub's words when they are plain). */
 data class PublicNameState(val saving: Boolean = false, val error: String? = null)
 
+/** Me > "Delete my account": the hub is deleting it now, or why it did not. */
+data class DeleteAccountState(val deleting: Boolean = false, val error: String? = null)
+
 /** [text] is the hub's own words. [connection]: the internet connection is blocked (it can end), not the account. */
 data class BlockNotice(val text: String, val connection: Boolean, val canSignOut: Boolean)
 
@@ -207,6 +209,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var publicName by mutableStateOf(PublicNameState())
         private set
+    var deleteAccount by mutableStateOf(DeleteAccountState())
+        private set
 
     /** Usernames need hub v10 (its profile has public_name); older hubs hide the option. */
     val publicNameSupported: Boolean
@@ -241,8 +245,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** A watched ad's reward is being checked by the hub (AdMob server-side verification, or "pending"). */
     var adChecking by mutableStateOf(false)
         private set
-    /** False: this hub has no ad_status (before v9), so ads work the old way (claim, then wait for next_ad_at). */
-    private var adStatusOnHub: Boolean? = null
     private var adAskJob: Job? = null
     private var adTimerJob: Job? = null
     private var adCheckJob: Job? = null
@@ -280,6 +282,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         private set
     val help: HelpDoc? = HelpDoc.load(app)
     val supportEmail: String get() = hubInfo?.support?.takeIf { it.contains('@') } ?: HelpDoc.SUPPORT_EMAIL
+    val discordInvite: String get() = HubInfo.discordInvite(hubInfo)
     val hasAppNotes: Boolean get() = !AppLog.isEmpty()
     private val updatePrefs = app.getSharedPreferences("updates", android.content.Context.MODE_PRIVATE)
     private var latestManifest: UpdateManifest? = null
@@ -290,7 +293,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         hub.onTooOldToRentShare = { viewModelScope.launch(Dispatchers.Main.immediate) { showTooOldToRentShare() } }
         hub.onStatus = { s -> viewModelScope.launch(Dispatchers.Main.immediate) { applyHubStatus(s) } }
         noteUpdateDone()
-        if (signedIn) startAccount()
+        if (signedIn) refreshAccount()
         // The hub's versions (out of support?) and signed updates: now and every 6 hours. Known problems: every hour.
         viewModelScope.launch {
             while (true) {
@@ -314,6 +317,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (!e.connection && !forCurrent && !signInBusy) return
         debug("blocked by the hub (${if (e.connection) "connection" else "account"})")
         blocked = BlockNotice(e.message.orEmpty(), e.connection, canSignOut = signedIn && (e.connection || forCurrent))
+        ads.setAudience(null)
     }
 
     /** "Try again" (a blocked connection may be free again) or "OK": close the notice; the next request decides. */
@@ -337,11 +341,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private fun showOutOfSupport() {
         if (outOfSupport == null) debug("this app version is out of support")
         outOfSupport = OutOfSupportException.phoneMessage
+        ads.setAudience(null)
     }
 
     private fun showTooOldToRentShare() {
         if (!tooOldToRentShare) debug("this app version can't rent or share any more (view only)")
         tooOldToRentShare = true
+        ads.setAudience(null)
     }
 
     /** "Updating" stays for 30 seconds after the hub last said a function is missing (other answers may still work). */
@@ -357,8 +363,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** hub_info works signed out: is this app version still served? (Also lights the status light.) */
     private suspend fun checkHub() {
+        val url = hubConfig.url
         try {
             val info = hub.hubInfo()
+            if (url != hubConfig.url) return
             hubInfo = info
             if (info.outOfSupport()) showOutOfSupport()
             // A hub that serves this version again (its minimum went down) opens the app again.
@@ -370,6 +378,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 debug("this app version may rent and share again")
                 tooOldToRentShare = false
             }
+            updateAdAudience()
             offerUpdateIfReady()
         } catch (e: CancellationException) {
             throw e
@@ -567,11 +576,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         current = hub.currentAccount()
     }
 
-    private fun startAccount() {
-        refreshAccount()
-        ads.preload()
-    }
-
     /** After a switch, sign-in, sign-out or hub change: drop everything shown for the old account. */
     private fun onAccountChanged(message: String? = null) {
         generation++
@@ -584,6 +588,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         history = HistoryState()
         actions = ActionState()
         publicName = PublicNameState()
+        clearDeleteAccountError()
         termsError = null
         blocked = null
         // Ads: the new account's own answer comes with its profile (and its timers start again).
@@ -592,13 +597,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         adCheckJob?.cancel()
         ad = null
         adChecking = false
-        adStatusOnHub = null
         // Ads wait for the new account's profile: under-18 accounts get child-safe ad settings.
         ads.setAudience(null)
         reloadAccounts()
         if (signedIn) {
             signInError = null
-            startAccount()
+            refreshAccount()
         } else {
             signInError = message
         }
@@ -636,6 +640,38 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val removed = hub.forget(target)
             onAccountChanged()
             removed?.let { hub.endSession(it) }
+        }
+    }
+
+    fun clearDeleteAccountError() {
+        if (!deleteAccount.deleting) deleteAccount = DeleteAccountState()
+    }
+
+    /**
+     * Deletes the account used now for good. Nothing on this phone changes before the hub's OK; then everything saved
+     * for this account goes too. Other accounts on this phone stay.
+     */
+    fun deleteMyAccount() {
+        val target = current ?: return
+        if (deleteAccount.deleting) return
+        deleteAccount = DeleteAccountState(deleting = true)
+        viewModelScope.launch {
+            try {
+                hub.deleteMyAccount(target)
+                deleteAccount = DeleteAccountState()
+                AppLog.clear()
+                Avatars.forget(target.avatarUrl)
+                // Another refresh may have noticed the missing account first: then nobody is signed in already.
+                if (current == null || current?.key == target.key) onAccountChanged() else reloadAccounts()
+                say("Your account was deleted.")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: SignedOutException) {
+                deleteAccount = DeleteAccountState()
+                handleSignedOut(e)
+            } catch (e: Exception) {
+                deleteAccount = DeleteAccountState(error = deleteAccountError(e))
+            }
         }
     }
 
@@ -685,6 +721,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 val profile = acceptTermsFor(acct, age, quiet = false)
                 if (gen == generation) {
                     if (profile != null) account = account.copy(profile = profile)
+                    updateAdAudience()
                     refreshAccount()
                 }
             } catch (e: CancellationException) {
@@ -919,11 +956,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         store.setCurrent(hubConfig.url, acct.key)
         onAccountChanged()
         if (profile != null) account = account.copy(profile = profile)
+        updateAdAudience()
         // Hub v14: a new account that did not get the free 200 credits is told why (once, when it agreed to the Terms).
         val noGift = if (firstTime) profile?.giftNote?.takeIf { profile?.giftGiven == false } else null
         when (noGift) {
             Profile.GIFT_PC_USED -> say("This phone already gave its free 200 credits to another account, so this one starts with 0.")
-            Profile.GIFT_REJOINED -> say("Welcome back! This Google account already got its free 200 credits before, so it starts with 0.")
+            Profile.GIFT_REJOINED -> say("Welcome back! Creating an account again does not give another 200 free credits.")
+            Profile.GIFT_IP_USED -> say("This internet connection reached the welcome gift limit. Open FastCompute again tomorrow to try for 200 free credits.")
             else -> if (hadOthers) say("Now using ${current?.displayName ?: "the new account"}")
         }
     }
@@ -1087,9 +1126,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             state.profile?.let { p ->
                 store.updateProfile(acct.key, p.name, p.email, p.avatarUrl)
                 reloadAccounts()
-                ads.setAudience(if (AgeGroup.fromWire(p.ageGroup) == AgeGroup.MinorWithParent) RewardedAds.Audience.UnderAge else RewardedAds.Audience.Standard)
-                ads.preload()
             }
+            updateAdAudience()
         } catch (e: CancellationException) {
             throw e
         } catch (e: SignedOutException) {
@@ -1241,17 +1279,37 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     // ------------------------------------------------------------------ ads
 
-    /** How long until the next ad may be watched (0 = now), using the hub's clock. Hubs before v9 (next_ad_at). */
-    fun adWaitMs(phoneNow: Long = System.currentTimeMillis()): Long {
+    fun showPrivacyOptions(activity: Activity) {
+        ads.consent.showPrivacyOptions(activity, ::say)
+    }
+
+    private val legacyAds: Boolean get() = ad == null && account.profile?.ad == null && (hubInfo?.hub ?: 0) in 1..8
+
+    private val adAudience: RewardedAds.Audience?
+        get() = account.profile?.let { RewardedAds.audienceFor(it, termsVersion, legacyAds) }
+
+    val adRestriction: String?
+        get() = when {
+            tooOldToRentShare -> TOO_OLD_FOR_ADS
+            BuildConfig.DEBUG && !hubConfig.isLocal -> "Test ads only work with the local test hub. Switch hubs in Developer."
+            account.profile?.ad?.blocksAccount == true -> "Ads are off for this account."
+            account.profile != null && adAudience == null -> "Refresh your Wallet to check your ad settings."
+            else -> null
+        }
+
+    private val canUseAds: Boolean
+        get() = account.profile != null && adRestriction == null && blocked == null && outOfSupport == null
+
+    private fun updateAdAudience() {
+        ads.setAudience(if (canUseAds) adAudience else null)
+    }
+
+    /** Only known pre-v9 hubs use next_ad_at. Null means the Wallet needs an ad_status answer. */
+    fun legacyAdWaitMs(phoneNow: Long = System.currentTimeMillis()): Long? {
+        if (!legacyAds) return null
         val next = account.profile?.nextAdAt ?: return 0
         return (next - (phoneNow + clockSkewMs)).coerceAtLeast(0)
     }
-
-    /** Milliseconds left on the hub's ad timer (0: it ended, the hub is asked again), or null when there is none. */
-    fun adMsLeft(now: Long = SystemClock.elapsedRealtime()): Long? = ad?.msLeft(now)
-
-    /** This hub answers ad_status (v9): the Wallet shows its answer instead of the old next_ad_at timer. */
-    val adSafety: Boolean get() = adStatusOnHub != false && (ad != null || account.profile?.ad != null)
 
     /**
      * A new answer about ads: remembered with the moment it came (for the timers), the hub is asked again when its
@@ -1259,8 +1317,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      */
     private fun takeAdAnswer(acct: Account, state: AdState, gen: Int) {
         if (gen != generation || acct.key != current?.key) return
-        // A hub that answers about ads has ad_status too (unless a call already found it missing).
-        if (adStatusOnHub == null) adStatusOnHub = true
         // After a warning the hub only says "wait" (cooldown_active): the warning stays on screen until its timer ends.
         val answer = AdAnswer.next(ad, state, SystemClock.elapsedRealtime())
         val shown = answer.state
@@ -1269,6 +1325,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (shown.blocksAccount) {
             debug("ads: account blocked (${shown.status})")
             blocked = BlockNotice(shown.notice ?: "This account can't use FastCompute.", connection = false, canSignOut = true)
+            ads.setAudience(null)
             return
         }
         val seconds = shown.retryAfterSeconds
@@ -1281,11 +1338,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** Asks the hub where this account stands with ads (nothing is paid). Not on hubs before v9. */
-    fun refreshAdStatus() {
+    fun refreshAdStatus(reportError: Boolean = false) {
         val acct = current ?: return
-        if (adStatusOnHub == false || adAskJob?.isActive == true) return
+        if (!canUseAds || adAskJob?.isActive == true || actions.claiming || adChecking) return
         val gen = generation
-        adAskJob = viewModelScope.launch { askAdStatus(acct, gen) }
+        adAskJob = viewModelScope.launch { askAdStatus(acct, gen, reportError) }
     }
 
     /**
@@ -1294,17 +1351,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun keepGoing() {
         val acct = current ?: return
-        if (adAskJob?.isActive == true || actions.claiming) return
-        // View only: more ads would pay nothing (the button is off too).
-        if (tooOldToRentShare) {
-            say(TOO_OLD_FOR_ADS)
-            return
-        }
+        if (adAskJob?.isActive == true || actions.claiming || adChecking) return
+        adRestriction?.let { say(it); return }
         val gen = generation
         adAskJob = viewModelScope.launch {
             try {
                 val r = hub.rpc("ad_keep_going", account = acct) as? JSONObject ?: throw HubException("The hub sent an empty answer.")
-                AdState.parse(r)?.let { takeAdAnswer(acct, it, gen) }
+                val state = AdState.parse(r) ?: throw HubException("The hub sent an empty answer.")
+                takeAdAnswer(acct, state, gen)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: SignedOutException) {
@@ -1315,75 +1369,64 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** ad_status for [acct]: its answer, or null (an older hub, offline, or the hub said no). */
-    private suspend fun askAdStatus(acct: Account, gen: Int): AdState? = try {
-        val state = AdState.parse(hub.rpc("ad_status", account = acct) as? JSONObject) ?: throw HubException("The hub sent an empty answer.")
-        debug("ads: ${state.status}" + (state.retryAfterSeconds?.let { " (${it}s)" } ?: "") + if (state.ssv) " [verified by AdMob]" else "")
+    /** An unavailable ad_status (including a hub mid-update) must never authorize a client claim. */
+    private suspend fun askAdStatus(acct: Account, gen: Int, reportError: Boolean = false): AdState? = try {
+        val state = hub.adStatus(acct)
+        debug("ads: ${state.status}" + (state.retryAfterSeconds?.let { " (${it}s)" } ?: "") + if (state.ssv == true) " [SSV enabled]" else "")
         takeAdAnswer(acct, state, gen)
         state
     } catch (e: CancellationException) {
         throw e
-    } catch (e: HubNeedsUpdateException) {
-        // A hub before v9: ads work the old way.
-        if (gen == generation) {
-            adStatusOnHub = false
-            ad = null
-        }
-        null
     } catch (e: SignedOutException) {
         if (gen == generation) handleSignedOut(e)
         null
-    } catch (e: Exception) {
-        // Offline or a refusal (a ban shows its own screen): keep what was known.
+    } catch (e: HubException) {
+        debug("ad_status: ${e.javaClass.simpleName} (${e.status})")
+        if (reportError && gen == generation) {
+            if (ad?.state?.allowed == true) ad = null
+            say(friendly(e))
+        }
         null
     }
 
     fun watchAd(activity: Activity) {
         val acct = current ?: return
-        val profile = account.profile ?: return
+        if (account.profile == null) return
         if (actions.claiming || adChecking || adAskJob?.isActive == true) return
-        // View only: the hub pays nothing for ads from this version, so none is shown (the button is off too).
-        if (tooOldToRentShare) {
-            say(TOO_OLD_FOR_ADS)
-            return
-        }
-        if (!adSafety) {
-            // Hubs before v9: the profile says when the next ad is allowed.
-            if (adWaitMs() > 0) return
-            showAd(activity, acct, profile.id, verified = false)
+        adRestriction?.let { say(it); return }
+        legacyAdWaitMs()?.let { wait ->
+            if (wait == 0L) showAd(activity, acct, before = null)
             return
         }
         // Ask first, and only show the ad when the hub says "allowed".
         val gen = generation
         adAskJob = viewModelScope.launch {
-            val state = askAdStatus(acct, gen)
+            val state = askAdStatus(acct, gen, reportError = true) ?: return@launch
             if (gen != generation || activity.isFinishing || activity.isDestroyed) return@launch
-            when {
-                state == null && adStatusOnHub == false -> if (adWaitMs() == 0L) showAd(activity, acct, profile.id, verified = false)
-                state == null -> say("Can't reach the FastCompute hub. Check your internet connection.")
-                state.allowed -> showAd(activity, acct, profile.id, verified = state.ssv)
-                else -> Unit // the Wallet shows why: a timer, a note or a pause
-            }
+            if (state.allowed) showAd(activity, acct, state)
         }
     }
 
-    /** Shows the ready ad. [verified]: AdMob tells the hub about the reward itself, so the app only waits for it. */
-    private fun showAd(activity: Activity, acct: Account, userId: String?, verified: Boolean) {
+    private fun showAd(activity: Activity, acct: Account, before: AdState?) {
+        val profile = account.profile ?: return
+        if (acct.key != current?.key || blocked != null || outOfSupport != null) return
+        adRestriction?.let { say(it); return }
+        val ssv = if (legacyAds) false else before?.serverVerificationForAd(profile.ad)
+        if (ssv == null || (ssv && profile.id.isNullOrBlank())) {
+            say("Can't verify ad rewards right now. Refresh your Wallet and try again.")
+            return
+        }
         when (ads.status) {
             RewardedAds.Status.Ready -> {
-                val before = account.profile?.creditsMicro
-                var earned = false
-                val shown = ads.show(activity, userId, onReward = {
-                    if (verified) {
-                        // The 20 seconds of checking start when the ad is closed (the person sees them then).
-                        earned = true
-                        if (acct.key == current?.key) adChecking = true
+                val gen = generation
+                val reward = AdReward(waitForClose = ssv) {
+                    if (ssv) {
+                        if (gen == generation) awaitVerifiedReward(acct, before)
                     } else {
                         rewardEarned(acct)
                     }
-                }, onClosed = {
-                    if (verified && earned) awaitVerifiedReward(acct, before)
-                })
+                }
+                val shown = ads.show(activity, profile.id, reward::onReward, reward::onClosed)
                 if (!shown) say("Getting an ad ready. Try again in a moment.")
             }
             RewardedAds.Status.Failed, RewardedAds.Status.Idle -> {
@@ -1394,37 +1437,25 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /**
-     * The hub checks the reward itself (AdMob server-side verification, or it answered "pending"): ask every 3
-     * seconds, for up to 20 seconds, and say "+50 credits" when the balance goes up.
-     */
-    private fun awaitVerifiedReward(acct: Account, before: Long?) {
-        if (acct.key != current?.key) {
-            adChecking = false
-            return
-        }
+    /** SSV or "pending": the hub handles payment. Never infer a reward from unrelated income or a cooldown. */
+    private fun awaitVerifiedReward(acct: Account, before: AdState?) {
+        if (acct.key != current?.key) return
         adCheckJob?.cancel()
         val gen = generation
         adChecking = true
         adCheckJob = viewModelScope.launch {
-            var paid = false
+            var message: String? = null
             try {
                 val start = SystemClock.elapsedRealtime()
-                while (!paid && SystemClock.elapsedRealtime() - start < 20_000) {
+                while (message == null && SystemClock.elapsedRealtime() - start + 3_000 <= 20_000) {
                     delay(3_000)
                     if (gen != generation) return@launch
                     val state = askAdStatus(acct, gen) ?: continue
-                    val credits = state.creditsMicro
-                    // Paid: the balance went up, or the 5-minute wait after a paid ad started.
-                    paid = (credits != null && before != null && credits > before) || state.status == AdState.COOLDOWN
-                    if (paid && credits != null) {
-                        account.profile?.let { p -> account = account.copy(profile = p.copy(creditsMicro = credits)) }
-                    }
                     if (state.blocksAccount || state.status == AdState.BANNED_6H || state.status == AdState.WARNING) break
+                    message = state.recordedAdMessage(before)
                 }
                 if (gen != generation) return@launch
-                val reward = account.profile?.adRewardMicro ?: (50 * Format.MICRO)
-                say(if (paid) "+${Format.credits(reward)} credits" else "Your reward is still being checked. Your credits show up soon.")
+                say(message ?: UNCONFIRMED_AD)
             } finally {
                 if (gen == generation) adChecking = false
             }
@@ -1452,16 +1483,27 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun claimAdReward(acct: Account, retry: Boolean) {
+        if (acct.key != current?.key || !canUseAds) return
         if (!claiming.add(acct.key)) return
         val gen = generation
-        if (acct.key == current?.key) actions = actions.copy(claiming = true)
+        actions = actions.copy(claiming = true)
         viewModelScope.launch {
             // Only refresh afterwards when the hub answered: refreshing while offline would ask again and again.
             var answered = false
             var checkLater = false
-            val before = account.profile?.creditsMicro
+            var before = ad?.state
             try {
-                val r = hub.rpc("claim_ad_reward", account = acct) as? JSONObject ?: throw HubException("The hub sent an empty answer.")
+                // A saved offline reward may outlive a change of policy or a payment whose response was lost.
+                if (retry && !legacyAds) {
+                    before = askAdStatus(acct, gen) ?: return@launch
+                    if (gen != generation || !canUseAds) return@launch
+                }
+                val claim = hub.claimAdRewardIfAllowed(acct, before, account.profile?.ad, legacyAds)
+                if (claim == null) {
+                    if (before?.ssv == true || before?.allowed == false) store.setPendingAdReward(acct.key, null)
+                    if (!retry) say(UNCONFIRMED_AD)
+                    return@launch
+                }
                 answered = true
                 store.setPendingAdReward(acct.key, null)
                 val here = gen == generation
@@ -1469,27 +1511,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 if (here && profile != null) {
                     account = account.copy(
                         profile = profile.copy(
-                            creditsMicro = r.long("credits_micro") ?: profile.creditsMicro,
-                            nextAdAt = Times.parse(r.str("next_ad_at")) ?: profile.nextAdAt,
+                            creditsMicro = claim.creditsMicro ?: profile.creditsMicro,
+                            nextAdAt = claim.nextAdAt ?: profile.nextAdAt,
                         ),
                     )
                 }
                 // Hub v9: the answer says where this account stands now (a timer, a pause, a block...).
-                val state = AdState.parse(r)?.afterClaim()
+                val state = claim.state
                 if (state != null && here) takeAdAnswer(acct, state, gen)
-                when {
-                    r.bool("ok") == true -> {
-                        val reward = r.long("reward_micro") ?: profile?.adRewardMicro ?: (50 * Format.MICRO)
-                        say("+${Format.credits(reward)} credits added" + if (here) "" else " to ${acct.displayName}")
-                    }
-                    state?.status == AdState.PENDING -> checkLater = here
-                    state != null && state.status != AdState.COOLDOWN -> Unit // the Wallet shows the hub's words
-                    !retry -> say("Not yet. The next ad unlocks when the timer ends.")
-                }
+                checkLater = here && state?.status == AdState.PENDING
+                claim.walletMessage(retry, if (here) null else acct.displayName)?.let(::say)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: HubOfflineException) {
-                if (!retry) say("No internet right now. Your credits will be added when you are back online.")
+                if (!retry) say("No internet right now. We'll check your reward when you're back online.")
             } catch (e: SignedOutException) {
                 store.setPendingAdReward(acct.key, null)
                 handleSignedOut(e)
@@ -1512,6 +1547,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
+        ads.setAudience(null)
         hub.onBlocked = null
         hub.onOutOfSupport = null
         hub.onTooOldToRentShare = null
@@ -1550,6 +1586,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val said = (e as? HubException)?.takeIf { it.status in 400..499 && it.code?.startsWith("PGRST") != true }?.detail?.trim()
             val technical = Regex("violates|constraint|function|permission denied|relation|column|syntax|null value|duplicate key", RegexOption.IGNORE_CASE)
             return said?.takeIf { it.isNotEmpty() && it.length <= 200 && !technical.containsMatchIn(it) } ?: friendly(e)
+        }
+
+        /** Why "Delete my account" did not work. Offline can't say "nothing was deleted": the hub's OK may be what got lost. */
+        fun deleteAccountError(e: Throwable): String = when (e) {
+            is HubNeedsUpdateException -> "This needs an online update first, so nothing was deleted."
+            is HubOfflineException -> "No internet right now. Please try again when you are back online."
+            else -> publicNameError(e)
         }
 
         fun friendly(e: Throwable): String {

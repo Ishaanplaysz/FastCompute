@@ -1,0 +1,109 @@
+#!/bin/sh
+# Opens the renter's extra space at /home/fc/extra-space and makes it on first use: the disk that a storage rental
+# "Give my rented PC more space" adds to this mini-PC. The renter's app sends this script over SSH and runs it as root
+# (engine/roles/renter-space.js); it is not part of the image.
+# Prints "key?" and then reads one key line from stdin (only then: some versions of sudo swallow what was sent earlier).
+# Prints "formatted", "unlocked" or "already". Exit 0 = success, 2 = wrong key, 3 = there is something else on the disk
+# (it is left alone), 4 = no key, 5 = this mini-PC has no such disk (yet), anything else = error.
+set -u
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+NAME=fcextra
+MAPPER=/dev/mapper/$NAME
+MNT=/home/fc/extra-space
+
+die() { echo "fc-extra: $2" >&2; exit "$1"; }
+
+exec 9>/run/fc-extra.lock
+flock 9 || die 1 "cannot take the lock"
+
+if mountpoint -q "$MNT"; then echo already; exit 0; fi
+
+dev=""
+for b in /sys/block/vd*; do
+	if [ "$(cat "$b/serial" 2>/dev/null)" = fcextra ]; then dev="/dev/${b##*/}"; break; fi
+done
+[ -n "$dev" ] || die 5 "extra disk not found"
+
+# The folder the disk goes in. While the disk is not open nobody can write there by mistake (root owns it).
+[ ! -L "$MNT" ] || die 1 "$MNT is a link"
+mkdir -p "$MNT" || die 1 "cannot make $MNT"
+[ -z "$(ls -A "$MNT")" ] || die 1 "$MNT has files in it already"
+chown root:root "$MNT"
+chmod 0555 "$MNT"
+
+echo "key?"
+pass=""
+IFS= read -r pass || true
+[ -n "$pass" ] || die 4 "empty key"
+key() { printf %s "$pass"; }
+modprobe -q dm_crypt 2>/dev/null || true
+
+# The label says "fcextra-new" until there is a file system on it: a disk marked "fcextra" is never formatted again.
+label() { cryptsetup luksDump "$dev" 2>/dev/null | awk "/^Label:/ { print \$2 }"; }
+mark() { cryptsetup config --label fcextra "$dev" || die 1 "cannot mark the disk as formatted"; }
+
+make_fs() {
+	mkfs.ext4 -q -F -L extra-space -m 0 -E nodiscard,lazy_itable_init=1,lazy_journal_init=1 "$MAPPER" \
+		|| die 1 "mkfs.ext4 failed"
+	mark
+}
+
+mount_fs() {
+	mount -o noatime,nodev,nosuid "$MAPPER" "$MNT" || die 1 "mount failed"
+	chown fc:fc "$MNT"
+	chmod 0700 "$MNT"
+	rmdir "$MNT/lost+found" 2>/dev/null || true
+}
+
+# blkid answers 2 when it knows nothing that is on it. All other answers, also an error, count as "something is there".
+unused() {
+	blkid -p "$1" >/dev/null 2>&1
+	[ $? -eq 2 ]
+}
+
+# $2 MiB from MiB $1 can be read, and all of it is zero.
+zeros() { dd if="$dev" bs=1048576 skip="$1" count="$2" 2>/dev/null | cmp -s -n $(($2 * 1048576)) - /dev/zero; }
+
+# A never-used disk: no signature at all, and only zeros in its first 16 MiB and its last MiB.
+blank() {
+	mib=$(($(cat "/sys/block/${dev#/dev/}/size") / 2048))
+	[ "$mib" -gt 32 ] && unused "$dev" && zeros 0 16 && zeros $((mib - 1)) 1
+}
+
+# The volume is open: mounts it. When formatting was interrupted (still "new", nothing on it), that is finished first.
+finish() {
+	result=unlocked
+	if [ "$(label)" = fcextra-new ]; then
+		if unused "$MAPPER"; then
+			make_fs
+			result=formatted
+		else
+			mark
+		fi
+	fi
+	mount_fs
+	echo "$result"
+	exit 0
+}
+
+# Opened earlier but not mounted (for example after a failed mount).
+if [ -e "$MAPPER" ]; then finish; fi
+
+if cryptsetup isLuks "$dev"; then
+	key | cryptsetup open --type luks2 --key-file=- "$dev" "$NAME"
+	rc=$?
+	if [ "$rc" -ne 0 ]; then
+		[ "$rc" -eq 2 ] && die 2 "wrong key"
+		die 1 "cryptsetup open failed ($rc)"
+	fi
+	finish
+fi
+
+blank || die 3 "the extra disk is neither blank nor encrypted; refusing to format it"
+key | cryptsetup luksFormat --batch-mode --type luks2 --cipher aes-xts-plain64 --key-size 512 \
+	--pbkdf argon2id --pbkdf-memory 131072 --pbkdf-parallel 2 --iter-time 1000 \
+	--label fcextra-new --key-file=- "$dev" || die 1 "luksFormat failed"
+key | cryptsetup open --type luks2 --key-file=- "$dev" "$NAME" || die 1 "cannot open the new volume"
+make_fs
+mount_fs
+echo formatted

@@ -12,13 +12,36 @@
 // The run fails if nothing moves for 90 s (in either direction); a slow answer that keeps arriving
 // (a ~1.2 MB picture over Tor) may take up to 5 min.
 const {
-  VERSION, DEMOS, MAX_RESPONSE_BYTES, fail, readLine, readBytes, writeLine, cleanResult, checkJob, readSizes, cleanJobAnswer,
+  VERSION, DEMOS, BLENDER_BACKENDS, BLENDER_OFF, MAX_RESPONSE_BYTES, checkScene, fail, readLine, readBytes, writeLine,
+  cleanResult, checkJob, readSizes, cleanJobAnswer, GPU_STOPPED,
 } = require('./protocol');
+const { oneLine } = require('../util');
 
 const RESPONSE_TIMEOUT_MS = 90 * 1000;
 const RESPONSE_MAX_MS = 5 * 60 * 1000;
 const CLOSE_GRACE_MS = 10 * 1000;
 const SEND_PIECE = 256 * 1024;
+
+const GPU_MESSAGES = new Set([
+  GPU_STOPPED, 'Your last GPU job is still running.', 'This GPU is busy. Try again in a moment.',
+  'The GPU is busy. Try again in a moment.', 'The GPU took too long and was stopped.',
+  'Your GPU job took too long to arrive.', 'The graphics card is restarting. Try again in a moment.',
+  'This graphics card does not have enough free memory for your buffers right now.',
+]);
+
+function gpuText(text, max) {
+  return oneLine(text, max).replace(/\b(?:[a-z][\w+.-]*:\/\/|mailto:|www\.)\S+/gi, '[link removed]').slice(0, max);
+}
+
+// Keep useful WGSL diagnostics, but don't present arbitrary host text as app instructions.
+function gpuError(error) {
+  const text = typeof error === 'string' ? gpuText(error.slice(0, 200), 200) : '';
+  if (!text) return 'The GPU job failed.';
+  if (GPU_MESSAGES.has(text)
+    || /^Your programs stopped this graphics card 3 times, so it will not run them for \d{1,2} more minutes?\. Use more passes with fewer workgroups\.$/.test(text)
+    || /^This graphics card is resting after programs stopped it, so it will not run programs for \d{1,2} more minutes?\.$/.test(text)) return text;
+  return `The GPU host says: ${text}`.slice(0, 200);
+}
 
 // Writes the byte arrays one piece at a time, each after the last one went out, so the time limit
 // only runs out when the upload really stalls. Stops quietly when stopped() is true.
@@ -71,10 +94,10 @@ class GpuClient {
         throw fail('The GPU host sent a bad answer.');
       }
       if (!msg || typeof msg !== 'object') throw fail('The GPU host sent a bad answer.');
-      if (msg.ok !== true) throw fail(String(msg.error || 'The GPU job failed.').slice(0, 200), !!msg.retry);
+      if (msg.ok !== true) throw fail(gpuError(msg.error), !!msg.retry);
       // a job never took longer than we waited for it (hub v15 charges at most what the renter's app saw)
       const res = cleanResult(msg.result, demo);
-      return { ...res, gpuSeconds: Math.min(res.gpuSeconds, (Date.now() - t0) / 1000) };
+      return { ...res, text: gpuText(res.text, 300), gpuSeconds: Math.min(res.gpuSeconds, (Date.now() - t0) / 1000) };
     } finally {
       if (answered) {
         // hang up politely (the host has already ended its side), so neither side sees an error
@@ -87,9 +110,24 @@ class GpuClient {
     }
   }
 
+  async runBlender(rental, backend, scene, signal) {
+    if (!BLENDER_BACKENDS.includes(backend) || rental?.blender !== backend) throw fail(BLENDER_OFF);
+    checkScene(scene);
+    const header = { v: VERSION, job: 'blender', backend, size: scene.length };
+    if (!signal) return this.transfer(rental, header, [scene], null);
+    // Stop waiting even during connection setup. transfer also closes a tunnel that arrives later.
+    const cancelled = Promise.withResolvers();
+    const stop = () => cancelled.reject(fail('Blender preview stopped.'));
+    signal.addEventListener('abort', stop, { once: true });
+    try {
+      return await Promise.race([this.transfer(rental, header, [scene], null, signal), cancelled.promise]);
+    } finally {
+      signal.removeEventListener('abort', stop);
+    }
+  }
+
   async runJob(rental, job) {
     const clean = checkJob(job);
-    if (!rental || !rental.rental_id) throw fail('You are not renting a GPU.');
     const code = Buffer.from(clean.code, 'utf8');
     const header = {
       v: VERSION,
@@ -99,15 +137,23 @@ class GpuClient {
       passes: clean.passes,
       buffers: clean.buffers.map((b) => ({ size: b.size, data: !!b.data, read: b.read })),
     };
-    const sizes = readSizes(clean.buffers);
     const payload = [code, ...clean.buffers.filter((b) => b.data).map((b) => b.data)];
+    return this.transfer(rental, header, payload, readSizes(clean.buffers));
+  }
+
+  async transfer(rental, header, payload, sizes, signal) {
+    if (!rental?.rental_id) throw fail('You are not renting a GPU.');
+    if (signal?.aborted) throw fail('Blender preview stopped.');
     const stream = await this.openTunnel(rental, { kind: 'gpu', rental: rental.rental_id, epoch: rental.epoch });
     stream.on('error', (e) => this.log(`gpu tunnel: ${e.message}`));
+    const stop = () => stream.destroy();
+    signal?.addEventListener('abort', stop, { once: true });
     let answered = false;
     let finished = false;
     let idle = null;
     let cap = null;
     try {
+      if (signal?.aborted) throw fail('Blender preview stopped.');
       const late = new Promise((_resolve, reject) => {
         const timeUp = () => reject(fail('The GPU host did not answer in time.'));
         idle = setTimeout(timeUp, this.timeoutMs);
@@ -140,10 +186,18 @@ class GpuClient {
       }
       if (!msg || typeof msg !== 'object') throw fail('The GPU host sent a bad answer.');
       if (msg.ok !== true) {
-        const error = String(msg.error || 'The GPU job failed.').slice(0, 200);
+        const error = msg.error;
+        if (header.job === 'blender') {
+          if (error === 'Bad GPU request.' || error === 'Unknown GPU job.' || error === BLENDER_OFF) throw fail(BLENDER_OFF);
+          throw fail(msg.retry ? 'This graphics card is busy. Try again later.' : 'The host could not finish the Blender preview.', !!msg.retry);
+        }
         // what hosts from before custom jobs say to a custom job header
         if (error === 'Bad GPU request.') throw fail('This GPU host has an older FastCompute that cannot run your own programs yet.');
-        throw fail(error, !!msg.retry);
+        throw fail(gpuError(error), !!msg.retry);
+      }
+      if (header.job === 'blender') {
+        const res = cleanResult(msg.result, 'blender');
+        return { image: res.image, text: `Blender Cycles (${header.backend})`, gpuSeconds: Math.min(res.gpuSeconds, (Date.now() - t0) / 1000) };
       }
       const result = cleanJobAnswer(msg.result, sizes);
       const outputs = sizes.map((n) => Buffer.allocUnsafe(n));
@@ -156,8 +210,9 @@ class GpuClient {
         throw hungUp(e);
       }
       answered = true;
-      return { outputs, text: result.text, gpuSeconds: Math.min(result.gpuSeconds, (Date.now() - t0) / 1000) };
+      return { outputs, text: gpuText(result.text, 300), gpuSeconds: Math.min(result.gpuSeconds, (Date.now() - t0) / 1000) };
     } finally {
+      signal?.removeEventListener('abort', stop);
       finished = true;
       clearTimeout(idle);
       clearTimeout(cap);

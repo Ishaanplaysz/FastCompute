@@ -9,7 +9,7 @@
 (function () {
   const { h, setText, show, num, ui } = FC;
   const rentalId = new URLSearchParams(location.search).get('id') || '';
-  // 'ubuntu' = Ubuntu 24.04, 'ubuntu2604' = Ubuntu 26.04, 'ubuntu2610' = Ubuntu 26.10 (FC.osName); every Ubuntu is a
+  // 'ubuntu2604' = Ubuntu 26.04, 'ubuntu2610' = Ubuntu 26.10 (FC.osName); every Ubuntu is a
   // desktop, except a Server (edition 'server', V0.0.2.1: "Ubuntu 26.04 Server").
   const osNameOf = (os, edition) => FC.osName(os, edition) || '';
   // Rough seconds left when each step starts (not used while Ubuntu gets ready: that shows the real numbers).
@@ -211,7 +211,7 @@
       setTitle(ubuntu ? `Getting ${name} ready` : 'Getting your computer ready');
       setProgress(prep.pct, prep.label || `Getting ${name} ready`);
       setText(refs.eta, ubuntu ? `This PC gets ${name} ready one time. Then your computer starts right here.`
-        : 'This PC gets its mini-PC system ready one time. Then your computer starts right here.');
+        : 'This PC gets ready one time. Then your computer starts right here.');
       setDetail(String(prep.detail || ''));
     } else {
       setTitle('Starting your computer');
@@ -242,7 +242,7 @@
   async function cancelComputer() {
     const ok = await FC.confirm({
       title: 'Cancel this computer?',
-      text: `The PC and its GPUs will stop. Any use so far still counts. ${FC.storageStopText(storageOnStop)}`.trim(),
+      text: `The PC and its GPUs will stop. Any use so far still counts. ${(FC.state?.rentals || []).find((r) => r.id === rentalId)?.space ? `${FC.spaceStopText} ` : ''}${FC.storageStopText(storageOnStop)}`.trim(),
       yes: 'Cancel it',
       no: 'Keep waiting',
       danger: true,
@@ -291,7 +291,7 @@
     setText(refs.note, FC.hasDesktop(info) ? 'It opens as a desktop in the FastCompute window.' : 'It opens as a terminal in the FastCompute window.');
     show(refs.open, true);
     const login = info.login && typeof info.login === 'object' ? info.login : null;
-    refs.login.set(login, rentalId);
+    refs.login.set(login, rentalId, info.os);
     readyAt = Date.now();
     armAuto(login ? AUTO_OPEN_LOGIN_MS : AUTO_OPEN_MS);
     if (!login && !('login' in info)) probeLogin();
@@ -320,7 +320,7 @@
       return;
     }
     if (!res || typeof res !== 'object') return;
-    refs.login.set({ username: res.username, status: res.status || (res.password ? 'ready' : 'pending') }, rentalId);
+    refs.login.set({ username: res.username, status: res.status || (res.password ? 'ready' : 'pending') }, rentalId, (FC.state?.rentals || []).find((r) => r.id === rentalId)?.os);
     if (autoPending) armAuto(Math.max(0, readyAt + AUTO_OPEN_LOGIN_MS - Date.now()));
   }
 

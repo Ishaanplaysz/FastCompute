@@ -1,6 +1,6 @@
 {
-  "version": "0.2.0",
-  "versionCode": 20000,
-  "hubVersion": "0.0.2.1",
-  "notes": "Phone updates now follow major PC releases. Smaller PC updates do not need a new phone app."
+  "version": "0.3.0",
+  "versionCode": 30000,
+  "hubVersion": "0.0.3.0",
+  "notes": "New on the Me page: join our Discord for free credit giveaways, or delete your account for good. If your host leaves and the next PC costs a lot more, My rentals shows both prices. Say yes or no in the Windows app. Mods see a MOD badge next to their name. The Market shows what storage costs, and the Wallet shows when the next ad is ready. Please read the new Terms and Privacy Notice."
 }

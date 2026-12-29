@@ -266,12 +266,12 @@ fun FcCard(
 
 /** A small label on a soft background in its colour ("Trust 12", "Running", "You"), with a faint edge. */
 @Composable
-fun Pill(text: String, color: Color = Fc.Muted, modifier: Modifier = Modifier) {
+fun Pill(text: String, color: Color = Fc.Muted, modifier: Modifier = Modifier, maxLines: Int = 1) {
     Text(
         text = text,
         color = Fc.textOn(color),
         style = MaterialTheme.typography.labelMedium.merge(Digits),
-        maxLines = 1,
+        maxLines = maxLines,
         overflow = TextOverflow.Ellipsis,
         onTextLayout = logIfCut(text),
         modifier = modifier
@@ -858,11 +858,20 @@ fun NavGroup(modifier: Modifier = Modifier, content: @Composable ColumnScope.() 
 }
 
 /**
- * One row of a [NavGroup]: a picture in a soft tile, a title, a short line under it, and an arrow. The whole row is
- * one button.
+ * One row of a [NavGroup]: a picture in a soft tile, a title, a short line or a small tag ([badge]) under it, and an
+ * arrow. The whole row is one button.
  */
 @Composable
-fun NavRow(title: String, subtitle: String?, icon: Int, tag: String, onClick: () -> Unit, first: Boolean = false, iconColor: Color = Fc.AccentText) {
+fun NavRow(
+    title: String,
+    subtitle: String?,
+    icon: Int,
+    tag: String,
+    onClick: () -> Unit,
+    first: Boolean = false,
+    iconColor: Color = Fc.AccentText,
+    badge: String? = null,
+) {
     if (!first) HorizontalDivider(color = Fc.Border, modifier = Modifier.padding(start = 66.dp))
     Row(
         Modifier
@@ -878,6 +887,8 @@ fun NavRow(title: String, subtitle: String?, icon: Int, tag: String, onClick: ()
         Column(Modifier.weight(1f)) {
             Text(title, style = MaterialTheme.typography.titleSmall, color = Fc.Text)
             if (subtitle != null) Text(subtitle, style = MaterialTheme.typography.bodySmall, color = Fc.Muted)
+            // Big text on a small phone: the tag may take two lines rather than be cut.
+            if (badge != null) Pill(badge, Fc.Success, Modifier.padding(top = Gap.Tiny), maxLines = 2)
         }
         Spacer(Modifier.width(Gap.Small))
         Icon(painterResource(R.drawable.ic_chevron_right), contentDescription = null, tint = Fc.Muted, modifier = Modifier.size(20.dp))
@@ -991,6 +1002,10 @@ object Avatars {
         }
         cache.put(url, bitmap)
         bitmap
+    }
+
+    fun forget(url: String?) {
+        if (url != null) cache.remove(url)
     }
 }
 

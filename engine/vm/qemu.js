@@ -145,6 +145,7 @@ function freePort(host = '127.0.0.1') {
 // keyed by boot time and the QEMU binary.
 
 let accelMemo = null;
+let accelCheck = null; // the probe that is running now
 
 function bootTimeKey() {
   return Math.round((Date.now() - os.uptime() * 1000) / 60_000); // minutes; reboot changes it
@@ -156,11 +157,15 @@ function accelCacheFile() {
 
 function probeKey() {
   const st = fs.statSync(paths.qemuSystemExe());
-  return `${bootTimeKey()}:${st.size}:${Math.round(st.mtimeMs)}`;
+  // "2": before V0.0.3.0, a PC that was only too slow to answer was saved as "tcg" too.
+  return `2:${bootTimeKey()}:${st.size}:${Math.round(st.mtimeMs)}`;
 }
 
-/** Starts QEMU paused with the given accelerator; true if it initialised. */
-function tryAccel(accel, timeoutMs = 30_000) {
+/**
+ * Starts QEMU paused with the given accelerator: true if it initialised, false if it can't, null if there was no answer
+ * in time. The first start after an install can take minutes: the virus scanner reads all of QEMU's files first.
+ */
+function tryAccel(accel, timeoutMs = 300_000) {
   return new Promise((resolve) => {
     const args = [
       '-nodefaults', '-no-user-config', '-display', 'none', '-vga', 'none', '-monitor', 'none',
@@ -175,6 +180,7 @@ function tryAccel(accel, timeoutMs = 30_000) {
     }
     let settled = false;
     let out = '';
+    const kill = () => { try { child.kill(); } catch { /* exited */ } };
     const finish = (ok) => {
       if (settled) return;
       settled = true;
@@ -182,21 +188,26 @@ function tryAccel(accel, timeoutMs = 30_000) {
       if (ok) {
         // QEMU is up and paused: ask it to quit, then make sure it is gone.
         child.stdin.write('{"execute":"qmp_capabilities"}\n{"execute":"quit"}\n');
-        setTimeout(() => { try { child.kill(); } catch { /* exited */ } }, 3000).unref();
+        setTimeout(kill, 3000).unref();
       } else {
-        try { child.kill(); } catch { /* exited */ }
+        kill();
       }
       resolve(ok);
     };
-    const timer = setTimeout(() => finish(false), timeoutMs);
+    const timer = setTimeout(() => finish(null), timeoutMs);
+    process.once('exit', kill); // FastCompute closes during the check
+    const gone = () => {
+      process.off('exit', kill);
+      finish(false);
+    };
     child.stdin.on('error', () => {});
     child.stderr.on('data', () => {});
     child.stdout.on('data', (d) => {
       out += d.toString('utf8');
       if (out.includes('"QMP"')) finish(true);
     });
-    child.on('error', () => finish(false));
-    child.on('exit', () => finish(false));
+    child.on('error', gone);
+    child.on('exit', gone);
   });
 }
 
@@ -208,6 +219,11 @@ async function resolveAccel(requested = 'auto') {
   if (requested === 'tcg' || requested === 'whpx') return requested;
   if (requested !== 'auto') throw new Error(`unknown accelerator: ${requested}`);
   if (accelMemo) return accelMemo;
+  accelCheck ??= checkAccel().finally(() => { accelCheck = null; });
+  return accelCheck;
+}
+
+async function checkAccel() {
   let key = null;
   try {
     key = probeKey();
@@ -217,7 +233,9 @@ async function resolveAccel(requested = 'auto') {
       return accelMemo;
     }
   } catch { /* no usable cache */ }
-  accelMemo = (await tryAccel('whpx')) ? 'whpx' : 'tcg';
+  const works = await tryAccel('whpx');
+  if (works === null) return 'tcg'; // no answer is not a "no": nothing is remembered, the next one who asks tries again
+  accelMemo = works ? 'whpx' : 'tcg';
   if (key) {
     try {
       fs.mkdirSync(paths.appDataDir(), { recursive: true });

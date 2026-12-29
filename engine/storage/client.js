@@ -25,6 +25,7 @@ const SAVE_DELAY_MS = 2000;
 const CHANGE_DELAY_MS = 250;
 const FILE_ID = /^[0-9a-f]{32}$/;
 const ENDED = new Set(['ended', 'out_of_credit']);
+const ANY_HOST = '*'; // trash for every storage rental: the hosts could not be asked yet
 const NO_STORAGE = "You don't have any storage yet. Get some storage space first.";
 const INTERRUPTED = 'The upload was interrupted. Delete this file and upload it again.';
 const UNREACHABLE = 'Could not reach your storage hosts right now. Try again in a few minutes.';
@@ -210,6 +211,7 @@ class StorageClient {
     this.conns = new Map(); // rentalId -> Connection
     this.opening = new Map(); // rentalId -> Promise<Connection>
     this.lastRentals = [];
+    this.rentalsLoaded = false; // false: nobody knows yet what is rented, so no file counts as gone
     this.closed = false;
     this.changeTimer = null;
     this.saveTimer = null;
@@ -278,11 +280,30 @@ class StorageClient {
     this.trash[rentalId] = [...set];
   }
 
+  removeTrash(rentalId, ids) {
+    const done = new Set(ids);
+    const left = (this.trash[rentalId] || []).filter((id) => !done.has(id));
+    if (left.length) this.trash[rentalId] = left;
+    else delete this.trash[rentalId];
+  }
+
   // ------------------------------------------------------------------ rentals and tunnels
 
-  async rentalsNow() {
-    this.lastRentals = cleanRentals(await this.getRentals());
+  keepRentals(list) {
+    this.rentalsLoaded = Array.isArray(list);
+    this.lastRentals = cleanRentals(list);
     return this.lastRentals;
+  }
+
+  async rentalsNow() {
+    let list;
+    try {
+      list = await this.getRentals();
+    } catch (e) {
+      this.rentalsLoaded = false;
+      throw e;
+    }
+    return this.keepRentals(list);
   }
 
   rentalsSync() {
@@ -290,16 +311,16 @@ class StorageClient {
     try {
       list = this.getRentals();
     } catch {
+      this.rentalsLoaded = false;
       return this.lastRentals;
     }
     if (list && typeof list.then === 'function') {
-      list.then((l) => {
-        this.lastRentals = cleanRentals(l);
-      }, () => {});
+      list.then((l) => this.keepRentals(l), () => {
+        this.rentalsLoaded = false;
+      });
       return this.lastRentals;
     }
-    this.lastRentals = cleanRentals(list);
-    return this.lastRentals;
+    return this.keepRentals(list);
   }
 
   // One tunnel per rental, shared by every transfer and reopened when it breaks.
@@ -369,6 +390,14 @@ class StorageClient {
 
   // ------------------------------------------------------------------ state
 
+  // A finished file that surely can't come back: none of the spaces that hold it is rented any more, and every
+  // space that still is rented was asked and is missing a part of it. Its key is only in this list, so when in
+  // doubt (rentals not loaded, a host that didn't answer) the answer is no.
+  isGone(e, active) {
+    return this.rentalsLoaded && e.done && e.progress === undefined && !e.holders.some((h) => active.has(h)) &&
+      [...active].every((rid) => e.lostOn?.has(rid));
+  }
+
   state() {
     const rentals = this.rentalsSync();
     const active = new Set(rentals.map((r) => r.rental_id));
@@ -385,6 +414,7 @@ class StorageClient {
       };
       if (e.progress !== undefined) f.progress = Math.max(0, Math.min(100, Math.floor(e.progress)));
       if (e.error) f.error = e.error;
+      if (this.isGone(e, active)) f.gone = true;
       files.push(f);
     }
     files.reverse(); // newest first
@@ -686,38 +716,72 @@ class StorageClient {
 
   // ------------------------------------------------------------------ delete
 
-  // The file is gone from the list at once; its chunks are deleted from the hosts in the
-  // background (waiting a little so a quick delete is complete when this returns).
   async delete(fileId) {
-    const entry = this.files.get(String(fileId));
-    if (!entry) return { deleted: false };
-    entry.cancelled = true;
-    this.queue = this.queue.filter((j) => j.entry !== entry);
-    if (entry.job) await entry.job;
-    this.files.delete(entry.id);
-    this.save();
-    this.changed();
-    if (entry.chunks.length) {
-      let timer;
-      await Promise.race([
-        this.removeChunks([...new Set(entry.chunks)]),
-        new Promise((resolve) => {
-          timer = setTimeout(resolve, DELETE_WAIT_MS);
-          timer.unref();
-        }),
-      ]);
-      clearTimeout(timer);
-    }
-    return { deleted: true };
+    const { deleted } = await this.deleteMany([fileId]);
+    return { deleted: deleted > 0 };
   }
 
-  // Best effort, never rejects; whatever can't be deleted now is retried by repair().
-  async removeChunks(ids) {
-    let rentals;
+  // Deletes any number of files at once; uploads among them are cancelled.
+  async deleteMany(fileIds) {
+    const ids = new Set((Array.isArray(fileIds) ? fileIds : []).map(String));
+    const entries = [...this.files.values()].filter((e) => ids.has(e.id));
+    await this.drop(entries);
+    return { deleted: entries.length };
+  }
+
+  // Clears failed uploads and files that are not stored any more. Files that are stored, waiting or uploading stay.
+  async clearFailed() {
+    let rentals = [];
     try {
       rentals = await this.rentalsNow();
     } catch (e) {
       this.log(`could not list storage rentals: ${e.message}`);
+    }
+    const active = new Set(rentals.map((r) => r.rental_id));
+    const entries = [...this.files.values()].filter((e) => (e.error && !e.done) || this.isGone(e, active));
+    await this.drop(entries);
+    return { cleared: entries.length };
+  }
+
+  // The files are gone from the list at once; their chunks are deleted from the hosts in the background (one wait
+  // for all of them, so a quick delete is complete when this returns).
+  async drop(entries) {
+    if (!entries.length) return;
+    const chunks = () => [...new Set(entries.flatMap((e) => e.chunks))];
+    for (const e of entries) {
+      e.cancelled = true;
+      this.files.delete(e.id);
+    }
+    this.queue = this.queue.filter((j) => !j.entry.cancelled);
+    if (chunks().length) this.addTrash(ANY_HOST, chunks()); // kept until the hosts were asked, in case the app closes
+    this.save();
+    this.changed();
+    const clean = async () => {
+      await Promise.all(entries.map((e) => e.job)); // a cancelled upload can still add its last chunks
+      if (chunks().length) await this.removeChunks(chunks());
+    };
+    let timer;
+    await Promise.race([
+      clean(),
+      new Promise((resolve) => {
+        timer = setTimeout(resolve, DELETE_WAIT_MS);
+        timer.unref();
+      }),
+    ]);
+    clearTimeout(timer);
+  }
+
+  // Best effort, never rejects; whatever can't be deleted now is retried by repair().
+  async removeChunks(ids) {
+    let rentals = [];
+    try {
+      rentals = await this.rentalsNow();
+    } catch (e) {
+      this.log(`could not list storage rentals: ${e.message}`);
+    }
+    if (!this.rentalsLoaded || this.closed) {
+      this.addTrash(ANY_HOST, ids);
+      this.save();
       return;
     }
     await Promise.all(rentals.map(async (rental) => {
@@ -733,6 +797,7 @@ class StorageClient {
         this.log(`${hostName(rental)} could not delete now, will retry: ${detail(e)}`);
       }
     }));
+    this.removeTrash(ANY_HOST, ids);
     this.save();
   }
 
@@ -759,6 +824,7 @@ class StorageClient {
     const rentals = await this.rentalsNow();
     if (!rentals.length) return { copied: 0 };
     const active = new Set(rentals.map((r) => r.rental_id));
+    if (this.trash[ANY_HOST]) for (const rid of active) this.addTrash(rid, this.trash[ANY_HOST]);
     for (const rid of Object.keys(this.trash)) if (!active.has(rid)) delete this.trash[rid];
 
     const files = [...this.files.values()].filter((f) => f.done);
@@ -770,13 +836,16 @@ class StorageClient {
         const junk = this.trash[rental.rental_id];
         if (junk) {
           await runLimited(junk, DEL_WINDOW, (id) => conn.request({ op: 'del', chunk: id }));
-          delete this.trash[rental.rental_id];
+          this.removeTrash(rental.rental_id, junk);
         }
         have.set(rental.rental_id, { rental, set: await hasChunks(conn, allIds) });
       } catch (e) {
         this.log(`${hostName(rental)} can't be checked right now: ${detail(e)}`);
       }
     }));
+
+    const found = new Set([...have.values()].flatMap(({ set }) => [...set]));
+    for (const f of files) f.lostOn = f.chunks.every((id) => found.has(id)) ? null : new Set(have.keys());
 
     let copied = 0;
     for (const f of files) {

@@ -1,0 +1,5 @@
+#!/bin/sh
+# Settings for the desktop session and everything it starts (systemd reads them when fc logs in). They exist only when
+# this PC has a graphics card, see fc-gpu-mount.
+[ -r /run/fc-gpu/env ] && cat /run/fc-gpu/env
+exit 0

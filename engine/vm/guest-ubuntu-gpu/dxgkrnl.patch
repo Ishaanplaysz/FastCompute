@@ -1,0 +1,187 @@
+FastCompute's change to the /dev/dxg driver (asb-dxgkrnl, tag 2026-12-12), GPL-2.0 like the driver itself.
+provision.sh applies it before it builds the driver, and the patched source stays in the image in /usr/src.
+
+Why: without it, big windows and many 3D programs stay black on Intel's Meteor Lake cards, and every black window is a
+hang of the host's card. src/gpuva.c says how it works. In a running PC: /sys/module/dxgkrnl/parameters/va_align_kb
+(0 = off, for programs started after that).
+test/gpuva-test.sh checks the new file without a graphics card.
+
+diff -urN a/src/dxgkrnl.h b/src/dxgkrnl.h
+--- a/src/dxgkrnl.h
++++ b/src/dxgkrnl.h
+@@ -411,6 +411,9 @@
+ 	 * Protected by process_adapter_mutex.
+ 	 */
+ 	struct list_head	process_adapter_list_head;
++
++	/* FastCompute, 2026-12-28: where gpuva.c puts the next big block */
++	atomic64_t		va_next;
+ };
+ 
+ struct dxgprocess *dxgprocess_create(void);
+@@ -859,6 +862,8 @@
+ int dxgvmb_send_map_gpu_va(struct dxgprocess *pr, struct d3dkmthandle h,
+ 			   struct dxgadapter *adapter,
+ 			   struct d3dddi_mapgpuvirtualaddress *args);
++int dxg_map_gpu_va(struct dxgprocess *process, struct dxgadapter *adapter,
++		   struct d3dddi_mapgpuvirtualaddress *args);
+ int dxgvmb_send_reserve_gpu_va(struct dxgprocess *pr,
+ 			       struct dxgadapter *adapter,
+ 			       struct d3dddi_reservegpuvirtualaddress *args);
+diff -urN a/src/dxgmodule.c b/src/dxgmodule.c
+--- a/src/dxgmodule.c
++++ b/src/dxgmodule.c
+@@ -974,5 +974,6 @@
+ 
+ MODULE_LICENSE("GPL");
+ MODULE_DESCRIPTION("Microsoft Dxgkrnl virtual compute device Driver");
+-MODULE_VERSION("2.0.11.20261211");
++/* .fc1: with FastCompute's gpuva.c, 2026-12-28 */
++MODULE_VERSION("2.0.11.20261211.fc1");
+ MODULE_INFO(upstream, "microsoft/WSL2-Linux-Kernel@a989171929bed4ea681be8d77333845ce1c1732a");
+diff -urN a/src/gpuva.c b/src/gpuva.c
+--- a/src/gpuva.c
++++ b/src/gpuva.c
+@@ -0,0 +1,119 @@
++// SPDX-License-Identifier: GPL-2.0
++
++/*
++ * FastCompute's addition to dxgkrnl, 2026-12-28: GPU addresses for the big
++ * memory blocks of Intel graphics cards.
++ *
++ * Meteor Lake and its relatives keep the state of compressed pictures per
++ * 1 MB of GPU addresses, but Windows hands out addresses in steps of 64 KB.
++ * Two compressed pictures in the same 1 MB hang the card: the window stays
++ * black and Windows resets the card. So every big block gets pieces of 1 MB
++ * here that it shares with no other block.
++ *
++ * This is only for blocks whose address Intel's Direct3D 12 driver leaves to
++ * Windows, in the range where it keeps pictures and big buffers (from
++ * va_align_from to the end of 48 bits). All other requests go to Windows as
++ * they came.
++ *
++ * Windows has the last word. It is asked for the first free address from the
++ * wanted one on, so another answer means that the wanted one is taken: then
++ * the block is taken back and the next address is tried. If there is none,
++ * the block goes where Windows would have put it anyway.
++ */
++
++#include <linux/moduleparam.h>
++#include <linux/sizes.h>
++#include <linux/log2.h>
++
++#include "dxgkrnl.h"
++
++#undef dev_fmt
++#define dev_fmt(fmt)	"dxgk: " fmt
++
++#define VA_TRIES	16
++/* What Windows places itself starts at the beginning of the range. */
++#define VA_DISTANCE	SZ_8G
++
++static ulong va_align_kb = 1024;
++module_param(va_align_kb, ulong, 0644);
++MODULE_PARM_DESC(va_align_kb, "Intel cards: every big memory block gets pieces of this many KB of GPU addresses for itself (0 = off)");
++
++static ulong va_align_from = 0x800400000000;
++module_param(va_align_from, ulong, 0644);
++MODULE_PARM_DESC(va_align_from, "Only for blocks that must lie at or above this GPU address");
++
++static ulong va_ring_mb = 131072;
++module_param(va_ring_mb, ulong, 0644);
++MODULE_PARM_DESC(va_ring_mb, "After this many MB of GPU addresses a program starts over with those that are free again");
++
++static ulong va_taken;
++module_param(va_taken, ulong, 0444);
++MODULE_PARM_DESC(va_taken, "How often a wanted GPU address was taken (about)");
++
++static ulong va_shared;
++module_param(va_shared, ulong, 0444);
++MODULE_PARM_DESC(va_shared, "How many blocks found no pieces of their own (about)");
++
++/* A map request of a program: dxgvmb_send_map_gpu_va with the rule above. */
++int dxg_map_gpu_va(struct dxgprocess *process, struct dxgadapter *adapter,
++		   struct d3dddi_mapgpuvirtualaddress *args)
++{
++	u64 piece = (u64)READ_ONCE(va_align_kb) * SZ_1K;
++	u64 ring = (u64)READ_ONCE(va_ring_mb) * SZ_1M;
++	u64 pages = args->size_in_pages;
++	u64 first, size, need, at, skip = 0;
++	int ret, i;
++
++	if (!is_power_of_2(piece) || piece > SZ_1G || args->base_address ||
++	    args->minimum_address < READ_ONCE(va_align_from) ||
++	    args->maximum_address >> 48 ||
++	    pages < SZ_64K / PAGE_SIZE || pages > ring / PAGE_SIZE ||
++	    args->maximum_address < args->minimum_address ||
++	    args->maximum_address - args->minimum_address <
++	    ring + 2 * VA_DISTANCE)
++		goto as_it_came;
++
++	size = pages * PAGE_SIZE;
++	need = ALIGN(size, piece);
++	first = ALIGN(args->minimum_address, piece) + VA_DISTANCE;
++
++	for (i = 0; i < VA_TRIES; i++) {
++		struct d3dddi_mapgpuvirtualaddress ask = *args;
++
++		at = atomic64_fetch_add(skip + need, &process->va_next) + skip;
++		at = ALIGN(at % ring, piece);
++		if (at + need > ring)
++			continue;
++
++		ask.minimum_address = first + at;
++		ret = dxgvmb_send_map_gpu_va(process, zerohandle, adapter,
++					     &ask);
++		if (ret < 0)
++			break;
++
++		if (!IS_ALIGNED(ask.virtual_address, piece)) {
++			struct d3dkmt_freegpuvirtualaddress back = {
++				.adapter = adapter->host_handle,
++				.base_address = ask.virtual_address,
++				.size = size,
++			};
++
++			WRITE_ONCE(va_taken, READ_ONCE(va_taken) + 1);
++			if (dxgvmb_send_free_gpu_va(process, adapter,
++						    &back) >= 0) {
++				/* Long-lived blocks lie next to each other. */
++				skip = skip ? 2 * skip : piece;
++				continue;
++			}
++			/* It can't be taken back, so it is used. */
++		}
++
++		args->virtual_address = ask.virtual_address;
++		args->paging_fence_value = ask.paging_fence_value;
++		return ret;
++	}
++	WRITE_ONCE(va_shared, READ_ONCE(va_shared) + 1);
++
++as_it_came:
++	return dxgvmb_send_map_gpu_va(process, zerohandle, adapter, args);
++}
+diff -urN a/src/ioctl.c b/src/ioctl.c
+--- a/src/ioctl.c
++++ b/src/ioctl.c
+@@ -2545,7 +2545,7 @@
+ 		goto cleanup;
+ 	}
+ 
+-	ret = dxgvmb_send_map_gpu_va(process, zerohandle, adapter, &args);
++	ret = dxg_map_gpu_va(process, adapter, &args); /* FastCompute: gpuva.c */
+ 	if (ret < 0)
+ 		goto cleanup;
+ 	/* STATUS_PENING is a success code > 0. It is returned to user mode */
+diff -urN a/src/Kbuild b/src/Kbuild
+--- a/src/Kbuild
++++ b/src/Kbuild
+@@ -2,6 +2,6 @@
+ 
+ obj-m += dxgkrnl.o
+ dxgkrnl-y := dxgmodule.o hmgr.o misc.o dxgadapter.o ioctl.o \
+-             dxgvmbus.o dxgprocess.o dxgsyncfile.o
++             dxgvmbus.o dxgprocess.o dxgsyncfile.o gpuva.o
+ 
+ ccflags-y += -I$(src)/include -include $(src)/dxgkrnl_compat.h

@@ -1,0 +1,15 @@
+#!/bin/sh
+# Loads what a PC started by Windows' Host Compute System needs (kernel argument fchv=1): Hyper-V sockets (SSH and
+# shutdown), the shutdown/time service, the memory balloon, and the graphics card driver when a card is attached
+# (fcgpu=1). A module that can't load is only noted: a missing one must never stop the boot.
+set -u
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+mods="hv_vmbus vsock hv_sock hv_utils hv_balloon"
+for a in $(cat /proc/cmdline); do
+	# pci-hyperv: Hyper-V shows the virtual graphics card as a PCI device.
+	[ "$a" = fcgpu=1 ] && mods="$mods pci-hyperv dxgkrnl 9pnet_fd 9p overlay"
+done
+for m in $mods; do
+	if out=$(modprobe "$m" 2>&1); then echo "$m: loaded"; else echo "$m: not loaded ($out)"; fi
+done
+exit 0

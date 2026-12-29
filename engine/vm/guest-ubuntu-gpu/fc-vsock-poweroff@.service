@@ -1,0 +1,11 @@
+[Unit]
+Description=Shut this PC down cleanly
+ConditionKernelCommandLine=fchv=1
+CollectMode=inactive-or-failed
+
+[Service]
+Type=oneshot
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
+ExecStart=/bin/sh -c 'timeout 3 head -c 1 >/dev/null; exec systemctl poweroff'

@@ -1,0 +1,16 @@
+[Unit]
+Description=Load the Hyper-V parts of this PC
+DefaultDependencies=no
+ConditionKernelCommandLine=fchv=1
+After=systemd-modules-load.service
+Before=sysinit.target shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/libexec/fc-hv-modules
+TimeoutStartSec=30
+
+[Install]
+WantedBy=sysinit.target

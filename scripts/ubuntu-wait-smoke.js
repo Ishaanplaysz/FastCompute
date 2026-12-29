@@ -6,7 +6,7 @@
 // "Use Alpine instead" during the setup and gets Alpine at once. Then he rents Ubuntu again and waits until Ubuntu
 // itself starts in front of him. Also measures how often both progress bars moved.
 //   $env:FASTCOMPUTE_IMAGES = "$env:LOCALAPPDATA\FastCompute\test\ubuntu-wait-test"
-//   node scripts/dev.mjs node scripts/ubuntu-wait-smoke.js [--os ubuntu2604|ubuntu2610|ubuntu] [--cores 16] [--keep] [--no-download]
+//   node scripts/dev.mjs node scripts/ubuntu-wait-smoke.js [--os ubuntu2604|ubuntu2610] [--cores 16] [--keep] [--no-download]
 // (--os: which Ubuntu bob rents; default ubuntu2604, the one a PC gets ready first)
 // --no-download keeps the Ubuntu download this PC already has (the setup still runs); without it the download is
 // moved aside for the test (and put back if the test fails before downloading it again).
@@ -162,7 +162,7 @@ async function main() {
     await alice.call('sharing.update', { kind: 'minipc', enabled: true, agreeHost: HOST, cores: CORES, ramGb: 4, diskGb: 6 });
     await waitFor(() => alice.hostRole.ready('minipc'), 120000, 'alice ready to host');
     alice.syncNow();
-    const deskOf = (o) => (OS === 'ubuntu' ? { state: o.desktopState, pct: o.desktopPct } : o.desktops?.[OS] || {});
+    const deskOf = (o) => o.desktops?.[OS] || {};
     const offer = await waitFor(async () => {
       alice.syncNow();
       bob.syncNow();

@@ -28,7 +28,7 @@ object Updates {
     /** The FastCompute website. Store builds open it when the phone has no app store that can show the app's page. */
     const val WEBSITE = "https://ishaanplaysz.github.io/FastCompute/"
 
-    /** The website page that says how to delete a FastCompute account and its data (Me > Delete my account). */
+    /** The website page about deleting an account: what goes, what stays, and how to ask without the app. */
     const val DELETE_ACCOUNT = "${WEBSITE}delete-account.html"
 
     /** Store builds: this app's page in the phone's app store (Google Play on most phones). */

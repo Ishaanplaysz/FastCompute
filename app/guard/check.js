@@ -80,6 +80,14 @@ function hashTree(dir, skip = isSkipped) {
   return files;
 }
 
+// Only the sealed build selects GPU-PV. Template availability is local to the
+// host, not part of starting the app or verifying its installed files.
+function gpuPvBuild({ candidate, gpuPvRelease }) {
+  if (candidate && gpuPvRelease) throw new Error('Conflicting GPU-PV build identities.');
+  const build = candidate || gpuPvRelease;
+  return build?.gpuPv ? build : null;
+}
+
 // A hotfix file path ("engine/vm/x.js") as hotfix-boot.js accepts it, or null.
 function safeHotfixPath(p) {
   if (typeof p !== 'string' || p.length < 3 || p.length > 200) return null;
@@ -313,5 +321,5 @@ function debugSwitch(argv, hasSwitch = () => false) {
 
 module.exports = {
   TAMPER_EXIT, DOWNLOAD_URL, HOTFIX_ROOTS, createGuard, hashTree, listFiles, isSkipped, isHarmlessExtra, extraCounts,
-  readSignedHotfixes, safeHotfixPath, describe, sha256, debugSwitch, DEBUG_SWITCHES,
+  readSignedHotfixes, safeHotfixPath, describe, sha256, debugSwitch, DEBUG_SWITCHES, gpuPvBuild,
 };

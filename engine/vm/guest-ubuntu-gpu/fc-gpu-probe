@@ -1,0 +1,110 @@
+#!/usr/bin/python3 -I
+# Asks Microsoft's libraries which graphics cards this PC can use, and prints the answer as JSON.
+#
+# fc-gpu-mount runs this in its own process with a time limit, because it loads the maker's
+# driver: a driver that crashes or hangs must not take anything else with it.
+#
+# {"adapters": [{"name", "vendor", "device", "driver", "hardware", "d3d12"}], "error": null}
+# "d3d12" is "ok", or the error number that D3D12CreateDevice gave.
+import ctypes
+import json
+import struct
+import sys
+import uuid
+
+FACTORY = '78ee5945-c36e-4b13-a669-005dd11c0f06'
+ADAPTER_LIST = '526c7776-40e9-459b-b711-f32ad76dfc28'
+ADAPTER = 'f0db4c7f-fe5a-42a2-bd62-f2a6cf6fc83e'
+D3D12_DEVICE = '189819f1-1db6-4b57-be54-1821339b85f7'
+CAN_DRAW = '0c9ece4d-2f6e-4f01-8c96-e89e331b47b1'
+CAN_COMPUTE = '248e2800-a793-4724-abaa-23a6de1be090'
+
+# DXCoreAdapterProperty
+DRIVER_VERSION, DRIVER_DESCRIPTION, HARDWARE_ID, IS_HARDWARE = 1, 2, 3, 11
+FEATURE_LEVEL_11_0 = 0xB000
+
+U32, SIZE, PTR = ctypes.c_uint32, ctypes.c_size_t, ctypes.c_void_p
+
+
+def guid(text):
+    return (ctypes.c_char * 16).from_buffer_copy(uuid.UUID(text).bytes_le)
+
+
+def problem(call, code):
+    return RuntimeError('%s failed with 0x%08x' % (call, code & 0xFFFFFFFF))
+
+
+def method(obj, slot, result, *types):
+    """Function number `slot` of a COM object, in the order of dxcore_interface.h."""
+    table = ctypes.cast(ctypes.cast(obj, ctypes.POINTER(PTR))[0], ctypes.POINTER(PTR))
+    function = ctypes.CFUNCTYPE(result, PTR, *types)(table[slot])
+    return lambda *args: function(obj, *args)
+
+
+def read(adapter, prop, size):
+    supported = method(adapter, 5, ctypes.c_bool, U32)
+    if not supported(prop):
+        return None
+    if size is None:
+        needed = SIZE()
+        if method(adapter, 7, ctypes.c_int32, U32, PTR)(prop, ctypes.byref(needed)) < 0:
+            return None
+        size = needed.value
+    data = ctypes.create_string_buffer(size)
+    if method(adapter, 6, ctypes.c_int32, U32, SIZE, PTR)(prop, size, data) < 0:
+        return None
+    return data.raw
+
+
+def describe(adapter, create_device):
+    name = read(adapter, DRIVER_DESCRIPTION, None) or b''
+    ids = read(adapter, HARDWARE_ID, 16)
+    version = read(adapter, DRIVER_VERSION, 8)
+    hardware = read(adapter, IS_HARDWARE, 1)
+    found = {'name': name.split(b'\0')[0].decode('utf-8', 'replace').strip()}
+    if ids:
+        found['vendor'], found['device'] = ('0x%04x' % n for n in struct.unpack('<4I', ids)[:2])
+    if version:
+        found['driver'] = '.'.join(str(n) for n in reversed(struct.unpack('<4H', version)))
+    found['hardware'] = bool(hardware and hardware[0])
+    device = PTR()
+    code = create_device(adapter, FEATURE_LEVEL_11_0, guid(D3D12_DEVICE), ctypes.byref(device))
+    found['d3d12'] = 'ok' if code >= 0 and device.value else '0x%08x' % (code & 0xFFFFFFFF)
+    return found
+
+
+def main():
+    windows = sys.platform == 'win32'
+    dxcore = ctypes.CDLL('dxcore.dll' if windows else 'libdxcore.so')
+    d3d12 = ctypes.CDLL('d3d12.dll' if windows else 'libd3d12.so')
+    dxcore.DXCoreCreateAdapterFactory.argtypes = [PTR, PTR]
+    d3d12.D3D12CreateDevice.argtypes = [PTR, U32, PTR, PTR]
+
+    factory = PTR()
+    code = dxcore.DXCoreCreateAdapterFactory(guid(FACTORY), ctypes.byref(factory))
+    if code < 0:
+        raise problem('DXCoreCreateAdapterFactory', code)
+    create_list = method(factory, 3, ctypes.c_int32, U32, PTR, PTR, PTR)
+    # A card that can only compute is not in the first list.
+    for kind in (CAN_DRAW, CAN_COMPUTE):
+        cards = PTR()
+        code = create_list(1, guid(kind), guid(ADAPTER_LIST), ctypes.byref(cards))
+        if code < 0:
+            raise problem('CreateAdapterList', code)
+        found = []
+        for index in range(method(cards, 4, U32)()):
+            adapter = PTR()
+            get = method(cards, 3, ctypes.c_int32, U32, PTR, PTR)
+            if get(index, guid(ADAPTER), ctypes.byref(adapter)) >= 0:
+                found.append(describe(adapter, d3d12.D3D12CreateDevice))
+        if found:
+            return found
+    return []
+
+
+answer = {'adapters': [], 'error': None}
+try:
+    answer['adapters'] = main()
+except (OSError, RuntimeError) as e:
+    answer['error'] = str(e)
+print(json.dumps(answer))

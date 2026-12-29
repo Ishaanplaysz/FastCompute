@@ -286,6 +286,7 @@ summary:hover, details[open] summary { color: var(--mint); }
 .doc > .wrap { max-width: 800px; }
 .doc h1 { font-size: clamp(32px, 4vw, 48px); }
 .doc h2 { font-size: 26px; margin-top: 40px; }
+.doc h3 { font-size: 20px; margin-top: 28px; }
 .doc p, .doc ol, .doc ul { margin-top: 14px; }
 .doc-lead { font-size: 20px; }
 .doc-updated { font-size: 15px; color: var(--muted); }

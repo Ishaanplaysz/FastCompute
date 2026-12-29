@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>FastCompute</title>
+  <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="look/system.css">
+  <script src="js/util.js" defer></script>
+  <script src="js/icons.js" defer></script>
+  <script src="js/os-storage.js" defer></script>
+</head>
+<body class="os-setup">
+  <header class="titlebar drag"><img src="img/logo-mark-32.png" width="20" height="20" alt="">FastCompute</header>
+  <main>
+    <section aria-labelledby="storage-heading">
+      <div id="storage-icon"></div>
+      <h1 id="storage-heading">Where should Ubuntu files go?</h1>
+      <p id="storage-about">Continue to save Ubuntu, its installer and rented PC disks here. Use Browse only if you want a different folder.</p>
+      <div class="os-location">
+        <div>
+          <div class="os-label" id="storage-label">Save to</div>
+          <div id="storage-folder" aria-labelledby="storage-label" aria-live="polite" dir="ltr"></div>
+        </div>
+        <button type="button" class="btn" id="storage-browse" disabled>Browse…</button>
+      </div>
+      <p id="storage-space" role="status"></p>
+      <p id="storage-error" role="alert" hidden></p>
+      <p id="storage-privacy">Choosing a folder does not share it or turn on rentals.</p>
+      <footer>
+        <button type="button" class="btn" id="storage-quit">Quit</button>
+        <button type="button" class="btn btn-primary" id="storage-use" disabled>Continue</button>
+      </footer>
+    </section>
+  </main>
+</body>
+</html>

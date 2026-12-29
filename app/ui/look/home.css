@@ -14,83 +14,114 @@
 .loading-bar { width: 220px; height: 6px; margin-top: 12px; border-radius: 3px; box-shadow: inset 0 0 0 1px rgba(240, 246, 252, 0.04); }
 .loading-bar span { background: linear-gradient(90deg, var(--accent-emphasis), var(--accent)); }
 
-/* Signed out: the welcome hero. Blue light from the top, a hint of green at the bottom (the free credits). */
+#panel-home .page-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; padding: 8px 0 0; margin: 0; border: 0; }
+#panel-home .page-title { font-size: 28px; font-weight: 650; letter-spacing: -.03em; overflow-wrap: anywhere; }
+#home-online { display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border: 1px solid var(--border); border-radius: 2em; background: var(--surface); color: var(--muted); font-size: var(--text-sm); }
+#home-online strong { color: var(--fg); font-variant-numeric: tabular-nums; }
+
+/* Signed out */
 #home-welcome {
-  gap: 10px;
-  padding: 48px 32px 40px;
-  border-radius: var(--radius-lg);
-  background:
-    radial-gradient(90% 65% at 50% 0%, rgba(56, 139, 253, 0.16), transparent 65%),
-    radial-gradient(70% 45% at 50% 100%, rgba(46, 160, 67, 0.08), transparent 70%),
-    var(--surface);
-  box-shadow: inset 0 1px 0 rgba(240, 246, 252, 0.05), var(--shadow-md);
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: center;
+  min-height: clamp(338px, 60vh, 510px); border-radius: 20px; box-shadow: var(--shadow-md);
 }
-#home-welcome .welcome-title { font-size: 28px; line-height: 1.25; letter-spacing: -.015em; text-wrap: balance; }
-#home-welcome .welcome-text { max-width: 500px; font-size: var(--text-lg); line-height: 1.55; text-wrap: pretty; }
-#home-welcome .welcome-actions { width: min(360px, 100%); gap: 12px; margin-top: 20px; }
-/* The big sign-in button */
+.welcome-intro, .welcome-actions { display: flex; flex-direction: column; padding: clamp(22px, 3.2vw, 48px); }
+.welcome-intro {
+  align-self: stretch; justify-content: center; gap: 18px;
+  border-radius: 19px 0 0 19px; border-right: 1px solid var(--border);
+  background:
+    radial-gradient(ellipse at 82% 15%, transparent, #0f2136 65%),
+    radial-gradient(#618ab655 1px, transparent 1.2px) 0 0 / 18px 18px,
+    linear-gradient(130deg, #142a56, #104247);
+}
+.welcome-logo { width: 68px; height: 68px; }
+.welcome-title { font: 700 clamp(32px, 4vw, 52px)/1.06 var(--font-display); letter-spacing: -.045em; }
+.welcome-title span { display: block; color: var(--success); }
+.welcome-text { max-width: 32ch; font-size: 16px; line-height: 1.5; color: #bed2e6; text-wrap: pretty; }
+.welcome-actions { gap: 12px; text-align: center; min-width: 0; }
+.welcome-actions h2 { font: 650 22px/1.3 var(--font-display); margin-bottom: 6px; }
 #home-google { height: 44px; gap: 10px; border-radius: var(--radius-md); font-size: 15px; }
 #home-google .btn-icon .icon { width: 18px; height: 18px; }
-/* "Continue as <name>": roomy rows, the arrow turns blue and nudges right on hover */
-#home-saved-accounts .saved-account-row { min-height: 56px; padding: 10px 14px; }
+#home-saved-accounts { max-height: clamp(160px, 34vh, 300px); overflow-y: auto; }
+#home-saved-accounts .saved-account-row { min-height: 52px; padding: 8px 12px; }
 #home-saved-accounts .saved-account-row .avatar-img { width: 36px; height: 36px; }
-#home-saved-accounts .saved-account-go .icon { transition: transform .15s var(--ease); }
 #home-saved-accounts .saved-account-row:hover:not(:disabled) .saved-account-go { color: var(--accent); }
-#home-saved-accounts .saved-account-row:hover:not(:disabled) .saved-account-go .icon { transform: translateX(2px); }
-/* "New accounts get 200 free credits." as a small green gift pill */
-#home-welcome .welcome-note {
-  display: inline-flex; align-items: center; gap: 6px;
-  margin-top: 6px; padding: 3px 12px 3px 10px;
-  border: 1px solid var(--success-muted); border-radius: 2em;
-  background: var(--success-subtle); color: var(--success);
-  font-size: var(--text-sm); font-weight: 500;
-}
+.welcome-note { display: flex; align-items: center; justify-content: center; gap: 6px; color: var(--success); font-size: var(--text-sm); text-wrap: balance; }
 #home-test-login { margin-top: 2px; font-size: var(--text-sm); }
-/* Small windows: keep the sign-in buttons on screen (styles.css also makes the logo smaller here) */
-@media (max-height: 820px) {
-  #home-welcome { gap: 8px; padding: 28px 32px 28px; }
-  #home-welcome .welcome-title { font-size: var(--text-2xl); }
-  #home-welcome .welcome-actions { margin-top: 14px; }
-  #home-google { height: 40px; }
-  #home-saved-accounts .saved-account-row { min-height: 48px; padding: 8px 12px; }
-  #home-saved-accounts .saved-account-row .avatar-img { width: 32px; height: 32px; }
+
+/* Rent and Share open their respective views. Neither action spends credits or starts sharing. */
+.home-grid { display: flex; flex-direction: column; gap: 16px; }
+.quick-actions, .home-activity { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.home-action {
+  display: flex; align-items: center; gap: 14px; padding: 20px; min-height: 106px;
+  border: 1px solid var(--accent-muted); border-radius: var(--radius-lg); text-align: left;
+  background: linear-gradient(115deg, #183862, #13243f); color: var(--accent);
+  box-shadow: var(--shadow-card); cursor: pointer;
+}
+.home-action:focus-visible { outline-offset: 2px; }
+#home-share { color: var(--success); border-color: var(--success-muted); background: linear-gradient(115deg, #113f42, #102731); }
+.home-action:hover, #home-share:hover { border-color: currentColor; }
+.home-action-icon { flex: none; display: grid; place-items: center; width: 46px; height: 46px; border-radius: 14px; background: var(--accent); color: #092138; }
+#home-share .home-action-icon { background: var(--success); }
+#home-discord { width: 100%; min-height: 0; padding: 14px 20px; color: #a9b1ff; border-color: #4a4f9c; background: linear-gradient(115deg, #25285a, #1a1d3d); }
+#home-discord:hover { border-color: currentColor; }
+#home-discord .home-action-icon { background: #a9b1ff; color: #14163a; }
+#home-discord .badge { flex: none; }
+.home-action-copy { flex: 1; display: grid; gap: 4px; font-size: var(--text-sm); color: #c9dbef; }
+.home-action-copy strong { font: 650 20px/1.25 var(--font-display); letter-spacing: -.02em; color: var(--fg); }
+@media (prefers-reduced-motion: no-preference) {
+  .home-action > .icon { transition: transform .15s var(--ease); }
+  .home-action:hover > .icon { transform: translateX(3px); }
 }
 
-/* Signed in: two big action buttons side by side (stacked when narrow), icons in a round bubble */
-#home-signed-in .quick-actions { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr)); gap: 12px; }
-#home-signed-in .quick-actions .btn { justify-content: flex-start; height: 60px; padding: 0 20px 0 12px; gap: 12px; border-radius: var(--radius-md); font-size: var(--text-lg); font-weight: 600; }
-#home-signed-in .quick-actions .btn-icon { display: grid; place-items: center; width: 36px; height: 36px; border-radius: 50%; background: rgba(240, 246, 252, 0.14); }
-#home-signed-in .quick-actions .btn-icon .icon { width: 18px; height: 18px; }
-#home-signed-in .quick-actions .btn-soft .btn-icon { background: var(--accent-subtle); color: var(--accent); }
-#home-signed-in .quick-actions .btn-soft:hover:not(:disabled) { border-color: var(--accent-muted); }
-
-/* Bonus-hours requests: a blue edge so they stand out */
 #home-requests-card { border-color: var(--accent-muted); }
-#home-requests-card .card-head { background: linear-gradient(90deg, var(--accent-subtle), transparent 70%), var(--surface-2); }
+#home-requests-card .card-head { background: var(--accent-subtle); border: 0; }
+#home-requests-card .card-body { padding: 0; }
+#home-requests .request-row { background: none; border: 0; }
+#home-requests .request-row + .request-row { border-top: 1px solid var(--border-muted); border-radius: 0; }
 
-/* Your credits: big numbers; the credits tile gets a soft green glow */
-#home-signed-in .stat-tiles { grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr)); }
-#home-signed-in .stat-tile { gap: 4px; padding: 14px 16px; }
-#home-signed-in .stat-tile-label { font-size: var(--text-sm); }
-#home-signed-in .stat-tile-label .icon { width: 16px; height: 16px; }
-#home-signed-in .stat-tile:not(.stat-tile-main) .stat-tile-label .icon { color: var(--accent); }
-#home-signed-in .stat-tile-value { font-size: 26px; line-height: 1.25; }
-#home-signed-in .stat-tile-main {
-  border-color: var(--success-muted);
-  background: linear-gradient(135deg, rgba(46, 160, 67, 0.16), rgba(46, 160, 67, 0.03) 70%), var(--canvas);
-}
+.home-wallet { padding: 16px 20px; gap: 12px; }
+.stat-tiles { display: flex; align-items: center; gap: 16px; }
+.stat-tile { flex: 1; min-width: 0; }
+.stat-tile-main { flex: 1.25; }
+.stat-tile + .stat-tile { border-left: 1px solid var(--border); padding-left: 20px; }
+.stat-tile-label { display: flex; align-items: center; gap: 6px; font-size: var(--text-sm); color: var(--muted); }
+.stat-tile-label .icon { color: var(--accent); }
+.stat-tile-value { font: 650 24px/1.35 var(--font-display); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.stat-tile-main .stat-tile-value, .stat-tile-main .icon { color: var(--success); }
+.home-wallet-note { color: var(--muted); font-size: var(--text-sm); }
+.home-wallet-note.is-low { color: var(--warning); }
 
-/* What you share: bigger icons that turn green / amber / red with the row's badge (the badge keeps the word) */
-#home-signed-in .card-list .list-row { gap: 14px; padding: 14px 16px; }
-#home-signed-in .list-row-icon { width: 40px; height: 40px; border-radius: var(--radius-md); transition: color .15s, background-color .15s, border-color .15s; }
-#home-signed-in .list-row-icon .icon { width: 20px; height: 20px; }
-#home-signed-in .list-row-title { font-size: 15px; }
-/* A long status or problem message wraps onto a second line instead of being cut off with "…" */
-#home-signed-in .list-row-detail { font-size: var(--text-sm); white-space: normal; overflow-wrap: anywhere; }
+.home-activity .card-head { background: none; min-height: 46px; }
+.home-rentals .card-body { flex: 1; align-items: center; justify-content: center; gap: 12px; text-align: center; }
+.home-rentals .card-body > .icon { color: var(--accent); }
+#home-rent-summary { color: var(--fg); text-wrap: balance; }
+#home-signed-in .list-row { gap: 10px; padding: 12px 16px; border: 0; text-align: left; cursor: pointer; }
+#home-signed-in .list-row + .list-row { border-top: 1px solid var(--border-muted); }
+#home-signed-in .list-row:last-child { border-radius: 0 0 var(--radius-md) var(--radius-md); }
+#home-signed-in .list-row:hover { background: var(--surface-2); }
+#home-signed-in .list-row > .icon { color: var(--muted); }
+#home-signed-in .list-row-title, #home-signed-in .list-row-detail { white-space: normal; overflow-wrap: anywhere; }
+#home-signed-in .list-row-detail { font-size: var(--text-sm); }
 #home-signed-in .list-row-detail:empty { display: none; }
 #home-signed-in .list-row:has(.badge[data-tone="green"]) .list-row-icon { color: var(--success); background: var(--success-subtle); border-color: var(--success-muted); }
 #home-signed-in .list-row:has(.badge[data-tone="amber"]) .list-row-icon { color: var(--warning); background: var(--warning-subtle); border-color: var(--warning-muted); }
 #home-signed-in .list-row:has(.badge[data-tone="red"]) .list-row-icon { color: var(--danger); background: var(--danger-subtle); border-color: var(--danger-muted); }
 
-/* What you rent: the summary is the main message of the card, so it reads in full white */
-#home-rent-summary { color: var(--fg); font-size: 15px; }
+@media (max-width: 1040px), (max-height: 720px) {
+  #panel-home { gap: 12px; }
+  .welcome-actions { padding: 20px; gap: 10px; }
+  .home-grid, .quick-actions, .home-activity, .stat-tiles { gap: 12px; }
+  .home-action { padding: 12px; gap: 10px; min-height: 82px; }
+  .home-action-icon { width: 40px; height: 40px; }
+  .home-action-copy strong, .stat-tile-value { font-size: 18px; }
+  .home-wallet { padding: 12px 16px; }
+  .stat-tile + .stat-tile { padding-left: 12px; }
+  #home-signed-in .list-row { padding: 8px 12px; }
+  #home-requests-card .card-head, #home-requests .request-row { padding: 8px 12px; }
+}
+@media (max-width: 870px) {
+  #home-welcome, .home-activity, .quick-actions { grid-template-columns: minmax(0, 1fr); }
+  .welcome-intro { border-radius: 19px 19px 0 0; border: 0; }
+  .stat-tiles { flex-wrap: wrap; }
+  .stat-tile { flex-basis: 100px; }
+}

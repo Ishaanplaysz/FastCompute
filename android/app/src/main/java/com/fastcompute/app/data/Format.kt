@@ -7,7 +7,6 @@ import java.text.NumberFormat
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
-import java.time.format.FormatStyle
 import java.util.Locale
 import kotlin.math.abs
 
@@ -64,10 +63,6 @@ object Format {
         return (if (milli < 0) "-" else "+") + text + if (text == "1") " Bonus hour" else " Bonus hours"
     }
 
-    /** A clock time in local 24-hour time: "14:30". */
-    fun clock(at: Long, zone: ZoneId = ZoneId.systemDefault()): String =
-        DateTimeFormatter.ofPattern("HH:mm", Locale.US).format(Instant.ofEpochMilli(at).atZone(zone))
-
     /** Time left to answer: "8 min left", "less than 1 min left", "time is up". */
     fun minutesLeft(ms: Long): String = when {
         ms <= 0 -> "time is up"
@@ -93,18 +88,17 @@ object Format {
     ): String {
         val t = Instant.ofEpochMilli(at).atZone(zone)
         val today = Instant.ofEpochMilli(now).atZone(zone).toLocalDate()
-        val time = DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT).withLocale(locale).format(t)
         val day = when (t.toLocalDate()) {
             today -> "Today"
             today.minusDays(1) -> "Yesterday"
             else -> DateTimeFormatter.ofPattern("MMM d", locale).format(t)
         }
-        return "$day, $time"
+        return "$day, ${time(at, zone)}"
     }
 
-    /** "2:05 PM" (for "Updated 2:05 PM"). */
-    fun time(at: Long, zone: ZoneId = ZoneId.systemDefault(), locale: Locale = Locale.getDefault()): String =
-        DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT).withLocale(locale).format(Instant.ofEpochMilli(at).atZone(zone))
+    /** "2:05 PM" on every phone, whatever its language or 24-hour setting (like the PC app). */
+    fun time(at: Long, zone: ZoneId = ZoneId.systemDefault()): String =
+        DateTimeFormatter.ofPattern("h:mm a", Locale.US).format(Instant.ofEpochMilli(at).atZone(zone))
 
     /** "Host #30BB", or the host's username when they chose to show one (hub v10). */
     fun host(alias: String?, name: String? = null): String =
@@ -207,21 +201,32 @@ object Describe {
         }
     }
 
-    /** A rental that is running now (or waiting for the host's yes). */
-    fun rentalState(state: String?): String = when (state) {
+    /**
+     * A rental that is running now (or waiting for the host's yes). [payWith]: while a rental paid with credits moves, a
+     * new host that costs over 25% more needs a yes first, and only the Windows app can ask for it.
+     */
+    fun rentalState(state: String?, payWith: String? = null): String = when (state) {
         "requested" -> "Waiting for the host to say yes"
         "denied" -> "The host said no"
         "starting" -> "Starting"
         "active" -> "Running"
-        "failover" -> "Moving to another host..."
+        "failover" -> "Moving to another host..." +
+            if (Pay.isCredits(payWith)) " If it costs over 25% more, the Windows app asks you first." else ""
         "ended" -> "Finished"
         "out_of_credit" -> "Stopped: not enough credits"
         else -> "Finished"
     }
 
-    /** Why a rental ended, in plain words, from my side of it. */
-    fun whyEnded(state: String?, reason: String?, role: Role = Role.OTHER): String = when (reason) {
+    /** The next PC costs more, so the hub waits for my yes ([RentingItem.priceOk]). Only the Windows app can say yes. */
+    fun priceQuestion(beforeMicro: Long?, afterMicro: Long?): String =
+        "Your host left and the next PC costs more" +
+            (if (beforeMicro != null && afterMicro != null) ": ${Format.price(afterMicro)} credits per hour instead of ${Format.price(beforeMicro)}" else "") +
+            ". Say yes or no in the Windows app. You pay nothing until you say yes."
+
+    /** Why a rental ended, in plain words, from my side of it. [priceAsked]: it still waited for my yes to a higher price. */
+    fun whyEnded(state: String?, reason: String?, role: Role = Role.OTHER, priceAsked: Boolean = false): String = when (reason) {
         "renter_stopped", "renter_ended", "stopped" -> if (role == Role.RENTER) "you stopped it" else "the renter stopped it"
+        "stop_timer" -> if (role == Role.RENTER) "your stop timer ended it" else "the renter's stop timer ended it"
         "host_stopped" -> if (role == Role.HOST) "you stopped sharing" else "the host stopped sharing"
         "host_lost" -> if (role == Role.HOST) "your computer went offline" else "the host went offline"
         "host_moved" -> if (role == Role.HOST) "you left; it moved to another host" else "the host left; it moved to another host"
@@ -235,6 +240,20 @@ object Describe {
         "host_denied" -> if (role == Role.HOST) "you said no" else "the host said no"
         "request_expired" -> if (role == Role.HOST) "you did not answer in time" else "the host did not answer in time"
         "renter_canceled", "renter_cancelled" -> if (role == Role.RENTER) "you canceled it" else "the renter canceled it"
+        "request_unavailable" -> "it was no longer possible"
+        "computer_stopped" -> "the computer it belonged to stopped"
+        "wallet_limit" -> if (role == Role.RENTER) "you reached your Wallet limit" else "the renter reached a spending limit"
+        "computer_limit" -> if (role == Role.RENTER) "you reached this computer's limit" else "the renter reached a spending limit"
+        "storage_unpaid" -> (if (role == Role.RENTER) "you" else "the renter") + " did not have enough credits for the next 30 days"
+        "storage_wallet_limit" -> (if (role == Role.RENTER) "your" else "the renter's") + " Wallet limit was too low for the next 30 days"
+        "never_ready" ->
+            if (priceAsked && role == Role.RENTER) "you did not answer the price question in 45 minutes" else "the PC was not ready after 45 minutes"
+        "renter_gone" -> if (role == Role.RENTER) "your computer went offline" else "the renter went offline"
+        "gpu_not_confirmed" -> (if (role == Role.RENTER) "your" else "the renter's") + " computer did not confirm the time used"
+        "gpu_upgraded" -> if (role == Role.RENTER) "you got a better graphics card" else "the renter got a better graphics card"
+        "moderator_stopped" -> "a moderator stopped it"
+        "account_banned" -> "one of the accounts was blocked"
+        "account_deleted" -> "one of the accounts was deleted"
         null, "" -> when (state) {
             "out_of_credit" -> outOfCredit(role)
             "denied" -> if (role == Role.HOST) "you said no" else "the host said no"
@@ -259,16 +278,17 @@ object Describe {
     }
 
     /**
-     * The host gave notice (quit_at): "Host #A7F3 is leaving at 14:30. Your PC will move to another host by itself."
-     * When I am the host: "You are leaving at 14:30. Their PC will move to another host by itself."
-     * Only a whole mini-PC moves by itself ([moves]); anything else just stops then.
+     * The host gave notice (quit_at): "Host #A7F3 is leaving at 2:30 PM." Only a whole mini-PC moves by itself ([moves]),
+     * and only if the hub finds a free PC; that PC's own price counts then ([payWith]: Bonus hours have no price).
+     * Anything else just stops then.
      */
-    fun quitNotice(host: String?, quitAt: Long, role: Role, moves: Boolean = true, zone: java.time.ZoneId = java.time.ZoneId.systemDefault(), hostName: String? = null): String {
-        val time = Format.clock(quitAt, zone)
+    fun quitNotice(host: String?, quitAt: Long, role: Role, moves: Boolean = true, zone: java.time.ZoneId = java.time.ZoneId.systemDefault(), hostName: String? = null, payWith: String? = null): String {
+        val time = Format.time(quitAt, zone)
         return when {
-            role == Role.HOST && moves -> "You are leaving at $time. Their PC will move to another host by itself."
+            role == Role.HOST && moves -> "You are leaving at $time. Their PC moves to another host by itself if one is free."
             role == Role.HOST -> "You are leaving at $time. The renter was told."
-            moves -> "${Format.host(host, hostName)} is leaving at $time. Your PC will move to another host by itself."
+            moves -> "${Format.host(host, hostName)} is leaving at $time. Your PC moves to another host by itself if one is free." +
+                if (Pay.isCredits(payWith)) " Then that PC's own price counts." else ""
             else -> "${Format.host(host, hostName)} is leaving at $time. Save your work before then."
         }
     }
@@ -307,7 +327,7 @@ object Describe {
     /** When, for the Everyone list: "2:05 PM" today and yesterday (the heading says the day), else "Dec 3". */
     fun everyoneTime(at: Long, now: Long, zone: java.time.ZoneId = java.time.ZoneId.systemDefault(), locale: java.util.Locale = java.util.Locale.getDefault()): String =
         if (dayOf(at, now, zone) == Day.EARLIER) java.time.format.DateTimeFormatter.ofPattern("MMM d", locale).format(java.time.Instant.ofEpochMilli(at).atZone(zone))
-        else Format.time(at, zone, locale)
+        else Format.time(at, zone)
 
     /** "for 25 minutes", "for about 2 hours", "for 3 days" (simple, rounded words). */
     fun forHowLong(minutes: Long): String {
@@ -349,13 +369,14 @@ object Describe {
             reason == "host_denied" -> "$asked, but " + (if (role == Role.HOST) "you said no." else "the host said no.")
             reason == "request_expired" -> "$asked, but " + (if (role == Role.HOST) "you did not answer in time." else "got no answer.")
             reason == "renter_canceled" || reason == "renter_cancelled" -> "$asked, then canceled."
+            States.neverRan(row.state, reason) -> "$asked, but it was no longer possible."
             row.minutes == null -> "$renter rented $what from $host."
             else -> "$renter rented $what from $host ${forHowLong(row.minutes)}."
         }
     }
 
-    /** Why my Trust Score changed, in plain words. */
-    fun trustReason(reason: String?, delta: Long): String = when (reason) {
+    /** Why my Trust Score changed, in plain words. [text]: the hub's own words, for reasons this app does not know yet. */
+    fun trustReason(reason: String?, delta: Long, text: String? = null): String = when (reason) {
         "stayed_online" -> "Shared until the renter was done"
         "served_cash_hours" -> "Shared with Bonus hours"
         "finished_job" -> "Finished a rental"
@@ -363,7 +384,9 @@ object Describe {
         "went_offline" -> "Went offline while sharing"
         "left_with_short_notice" -> "Stopped sharing with short notice"
         "quit_without_notice" -> "Stopped sharing without notice"
-        else -> if (delta >= 0) "Trust Score went up" else "Trust Score went down"
+        "left_backup" -> "Left a backup job"
+        "left_backup_again" -> "Left backup jobs again and again"
+        else -> text?.takeIf { it.isNotBlank() } ?: if (delta >= 0) "Trust Score went up" else "Trust Score went down"
     }
 
     /** A credit or Bonus-hours change in plain words: "Welcome gift", "Watched an ad", "Backup bonus"... */
@@ -383,6 +406,9 @@ object Describe {
         "earn" -> "Earned from sharing"
         "earn_backup" -> "Earned as a backup computer"
         "taken_back" -> "Taken back (cheating)"
+        "refund" -> "Money back"
+        "mod_added" -> "A moderator gave you credits"
+        "mod_removed" -> "A moderator took credits"
         else -> when {
             entry.isHours -> if (entry.deltaMicro >= 0) "Bonus hours added" else "Bonus hours used"
             entry.deltaMicro >= 0 -> "Credits added"

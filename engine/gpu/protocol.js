@@ -14,6 +14,8 @@
 //                   then the bytes of every buffer with "read":true (in binding order)
 //              or   {"ok":false,"error":"...","retry":true}\n
 // The host checks every number in the header before it reads or makes room for the bytes.
+// Blender: {"v":1,"job":"blender","backend":"CUDA"|"ONEAPI","size":N} + N bytes of
+// camera-space triangles (never a .blend file). The reply has the same shape as a fractal.
 const VERSION = 1;
 const DEMOS = ['fractal', 'speedtest'];
 const MAX_REQUEST_BYTES = 1024;
@@ -22,6 +24,10 @@ const MAX_IMAGE_CHARS = 6 * 1024 * 1024;
 const MAX_TEXT = 300;
 const MAX_GPU_SECONDS = 300;
 const PNG_DATA_URL = /^data:image\/png;base64,iVBORw0KGgo[A-Za-z0-9+/]*={0,2}$/;
+const BLENDER_BACKENDS = ['CUDA', 'ONEAPI'];
+const MAX_SCENE_BYTES = 4 + 8192 * 48;
+const MAX_PREVIEW_SECONDS = 60;
+const BLENDER_OFF = 'This host is not sharing that Blender device. Check the graphics card again.';
 
 const MIB = 1024 * 1024;
 const JOB_LIMITS = Object.freeze({
@@ -184,11 +190,39 @@ function parseRequest(line) {
     throw fail('Bad GPU request.');
   }
   if (!isObject(msg)) throw fail('Bad GPU request.');
+  if (msg.job === 'blender') {
+    if (msg.v !== VERSION || Object.keys(msg).some((k) => !['v', 'job', 'backend', 'size'].includes(k))
+      || !BLENDER_BACKENDS.includes(msg.backend)) throw fail('Bad GPU request.');
+    checkSceneSize(msg.size);
+    return { blender: { backend: msg.backend, size: msg.size } };
+  }
   if (Object.prototype.hasOwnProperty.call(msg, 'job')) return { job: parseJobHeader(msg) };
   if (Object.keys(msg).some((k) => k !== 'v' && k !== 'demo')) throw fail('Bad GPU request.');
   if (msg.v !== VERSION) throw fail('This GPU host runs a different FastCompute version.');
   if (!DEMOS.includes(msg.demo)) throw fail('Unknown GPU job.');
   return { demo: msg.demo };
+}
+
+function checkSceneSize(size) {
+  if (!Number.isInteger(size) || size < 52 || size > MAX_SCENE_BYTES || (size - 4) % 48) {
+    throw fail('A Blender preview needs 1 to 8,192 triangles.');
+  }
+}
+
+// Little-endian float32: horizontal field of view (radians), then XYZ x 3 and linear RGB per face.
+function checkScene(scene) {
+  if (!Buffer.isBuffer(scene)) throw fail('The Blender preview needs a mesh.');
+  checkSceneSize(scene.length);
+  const angle = scene.readFloatLE(0);
+  if (!(angle >= 0.05 && angle <= 3.1)) throw fail('Use a perspective camera with a normal lens.');
+  for (let i = 4; i < scene.length; i += 4) {
+    const n = scene.readFloatLE(i);
+    const color = (i - 4) % 48 >= 36;
+    if (!Number.isFinite(n) || (color ? n < 0 || n > 1 : Math.abs(n) > 100000)) {
+      throw fail('The Blender mesh has invalid positions or colors.');
+    }
+  }
+  return scene;
 }
 
 function checkWorkgroups(w) {
@@ -311,13 +345,24 @@ function cleanSeconds(r) {
   return { text: r.text.slice(0, MAX_TEXT), gpuSeconds };
 }
 
-// Both sides: a job result is { text, gpuSeconds, image? } with image a PNG data URL (required for 'fractal').
+// Both sides: a job result is { text, gpuSeconds, image? } with image a PNG data URL.
 function cleanResult(r, demo) {
   if (!isObject(r)) throw fail('The GPU sent a bad result.');
   const out = cleanSeconds(r);
-  if (r.image !== undefined || demo === 'fractal') {
+  if (r.image !== undefined || demo === 'fractal' || demo === 'blender') {
     if (typeof r.image !== 'string' || r.image.length > MAX_IMAGE_CHARS || !PNG_DATA_URL.test(r.image)) {
       throw fail('The GPU sent a bad picture.');
+    }
+    if (demo === 'blender') {
+      if (out.gpuSeconds > MAX_PREVIEW_SECONDS) throw fail('The GPU sent a bad render time.');
+      const encoded = r.image.slice('data:image/png;base64,'.length);
+      const png = Buffer.from(encoded, 'base64');
+      if (png.length < 45 || png.length > 1024 * 1024 || png.toString('base64') !== encoded
+        || png.readUInt32BE(8) !== 13 || png.toString('latin1', 12, 16) !== 'IHDR'
+        || png.readUInt32BE(16) !== 512 || png.readUInt32BE(20) !== 512
+        || png.subarray(-12).toString('hex') !== '0000000049454e44ae426082') {
+        throw fail('The GPU sent a bad Blender picture.');
+      }
     }
     out.image = r.image;
   }
@@ -326,6 +371,12 @@ function cleanResult(r, demo) {
 
 // The sizes of the buffers a custom job sends back (the ones with read: true), in binding order.
 const readSizes = (buffers) => buffers.filter((b) => b.read).map((b) => b.size);
+
+// Structured clone copies the whole backing buffer, not just the job's slice.
+function ownBytes(u) {
+  if (!(u instanceof Uint8Array)) throw fail('The GPU sent a bad buffer.');
+  return u.byteOffset === 0 && u.byteLength === u.buffer.byteLength ? u : new Uint8Array(u);
+}
 
 // Host side: the app's answer to a custom job -> { outputs: Buffer[], text, gpuSeconds }.
 function cleanJobResult(r, buffers) {
@@ -357,6 +408,12 @@ module.exports = {
   MAX_REQUEST_BYTES,
   MAX_RESPONSE_BYTES,
   MAX_IMAGE_CHARS,
+  MAX_GPU_SECONDS,
+  BLENDER_BACKENDS,
+  BLENDER_OFF,
+  MAX_SCENE_BYTES,
+  MAX_PREVIEW_SECONDS,
+  checkScene,
   JOB_LIMITS,
   GPU_STOPPED,
   fail,
@@ -368,6 +425,7 @@ module.exports = {
   checkJob,
   decodeCode,
   readSizes,
+  ownBytes,
   cleanJobResult,
   cleanJobAnswer,
 };

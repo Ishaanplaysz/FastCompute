@@ -1,13 +1,15 @@
 'use strict';
 // GPU smoke test. Runs under Electron (not plain Node):
 //   $env:NODE_PATH = "$env:LOCALAPPDATA\FastCompute\dev\node_modules"
-//   & "$env:LOCALAPPDATA\FastCompute\dev\node_modules\electron\dist\electron.exe" scripts\gpu-smoke.js [--all-views] [--recovery]
+//   & "$env:LOCALAPPDATA\FastCompute\dev\node_modules\electron\dist\electron.exe" scripts\gpu-smoke.js [--all-views] [--adapters | --recovery]
 // Prints info(), runs both demos, saves the fractal to %LOCALAPPDATA%\FastCompute\gpu-smoke\fractal.png.
 // Then runs custom jobs (renters' own WGSL programs) on this PC's GPU: squares 1,048,576 numbers, a
 // 2-pass and a 1000-pass job, program mistakes, a 32 MB job, and the same jobs once more the way the
 // app does it: from an engine utility process (GpuClient -> socket -> GpuHost -> bridge -> this
 // process, which plays app/main/main.js) to the GPU worker and back.
 // --all-views also saves every fractal view as fractal-<n>.png.
+// --adapters checks the default GPU's Windows LUID and tests each extra card through its own helper.
+// On a one-card PC it tests the helper on that card, not simultaneous use of different hardware.
 // --recovery crashes and then freezes the worker mid-job and checks the next job still works; it also
 // runs a custom job whose one step runs far too long (Windows may reset the graphics card for it),
 // expects the plain "graphics card stopped" error, and checks the next job still works.
@@ -61,10 +63,10 @@ fn main(@builtin(global_invocation_id) g: vec3u) {
 const u32s = (u) => new Uint32Array(u.buffer, u.byteOffset, u.byteLength / 4);
 const f32s = (u) => new Float32Array(u.buffer, u.byteOffset, u.byteLength / 4);
 
-function squareJob() {
-  const input = new Float32Array(SQUARE_COUNT);
-  for (let i = 0; i < SQUARE_COUNT; i++) input[i] = (i % 4096) / 64 - 32; // squares are exact in f32
-  return { input, job: { code: SQUARE_WGSL, workgroups: [SQUARE_COUNT / 256], buffers: [{ data: new Uint8Array(input.buffer) }] } };
+function squareJob(count = SQUARE_COUNT) {
+  const input = new Float32Array(count);
+  for (let i = 0; i < count; i++) input[i] = (i % 4096) / 64 - 32; // squares are exact in f32
+  return { input, job: { code: SQUARE_WGSL, workgroups: [count / 256], buffers: [{ data: new Uint8Array(input.buffer) }] } };
 }
 
 function checkSquares(input, out) {
@@ -147,6 +149,7 @@ function mainSide() {
   const OUT = path.join(process.env.LOCALAPPDATA, 'FastCompute', 'gpu-smoke');
   const VIEW_COUNT = 6;
   const HANG_TIMEOUT_MS = 5000;
+  const adapters = process.argv.includes('--adapters');
 
   fs.mkdirSync(OUT, { recursive: true });
   app.setPath('userData', path.join(OUT, 'electron-data'));
@@ -193,6 +196,91 @@ function mainSide() {
     if (message === null) throw new Error(`${label}: the job UNEXPECTEDLY worked`);
     console.log(`${label}: ${message}`);
     if (!pattern.test(message)) throw new Error(`${label}: unexpected message`);
+  }
+
+  async function adapterChecks(runner) {
+    const assert = require('node:assert/strict');
+    const { listAdapters, activeLuid } = require('../app/main/gpu-adapters');
+    const { createGpuPool } = require('../app/main/gpu-pool');
+    const expected = squareJob(256).input;
+    const probe = () => ({ type: 'custom', ...squareJob(expected.length).job });
+    function checkReadback({ outputs }, label) {
+      assert.equal(outputs.length, 1, `${label}: expected one output`);
+      assert.ok(outputs[0] instanceof Uint8Array && outputs[0].byteLength === expected.byteLength, `${label}: bad readback`);
+      checkSquares(expected, outputs[0]);
+    }
+
+    const cards = await listAdapters();
+    assert.equal(new Set(cards.map((c) => c.key)).size, cards.length, 'duplicate adapter key');
+    assert.equal(new Set(cards.map((c) => c.luid)).size, cards.length, 'duplicate adapter LUID');
+    const gpuProcess = () => {
+      const processes = app.getAppMetrics().filter((m) => m.type === 'GPU');
+      assert.equal(processes.length, 1, 'expected exactly one default GPU process');
+      const { pid, creationTime } = processes[0];
+      assert.ok(Number.isSafeInteger(pid) && pid > 0, 'invalid GPU process ID');
+      return { pid, creationTime };
+    };
+    const gpu = gpuProcess();
+    checkReadback(await runner.run(probe()), 'default GPU');
+    const luid = await activeLuid(gpu.pid);
+    assert.deepEqual(gpuProcess(), gpu, 'the default GPU process changed during the probe');
+    const primary = cards.find((c) => c.luid === luid);
+    assert.ok(primary, `GPU PID ${gpu.pid}: LUID ${luid} does not match a hardware adapter`);
+    console.log(`adapters: default GPU PID ${gpu.pid} -> LUID ${luid} -> ${primary.name} (${primary.key}); ${expected.length} squares OK`);
+
+    const pool = createGpuPool({ app, log: (m) => console.log(`[pool] ${m}`) });
+    async function expectDisabled(key, label) {
+      const job = probe();
+      await assert.rejects(async () => pool.run(key, job), { name: 'Error' }, `${label}: disabled route accepted a job`);
+    }
+    try {
+      const extras = await pool.list();
+      const keys = cards.filter((c) => c.luid !== luid).map((c) => c.key);
+      assert.deepEqual(extras.map((c) => c.key).sort(), keys.sort(), 'expected each non-primary card exactly once');
+      await expectDisabled(primary.key, 'default card in helper pool');
+      if (!extras.length) {
+        console.log('adapters: one-card-only; testing helper IPC with a simulated primary, not a second GPU');
+        // Only substitute discovery in this test pool. The helper still checks its actual Windows GPU process.
+        const placeholder = { ...primary, key: 'a0000000000000000', luid: '0,4294967293' };
+        const stale = { ...primary, luid: '0,4294967294' };
+        assert.notEqual(primary.key, placeholder.key);
+        assert.ok(![placeholder.luid, stale.luid].includes(primary.luid));
+        let candidate = primary;
+        const lab = createGpuPool({
+          app, listAdapters: async () => [placeholder, candidate], activeLuid: async () => placeholder.luid,
+        });
+        try {
+          await lab.list();
+          await lab.enable(primary.key);
+          checkReadback(await lab.run(primary.key, probe()), 'single-card helper');
+          await lab.disable(primary.key);
+          candidate = stale;
+          await lab.list();
+          await assert.rejects(lab.enable(primary.key), /could not be verified/);
+          await assert.rejects(lab.run(primary.key, probe()), /not enabled/);
+          console.log(`adapters: single-card helper: ${expected.length} squares OK; stale pin refused`);
+        } finally {
+          await lab.close();
+        }
+      }
+      for (const { key, name } of extras) {
+        const label = `adapters: ${name} (${key})`;
+        await expectDisabled(key, `${label} before enable`);
+        try {
+          await timed(`${label} enable`, () => pool.enable(key));
+          const [main, extra] = await Promise.all([runner.run(probe()), pool.run(key, probe())]);
+          checkReadback(main, 'default GPU');
+          checkReadback(extra, label);
+          assert.deepEqual(gpuProcess(), gpu, 'the default GPU process changed during the jobs');
+        } finally {
+          await pool.disable(key);
+        }
+        await expectDisabled(key, `${label} after disable`);
+        console.log(`${label}: ${expected.length} squares OK; disabled route refused`);
+      }
+    } finally {
+      await pool.close();
+    }
   }
 
   async function customChecks(runner) {
@@ -312,6 +400,13 @@ function mainSide() {
 
   async function main() {
     await app.whenReady();
+    if (adapters) {
+      if (process.platform !== 'win32' || app.isPackaged) throw new Error('--adapters requires Windows development Electron');
+      if (process.argv.includes('--recovery')) throw new Error('Run --adapters separately from --recovery');
+      for (const flag of ['use-adapter-luid', 'ignore-gpu-blocklist', 'enable-unsafe-webgpu']) {
+        if (app.commandLine.hasSwitch(flag)) throw new Error(`Run --adapters without --${flag}`);
+      }
+    }
     console.log(`electron ${process.versions.electron}, chrome ${process.versions.chrome}`);
     const runner = createGpuRunner({
       log: (m) => console.log(`[runner] ${m}`),
@@ -351,6 +446,7 @@ function mainSide() {
 
       await customChecks(runner);
       await timed('custom jobs through an engine process', () => engineHop(runner));
+      if (adapters) await adapterChecks(runner);
 
       if (process.argv.includes('--all-views')) {
         for (let view = 0; view < VIEW_COUNT; view++) {

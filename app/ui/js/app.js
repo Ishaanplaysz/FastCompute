@@ -11,7 +11,13 @@
     { id: 'rent', icon: 'globe', label: 'Rent & Share', title: 'Rent & Share' },
     { id: 'cart', icon: 'cart', label: 'My cart', title: 'My cart', sub: 'Press Assemble to build your computer.' },
     { id: 'mystuff', icon: 'box', label: 'My stuff', title: 'My stuff' },
+    { id: 'rented', icon: 'rented', label: 'Rented', title: 'Rented', sub: 'See live who rents which PC, who hosts it and who is the backup.',
+      count: (s) => FC.rentedCount(s), waiting: (s) => FC.rentedWaiting(s) },
+    { id: 'mods', icon: 'shield', label: 'Mod', title: 'Mod', sub: 'Find a person. Then choose what to do.',
+      only: (s) => !!(s.user && s.user.role) },
   ];
+  // tab.only: a page that only some people see.
+  const allowed = (tab, s) => !tab.only || (!!s && tab.only(s));
   // Pages that now live inside another page: FC.goTab('share') opens Rent & Share -> Share your PC.
   const MOVED = { share: { tab: 'rent', view: 'share-pc' } };
   const panels = new Map();
@@ -121,6 +127,7 @@
         if (Date.now() - at > 60000) bootSoon.delete(id);
         continue;
       }
+      if (r.state === 'requested' && r.payWith === 'platform') continue;
       bootSoon.delete(id);
       if (r.kind === 'minipc' && (r.start || ['requested', 'starting', 'booting'].includes(r.state))) FC.openBoot(r, { auto: true });
     }
@@ -167,14 +174,73 @@
     setTimeout(run, 120);
   }
 
+  // The small number next to a page's name. Amber: something there waits for an answer.
+  function showCount(tab, s) {
+    const el = document.getElementById(`tab-${tab.id}-count`);
+    const n = tab.count(s);
+    setText(el, n > 99 ? '99+' : n);
+    show(el, n > 0);
+    el.classList.toggle('is-waiting', tab.waiting(s));
+  }
+
+  // ---- The start screen: until it is known who is signed in
+
+  const SIGNED_IN = 'fc-signed-in';
+  const SIGN_IN_MS = 15000; // the hub answers for this long and there is still no account: it won't come
+  const OFFLINE_MS = 10000;
+  const openedAt = Date.now();
+  let accountKnown = false;
+  let onlineSince = 0;
+
+  // Somebody was signed in when FastCompute closed, but the account is not here yet. Showing the pages now would show
+  // the sign-in page (and zeros) to a person who is signed in.
+  function waitsForAccount(s, signedInBefore, onlineMs) {
+    if (s.user || s.blocked || s.hub.status === 'old' || (s.support && s.support.state === 'out_of_support')) return false;
+    return signedInBefore && onlineMs < SIGN_IN_MS;
+  }
+
+  // Older versions didn't note it: then an account saved on this PC counts.
+  function signedInBefore(s) {
+    try {
+      const noted = localStorage.getItem(SIGNED_IN);
+      return noted === null ? s.accounts.length > 0 : noted === '1';
+    } catch (_) {
+      return s.accounts.length > 0;
+    }
+  }
+
+  function updateStart(s) {
+    if (s.hub.connected === false) onlineSince = 0;
+    else if (!onlineSince) onlineSince = Date.now();
+    const wait = !accountKnown && !FC.isMock && waitsForAccount(s, signedInBefore(s), onlineSince ? Date.now() - onlineSince : 0);
+    const ready = !!s.ready && !wait;
+    if (ready) {
+      accountKnown = true;
+      try {
+        if (!FC.isMock) localStorage.setItem(SIGNED_IN, s.user ? '1' : '0');
+      } catch (_) {
+        // only for the next start
+      }
+    } else if (s.ready) {
+      loadingText(onlineSince || Date.now() - openedAt < OFFLINE_MS ? 'Starting…' : "Can't reach FastCompute. Trying again…");
+    }
+    document.body.classList.toggle('is-loading', !ready);
+    document.body.dataset.ready = ready ? '1' : '0';
+    return ready;
+  }
+
+  function showPages(s) {
+    for (const tab of TABS) if (tab.only) show(document.getElementById(`tab-${tab.id}`), allowed(tab, s));
+    if (!allowed(TABS.find((t) => t.id === current) || TABS[0], s)) FC.goTab('home');
+  }
+
   function render() {
     const s = FC.state;
     if (!s) return;
-    const ready = !!s.ready;
-    document.body.classList.toggle('is-loading', !ready);
-    document.body.dataset.ready = ready ? '1' : '0';
-    const parts = [() => FC.topbar.update(s)];
+    const ready = updateStart(s);
+    const parts = [() => showPages(s), () => FC.topbar.update(s)];
     for (const tab of TABS) parts.push(() => FC.tabs[tab.id].update(s));
+    for (const tab of TABS) if (tab.count) parts.push(() => showCount(tab, s));
     for (const fn of FC.live) parts.push(() => fn(s));
     for (const part of parts) {
       try {
@@ -193,7 +259,7 @@
     const moved = MOVED[tabId];
     const id = moved ? moved.tab : tabId;
     const view = (opts && opts.view) || (moved && moved.view);
-    if (!FC.tabs[id]) return;
+    if (!FC.tabs[id] || !allowed(TABS.find((t) => t.id === id) || TABS[0], FC.state)) return;
     if (view && FC.tabs[id].setView) FC.tabs[id].setView(view);
     if (id === current) return;
     const prev = current;
@@ -217,9 +283,10 @@
     const main = document.getElementById('panels');
     for (const tab of TABS) {
       const btn = h('button', {
-        class: 'tab nav-item', type: 'button', role: 'tab', id: `tab-${tab.id}`,
+        class: 'tab nav-item', type: 'button', role: 'tab', id: `tab-${tab.id}`, hidden: !!tab.only,
         data: { tab: tab.id }, aria: { selected: 'false', controls: `panel-${tab.id}` },
-      }, h('span', { class: 'nav-icon' }, FC.icon(tab.icon)), h('span', { class: 'nav-label', text: tab.label }));
+      }, h('span', { class: 'nav-icon' }, FC.icon(tab.icon)), h('span', { class: 'nav-label', text: tab.label }),
+      tab.count ? h('span', { class: 'nav-count', id: `tab-${tab.id}-count`, hidden: true }) : null);
       btn.addEventListener('click', () => FC.goTab(tab.id));
       if (tab.divider) bar.appendChild(h('div', { class: 'nav-divider', role: 'presentation' }));
       bar.appendChild(btn);
@@ -237,8 +304,9 @@
     }
     bar.addEventListener('keydown', (e) => {
       if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
-      const i = TABS.findIndex((t) => t.id === current);
-      const next = TABS[(i + (e.key === 'ArrowDown' ? 1 : TABS.length - 1)) % TABS.length];
+      const shown = TABS.filter((t) => allowed(t, FC.state));
+      const i = shown.findIndex((t) => t.id === current);
+      const next = shown[(i + (e.key === 'ArrowDown' ? 1 : shown.length - 1)) % shown.length];
       FC.goTab(next.id);
       document.getElementById(`tab-${next.id}`).focus();
     });
@@ -272,7 +340,9 @@
     });
     FC.goTab('home');
 
-    const slowTimer = setTimeout(() => loadingText('Still starting… this can take a minute the first time.'), 12000);
+    const slowTimer = setTimeout(() => {
+      if (!FC.state || !FC.state.ready) loadingText('Still starting… this can take a minute the first time.');
+    }, 12000);
     for (let attempt = 0; !FC.state; attempt++) {
       try {
         setState(await FC.call('app.getState', {}, { quiet: true }));
@@ -281,10 +351,11 @@
       }
     }
     const done = setInterval(() => {
-      if (FC.state && FC.state.ready) {
-        clearTimeout(slowTimer);
-        clearInterval(done);
-      }
+      if (!FC.state || !FC.state.ready) return;
+      clearTimeout(slowTimer);
+      // Time passes without a new state too (offline, or no account comes).
+      if (document.body.dataset.ready !== '1') render();
+      if (document.body.dataset.ready === '1') clearInterval(done);
     }, 500);
   }
 

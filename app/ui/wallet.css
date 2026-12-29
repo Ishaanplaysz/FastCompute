@@ -39,6 +39,13 @@
 .dialog-wallet .trust-chip { display: inline-flex; align-items: center; gap: 6px; min-height: 26px; padding: 2px 10px; border: 1px solid var(--border); border-radius: 2em; background: var(--surface-2); font-size: 12px; }
 .dialog-wallet .trust-chip strong { color: var(--fg); font-weight: 600; }
 
+.dialog-wallet .wallet-week { display: grid; gap: 8px; color: var(--muted); font-size: 12px; }
+.dialog-wallet .wallet-week .num { color: var(--fg); }
+.dialog-wallet .wallet-day { display: grid; grid-template-columns: 50px minmax(0, 1fr) 110px; align-items: center; gap: 10px; }
+.dialog-wallet .wallet-day .num { text-align: right; overflow-wrap: anywhere; }
+.dialog-wallet .wallet-day .progress { height: 8px; background: var(--border-muted); }
+.dialog-wallet .wallet-day .progress-fill { background: var(--success); }
+
 /* How to get more credits: one soft tile per way. */
 .dialog-wallet .wallet-earn { display: flex; flex-direction: column; gap: 8px; }
 .dialog-wallet .wallet-earn-item { display: flex; align-items: center; gap: 12px; min-width: 0; padding: 10px 12px; border: 1px solid transparent; border-radius: var(--radius-md); background: var(--surface); box-shadow: var(--highlight); }

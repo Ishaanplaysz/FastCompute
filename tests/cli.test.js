@@ -143,11 +143,11 @@ test('--profile and FC_PROFILE pick which running app fc talks to; --profile win
 
 test('fc reports what the app says went wrong, and refuses unknown commands', async (t) => {
   const grumpy = await app(t, 'grumpy', () => {
-    throw new Error('Please register first (it is free and gives you 200 credits).');
+    throw new Error('Please register first. Registration is free.');
   });
   const r = await fc(['status', '--profile', 'grumpy']);
   assert.equal(r.code, 1);
-  assert.equal(r.stderr.trim(), 'fc: Please register first (it is free and gives you 200 credits).');
+  assert.equal(r.stderr.trim(), 'fc: Please register first. Registration is free.');
 
   const unknown = await fc(['launch', '--profile', 'grumpy']);
   assert.equal(unknown.code, 2);

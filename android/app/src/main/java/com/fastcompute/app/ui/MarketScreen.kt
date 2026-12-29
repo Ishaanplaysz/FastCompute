@@ -57,7 +57,8 @@ fun MarketScreen(vm: AppViewModel, openDeveloper: (() -> Unit)?) {
     // The list is already most trusted first: the top 3 (with a Trust Score) are "Recommended".
     val recommended = remember(state.offers) { state.offers.filter { it.trust != null }.take(3).map { it.offerId }.toSet() }
     val loaded = state.updatedAt != null
-    val requests = vm.account.overview?.requests.orEmpty()
+    val overview = vm.account.overview
+    val requests = overview?.requests.orEmpty()
     // A clock for "8 min left" on the requests.
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(requests.isNotEmpty()) {
@@ -122,7 +123,7 @@ fun MarketScreen(vm: AppViewModel, openDeveloper: (() -> Unit)?) {
             }
 
             item { SectionTitle("Renting now", Modifier.testTag("renting_title")) }
-            val myDevices = vm.account.overview?.myDevices
+            val myDevices = overview?.myDevices
             // Requests for my computers are already at the top, with Yes / No.
             val requestIds = requests.map { it.rentalId }.toSet()
             val renting = state.renting?.filterNot { it.rentalId != null && it.rentalId in requestIds }

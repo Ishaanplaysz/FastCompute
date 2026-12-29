@@ -20,6 +20,10 @@ class TermsTest {
         // The same file the app bundles (assets.srcDirs "../../legal") and the PC shows.
         val doc = TermsDoc.parse(File("../../legal/terms.txt").readText(Charsets.UTF_8))
         assertTrue(doc.version.orEmpty(), Regex("""^[0-9][^\s|]*$""").matches(doc.version.orEmpty()))
+        // Someone who agreed to these Terms on the PC is not asked again; everyone on older Terms is.
+        fun agreedTo(version: String) = Profile.parse(JSONObject("""{"id":"u1","terms_version":"$version","terms_accepted_at":"2026-12-28T16:45:06+00:00"}"""))
+        assertFalse(TermsDoc.needsAgreement(agreedTo(doc.version!!), doc.version))
+        assertTrue(TermsDoc.needsAgreement(agreedTo("0.1.6"), doc.version))
         assertTrue(doc.title.orEmpty().startsWith("FastCompute"))
         assertTrue(doc.blocks.any { it is Heading && it.text.startsWith("1. ") })
         assertTrue(doc.blocks.count { it is Bullet } >= 5)

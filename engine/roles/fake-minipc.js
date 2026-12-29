@@ -4,11 +4,20 @@
 const { EventEmitter } = require('node:events');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
+const path = require('node:path');
 const { Server, utils } = require('ssh2');
 const { newSshKey } = require('../identity');
 
+// The pretend extra disk (vm/extra-disk.js): a small file with the hash of its key, once it has one.
+async function makeExtraDisk({ file, gb }) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  if (!fs.existsSync(file)) fs.writeFileSync(file, JSON.stringify({ gb }));
+}
+
+async function tryFolder() {}
+
 class FakeMiniPC extends EventEmitter {
-  constructor({ id, renterKey, restoreDataDisk, log = () => {} }) {
+  constructor({ id, renterKey, restoreDataDisk, extraDisk, log = () => {} }) {
     super();
     this.id = id;
     this.renterKey = utils.parseKey(renterKey);
@@ -18,6 +27,8 @@ class FakeMiniPC extends EventEmitter {
     this.sshPort = null;
     this.passHash = null;
     this.unlocked = false;
+    this.extraDisk = extraDisk || null;
+    this.extraOpen = false;
     this.cpu = 0;
     this.clients = new Set();
     if (restoreDataDisk) {
@@ -100,9 +111,55 @@ class FakeMiniPC extends EventEmitter {
       });
       return;
     }
+    if (/fc-extra/.test(command)) {
+      this.openExtra(ch);
+      return;
+    }
+    if (this.extraDisk && /fc-setpass/.test(command)) {
+      ch.write('set\n');
+      ch.exit(0);
+      ch.end();
+      return;
+    }
     ch.write(`pretend: ${command}\n`);
     ch.exit(0);
     ch.end();
+  }
+
+  // sudo (reads the login password) and vm/guest/fc-extra (asks for the disk's key only then).
+  openExtra(ch) {
+    let buf = '';
+    let asked = false;
+    const end = (code, text) => {
+      ch.done = true;
+      (code ? ch.stderr : ch).write(`${text}\n`);
+      ch.exit(code);
+      ch.end();
+    };
+    ch.on('data', (d) => {
+      buf += d;
+      const nl = buf.indexOf('\n');
+      if (nl < 0 || ch.done) return;
+      const line = buf.slice(0, nl);
+      buf = buf.slice(nl + 1);
+      if (!asked) {
+        asked = true;
+        if (buf) end(1, 'the key came too early');
+        else if (this.extraOpen) end(0, 'already');
+        else if (!this.extraDisk) end(5, 'extra disk not found');
+        else ch.write('key?\n');
+        return;
+      }
+      const disk = JSON.parse(fs.readFileSync(this.extraDisk, 'utf8'));
+      const key = crypto.createHash('sha256').update(line).digest('hex');
+      if (disk.key && disk.key !== key) {
+        end(2, 'wrong key');
+        return;
+      }
+      if (!disk.key) fs.writeFileSync(this.extraDisk, JSON.stringify({ ...disk, key }));
+      this.extraOpen = true;
+      end(0, disk.key ? 'unlocked' : 'formatted');
+    });
   }
 
   shell(ch) {
@@ -168,4 +225,4 @@ class FakeMiniPC extends EventEmitter {
   }
 }
 
-module.exports = { FakeMiniPC };
+module.exports = { FakeMiniPC, makeExtraDisk, tryFolder };

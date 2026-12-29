@@ -5,8 +5,7 @@ import org.json.JSONObject
 /**
  * Where this person stands with rewarded ads (hub v9: `ad_status()`, `claim_ad_reward()` and `profile.ad`).
  * [notice] is the hub's own simple words, shown as they are. [retryAfterSeconds] counts from when the answer came.
- * Hub v14 (this app): no limit on how many ads ([windowLimit] null), but after 3 hours without a break the hub says
- * [STILL_HERE] until the person taps Keep going (`ad_keep_going()`).
+ * Hub v14 can send [STILL_HERE] until the person taps Keep going (`ad_keep_going()`); v15 has daily limits.
  */
 data class AdState(
     val status: String,
@@ -23,8 +22,8 @@ data class AdState(
     val windowHours: Int? = null,
     val cooldownSeconds: Int? = null,
     val strikes: Int? = null,
-    /** AdMob checks rewards with the hub itself (server-side verification): the app must not claim, only wait. */
-    val ssv: Boolean = false,
+    /** True: AdMob verifies with the hub. Missing is not permission for the app to claim. */
+    val ssv: Boolean? = null,
 ) {
     /** The ad button may be used (the hub still decides when the reward comes). */
     val allowed: Boolean get() = status == ALLOWED
@@ -40,6 +39,18 @@ data class AdState(
 
     /** A paid claim answers "allowed" with the next ad's time: show it as the 5-minute wait it starts. */
     fun afterClaim(): AdState = if (ok && status == ALLOWED && retryAfterSeconds != null) copy(status = COOLDOWN) else this
+
+    /** Use the preflight's mode only when allowed and not contradicted by the account's settings. */
+    fun serverVerificationForAd(profileAd: AdState?): Boolean? {
+        if (!allowed || (profileAd?.ssv != null && profileAd.ssv != ssv)) return null
+        return ssv
+    }
+
+    /** This is an account-wide count, not a receipt for this particular view. A balance change or a wait proves neither. */
+    fun recordedAdSince(before: AdState?): Boolean {
+        val previous = before?.adsInWindow ?: return false
+        return previous >= 0 && adsInWindow != null && adsInWindow > previous
+    }
 
     companion object {
         const val ALLOWED = "allowed"
@@ -69,10 +80,36 @@ data class AdState(
                 windowHours = o.long("window_hours")?.toInt(),
                 cooldownSeconds = o.long("cooldown_seconds")?.toInt(),
                 strikes = o.long("strikes")?.toInt(),
-                ssv = o.bool("ssv") == true,
+                ssv = o.bool("ssv"),
             )
         }
     }
+}
+
+internal suspend fun HubClient.adStatus(account: Account): AdState =
+    AdState.parse(rpc("ad_status", account = account) as? JSONObject) ?: throw HubException("The hub sent an empty answer.")
+
+/** Only a complete client-payment answer confirms credits. Older hubs have neither status nor SSV. */
+internal class AdClaim(reply: JSONObject?, legacy: Boolean) {
+    private val answer = AdState.parse(reply)
+    val state = answer?.afterClaim()
+    val creditsMicro = reply?.long("credits_micro")
+    val nextAdAt = Times.parse(reply?.str("next_ad_at"))
+    val paidMicro = reply?.long("reward_micro")?.takeIf {
+        it > 0 && reply.bool("ok") == true &&
+            (if (legacy) !reply.has("status") && !reply.has("ssv") else answer?.serverVerificationForAd(null) == false)
+    }
+}
+
+/** Null means no request was sent. An empty reply after a request is unconfirmed, not permission to claim again. */
+internal suspend fun HubClient.claimAdRewardIfAllowed(
+    account: Account,
+    before: AdState?,
+    profileAd: AdState?,
+    legacy: Boolean,
+): AdClaim? {
+    if (!legacy && before?.serverVerificationForAd(profileAd) != false) return null
+    return AdClaim(rpc("claim_ad_reward", account = account) as? JSONObject, legacy)
 }
 
 /**

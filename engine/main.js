@@ -21,11 +21,26 @@ const { EVENT_NAMES } = require('../app/shared/contract');
 
 // %LOCALAPPDATA%\FastCompute\config.json (optional): { hub: { mode, url, anonKey }, googleClientFile, transport }
 function loadConfig(overrides = {}) {
+  // The sealed private build supplies its whole config, not just defaults for a user file.
+  if (overrides.loopbackOnly) return overrides;
   const root = overrides.root || process.env.FASTCOMPUTE_ROOT || defaultRoot();
   const file = readJson(path.join(root, 'config.json'), {});
   const config = { ...mergeConfig(file, overrides), root };
   if (process.env.FASTCOMPUTE_TRANSPORT && !config.transport) config.transport = process.env.FASTCOMPUTE_TRANSPORT;
   return config;
+}
+
+// The GPU PC is optional in a normal build. A private candidate exists only to test it.
+function attachGpuPv(engine, approval) {
+  const { GpuPvDesktop } = require('../scripts/gpu-pv-app');
+  try {
+    engine.gpuPvDesktop = new GpuPvDesktop(engine, approval);
+  } catch (err) {
+    if (approval.release !== true) throw err;
+    engine.log(`GPU-PV is unavailable: ${err.message}`);
+    return;
+  }
+  engine.emitState();
 }
 
 function runInApp() {
@@ -40,9 +55,12 @@ function runInApp() {
     const msg = e.data || {};
     if (msg.type === 'init' && !engine) {
       try {
-        engine = new Engine({ profileName: msg.profile || 'default', config: loadConfig(msg.config || {}), bridge, log });
+        const gpuPv = globalThis.__fcGpuPv;
+        const config = loadConfig(gpuPv?.release === true ? { ...msg.config, root: defaultRoot() } : msg.config || {});
+        engine = new Engine({ profileName: msg.profile || 'default', config, bridge, log });
         for (const name of EVENT_NAMES) engine.on(name, (data) => post({ type: 'event', name, data }));
         await engine.start();
+        if (gpuPv) attachGpuPv(engine, gpuPv);
         control = startControlServer({ engine, file: engine.profile.path('control.json'), log });
         await control.ready.catch((err) => log(`control server: ${err.message}`));
         post({ type: 'started' });
@@ -56,6 +74,12 @@ function runInApp() {
         post({ type: 'result', id: msg.id, result: result ?? null });
       } catch (err) {
         post({ type: 'result', id: msg.id, error: err.message || String(err) });
+      }
+    } else if (msg.type === 'gpu-adapter-lost') {
+      try {
+        await engine?.hostRole?.adapterLost(msg.key);
+      } catch (err) {
+        log(`GPU adapter: ${err.message}`);
       }
     } else if (msg.type === 'relay-port') {
       // The private relay's window (app/relay) sends its MessagePort along (after bridge.relayStart).
@@ -123,4 +147,4 @@ if (process.parentPort) {
   });
 }
 
-module.exports = { loadConfig };
+module.exports = { loadConfig, attachGpuPv };

@@ -1,0 +1,90 @@
+FastCompute V0.0.3.0 (Alpha)
+
+This is an early test version. If something goes wrong, choose
+Help > Report a problem.
+
+What is new:
+
+- New Rented page. It shows who rents, who hosts, which parts, how long
+  and who the backup is. It never shows what is done inside the PC.
+- Better backups. A PC much like your host's keeps a locked copy of your
+  Home > data folder, made about every 10 minutes. After 30 minutes
+  another PC takes its turn, if one is free.
+- If your host leaves, your backup PC takes over by itself. From then on
+  you pay that PC's own price. If it costs over 25% more than you said
+  yes to, the app asks you first.
+- "Keep my data safe" now costs 15% extra, not 25%. PCs you already rent
+  keep their old price.
+- A friend's real graphics card inside your rented Ubuntu PC. It is free
+  and for friends only. It works in Ubuntu 26.04 and 26.10 Desktop. Your
+  friend turns on "Graphics card" in the CPU and RAM box on the Share
+  page.
+- A new, simpler Home. You can rent or share from there. Press "Join our
+  Discord" for free credit giveaways.
+- When you rent storage, the app asks what it is for: your own files, or
+  more space for a PC in your cart. That space is a locked folder in your
+  rented PC. It is gone when the PC or the storage ends.
+- My safe files: hold a file to pick several and delete them together, or
+  press "Clear all". "Clear failed uploads" takes away uploads that failed
+  and files that are not stored any more.
+- "Delete my account" is at the bottom of Settings. On your phone, open Me.
+  Your account, files and credits are then gone for good.
+- Set a spending limit in Wallet. The app tells you when your credits get
+  low.
+- Press the heart to find a host again. Set a Stop timer to stop a PC
+  later.
+- Copy text and files between your PC and your rented Ubuntu desktop.
+  Press Fast view when the desktop feels slow.
+- Share for free, share with one friend, set the hours when people can
+  rent, or say yes to each new rental yourself.
+- New phone version 0.3.0.
+
+Gone:
+
+- Ubuntu 24.04. Pick 26.04 or 26.10. A PC that already runs 24.04 keeps
+  working until you stop it.
+- The "Connect apps" button.
+
+Safer and fairer:
+
+- A second lock around rented PCs. If someone breaks out of a rented PC,
+  it should still keep them away from the host's Documents, passwords and
+  screen. No lock is perfect. PCs with a graphics card don't have it yet.
+- FastCompute turns off a rented PC that fills up the host's drive.
+- Prices for processors, memory and graphics cards have a limit, so
+  nobody can ask too much.
+- Leaving a backup job early costs 3 Trust Score, and 10 from the third
+  time in a row.
+- New Terms (version 0.1.7). The app asks you to read them and agree.
+- Mods help to keep FastCompute fair. They have a MOD badge.
+
+Fixed:
+
+- You pay for a backup only while a backup PC really keeps your copy.
+- If the connection to your rented PC breaks, the app now connects again
+  by itself.
+- FastCompute closes much faster when your PC is busy.
+
+Not tested yet, or not working yet:
+
+- We tested a friend's graphics card on one PC only, with Windows 11
+  Enterprise and Intel Arc graphics. We have not tested it on Windows
+  Home or Pro, or with NVIDIA or AMD cards.
+- Blender pictures made with EEVEE can have a few tiny black dots.
+- Extra space for a PC in your cart is not tested with Ubuntu 26.10.
+- A program in your friend's rented PC can make your graphics card hang.
+  Then Windows can crash. Only pick a friend you trust.
+- Cards from other people only run short jobs. Games can't use them.
+- Free PCs, PCs from a friend and PCs paid with Bonus hours have no
+  backup.
+
+Older versions (also V0.0.2.1) can't rent or share any more. They still
+show your wallet. Please update.
+
+A safety note:
+
+We built in as much safety as we could, but no app can promise to be 100%
+safe. Only share what you are okay with sharing, and never keep important
+or secret files on a rented PC.
+
+Your sign-in and settings are kept when you update.

@@ -1,0 +1,48 @@
+#!/bin/sh
+# Prints the device of one of this PC's own disks, for example /dev/sdb:
+#   fc-find-disk <serial> <lun> [seconds to wait]
+# In a QEMU PC every disk has a serial (fcseed, fcdata, fcswap). Hyper-V disks have none. So only when Windows' Host
+# Compute System started this PC (kernel argument fchv=1) the SCSI LUN decides instead: 0 root, 1 data, 2 swap,
+# 3 seed. The disk must sit on the same SCSI target as the root disk, and LUN 0 (the root) is never given out.
+set -u
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+serial=${1:-}
+lun=${2:-}
+wait=${3:-10}
+
+die() { echo "fc-find-disk: $1" >&2; exit 1; }
+[ -n "$serial" ] || die "usage: fc-find-disk <serial> <lun> [seconds]"
+case "$lun" in 1 | 2 | 3) ;; *) die "LUN $lun is not one of 1, 2, 3" ;; esac
+case "$wait" in '' | *[!0-9]*) die "bad waiting time" ;; esac
+
+for b in /sys/block/vd*; do
+	if [ "$(cat "$b/serial" 2>/dev/null)" = "$serial" ]; then echo "/dev/${b##*/}"; exit 0; fi
+done
+
+hv=0
+for a in $(cat /proc/cmdline); do [ "$a" = fchv=1 ] && hv=1; done
+[ "$hv" = 1 ] || die "no disk has the serial $serial"
+
+# Where the root disk sits: its SCSI address is host:channel:target:lun.
+part=$(readlink -f "/sys/dev/block/$(mountpoint -d /)") || die "cannot find the root disk"
+disk=$part
+[ -e "$part/partition" ] && disk=${part%/*}
+addr=$(basename "$(readlink -f "$disk/device")")
+case "$addr" in
+*:*:*:0) ;;
+*) die "the root disk is at SCSI address $addr, not at LUN 0; refusing to guess" ;;
+esac
+want="${addr%:0}:$lun"
+
+tries=$((wait * 5))
+while :; do
+	for b in /sys/block/sd*; do
+		[ "$(basename "$(readlink -f "$b/device" 2>/dev/null)")" = "$want" ] || continue
+		[ "$(cat "$b/size" 2>/dev/null || echo 0)" -gt 0 ] && [ -b "/dev/${b##*/}" ] || continue
+		echo "/dev/${b##*/}"
+		exit 0
+	done
+	[ "$tries" -gt 0 ] || die "no disk at SCSI address $want ($serial)"
+	tries=$((tries - 1))
+	sleep 0.2
+done

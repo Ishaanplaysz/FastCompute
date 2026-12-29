@@ -30,6 +30,17 @@ guard.installHook((problems) => {
   log(`stopped: ${check.describe(problems)}`);
   process.exit(check.TAMPER_EXIT);
 });
+// Only this build's engine can launch the desktop. PowerShell and its DLL are
+// not Node modules: check their bytes again at launch, not just at startup.
+const desktop = check.gpuPvBuild(manifest);
+if (desktop && entry === path.join(guard.appDir, 'engine', 'main.js')) {
+  Object.freeze(desktop.gpuPv);
+  globalThis.__fcGpuPv = Object.freeze({
+    candidate: Object.freeze(desktop),
+    ...(manifest.gpuPvRelease ? { release: true } : {}),
+    verify: (file, bytes) => guard.verify(file, bytes).ok,
+  });
+}
 // The start file sees the same arguments as when it is started by itself: [exe, entry, ...its own arguments].
 process.argv = [process.argv[0], entry, ...process.argv.slice(at + 2)];
 Module._load(entry, null, true);

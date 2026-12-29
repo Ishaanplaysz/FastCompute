@@ -27,7 +27,8 @@ const ROOT = path.join(__dirname, '..');
 const LOCAL = path.join(process.env.LOCALAPPDATA, 'FastCompute');
 const KEYS = path.join(LOCAL, 'release-keys');
 const REPO = 'Ishaanplaysz/FastCompute';
-const JUNK = /([\\/](\.git|node_modules|__pycache__)|\.log)$/i;
+// Check individual path components so staging and explicit hotfix lists exclude the same files.
+const isBuildJunk = (name) => /^(?:\.git|node_modules|__pycache__|graphify-out|test)$|^\.graphify_|\.log$/i.test(name);
 
 const argv = process.argv.slice(2);
 const opt = (name) => {
@@ -48,7 +49,7 @@ function hotfixableFiles(dir) {
     for (const e of fs.readdirSync(abs, { withFileTypes: true })) {
       const a = path.join(abs, e.name);
       const r = rel ? `${rel}/${e.name}` : e.name;
-      if (JUNK.test(a)) continue;
+      if (isBuildJunk(e.name)) continue;
       if (e.isDirectory()) walk(a, r);
       else if (e.isFile() && safeHotfixPath(r)) {
         const buf = fs.readFileSync(a);
@@ -92,6 +93,7 @@ function main() {
   if (!paths.length) throw new Error('there is nothing to put in a hotfix: no file changed');
   for (const p of paths) {
     if (!safeHotfixPath(p)) throw new Error(`${p} can not be in a hotfix (only ${ALLOWED_ROOTS.join(', ')})`);
+    if (p.split('/').some(isBuildJunk)) throw new Error(`${p} is excluded from the installer and hotfixes`);
     if (!fs.existsSync(path.join(ROOT, ...p.split('/')))) throw new Error(`${p} does not exist`);
   }
 
@@ -127,7 +129,7 @@ function main() {
   console.log(`gh release upload V${version} ${quote(path.join(out, 'hotfix.json'))} ${quote(path.join(out, 'hotfix.json.sig'))} --repo ${REPO} --clobber`);
 }
 
-module.exports = { hotfixableFiles };
+module.exports = { hotfixableFiles, isBuildJunk };
 
 if (require.main === module) {
   try {

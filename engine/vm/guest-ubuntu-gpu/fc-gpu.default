@@ -1,0 +1,10 @@
+# Graphics card of this PC, read by fc-gpu-mount at every start.
+
+# auto: use the card when the check at the start says that it works. on: use it without looking at the check.
+# off: leave it alone.
+FC_GPU=auto
+
+# Which Mesa draws OpenGL on the card. auto: fastcompute for Intel cards, ubuntu for all others.
+# fastcompute: the one in /opt/fc-mesa, Ubuntu's version with repairs. Without them an Intel card can hang.
+# ubuntu: Ubuntu's own, gets Ubuntu's updates. appsandbox: the one in /opt/wsl-mesa.
+FC_GPU_MESA=auto

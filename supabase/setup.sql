@@ -31,7 +31,8 @@ declare
   wanted text[] := array['hub_meta', 'profiles', 'ip_bans', 'devices', 'offers', 'rentals', 'usage_reports', 'ledger',
     'inbox', 'consents', 'ad_claims', 'ad_strikes', 'ad_ssv_rewards', 'support_tickets', 'trust_events', 'package_log',
     'public_name_log', 'pc_codes', 'pc_code_users', 'deleted_accounts', 'renter_reports', 'cheat_flags', 'relay_config',
-    'relay_tickets', 'relay_signals', 'relay_usage'];
+    'relay_tickets', 'relay_signals', 'relay_usage', 'moderators', 'mod_log', 'rental_switches', 'backup_leaves',
+    'backup_pairs', 'hub_beat', 'ip_gifts'];
   have text[] := '{}';
   stmt text;
   tries int := 0;
@@ -102,7 +103,7 @@ create table if not exists public.offers (
   prices jsonb not null default '{}'::jsonb,   -- micro-credits: minipc {cpu_core_h, ram_gb_h, disk_gb_day, net_gb} | storage {gb, gb_day} (v10: gb paid once) | gpu {gpu_min}
   internet boolean not null default true,      -- mini-PC guests may use the internet (through the host's filtering proxy)
   updated_at timestamptz not null default now()
-  -- one offer per (device_id, kind, share_as): see v3 below
+  -- one offer per (device_id, kind, share_as, gpu_unit): see v3 and v16 below
 );
 
 create table if not exists public.rentals (
@@ -141,7 +142,7 @@ create table if not exists public.ledger (
   id bigserial primary key,
   user_id uuid not null references public.profiles(id) on delete cascade,
   delta_micro bigint not null,
-  reason text not null,                        -- signup_bonus | rent | earn | earn_backup
+  reason text not null,                        -- signup_bonus | rent | earn | earn_backup | mod_added | mod_removed ...
   rental_id uuid references public.rentals(id) on delete set null,
   created_at timestamptz not null default now()
 );
@@ -178,17 +179,25 @@ alter table public.offers add constraint offers_share_as_check
   check (share_as = 'pc' or (kind = 'minipc' and share_as in ('ram', 'cpu'))
          or (kind = 'gpu' and share_as = 'gpu') or (kind = 'storage' and share_as = 'storage'));
 alter table public.offers drop constraint if exists offers_device_id_kind_key;
-create unique index if not exists offers_device_kind_share_as on public.offers (device_id, kind, share_as);
+
+-- v16: '' keeps every existing offer (including the default GPU) in place. Extra cards have their own
+-- offer and price, never a hardware key in the numeric cap/used/spec. Do not recreate the v3 index on reruns.
+alter table public.offers add column if not exists gpu_unit text not null default ''
+  check (gpu_unit = '' or (kind = 'gpu' and share_as = 'pc' and gpu_unit ~ '^a[0-9a-f]{16}$'));
+alter table public.offers add column if not exists gpu_name text check (length(gpu_name) <= 80);
+drop index if exists public.offers_device_kind_share_as;
+create unique index if not exists offers_device_kind_share_as_gpu_unit on public.offers (device_id, kind, share_as, gpu_unit);
 
 alter table public.rentals add column if not exists pay_with text not null default 'platform';      -- platform (credits) | cash_hours
 alter table public.rentals add column if not exists purpose text not null default 'minipc';         -- minipc | ram | cpu | gpu | storage
 alter table public.rentals add column if not exists started_at timestamptz;
-alter table public.rentals add column if not exists request_expires_at timestamptz;                 -- Cash-hours requests wait for the host
+alter table public.rentals add column if not exists request_expires_at timestamptz;                 -- waiting for the host
 alter table public.rentals add column if not exists hours_used_milli bigint not null default 0;
 alter table public.rentals drop constraint if exists rentals_state_check;
 alter table public.rentals add constraint rentals_state_check
   check (state in ('requested', 'denied', 'starting', 'active', 'failover', 'ended', 'out_of_credit'));
-update public.rentals set started_at = created_at where started_at is null and state not in ('requested', 'denied');
+update public.rentals set started_at = created_at where started_at is null and state not in ('requested', 'denied')
+  and end_reason is distinct from 'renter_canceled';
 
 alter table public.ledger add column if not exists currency text not null default 'platform';       -- platform (credits) | cash_hours (delta in milli-hours)
 
@@ -522,7 +531,7 @@ alter table public.rentals add constraint rentals_use_reason_check
 --     before V0.0.2.1). A mini-PC costs nothing before that; one that is never ready ends after 45 minutes for free.
 --     Rentals already running when v15 came are ready.
 --   rentals.backup_ok_at: when the main host said the backup host got its copy (backup_received). The backup host
---     earns its +25% and Bonus hours only after that (see _backup_ok).
+--     earns credits and Bonus hours only after that (see _backup_ok).
 do $$ begin
   if not exists (select 1 from information_schema.columns
                  where table_schema = 'public' and table_name = 'rentals' and column_name = 'ready_at') then
@@ -569,7 +578,165 @@ create index if not exists rentals_unready_end_idx on public.rentals (renter, en
 -- since then, see there).
 alter table public.devices add column if not exists relay_reported_at timestamptz;
 
+-- v16: a spending limit counts charges from the moment it is started. Earnings and refunds change the
+-- balance, not the limit. A computer's counter lives on its whole-PC rental, never on a client-supplied group.
+alter table public.profiles add column if not exists warning_micro bigint not null default 50000000;
+alter table public.profiles add column if not exists wallet_limit_micro bigint;
+alter table public.profiles add column if not exists wallet_left_micro bigint
+  check (wallet_left_micro between 0 and wallet_limit_micro);
+alter table public.rentals add column if not exists computer_limit_micro bigint;
+alter table public.rentals add column if not exists computer_left_micro bigint
+  check (computer_left_micro between 0 and computer_limit_micro);
+-- GPU only. Keep the reference even if a host deletes its account: a missing PC must never mean unlimited.
+alter table public.rentals add column if not exists budget_pc uuid;
+create index if not exists rentals_budget_pc_idx on public.rentals (budget_pc) where budget_pc is not null;
+-- A PC started before the hub could link its parts cannot promise a group stop, even on a new app.
+alter table public.rentals add column if not exists timer_available boolean not null default false;
+alter table public.rentals add column if not exists stop_at timestamptz;
+alter table public.rentals add column if not exists stop_with_pc uuid;
+create index if not exists rentals_due_stop_idx on public.rentals (stop_at)
+  where stop_at is not null and state in ('requested', 'starting', 'active', 'failover');
+create index if not exists rentals_stop_with_pc_idx on public.rentals (stop_with_pc) where stop_with_pc is not null;
+
+-- v17: each GPU host has its own lease, meter and final bill. Only the current lease holds the
+-- replacement permission. On a host departure it keeps that permission, but no slot, while searching.
+alter table public.rentals add column if not exists gpu_root uuid;
+alter table public.rentals add column if not exists gpu_match jsonb;
+alter table public.rentals add column if not exists gpu_receipt_name text;
+create unique index if not exists rentals_gpu_current_idx on public.rentals (gpu_root) where gpu_match is not null;
+create index if not exists rentals_gpu_chain_idx on public.rentals (gpu_root, host_device) where gpu_root is not null;
+-- v17: this graphics card is inside the renter's own PC (that rental) on the same host. The host starts the PC with the
+-- card only when it sees this. Such a card runs no jobs, is never replaced and ends with its PC.
+alter table public.rentals add column if not exists card_pc uuid;
+create index if not exists rentals_card_pc_idx on public.rentals (card_pc) where card_pc is not null;
+
+-- Some v17 preview hubs have separate GPU pacing columns (default 100) and a private JSON helper.
+-- Leave them unused on upgrade. Both old and new reservations count slots, not percentages.
+
+-- Keep the audience separate from the target: deleting a friend must never make a private offer public.
+-- A rental keeps its original visibility even when the host later shares with someone else.
+alter table public.offers add column if not exists friend_only boolean not null default false;
+alter table public.offers add column if not exists friend_id uuid references public.profiles(id) on delete set null;
+alter table public.rentals add column if not exists friend_only boolean not null default false;
+
+-- Whole-PC admission only. Never put local hours or the PC's time zone in the public capacity or device info.
+alter table public.offers add column if not exists daily_window jsonb;
+alter table public.offers add column if not exists require_approval boolean not null default false;
+
+-- No owner until the database administrator links one Google account in the SQL Editor.
+alter table public.hub_meta add column if not exists owner_id uuid references public.profiles(id) on delete set null;
+alter table public.hub_meta add column if not exists discord_invite text;
+create table if not exists public.moderators (
+  user_id uuid primary key references public.profiles(id) on delete cascade,
+  owner_id uuid not null references public.profiles(id) on delete cascade,
+  permissions jsonb not null,
+  check (user_id <> owner_id),
+  check (jsonb_typeof(permissions) = 'array' and jsonb_array_length(permissions) <= 5
+         and permissions <@ '["ban","stop_rental","stop_share","add_credits","remove_credits"]'::jsonb)
+);
+create table if not exists public.mod_log (
+  id bigserial primary key,
+  actor uuid references public.profiles(id) on delete set null,
+  target uuid references public.profiles(id) on delete set null,
+  action text not null,
+  resource_id uuid,
+  request_id uuid unique,
+  delta_micro bigint,
+  permissions jsonb,
+  created_at timestamptz not null default now()
+);
+-- Only the hosting device sees this marker. An automatic refresh cannot undo a staff stop.
+alter table public.offers add column if not exists mod_stop uuid;
+alter table public.mod_log add column if not exists reason text;
+
+-- v17 (V0.0.3.0): a backup PC has its own price. It is fixed when the PC is picked (standby_prices), so raising the
+-- price later changes nothing for this rental.
+--  * agreed_prices: what the renter said yes to: the prices at the start, or a dearer backup PC's after accept_price.
+--    The limit for backup PCs (_backup_price_limit) is always measured against it, so prices can't creep up.
+--  * standby_turn_at: when this backup PC's turn began (standby_since also moves when no other PC is free).
+--  * backup_copy_at: when it last got a copy.
+--  * price_ask_micro: the renter still has to say yes to this price per hour (null: nothing to answer). Until then the
+--    rental costs nothing. price_before_micro: the price per hour before the move.
+alter table public.rentals add column if not exists agreed_prices jsonb;
+alter table public.rentals add column if not exists standby_prices jsonb;
+alter table public.rentals add column if not exists standby_turn_at timestamptz;
+alter table public.rentals add column if not exists backup_copy_at timestamptz;
+alter table public.rentals add column if not exists price_ask_micro bigint;
+alter table public.rentals add column if not exists price_before_micro bigint;
+-- When it could be used for the first time (ready_at starts again after every move).
+alter table public.rentals add column if not exists first_ready_at timestamptz;
+-- What a copy on the backup PC costs on top for this rental (0.15: 15 % more). null: rented when it was 25 % (_backup_rate).
+alter table public.rentals add column if not exists backup_extra numeric;
+-- The copy the main host sent last and the one the backup PC got last ('<sha256>:<bytes>'), until both named the same one:
+-- only then it counts (backup_received).
+alter table public.rentals add column if not exists backup_sent text;
+alter table public.rentals add column if not exists backup_got text;
+-- How many backup PCs the main host sent away because they could not show their copy any more (backup_received).
+alter table public.rentals add column if not exists backup_lost int not null default 0;
+-- Seconds paid with Bonus hours so far (null: a rental from before V0.0.3.0). Only whole thousandths of an hour are taken.
+alter table public.rentals add column if not exists hours_used_s numeric;
+-- GPU time that renters' apps did not confirm is added up over a day (create_rental).
+create index if not exists rentals_gpu_ended_idx on public.rentals (ended_at) where kind = 'gpu';
+-- Backup jobs this person left early in a row (0 again after one finished turn or after taking over a rental).
+alter table public.profiles add column if not exists backup_strikes int not null default 0;
+
+-- Every move of a rental to another PC (the "Rented" page shows them).
+create table if not exists public.rental_switches (
+  id bigserial primary key,
+  rental_id uuid not null references public.rentals(id) on delete cascade,
+  from_device uuid references public.devices(id) on delete set null,
+  to_device uuid references public.devices(id) on delete set null,
+  from_owner uuid references public.profiles(id) on delete set null,
+  reason text not null,
+  before_micro bigint,
+  after_micro bigint,
+  created_at timestamptz not null default now()
+);
+create index if not exists rental_switches_rental_idx on public.rental_switches (rental_id, id);
+-- When the new PC last got a copy that counted (null: none did, so the renter's disk may be empty there).
+alter table public.rental_switches add column if not exists copy_at timestamptz;
+
+-- Backup PCs that left before their turn was over. state: 'waiting' (it may still come back until due_at), 'counted',
+-- 'same' (part of something that already counted) or 'forgiven' (it came back in time).
+create table if not exists public.backup_leaves (
+  id bigserial primary key,
+  user_id uuid not null references public.profiles(id) on delete cascade,
+  device_id uuid references public.devices(id) on delete set null,
+  rental_id uuid references public.rentals(id) on delete set null,
+  state text not null default 'waiting' check (state in ('waiting', 'counted', 'same', 'forgiven')),
+  noticed_at timestamptz not null default now(),
+  due_at timestamptz not null
+);
+-- Set when its share was off: then only turning it on again in time counts as coming back.
+alter table public.backup_leaves add column if not exists offer_id uuid references public.offers(id) on delete set null;
+create unique index if not exists backup_leaves_waiting_key on public.backup_leaves (device_id) where state = 'waiting';
+create index if not exists backup_leaves_due_idx on public.backup_leaves (due_at) where state = 'waiting';
+create index if not exists backup_leaves_user_idx on public.backup_leaves (user_id, noticed_at desc);
+
+-- Which two people were main PC and backup PC for each other, for one day (_pick_standby).
+create table if not exists public.backup_pairs (
+  id bigserial primary key,
+  main_owner uuid not null references public.profiles(id) on delete cascade,
+  backup_owner uuid not null references public.profiles(id) on delete cascade,
+  picked_at timestamptz not null default now()
+);
+create index if not exists backup_pairs_main_idx on public.backup_pairs (main_owner, picked_at desc);
+create index if not exists backup_pairs_backup_idx on public.backup_pairs (backup_owner, picked_at desc);
+
+-- When any PC last talked to the hub, and since when that went on without a gap. After a gap (the hub was away) every
+-- PC looks offline at first, and nobody may lose Trust Score or a rental for that. An update of the hub counts as a gap
+-- too (a brand-new hub has no PCs yet).
+create table if not exists public.hub_beat (
+  id int primary key check (id = 1),
+  at timestamptz not null default now(),
+  up_since timestamptz not null default now()
+);
+insert into public.hub_beat (id, up_since)
+values (1, case when exists (select 1 from public.devices) then now() else now() - interval '1 day' end)
+on conflict (id) do update set at = now(), up_since = now();
+
 create index if not exists devices_owner_idx on public.devices (owner);
+create index if not exists devices_seen_owner_idx on public.devices (last_seen, owner);
 create index if not exists offers_kind_idx on public.offers (kind) where active;
 create index if not exists rentals_host_idx on public.rentals (host_device);
 create index if not exists rentals_standby_idx on public.rentals (standby_device);
@@ -619,6 +786,8 @@ alter table public.consents enable row level security;
 alter table public.ad_claims enable row level security;
 alter table public.ip_bans enable row level security;
 alter table public.hub_meta enable row level security;
+alter table public.moderators enable row level security;
+alter table public.mod_log enable row level security;
 alter table public.support_tickets enable row level security;
 alter table public.ad_strikes enable row level security;
 alter table public.ad_ssv_rewards enable row level security;
@@ -633,6 +802,10 @@ alter table public.relay_config enable row level security;
 alter table public.relay_tickets enable row level security;
 alter table public.relay_signals enable row level security;
 alter table public.relay_usage enable row level security;
+alter table public.rental_switches enable row level security;
+alter table public.backup_leaves enable row level security;
+alter table public.backup_pairs enable row level security;
+alter table public.hub_beat enable row level security;
 
 drop policy if exists profiles_self on public.profiles;
 create policy profiles_self on public.profiles for select to authenticated using (id = auth.uid());
@@ -726,6 +899,18 @@ language sql immutable set search_path = public, pg_temp as $$
                    and _ver(info ->> 'app') >= _ver('0.0.1.9') then null else 15 end
 $$;
 
+-- v16: a saved offer can outlive the adapter. Only the host's latest report makes an extra card rentable.
+create or replace function public._gpu_unit_ok(info jsonb, p_unit text) returns boolean
+language sql immutable as $$
+  select case when p_unit = '' then true
+              when jsonb_typeof(info -> 'gpu_units') is distinct from 'array' then false
+              when jsonb_array_length(info -> 'gpu_units') not between 1 and 7 then false
+              else (info -> 'gpu_units') ? p_unit and (
+                select count(*) = count(distinct k) filter (where k ~ '^a[0-9a-f]{16}$')
+                from jsonb_array_elements_text(info -> 'gpu_units') as u(k))
+         end
+$$;
+
 -- v13: the newer Ubuntu desktops a host has, from its device info (ubuntu2604_state / _pct, ubuntu2610_state / _pct):
 -- { "ubuntu2604": { "state": ..., "pct": ... }, ... }. Only known names and words, pct 0..100 (or null).
 create or replace function public._desktops(info jsonb) returns jsonb
@@ -787,6 +972,12 @@ language sql stable set search_path = public, pg_temp as $$
     select _ver(case when coalesce(p_v, '') ~ '^[vV]?[0-9]{1,5}(\.[0-9]{1,5}){0,3}$' then p_v else '0.0.1.3' end)
            >= _ver(coalesce(m.active_min_app, m.min_app))
       from hub_meta m where m.id = 1), true)
+$$;
+
+-- v17: whether app version p_v is at least p_min (a missing or bad version is not).
+create or replace function public._app_new_enough(p_v text, p_min text) returns boolean
+language sql immutable set search_path = public, pg_temp as $$
+  select case when coalesce(p_v, '') ~ '^[vV]?[0-9]{1,5}(\.[0-9]{1,5}){0,3}$' then _ver(p_v) >= _ver(p_min) else false end
 $$;
 
 -- v15: apps from min_app up to (not including) active_min_app are "view only": signing in, the wallet, credits, ads,
@@ -935,7 +1126,7 @@ language sql immutable as $$
   end
 $$;
 
--- v10: the most a host may ask: 100 credits per unit for every price (micro-credits; null: no limit for that key).
+-- v10: legacy absolute limits, also used by the v10 migration for existing rentals. See _offer_prices for new offers.
 -- gb_day is the old storage price per GB-day (apps before V0.0.1.7), always a tenth of gb.
 create or replace function public._price_cap(k text) returns bigint
 language sql immutable as $$
@@ -1028,6 +1219,16 @@ begin
   raise exception 'bad kind %', p_kind;
 end $$;
 
+-- Look at every billable rate, not a rounded estimate or the cost of one usage report. Internet is never billed.
+create or replace function public._free_offer(kind text, prices jsonb) returns boolean
+language sql immutable as $$
+  select coalesce(case kind
+    when 'minipc' then prices @> '{"cpu_core_h":0,"ram_gb_h":0,"disk_gb_day":0}'::jsonb
+    when 'gpu' then prices @> '{"gpu_min":0}'::jsonb
+    when 'storage' then coalesce(prices -> 'gb', prices -> 'gb_day') = '0'::jsonb
+  end, false)
+$$;
+
 -- a + sign*b per key, never below 0.
 create or replace function public._spec_add(a jsonb, b jsonb, sign int) returns jsonb
 language sql immutable as $$
@@ -1095,7 +1296,8 @@ create or replace function public._reliability(p_device uuid) returns numeric
 language sql stable set search_path = public, pg_temp as $$
   select coalesce(round(avg(case when end_reason = 'host_lost' then 0 else 1 end)::numeric, 2), 1.0)
   from rentals
-  where host_device = p_device and created_at > now() - interval '30 days'
+  where host_device = p_device and not friend_only and not _free_offer(kind, prices)
+    and created_at > now() - interval '30 days'
 $$;
 
 create or replace function public._renter_alias(p_rental uuid) returns text
@@ -1393,19 +1595,35 @@ begin
   return _ad_answer(p_user, 'allowed', null, null);
 end $$;
 
--- Ends a blocked account's rentals (renting and hosting) and stops its shares taking new renters.
+-- Ends a blocked account's rentals (renting and hosting) and stops its shares taking new renters. v17: a PC that someone
+-- else rents from it moves to its backup PC, if it has one, as when a host stops.
 create or replace function public._close_account_activity(p_user uuid) returns void
 language plpgsql volatile set search_path = public, pg_temp as $$
 declare
-  r record;
+  ids uuid[];
+  due uuid;
+  r rentals;
 begin
-  for r in select id from rentals
-            where state not in ('ended', 'out_of_credit', 'denied')
-              and (renter = p_user or host_device in (select id from devices where owner = p_user)) loop
-    perform _end_rental(r.id, 'ended', 'account_banned');
-  end loop;
   update offers set active = false, updated_at = now()
    where active and device_id in (select id from devices where owner = p_user);
+  -- All of them are locked first, and each one is read again at its turn: a PC that ends also ends or changes its parts,
+  -- and a loop that locks on the way skips those.
+  ids := array(select id from rentals
+                where (state in ('requested', 'starting', 'active', 'failover') or (renter = p_user and gpu_match is not null))
+                  and (renter = p_user or host_device in (select id from devices where owner = p_user)
+                       or standby_device in (select id from devices where owner = p_user))
+                order by id for no key update);
+  foreach due in array ids loop
+    select * into r from rentals where id = due;
+    if r.renter = p_user or _device_owner(r.host_device) = p_user then
+      if r.renter = p_user
+         or not _failover(r.id, case when r.quit_notice_at is null then 'host_stopped' else 'host_moved' end) then
+        perform _end_rental(r.id, 'ended', 'account_banned');
+      end if;
+    elsif r.state in ('starting', 'active', 'failover') then
+      perform _release_standby(r);
+    end if;
+  end loop;
 end $$;
 
 -- Ad farming and IPs: one offence for every internet address this account claimed ads from in the last 90 days, counted
@@ -1453,7 +1671,7 @@ declare
   pause timestamptz;
   why text := 'using a bot or auto-clicker for ads';
 begin
-  select * into p from profiles where id = p_user for update;
+  select * into p from profiles where id = p_user for no key update;
   select count(*) into n from ad_claims where user_id = p_user and created_at > now() - _ad_window();
   -- Strikes are forgotten 30 days after the last strike's pause or block ended (then this is a 1st strike again).
   if p.ad_strikes > 0 and coalesce(p.ad_strike_ends_at, p.ad_last_strike_at) < now() - interval '30 days' then
@@ -1508,7 +1726,7 @@ declare
   real_use boolean;
   newr boolean := _ad_new_rules(p_user);
 begin
-  select * into p from profiles where id = p_user for update;
+  select * into p from profiles where id = p_user for no key update;
   if not found then
     raise exception 'call ensure_profile first';
   end if;
@@ -1522,6 +1740,7 @@ begin
   if p.next_ad_at > now() then
     return _ad_answer(p_user, 'cooldown_active', p.next_ad_at, 'Please wait 5 minutes between ads.');
   end if;
+  if p_ip is not null then perform pg_advisory_xact_lock(hashtext('fastcompute-ad-ip:' || host(p_ip))); end if;
   v := _ad_day_answer(p_user, p_ip);  -- v15: at most 48 paid ads a day (96 per internet address), every app version
   if v is not null then
     return v;
@@ -1579,6 +1798,7 @@ begin
     return;
   end if;
   if d > 0 then
+    perform 1 from profiles where id = p_user for no key update;
     select coalesce(sum(delta), 0) into gained from trust_events
      where user_id = p_user and delta > 0 and created_at > now() - interval '1 day';
     d := least(d, 10 - gained);
@@ -1632,6 +1852,57 @@ language sql stable set search_path = public, pg_temp as $$
   select coalesce((select use_days < 7 from profiles where id = p_user), true)
 $$;
 
+-- The host's real use days and the advertised device/card decide the limits. The wire unit is still
+-- micro-credits per GPU-minute: round down so sixty minutes never exceed the hourly maximum.
+create or replace function public._offer_prices(prices jsonb, owner_id uuid, info jsonb, card text) returns jsonb
+language sql stable set search_path = public, pg_temp as $$
+  select case
+    when prices ? 'cpu_core_h' then prices || jsonb_build_object(
+      'cpu_core_h', least((prices ->> 'cpu_core_h')::bigint,
+                          case when _is_new_account(owner_id) then 20000000 else 50000000 end),
+      'ram_gb_h', least((prices ->> 'ram_gb_h')::bigint,
+                        case when trim(info ->> 'ram_type') ~* '^(LP)?DDR4$' then 50000000 else 100000000 end))
+    when prices ? 'gpu_min' then prices || jsonb_build_object(
+      'gpu_min', least((prices ->> 'gpu_min')::bigint,
+                       case when trim(card) ~* '^(NVIDIA +)?(GeForce +)?RTX *[345]0[89]0( *Ti)?( *Super)?$'
+                              or trim(card) ~* '^NVIDIA +(A100|H100|H200|B100|B200)( |$)'
+                            then 500000000 / 60 else 250000000 / 60 end))
+    else prices end
+$$;
+
+-- Use the host PC's time zone, including daylight saving. The end is exclusive and may fall the next day.
+create or replace function public._pc_window_open(w jsonb, at_time timestamptz) returns boolean
+language plpgsql stable set search_path = public, pg_temp as $$
+declare
+  local_time time;
+  opens time;
+  closes time;
+begin
+  if w is null then return true; end if;
+  local_time := (at_time at time zone (w ->> 'zone'))::time;
+  opens := (w ->> 'start')::time;
+  closes := (w ->> 'end')::time;
+  if opens < closes then return local_time >= opens and local_time < closes; end if;
+  return local_time >= opens or local_time < closes;
+end $$;
+
+-- Older apps start other parts immediately and don't know about PC approval.
+create or replace function public._supports_host_controls(info jsonb) returns boolean
+language sql stable set search_path = public, pg_temp as $$
+  select _ver(_client_version()) >= _ver('0.0.3.0') and _ver(info ->> 'app') >= _ver('0.0.3.0')
+$$;
+
+-- Recheck the currently advertised hardware on every path into a new reservation. A saved offer
+-- for a different card or RAM type is unavailable until republished within its new limits.
+create or replace function public._offer_available(o public.offers, info jsonb, viewer uuid) returns boolean
+language sql stable set search_path = public, pg_temp as $$
+  select (not o.friend_only or (coalesce(o.friend_id = viewer, false) and _free_offer(o.kind, o.prices)))
+     and _pc_window_open(o.daily_window, now())
+     and (not o.require_approval or _supports_host_controls(info))
+     and o.prices = _offer_prices(o.prices, (select d.owner from devices d where d.id = o.device_id), info,
+                       case when o.gpu_unit <> '' then o.gpu_name else info ->> 'gpu_name' end)
+$$;
+
 -- v14: today counts as a day of using FastCompute (once a day; after 7 days the account is not new any more).
 create or replace function public._note_use_day(p_user uuid) returns void
 language sql volatile set search_path = public, pg_temp as $$
@@ -1659,6 +1930,10 @@ language plpgsql volatile set search_path = public, pg_temp as $$
 declare
   total bigint;
 begin
+  if not exists (select 1 from ledger where user_id = p_user and hold_state = 'held' and hold_until <= now()) then
+    return;
+  end if;
+  perform 1 from profiles where id = p_user for no key update;  -- v17: the person first, as admin_take_back does
   with due as (
     update ledger set hold_state = 'released'
      where user_id = p_user and hold_state = 'held' and hold_until <= now()
@@ -1741,7 +2016,7 @@ begin
   if code is null or p_user is null then
     return;
   end if;
-  select * into p from profiles where id = p_user for update;
+  select * into p from profiles where id = p_user for no key update;
   if not found then
     return;
   end if;
@@ -1787,7 +2062,7 @@ end $$;
 
 -- v14: the app said which PC or phone it runs on (p_code, scrambled). Links the account to it, and gives the free 200
 -- credits when the account never got them and this PC or phone never gave them (see v14 at the tables).
--- v15: the free 200 itself is _give_gift (only after the Terms are agreed, at most 2 per internet address).
+-- v15: _give_gift checks Terms acceptance and the limit of 3 gifts per public IP group in 24 hours.
 create or replace function public._note_pc(p_user uuid, p_code text) returns void
 language plpgsql volatile set search_path = public, pg_temp as $$
 declare
@@ -1802,15 +2077,31 @@ begin
   perform _give_gift(p_user, code);
 end $$;
 
+-- Read the linked identity, never the editable profile, email or user metadata.
+create or replace function public._google_linked(p_user uuid) returns boolean
+language sql stable set search_path = public, pg_temp as $$
+  select exists (select 1 from auth.identities where user_id = p_user and provider = 'google')
+$$;
+
+-- Only the caller's own rights travel with their profile. "owner" cannot be stored in a mod's grants.
+create or replace function public._mod_permissions(p_user uuid) returns jsonb
+language sql stable set search_path = public, pg_temp as $$
+  select case when h.owner_id = p_user then '["owner"]'::jsonb else m.permissions end
+    from hub_meta h left join moderators m on m.owner_id = h.owner_id and m.user_id = p_user
+   where h.id = 1 and (h.owner_id = p_user or m.user_id is not null) and _google_linked(p_user)
+$$;
+
 create or replace function public._profile_json(p public.profiles) returns jsonb
 language sql stable set search_path = public, pg_temp as $$
   select jsonb_build_object(
     'id', p.id, 'name', p.display_name, 'email', p.email, 'avatar_url', p.avatar_url, 'alias', p.alias,
     'credits_micro', p.credits_micro, 'earned_micro', p.earned_micro, 'spent_micro', p.spent_micro,
+    'warning_micro', p.warning_micro, 'wallet_limit_micro', p.wallet_limit_micro, 'wallet_left_micro', p.wallet_left_micro,
     'earned_today_micro', coalesce((
       select sum(delta_micro) from ledger l
       where l.user_id = p.id and l.reason in ('earn', 'earn_backup') and l.currency = 'platform'
-        and l.created_at >= date_trunc('day', now())), 0),
+        and l.hold_state is distinct from 'taken_back'
+        and l.created_at between date_trunc('day', now(), 'UTC') and now()), 0),
     'cash_hours', round(p.cash_hours_milli / 1000.0, 3),
     'cash_progress_micro', p.cash_progress_micro, 'cash_hour_micro', _cash_hour_micro(),
     'standby_progress_s', p.standby_progress_s,
@@ -1822,7 +2113,7 @@ language sql stable set search_path = public, pg_temp as $$
     'ad_reward_micro', _ad_reward_micro(),
     'fees', jsonb_build_object('platform', _fee(), 'gpu_pro', (select m.gpu_pro_fee from hub_meta m where m.id = 1)),  -- v15: gpu_pro, see _fee_for
     'terms_version', p.terms_version, 'terms_accepted_at', p.terms_accepted_at, 'age_group', p.age_group,
-    'public_name', p.public_name,
+    'public_name', p.public_name, 'mod_permissions', _mod_permissions(p.id),
     -- v14: credits earned by sharing that are on hold (new accounts get them 24 hours later): how many, when the first
     -- and the last of them count; whether the free 200 credits came (note: pc_used | rejoined | needs_update; v15 also
     -- terms | ip_used, and text: why, in simple words); new account.
@@ -1832,11 +2123,11 @@ language sql stable set search_path = public, pg_temp as $$
     'gift', jsonb_build_object('given', p.gift_at is not null, 'at', p.gift_at,
                                'note', case when p.gift_at is null then coalesce(p.gift_note, 'needs_update') end,
                                'text', case when p.gift_at is null then case coalesce(p.gift_note, 'needs_update')
-                                 when 'terms' then 'Agree to the Terms to get your free 200 credits.'
-                                 when 'ip_used' then 'Too many new accounts got free credits on this internet connection today. Open FastCompute again tomorrow to get your free 200 credits.'
+                                 when 'terms' then 'Agree to the Terms to check whether you qualify for 200 free credits.'
+                                 when 'ip_used' then 'Too many new accounts got free credits on this internet connection today. Open FastCompute again tomorrow to try for 200 free credits.'
                                  when 'pc_used' then 'This PC or phone already gave its free 200 credits to another account, so this one starts with 0.'
-                                 when 'rejoined' then 'This Google account already got its free 200 credits before, so it starts with 0.'
-                                 else 'Update the app to get your free 200 credits.' end end),
+                                 when 'rejoined' then 'Creating an account again does not give another 200 free credits.'
+                                 else 'Update the app to check whether you qualify for 200 free credits.' end end),
     'new_account', p.use_days < 7, 'use_days', p.use_days,
     -- v14: when credits were taken back for cheating (the one warning; the phone app shows it from here)
     'cheat_warned_at', p.cheat_warned_at)
@@ -1883,10 +2174,213 @@ language sql stable set search_path = public, pg_temp as $$
   from devices d where d.id = p_device
 $$;
 
--- Use the same backup rule in the displayed price and report_usage. Older hosts cannot confirm a copy.
+-- v17: the numbers for backup PCs, each in one place.
+-- A backup PC may cost the renter this many times what they agreed to without asking them (1.25: 25 % more; 1: never
+-- more; null: no limit). A dearer one is only taken when there is no other, and the renter must say yes first.
+create or replace function public._backup_price_limit() returns numeric
+language sql immutable as $$ select 1.25::numeric $$;
+
+-- What the renter of a new rental pays on top while the backup PC really has a copy (0.15: 15 % more).
+create or replace function public._backup_extra() returns numeric
+language sql immutable as $$ select 0.15::numeric $$;
+
+-- The same for rental r: a rental keeps what it started with.
+create or replace function public._backup_rate(r public.rentals) returns numeric
+language sql stable set search_path = public, pg_temp as $$ select coalesce(r.backup_extra, 0.25) $$;
+
+-- What the owner of the backup PC gets of that, measured against the PC's own price (0.125: 12.5 %). It stayed the same
+-- when the renter's part went from 25 % to 15 %: FastCompute keeps less.
+create or replace function public._backup_pay() returns numeric
+language sql immutable as $$ select 0.125::numeric $$;
+
+-- Trust Score for leaving a backup job early, for the p_times-th time in a row.
+create or replace function public._backup_leave_points(p_times int) returns int
+language sql immutable as $$ select case when p_times >= 3 then -10 else -3 end $$;
+
+-- How long one PC stays the backup before the next one gets its turn.
+create or replace function public._backup_turn() returns interval
+language sql immutable as $$ select interval '30 minutes' $$;
+
+-- How long a backup PC that went offline may take to come back before it counts as leaving.
+create or replace function public._backup_grace() returns interval
+language sql immutable as $$ select interval '5 minutes' $$;
+
+-- Whether these prices are inside the limit for this rental (fully used), compared with what the renter agreed to.
+create or replace function public._backup_price_ok(p_kind text, p_agreed jsonb, p_prices jsonb, p_spec jsonb) returns boolean
+language sql immutable set search_path = public, pg_temp as $$
+  select _backup_price_limit() is null
+      or _est_price(p_kind, p_prices, p_spec) <= _est_price(p_kind, p_agreed, p_spec) * _backup_price_limit()
+$$;
+
+-- How alike two PCs are, from what their apps say about them. Apps can lie, so this is only a rough group (2: alike,
+-- 1: a bit alike, 0: different or unknown), and inside a group the Trust Score decides.
+create or replace function public._info_num(p_info jsonb, p_key text) returns numeric
+language sql immutable as $$
+  select case when jsonb_typeof(p_info -> p_key) = 'number' and (p_info ->> p_key)::numeric between 0 and 100000
+              then (p_info ->> p_key)::numeric else 0 end
+$$;
+
+create or replace function public._cpu_words(p_info jsonb) returns text
+language sql immutable as $$
+  select nullif(trim(regexp_replace(regexp_replace(lower(left(p_info ->> 'cpu', 120)), '\((r|tm)\)', ' ', 'g'),
+                                    '[^a-z0-9]+', ' ', 'g')), '')
+$$;
+
+-- 'intel core i7 12700h' -> '7', 'amd ryzen 9 7950x 16 core processor' -> '9' (null: not a known family).
+create or replace function public._cpu_class(p_words text) returns text
+language sql immutable as $$
+  select case when p_words ~ '\m(threadripper|epyc|xeon)\M' then 'server'
+              else substring(p_words from '\m(?:i|core |ultra |ryzen |ryzen ai )([3579])\M') end
+$$;
+
+create or replace function public._pc_alike(a jsonb, b jsonb) returns int
+language sql immutable set search_path = public, pg_temp as $$
+  select greatest(0, (case when _cpu_words(a) = _cpu_words(b)
+                             or least(_info_num(a, 'cores'), _info_num(b, 'cores'))
+                                > 0.74 * greatest(_info_num(a, 'cores'), _info_num(b, 'cores')) then 1 else 0 end)
+                   + (case when least(_info_num(a, 'ram_gb'), _info_num(b, 'ram_gb'))
+                                > 0.74 * greatest(_info_num(a, 'ram_gb'), _info_num(b, 'ram_gb')) then 1 else 0 end)
+                   + (case when _cpu_class(_cpu_words(a)) = _cpu_class(_cpu_words(b)) then 1 else 0 end) - 1)
+$$;
+
+-- Since when the hub can be reached without a gap (see hub_beat).
+create or replace function public._hub_up_since() returns timestamptz
+language sql stable set search_path = public, pg_temp as $$
+  select coalesce((select case when b.at < now() - interval '60 seconds' then now() else b.up_since end
+                     from hub_beat b where b.id = 1), now())
+$$;
+
+-- Why the backup PC of rental r is not there: 'stopped' (staff stopped its share), 'off' (its owner turned the share
+-- off) or 'offline' (silent for 90 s, and that is not because the hub was away). null: it is there.
+create or replace function public._backup_gone(r public.rentals) returns text
+language sql stable set search_path = public, pg_temp as $$
+  select case when o.mod_stop is not null then 'stopped'
+              when not o.active then 'off'
+              when coalesce(d.last_seen, 'epoch'::timestamptz) < now() - interval '90 seconds'
+                   and _hub_up_since() <= now() - interval '3 minutes' then 'offline' end
+  from offers o join devices d on d.id = o.device_id
+  where o.id = r.standby_offer and r.standby_device is not null
+$$;
+
+-- v17: whether the backup PC of rental r runs V0.0.3.0 or newer. That app says itself which copy it got, and it turns its
+-- share off only when its owner wants that.
+create or replace function public._backup_app_new(r public.rentals) returns boolean
+language sql stable set search_path = public, pg_temp as $$
+  select coalesce((select _app_new_enough(d.info ->> 'app', '0.0.3.0') from devices d where d.id = r.standby_device), false)
+$$;
+
+-- The app shows the same backup rate that report_usage charges. Older hosts could not confirm a copy.
+-- v17: nobody pays for a backup PC that is not there, or for a copy a new backup PC did not confirm itself.
 create or replace function public._backup_ok(r public.rentals) returns boolean
 language sql stable set search_path = public, pg_temp as $$
-  select r.standby_device is not null and (r.backup_ok_at is not null or _ver(r.backup_host_app) < _ver('0.0.2.1'))
+  select r.standby_device is not null
+     and (r.backup_ok_at is not null or (_ver(r.backup_host_app) < _ver('0.0.2.1') and not _backup_app_new(r)))
+     and _backup_gone(r) is null
+$$;
+
+-- v17: whether the renter pays _backup_rate on top right now (report_usage charges it, the "Rented" page shows it).
+create or replace function public._backup_charging(r public.rentals) returns boolean
+language sql stable set search_path = public, pg_temp as $$
+  select r.backup and r.pay_with = 'platform' and coalesce(_backup_ok(r), false)
+$$;
+
+-- Linked parts follow edits to the PC timer. A surviving part keeps its own cutoff if the PC ends early.
+create or replace function public._rental_stop_at(r public.rentals) returns timestamptz
+language sql stable set search_path = public, pg_temp as $$
+  select case when r.stop_at is not null or r.stop_with_pc is null then r.stop_at
+              else (select pc.stop_at from rentals pc where pc.id = r.stop_with_pc and pc.renter = r.renter) end
+$$;
+
+create or replace function public._storage_renews_at(r public.rentals) returns timestamptz
+language sql stable set search_path = public, pg_temp as $$
+  select case when r.storage_period_at is not null and r.state in ('starting', 'active', 'failover')
+               and r.storage_period_at + interval '30 days' < coalesce(_rental_stop_at(r), 'infinity')
+              then r.storage_period_at + interval '30 days' end
+$$;
+
+-- Only the host needs the adapter key to route jobs. Blender belongs to the default card alone.
+create or replace function public._host_gpu_json(o public.offers) returns jsonb
+language sql immutable as $$
+  select case when o.gpu_unit <> '' then jsonb_build_object('gpu_unit', o.gpu_unit, 'gpu_name', o.gpu_name)
+              else '{}'::jsonb end
+$$;
+
+create or replace function public._renter_gpu_json(o public.offers, info jsonb, allow_blender boolean) returns jsonb
+language sql immutable as $$
+  select case when o.gpu_unit <> '' then jsonb_build_object('gpu_name', o.gpu_name, 'extra_gpu', true, 'blender', null)
+              else jsonb_build_object('gpu_name', info ->> 'gpu_name',
+                'blender', case when allow_blender and info ->> 'blender' in ('CUDA', 'ONEAPI') then info ->> 'blender' end)
+         end
+$$;
+
+-- Conservative model bands, not benchmark claims. Unlisted models of a known make require an
+-- exact name. Never interpret a laptop part as the identically numbered desktop part.
+create or replace function public._gpu_card(p jsonb) returns jsonb
+language plpgsql immutable as $$
+declare
+  label text := left(trim(p ->> 'gpu_name'), 80);
+  n text := trim(regexp_replace(upper(label), '[^A-Z0-9]+', ' ', 'g'));
+  vendor text;
+  model text;
+  tier int;
+begin
+  if n ~ '\m(NVIDIA|GEFORCE|RTX|GTX)\M' or n ~ '\m(RTX|GTX)[0-9]{4}' then
+    vendor := 'NVIDIA';
+    model := substring(n from '\m((?:RTX|GTX) *[0-9]{4}(?: *TI)?(?: *SUPER)?)\M');
+    if model is null and n ~ '^NVIDIA (GEFORCE )?[2-5]0[5-9]0$' then model := 'RTX' || right(n, 4); end if;
+  elsif n ~ '\m(AMD|RADEON|RX)\M' or n ~ '\mRX[0-9]{4}' then
+    vendor := 'AMD';
+    model := substring(n from '\m(RX *[0-9]{4}(?: *XTX| *XT| *GRE)?)\M');
+  elsif n ~ '\m(INTEL|ARC)\M' then
+    vendor := 'Intel';
+    model := substring(n from '\m(ARC *[AB][0-9]{3})\M');
+  else
+    return null;
+  end if;
+  if n ~ '\m(LAPTOP|MOBILE|MAX Q|NOTEBOOK)\M' then model := null; end if;
+  model := replace(model, ' ', '');
+  tier := case
+    when model = 'RTX5090' then 9
+    when model in ('RTX5080','RTX4090','RX7900XTX') then 8
+    when model in ('RTX5070TI','RTX4080SUPER','RTX4080','RX9070XT','RX7900XT') then 7
+    when model in ('RTX5070','RTX4070TISUPER','RTX4070TI','RTX3090TI','RX9070','RX7900GRE') then 6
+    when model in ('RTX4070SUPER','RTX4070','RTX3090','RTX3080TI','RTX3080','RX7800XT','RX6900XT') then 5
+    when model in ('RTX5060TI','RTX4060TI','RTX3070TI','RTX3070','RX7700XT','RX6800') then 4
+    when model in ('RTX5060','RTX4060','RTX3060TI','RX7600XT','RX6700XT','ARCB580') then 3
+    when model in ('RTX3060','RTX2070','RX7600','RX6600XT','ARCA770','ARCA750','ARCB570') then 2
+    when model in ('RTX3050','RTX2060','GTX1660SUPER','RX6600','ARCA580') then 1
+  end;
+  return jsonb_build_object('name', label, 'vendor', vendor, 'model', coalesce(model, n),
+                            'tier', tier, 'blender', p ->> 'blender');
+end $$;
+
+-- 5 exact, 4 same make and at least the original band, 3 temporary same make,
+-- 2/1 comparable/temporary other make. Zero means incompatible.
+create or replace function public._gpu_rank(target jsonb, card jsonb) returns int
+language sql immutable as $$
+  select case
+    when card is null or target is null or (target ->> 'blender' is not null
+         and card ->> 'blender' is distinct from target ->> 'blender') then 0
+    when target ->> 'vendor' = card ->> 'vendor' and target ->> 'model' = card ->> 'model' then 5
+    when (card ->> 'tier')::int >= (target ->> 'tier')::int - 1 then
+      (case when card ->> 'vendor' = target ->> 'vendor' then 3 else 1 end)
+      + (case when (card ->> 'tier')::int >= (target ->> 'tier')::int then 1 else 0 end)
+    else 0 end
+$$;
+
+-- A saved offer can outlive the card. Don't present a changed adapter as the one the renter picked.
+create or replace function public._gpu_present(r public.rentals, o public.offers, info jsonb) returns boolean
+language sql immutable as $$
+  select _gpu_unit_ok(info, o.gpu_unit)
+    and (o.active or r.quit_at is not null)
+    and (r.gpu_match ->> 'name') is not distinct from left(trim(_renter_gpu_json(o, info, true) ->> 'gpu_name'), 80)
+    and (r.gpu_match #>> '{target,blender}' is null or r.gpu_match #>> '{target,blender}' = info ->> 'blender') is true
+$$;
+
+create or replace function public._gpu_notice(r public.rentals) returns jsonb
+language sql stable set search_path = public, pg_temp as $$
+  select jsonb_build_object('host', d.alias, 'name', coalesce(r.gpu_match ->> 'name', o.gpu_name, left(d.info ->> 'gpu_name', 80)))
+  from offers o join devices d on d.id = o.device_id where o.id = r.host_offer
 $$;
 
 create or replace function public._renting_json(r public.rentals) returns jsonb
@@ -1895,26 +2389,41 @@ language sql stable set search_path = public, pg_temp as $$
     'rental_id', r.id, 'kind', r.kind, 'state', r.state, 'epoch', r.epoch, 'spec', r.spec, 'prices', r.prices,
     'backup', r.backup, 'has_standby', r.standby_device is not null,
     'backup_charging', r.backup and coalesce(_backup_ok(r), false),
-    'storage_renews_at', r.storage_period_at + interval '30 days', 'storage_period_micro', r.storage_period_micro,
     'created_at', r.created_at, 'started_at', r.started_at, 'ended_at', r.ended_at, 'end_reason', r.end_reason,
     'charged_micro', r.charged_micro, 'renter_device', r.renter_device,
+    'computer_limit_micro', r.computer_limit_micro, 'computer_left_micro', r.computer_left_micro, 'budget_pc', r.budget_pc,
+    'stop_at', _rental_stop_at(r), 'stop_with_pc', r.stop_with_pc,
+    'timer_available', r.timer_available,
+    'storage_renews_at', _storage_renews_at(r), 'storage_period_micro', r.storage_period_micro,
     'pay_with', r.pay_with, 'purpose', r.purpose, 'request_expires_at', r.request_expires_at,
     'quit_at', r.quit_at,
     'hours_used', round(r.hours_used_milli / 1000.0, 3),
-    'host_trust', _host_trust((select owner from devices where id = r.host_device), r.kind),
-    'host', _device_contact(r.host_device),
-    'host_name', _public_name((select owner from devices where id = r.host_device)),
-    -- the rented graphics card's name (V0.0.2.0: gpu.fastcompute.internal inside the renter's computer shows it)
-    'gpu_name', case when r.kind = 'gpu' then (select d.info ->> 'gpu_name' from devices d where d.id = r.host_device) end,
+    'host_trust', _host_trust(d.owner, r.kind),
+    'host', case when r.started_at is null then jsonb_build_object('alias', d.alias)
+                 else _device_contact(r.host_device) end,
+    'host_name', _public_name(d.owner),
     -- v15: 'desktop' | 'server' for an Ubuntu PC (null: Terminal, Alpine, or an app before V0.0.2.1)
     'edition', r.edition)
+    || _renter_gpu_json(o, case when r.kind = 'gpu' then d.info end, r.pay_with = 'platform')
+    || case when r.gpu_root is null then '{}'::jsonb else jsonb_build_object(
+         'gpu_root', r.gpu_root, 'gpu_name', coalesce(r.gpu_match ->> 'name', r.gpu_receipt_name)) end
+    || case when r.gpu_match is null then '{}'::jsonb else jsonb_build_object(
+         'gpu_missing', not _gpu_present(r, o, d.info),
+         'gpu_connecting', r.id <> r.gpu_root and r.host_up_at is null and r.state <> 'ended',
+         'gpu_waiting', r.state = 'ended', 'gpu_temporary', (r.gpu_match ->> 'rank')::int < 5,
+         'gpu_original', r.gpu_match #>> '{target,name}', 'gpu_previous', r.gpu_match -> 'previous') end
+    -- v17: a dearer backup PC took over: nothing costs anything before the renter says yes (accept_price)
+    || case when r.price_ask_micro is null then '{}'::jsonb else jsonb_build_object(
+         'price_ok', false, 'price_before_micro', r.price_before_micro, 'price_after_micro', r.price_ask_micro) end
+    || case when r.card_pc is null then '{}'::jsonb else jsonb_build_object('card_pc', r.card_pc) end
+  from offers o join devices d on d.id = o.device_id where o.id = r.host_offer
 $$;
 
 create or replace function public._hosting_json(r public.rentals, p_device uuid) returns jsonb
 language sql stable set search_path = public, pg_temp as $$
   select jsonb_build_object(
     'rental_id', r.id, 'kind', r.kind, 'state', r.state, 'epoch', r.epoch,
-    'offer_id', case when r.host_device = p_device then r.host_offer else r.standby_offer end,
+    'offer_id', o.id,
     'role', case when r.host_device = p_device then 'main' else 'standby' end,
     'spec', r.spec, 'prices', r.prices, 'backup', r.backup,
     -- Do not snapshot a disk during its first format. Renters before V0.0.2.1 never sent rental_ready.
@@ -1925,7 +2434,7 @@ language sql stable set search_path = public, pg_temp as $$
     'renter_alias', _renter_alias(r.id),
     'renter_name', _public_name(r.renter),
     'renter_trust', (select trust_renter from profiles where id = r.renter),
-    'renter_pubkey', (select pubkey from devices where id = r.renter_device),
+    'renter_pubkey', (select pubkey from devices where id = r.renter_device and r.started_at is not null),
     'main', _device_contact(r.host_device),
     'standby', _device_contact(r.standby_device),
     'earned_micro', coalesce((
@@ -1933,7 +2442,102 @@ language sql stable set search_path = public, pg_temp as $$
       where l.rental_id = r.id and l.reason in ('earn', 'earn_backup')
         and l.user_id = (select owner from devices where id = p_device)), 0),
     -- v15: 'server' = start Ubuntu without a desktop ('desktop' or null: like before). Not why the renter rents it.
-    'edition', r.edition)
+    'edition', r.edition) || _host_gpu_json(o)
+    || case when r.state = 'requested' then jsonb_build_object('free', _free_offer(r.kind, r.prices)) else '{}'::jsonb end
+    || case when r.kind = 'gpu' then jsonb_build_object('gpu_replaceable', r.gpu_root is not null) else '{}'::jsonb end
+    || case when r.card_pc is null then '{}'::jsonb else jsonb_build_object('card_pc', r.card_pc) end
+    -- v17: the renter has not said yes to this PC's price yet: don't start it, it would run for free
+    || case when r.price_ask_micro is not null and r.host_device = p_device then jsonb_build_object('price_ok', false)
+            else '{}'::jsonb end
+  from offers o where o.id = case when r.host_device = p_device then r.host_offer else r.standby_offer end
+$$;
+
+-- v17: the "Rented" page: the running rentals p_user is part of, newest first. Everybody gets only what they may see:
+-- the owner of the backup PC learns that it is the backup, for how long, the size and the public names of the renter and
+-- the host, and only the renter gets the backup PC's price. Never e-mail or internet addresses, or what runs inside.
+-- ready_at: when it could be used for the first time (null while it can't be used). leaves_at: the host said it stops then.
+-- gone_since: the host's PC is silent since then (not right after the hub itself was away).
+-- price_micro: per hour when fully used; for the renter with everything they pay now (extra_micro: the part of it for
+-- the backup copy; extra_pct: how much that is while there is a copy), for the host what is left after the platform fee. ask, switches and the backup PC's price are always the PC's own price. Storage has no price per hour:
+-- storage.period_micro pays for 30 days (null: storage from before hub v15, paid once for good). A switch's copy_at says
+-- to the renter only if a copy was there when it moved.
+create or replace function public._rented_json(p_user uuid) returns jsonb
+language sql stable set search_path = public, pg_temp as $$
+  with mine as (select id from devices where owner = p_user),
+  ids as (
+    select r.id from rentals r where r.renter = p_user and r.state in ('starting', 'active', 'failover')
+    union
+    select r.id from mine m join rentals r on r.host_device = m.id where r.state in ('starting', 'active', 'failover')
+    union
+    select r.id from mine m join rentals r on r.standby_device = m.id where r.state in ('starting', 'active', 'failover')
+  )
+  select coalesce(jsonb_agg(x.j order by x.began desc, x.id), '[]'::jsonb)
+  from (
+    select r.id, coalesce(r.started_at, r.created_at) as began,
+      jsonb_build_object(
+        'id', r.id, 'epoch', r.epoch, 'role', w.role, 'kind', r.kind, 'state', r.state,
+        'started_at', r.started_at, 'leaves_at', r.quit_at,
+        'ready_at', case when r.ready_at is not null then coalesce(r.first_ready_at, r.ready_at) end,
+        'spec', jsonb_build_object('cores', r.spec -> 'cores', 'ram_gb', r.spec -> 'ram_gb',
+                                   'disk_gb', coalesce(r.spec -> 'disk_gb', r.spec -> 'gb'),
+                                   'gpu_name', case when r.kind = 'gpu' then
+                                     coalesce(r.gpu_match ->> 'name', nullif(o.gpu_name, ''), left(hd.info ->> 'gpu_name', 80)) end),
+        'renter', jsonb_build_object('name', _public_name(r.renter), 'alias', _renter_alias(r.id)),
+        'backup', jsonb_build_object(
+          'why', case when r.standby_device is not null then '' when r.backup then 'searching'
+                      when _free_offer(r.kind, r.prices) then 'free' else 'off' end,
+          'name', _public_name(sd.owner), 'alias', sd.alias,
+          'since', case when r.standby_device is not null then coalesce(r.standby_turn_at, r.standby_since) end,
+          'until', case when r.standby_device is not null then coalesce(r.standby_turn_at, r.standby_since) + _backup_turn() end,
+          'ready', r.standby_device is not null and r.backup_ok_at is not null and _backup_gone(r) is null,
+          'copy_at', case when r.standby_device is not null then coalesce(r.backup_copy_at, r.backup_ok_at) end)
+          || case when w.role = 'renter' and r.standby_device is not null and r.pay_with = 'platform' then jsonb_build_object(
+               'price_micro', round(_est_price(r.kind, coalesce(r.standby_prices, r.prices), r.spec)),
+               'extra_micro', m.total_micro - m.own_micro, 'extra_pct', round(_backup_rate(r) * 100),
+               'over', not coalesce(_backup_price_ok(r.kind, coalesce(r.agreed_prices, r.prices),
+                                                     coalesce(r.standby_prices, r.prices), r.spec), false))
+             else '{}'::jsonb end)
+      || case when w.role = 'backup' then jsonb_build_object(
+        'host', jsonb_build_object('name', _public_name(hd.owner), 'alias', hd.alias)) else jsonb_build_object(
+        'host', jsonb_build_object(
+          'name', _public_name(hd.owner), 'alias', hd.alias,
+          'gone_since', case when w.role = 'renter' and hd.last_seen < now() - interval '90 seconds'
+                              and _hub_up_since() <= now() - interval '3 minutes' then hd.last_seen end,
+          'since', coalesce((select max(s.created_at) from rental_switches s where s.rental_id = r.id), r.started_at),
+          'cpu', left(hd.info ->> 'cpu', 80), 'cores', _info_num(hd.info, 'cores'), 'ram_gb', _info_num(hd.info, 'ram_gb'),
+          'gpu_name', left(hd.info ->> 'gpu_name', 80), 'disk_gb', coalesce(o.cap -> 'disk_gb', o.cap -> 'gb')),
+        'price_micro', case when w.role = 'renter' then m.total_micro
+                            else floor(m.own_micro * (1 - _fee_for(r.kind, r.host_device))) end, 'pay_with', r.pay_with,
+        'free', _free_offer(r.kind, r.prices),
+        'storage', case when r.kind = 'storage' then jsonb_build_object(
+          'period_micro', case when r.storage_period_at is not null then r.storage_period_micro end,
+          'renews_at', case when w.role = 'renter' then _storage_renews_at(r) end) end,
+        'switches', coalesce((
+          select jsonb_agg(jsonb_build_object('at', s.created_at, 'reason', s.reason,
+                             'from_name', _public_name(s.from_owner), 'from_alias', fd.alias,
+                             'to_name', _public_name(td.owner), 'to_alias', td.alias,
+                             'before_micro', case when w.role = 'renter' then s.before_micro end,
+                             'after_micro', case when w.role = 'renter' then s.after_micro end,
+                             'copy_at', case when w.role = 'renter' then s.copy_at end) order by s.id)
+            from rental_switches s left join devices fd on fd.id = s.from_device left join devices td on td.id = s.to_device
+           where s.rental_id = r.id), '[]'::jsonb)) end
+      -- the renter has to say yes to this price first (the host only hears that it waits, and its own price)
+      || case when w.role <> 'backup' and r.price_ask_micro is not null then jsonb_build_object(
+           'ask', jsonb_build_object('before_micro', case when w.role = 'renter' then r.price_before_micro end,
+                                     'after_micro', r.price_ask_micro))
+         else '{}'::jsonb end
+      -- the graphics card in a rented PC: the app shows it as part of that PC
+      || case when r.card_pc is null then '{}'::jsonb else jsonb_build_object('card_pc', r.card_pc) end as j
+    from ids join rentals r on r.id = ids.id
+    join offers o on o.id = r.host_offer
+    join devices hd on hd.id = r.host_device
+    left join devices sd on sd.id = r.standby_device
+    cross join lateral (select case when r.renter = p_user then 'renter' when hd.owner = p_user then 'host'
+                                    else 'backup' end as role) w
+    cross join lateral (select round(p.own) as own_micro,
+                               round(p.own * (1 + case when _backup_charging(r) then _backup_rate(r) else 0 end)) as total_micro
+                          from (select case when r.kind <> 'storage' then _est_price(r.kind, r.prices, r.spec) end as own) p) m
+  ) x
 $$;
 
 create or replace function public._notify(p_user uuid, p_kind text, p_payload jsonb) returns void
@@ -1970,6 +2574,10 @@ end $$;
 -- Reserves a standby (backup) host for a mini-PC rental, replacing the current one if any.
 -- Never picks the main host, the current standby, p_exclude, a device of the renter or a device
 -- owned by the main host's owner.
+-- v17: the PC most like the main host comes first, and its price is fixed now (standby_prices). First only PCs inside
+-- the price limit (_backup_price_limit). Only when there is none at all, one at any price, the cheapest first: then the
+-- renter is told both prices now and must say yes before it costs anything (_failover, accept_price). That needs
+-- V0.0.3.0 on both sides, so older apps never get into it.
 create or replace function public._pick_standby(p_rental uuid, p_exclude uuid default null) returns boolean
 language plpgsql volatile set search_path = public, pg_temp as $$
 declare
@@ -1977,15 +2585,41 @@ declare
   o offers;
   host_owner uuid;
   host_private boolean;
+  host_info jsonb;
+  agreed jsonb;        -- v17: the prices the renter said yes to
+  dear_ok boolean;     -- v17: the renter can be asked about a dearer backup PC
+  dear_max numeric;    -- v17: a dearer backup PC that could stay is only swapped for one that costs no more
+  before_micro bigint;
+  after_micro bigint;
 begin
-  select * into r from rentals where id = p_rental for update;
+  select * into r from rentals where id = p_rental for no key update;
+  -- A private rental never sends a copy to a third party, even when the host gives notice.
+  if not found or r.state not in ('starting', 'active', 'failover') or r.friend_only then return false; end if;
+  -- Nor does a PC that has (or had) its host's graphics card inside: another PC could not start it.
+  if exists (select 1 from rentals g where g.card_pc = r.id) then return false; end if;
+  perform 1 from offers where id = r.standby_offer for no key update;
   host_owner := _device_owner(r.host_device);
   -- V0.0.2.0: a backup host that is reached the same way as the main host (Private mode on: Tor; off: the direct line)
   -- comes first, so the main host can send it backups and the renter can reach it the same way.
-  host_private := coalesce((select d0.address ? 'onion' from devices d0 where d0.id = r.host_device), false);
+  select coalesce(d0.address ? 'onion', false), d0.info into host_private, host_info from devices d0 where d0.id = r.host_device;
+  agreed := coalesce(r.agreed_prices, r.prices);
+  dear_ok := r.pay_with = 'platform'
+    and _app_new_enough((select d1.info ->> 'app' from devices d1 where d1.id = r.renter_device), '0.0.3.0');
+  if r.standby_device is not null and r.standby_device is distinct from p_exclude then
+    if _backup_price_ok(r.kind, agreed, coalesce(r.standby_prices, r.prices), r.spec) then
+      dear_ok := false;
+    else
+      dear_max := _est_price(r.kind, r.standby_prices, r.spec);
+    end if;
+  end if;
+  for pass in 1..2 loop
+  exit when pass = 2 and not coalesce(dear_ok, false);
   select o2.* into o
   from offers o2 join devices d on d.id = o2.device_id
   where o2.kind = r.kind and o2.share_as = 'pc' and o2.active
+    and not o2.friend_only and not o2.require_approval and _offer_available(o2, d.info, r.renter)
+    and _free_offer(o2.kind, o2.prices) = _free_offer(r.kind, r.prices)
+    and _gpu_unit_ok(d.info, o2.gpu_unit)
     and o2.device_id <> r.host_device
     and o2.device_id is distinct from r.standby_device
     and o2.device_id is distinct from p_exclude
@@ -2004,17 +2638,36 @@ begin
     and (r.pay_with <> 'cash_hours' or o2.accept_cash_hours)
     -- v15: an Ubuntu Server only moves to hosts that can make Ubuntu Server (older hosts would start the desktop)
     and (r.edition is distinct from 'server' or _servers(d.info) <> '{}'::jsonb)
-  -- PCs that already have the Ubuntu desktop ready come first, so a moved desktop starts quickly
+    -- v17: the price (Bonus hours cost one hour per hour on every PC)
+    and case when pass = 1 then r.pay_with <> 'platform' or _backup_price_ok(r.kind, agreed, o2.prices, r.spec)
+             else _app_new_enough(d.info ->> 'app', '0.0.3.0')
+                  and (dear_max is null or _est_price(r.kind, o2.prices, r.spec) <= dear_max) end
+  -- Of equal PCs the one with the Ubuntu 26.04 desktop ready comes first, so a moved desktop starts quickly
   -- v15: after the way it is reached, the most trusted hosts (Trust Score as a mini-PC host) and older accounts (up to
   -- 30 days) come first, never the cheapest: a PC asking 0 credits must not win backup jobs.
+  -- v17: before trust: people who keep leaving backup jobs, or who just left this rental, come last; then the PCs most
+  -- like the main host. Above the price limit (pass 2) the cheapest comes first.
   order by (coalesce(d.address ? 'onion', false) = host_private) desc,
+           case when pass = 2 then _est_price(o2.kind, o2.prices, r.spec) end,
+           (coalesce((select p.backup_strikes from profiles p where p.id = d.owner), 0) > 0
+            or exists (select 1 from rental_switches s where s.rental_id = r.id and s.from_owner = d.owner
+                          and s.reason <> 'host_moved' and s.created_at > now() - interval '24 hours')),
+           -- (two friends could report the same made-up parts: a pair with 3 turns in 24 hours comes after other people,
+           -- and likeness only counts with a little Trust Score and an account that is not new)
+           (select count(*) from backup_pairs b where b.picked_at > now() - interval '24 hours'
+              and ((b.main_owner = host_owner and b.backup_owner = d.owner)
+                   or (b.main_owner = d.owner and b.backup_owner = host_owner))) >= 3,
+           case when coalesce((select p.trust_minipc from profiles p where p.id = d.owner), 0) >= 2
+                     and not _is_new_account(d.owner) then _pc_alike(host_info, d.info) else 0 end desc,
            coalesce((select p.trust_minipc from profiles p where p.id = d.owner), 0) desc,
            not _is_new_account(d.owner) desc,
            least(coalesce((select extract(epoch from now() - p.created_at) from profiles p where p.id = d.owner), 0), 2592000) desc,
-           (coalesce(d.info ->> 'ubuntu_ready', '') = 'true') desc, random()
+           (coalesce(d.info ->> 'ubuntu2604_state', '') = 'ready') desc, random()
   limit 1
-  for update of o2 skip locked;
-  if not found then
+  for no key update of o2 skip locked;
+  exit when o.id is not null;
+  end loop;
+  if o.id is null then
     return false;
   end if;
 
@@ -2024,12 +2677,215 @@ begin
   end if;
   update offers set used = _spec_add(used, r.spec, 1) where id = o.id;
   update rentals set standby_device = o.device_id, standby_offer = o.id, standby_since = now(), backup_ok_at = null,
+                     backup_sent = null, backup_got = null,
+                     standby_prices = o.prices, standby_turn_at = now(), backup_copy_at = null,  -- v17
                      -- v15 (review 3): the main host's app version now decides _backup_ok's old-app rule
                      backup_host_app = (select case when coalesce(d0.info ->> 'app', '') ~ '^[0-9]{1,5}(\.[0-9]{1,5}){0,3}$'
                                                     then d0.info ->> 'app' end from devices d0 where d0.id = r.host_device)
    where id = r.id;
-  perform _notify(_device_owner(o.device_id), 'rental_new', jsonb_build_object('rental_id', r.id, 'role', 'standby'));
+  insert into backup_pairs (main_owner, backup_owner) values (host_owner, _device_owner(o.device_id));
+  -- (minutes and points: the app says how long the turn is and what leaving it would cost this person)
+  perform _notify(_device_owner(o.device_id), 'rental_new', jsonb_build_object('rental_id', r.id, 'role', 'standby',
+    'minutes', round(extract(epoch from _backup_turn()) / 60)::int,
+    'points', -_backup_leave_points(1 + coalesce((select p.backup_strikes from profiles p
+                                                   where p.id = _device_owner(o.device_id)), 0))));
+  -- v17: a dearer one is never a surprise (told again only when the price is another one)
+  if r.pay_with = 'platform' and not _backup_price_ok(r.kind, agreed, o.prices, r.spec) then
+    before_micro := coalesce(r.price_before_micro, round(_est_price(r.kind, r.prices, r.spec)));  -- (as in _failover)
+    after_micro := round(_est_price(r.kind, o.prices, r.spec));
+    if r.standby_prices is null or round(_est_price(r.kind, r.standby_prices, r.spec)) <> after_micro then
+      perform _notify(r.renter, 'backup_price', jsonb_build_object('rental_id', r.id, 'before_micro', before_micro,
+                                                                   'after_micro', after_micro));
+    end if;
+  end if;
   return true;
+end $$;
+
+-- Caller holds the rental lock. A stopped backup must not stop the main PC or remain eligible for takeover.
+create or replace function public._release_standby(r public.rentals) returns void
+language plpgsql volatile set search_path = public, pg_temp as $$
+begin
+  if not _pick_standby(r.id, r.standby_device) then
+    update offers set used = _spec_add(used, r.spec, -1) where id = r.standby_offer;
+    update rentals set standby_device = null, standby_offer = null, standby_since = null, backup_ok_at = null,
+                       standby_prices = null, standby_turn_at = null, backup_copy_at = null, backup_sent = null, backup_got = null
+     where id = r.id;
+    perform _notify(_device_owner(r.standby_device), 'standby_released', jsonb_build_object('rental_id', r.id));
+  end if;
+end $$;
+
+-- v17: LOCK ORDER. Every call that changes rentals, credits or shares takes what it needs in this order, so two calls at
+-- the same time wait for each other, but never in a circle (Postgres would then cancel one of them):
+--  1. the renter's queue (_rent_queue), 2. the rental, a computer before its parts, 3. everybody whose credits or Trust
+--  Score can change, all in one go (_lock_people), 4. their shares (offers).
+-- The clean-up (_process_quits) works for many renters in one call, so it never waits at all (_lock_free).
+create or replace function public._rent_queue(p_rental uuid) returns void
+language plpgsql volatile set search_path = public, pg_temp as $$
+begin
+  perform pg_advisory_xact_lock(hashtext('fastcompute-rent:' || x.renter::text)) from rentals x where x.id = p_rental;
+end $$;
+
+create or replace function public._lock_people(p_ids uuid[]) returns void
+language plpgsql volatile set search_path = public, pg_temp as $$
+begin
+  perform 1 from profiles where id = any(p_ids) order by id for no key update;
+end $$;
+
+-- Rental p_rental and its parts that still run: they can end together with their computer.
+create or replace function public._with_parts(p_rental uuid) returns setof public.rentals
+language sql stable set search_path = public, pg_temp as $$
+  select x.* from rentals x
+   where x.id = p_rental or ((x.stop_with_pc = p_rental or x.budget_pc = p_rental)
+     and (x.state in ('requested', 'starting', 'active', 'failover') or x.gpu_match is not null))
+$$;
+
+create or replace function public._rental_people(p_rental uuid) returns uuid[]
+language sql stable set search_path = public, pg_temp as $$
+  select array(select unnest(array[x.renter, _device_owner(x.host_device), _device_owner(x.standby_device)])
+                 from _with_parts(p_rental) x)
+$$;
+
+-- A payment that uses up the Wallet limit or a computer's limit ends other rentals of this renter too (_stop_at_limit):
+-- everybody in them. Nobody when there is no limit.
+create or replace function public._limit_people(p_renter uuid) returns uuid[]
+language sql stable set search_path = public, pg_temp as $$
+  select array(select unnest(array[x.renter, _device_owner(x.host_device), _device_owner(x.standby_device)])
+                 from rentals x
+                where x.renter = p_renter
+                  and (x.state in ('requested', 'starting', 'active', 'failover') or x.gpu_match is not null)
+                  and (x.computer_limit_micro is not null or x.budget_pc is not null or x.stop_with_pc is not null
+                       or exists (select 1 from profiles p where p.id = p_renter and p.wallet_left_micro is not null)))
+$$;
+
+-- For the clean-up: takes a rental with its parts, their people and shares, but only when all of them are free right
+-- now. A busy one (false) is left for the next clean-up.
+create or replace function public._lock_free(p_rental uuid) returns boolean
+language plpgsql volatile set search_path = public, pg_temp as $$
+declare
+  ids uuid[];
+  got int;
+begin
+  ids := array(select x.id from _with_parts(p_rental) x);
+  perform 1 from rentals where id = any(ids) order by id for no key update skip locked;
+  get diagnostics got = row_count;
+  if got < cardinality(ids) then
+    return false;
+  end if;
+  ids := array(select distinct p from unnest(_rental_people(p_rental)) p where p is not null);
+  perform 1 from profiles where id = any(ids) order by id for no key update skip locked;
+  get diagnostics got = row_count;
+  if got < cardinality(ids) then
+    return false;
+  end if;
+  ids := array(select distinct o from _with_parts(p_rental) x, unnest(array[x.host_offer, x.standby_offer]) o where o is not null);
+  perform 1 from offers where id = any(ids) order by id for no key update skip locked;
+  get diagnostics got = row_count;
+  return got = cardinality(ids);
+end $$;
+
+-- v17: LEAVING A BACKUP JOB. The owner of the backup PC of rental r loses Trust Score when it leaves before its 30
+-- minutes are over. p_why:
+--  * 'gave_up': they stopped sharing in the app or gave the job up. It counts now.
+--  * 'off': the share is off. It counts now too: turning it on again a moment later doesn't bring the job back. Apps
+--    before V0.0.3.0 also turn it off for a moment when they start, so they get 5 minutes, but only 3 times a day.
+--  * 'offline': the PC went silent (lost internet). It has 5 minutes to come back (_settle_backup_leaves).
+-- Not leaving: the normal change after 30 minutes, taking over, and the rental ending; those never call this. The
+-- renter gets the next backup PC at once either way. The caller holds the rental's lock.
+create or replace function public._note_backup_leave(r public.rentals, p_why text) returns void
+language plpgsql volatile set search_path = public, pg_temp as $$
+declare
+  owner_id uuid := _device_owner(r.standby_device);
+  left_at timestamptz := now();
+  counts_now boolean := p_why = 'gave_up';
+  note bigint;
+begin
+  if owner_id is null or r.state not in ('starting', 'active', 'failover') then
+    return;
+  end if;
+  -- It left when it did, not when the hub noticed: a turn that was not over then stays unfinished.
+  if p_why = 'offline' then
+    select coalesce(last_seen, now()) into left_at from devices where id = r.standby_device;
+  elsif p_why = 'off' then
+    select least(updated_at, now()) into left_at from offers where id = r.standby_offer;
+    counts_now := _backup_app_new(r)
+      or (select count(*) from backup_leaves l where l.user_id = owner_id and l.state = 'forgiven' and l.offer_id is not null
+            and l.noticed_at > now() - interval '24 hours') >= 3;
+  end if;
+  if coalesce(r.standby_turn_at, r.standby_since) + _backup_turn() <= left_at then
+    return;
+  end if;
+  -- One absence can hit several rentals: it is noted once.
+  if p_why <> 'gave_up'
+     and exists (select 1 from backup_leaves l where l.device_id = r.standby_device and l.noticed_at >= left_at) then
+    return;
+  end if;
+  if counts_now then
+    perform _lock_people(array[owner_id]);
+  end if;
+  insert into backup_leaves (user_id, device_id, rental_id, offer_id, due_at)
+  values (owner_id, r.standby_device, r.id, case when p_why = 'off' then r.standby_offer end,
+          case when counts_now then now() else now() + _backup_grace() end)
+  on conflict (device_id) where state = 'waiting' do update set due_at = least(backup_leaves.due_at, excluded.due_at)
+  returning id into note;
+  if counts_now then
+    perform _count_backup_leave(note);
+  end if;
+end $$;
+
+-- One leave that counts: 3 points, and 10 from the 3rd time in a row (_backup_leave_points). Everything within 5
+-- minutes is one incident, however many rentals or PCs it hit.
+create or replace function public._count_backup_leave(p_note bigint) returns void
+language plpgsql volatile set search_path = public, pg_temp as $$
+declare
+  l backup_leaves;
+  times int;
+  points int;
+begin
+  select * into l from backup_leaves where id = p_note;
+  if not found then
+    return;
+  end if;
+  perform _lock_people(array[l.user_id]);
+  select * into l from backup_leaves where id = p_note and state = 'waiting' for no key update;
+  if not found then
+    return;
+  end if;
+  if exists (select 1 from backup_leaves x where x.user_id = l.user_id and x.id <> l.id and x.state = 'counted'
+               and x.noticed_at > l.noticed_at - _backup_grace() and x.noticed_at < l.noticed_at + _backup_grace()) then
+    update backup_leaves set state = 'same' where id = l.id;
+    return;
+  end if;
+  update backup_leaves set state = 'counted' where id = l.id;
+  update profiles set backup_strikes = backup_strikes + 1 where id = l.user_id returning backup_strikes into times;
+  points := _backup_leave_points(times);
+  perform _trust(l.user_id, 'minipc', points,
+                 case when points < _backup_leave_points(1) then 'left_backup_again' else 'left_backup' end, l.rental_id);
+  perform _notify(l.user_id, 'backup_left', jsonb_build_object('rental_id', l.rental_id, 'points', -points, 'times', times,
+                                                               'next', -_backup_leave_points(times + 1)));
+end $$;
+
+-- p_device: this PC talks to the hub now. When it is back within the 5 minutes (with its share on again, if that was
+-- off), the note is forgotten. Then all notes whose 5 minutes are over count. When the hub was away meanwhile, nobody
+-- could come back, so the 5 minutes start again. It locks people: nothing after it may wait for a rental.
+create or replace function public._settle_backup_leaves(p_device uuid default null) returns void
+language plpgsql volatile set search_path = public, pg_temp as $$
+declare
+  n record;
+  up timestamptz := _hub_up_since();
+begin
+  update backup_leaves l set state = 'forgiven'
+   where l.device_id = p_device and l.state = 'waiting'
+     and now() <= greatest(l.due_at, case when up > l.noticed_at then up + _backup_grace() end)
+     and (l.offer_id is null or exists (select 1 from offers o where o.id = l.offer_id and o.active));
+  for n in select l.id, l.noticed_at from backup_leaves l join profiles p on p.id = l.user_id
+            where l.state = 'waiting' and l.due_at <= now()
+            order by l.user_id, l.id for no key update of l, p skip locked loop
+    if up > n.noticed_at and up + _backup_grace() > now() then
+      update backup_leaves set due_at = up + _backup_grace() where id = n.id;
+    else
+      perform _count_backup_leave(n.id);
+    end if;
+  end loop;
 end $$;
 
 -- Trust Score a host loses for leaving a running rental: nothing with 45+ minutes of notice, then 1 point more for
@@ -2042,13 +2898,16 @@ $$;
 
 -- The main host leaves rental r (it moves or ends): Trust Score by how much notice the renter really got.
 -- v10: storage loses at most 1 per rental (stopping right away), and nothing with any notice.
+-- v17: a banned host loses nothing: it did not leave by itself.
 create or replace function public._quit_trust(r public.rentals) returns void
 language plpgsql volatile set search_path = public, pg_temp as $$
 declare
   notice numeric := 0;
   delta int;
 begin
-  if r.state not in ('starting', 'active', 'failover') then
+  if r.state not in ('starting', 'active', 'failover')
+     or exists (select 1 from profiles p where p.id = _device_owner(r.host_device)
+                  and (p.banned_at is not null or p.ban_until > now())) then
     return;
   end if;
   if r.quit_notice_at is not null then
@@ -2065,10 +2924,15 @@ end $$;
 -- Backup hosts earn 0.25 Bonus hour for every full hour on standby. Counted per person (it adds up across rentals,
 -- because backups rotate every 30 minutes), only while the backup PC is online, and never more than the real time
 -- that passed (being the backup for many rentals at once does not count more than once).
-create or replace function public._standby_bonus(p_device uuid, p_rental uuid, p_seconds numeric) returns void
+-- v17: every credit the renter really paid (p_paid_micro) is worth at most one hour on standby, so a nearly free rental
+-- can't make Bonus hours out of nothing. The clock moves only by the time that counted, so a cheap rental takes nothing
+-- away from a normal one with the same backup PC.
+drop function if exists public._standby_bonus(uuid, uuid, numeric);
+create or replace function public._standby_bonus(p_device uuid, p_rental uuid, p_seconds numeric, p_paid_micro bigint) returns void
 language plpgsql volatile set search_path = public, pg_temp as $$
 declare
   owner_id uuid;
+  from_at timestamptz;
   last_at timestamptz;
   secs bigint;
   progress bigint;
@@ -2081,12 +2945,16 @@ begin
   if owner_id is null then
     return;
   end if;
-  select standby_counted_at into last_at from profiles where id = owner_id for update;
-  secs := floor(least(p_seconds, coalesce(extract(epoch from now() - last_at), p_seconds)))::bigint;
+  select standby_counted_at into last_at from profiles where id = owner_id for no key update;
+  from_at := now() - make_interval(secs => p_seconds::double precision);
+  last_at := greatest(coalesce(last_at, from_at), from_at);
+  -- (+ 1: the payment was rounded down)
+  secs := floor(least(extract(epoch from now() - last_at), (p_paid_micro + 1) * 3600 / 1000000.0))::bigint;
   if secs < 1 then
     return;
   end if;
-  update profiles set standby_progress_s = standby_progress_s + secs, standby_counted_at = now()
+  update profiles set standby_progress_s = standby_progress_s + secs,
+                      standby_counted_at = last_at + make_interval(secs => secs)
    where id = owner_id returning standby_progress_s into progress;
   hours := progress / 3600;
   if hours > 0 then
@@ -2111,6 +2979,36 @@ language sql stable set search_path = public, pg_temp as $$
           and (x.renter = p_from or _device_owner(x.host_device) = p_from))
 $$;
 
+-- All three credit charges (metered use, buying storage, renewing storage) go through here, with the renter
+-- locked. Null means unlimited. The Wallet never stops Bonus hours or cuts short an already paid storage period.
+create or replace function public._debit_rent(p_user uuid, p_rental uuid, p_amount bigint) returns boolean
+language plpgsql volatile set search_path = public, pg_temp as $$
+declare
+  exhausted boolean;
+begin
+  update profiles set credits_micro = credits_micro - p_amount, spent_micro = spent_micro + p_amount,
+                      wallet_left_micro = wallet_left_micro - p_amount
+   where id = p_user and p_amount > 0 and credits_micro >= p_amount
+     and (wallet_left_micro is null or wallet_left_micro >= p_amount)
+   returning wallet_left_micro = 0 into exhausted;
+  if not found then
+    raise exception 'Not enough credits or Wallet limit left for this rental.';
+  end if;
+  insert into ledger (user_id, delta_micro, reason, rental_id) values (p_user, -p_amount, 'rent', p_rental);
+  return coalesce(exhausted, false);
+end $$;
+
+create or replace function public._stop_at_limit(p_user uuid, p_pc uuid) returns void
+language plpgsql volatile set search_path = public, pg_temp as $$
+begin
+  perform _end_rental(x.id, 'ended', case when p_pc is null then 'wallet_limit' else 'computer_limit' end)
+    from rentals x
+   where x.renter = p_user and x.pay_with = 'platform' and x.kind <> 'storage'
+     and (p_pc is not null or not _free_offer(x.kind, x.prices))
+     and (x.state in ('starting', 'active', 'failover') or x.gpu_match is not null)
+     and (p_pc is null or x.id = p_pc or x.budget_pc = p_pc);
+end $$;
+
 -- v15: storage is paid for 30 days at a time (create_rental). The host gets 1/30 of its part for every full day since
 -- the 30 days started; this runs on the host's storage reports (report_usage), so only while it still has the copy.
 -- After 30 days the next 30 are paid from the renter's credits; if they are not enough the rental ends
@@ -2123,10 +3021,12 @@ declare
   days int;
   next_micro bigint;
   due_micro bigint;
+  due_ids uuid[];
   first_due timestamptz;
   balance bigint;
+  wallet_left bigint;
 begin
-  select * into r from rentals where id = p_rental for update;
+  select * into r from rentals where id = p_rental for no key update;
   if not found or r.kind <> 'storage' or r.storage_period_at is null or r.state not in ('starting', 'active', 'failover') then
     return;
   end if;
@@ -2137,35 +3037,43 @@ begin
                  'earn', r.id);
     update rentals set storage_days_paid = days where id = r.id;
   end if;
-  next_micro := _storage_once(r.prices, r.spec);
-  if days >= 27 and days < 30 and r.storage_warned_at is null then
-    perform _release_holds(r.renter);
-    select credits_micro into balance from profiles where id = r.renter for update;
-    select sum(x.storage_period_micro), min(x.storage_period_at) + interval '30 days'
-      into due_micro, first_due from rentals x
-     where x.renter = r.renter and x.kind = 'storage' and x.state in ('starting', 'active', 'failover')
-       and x.storage_period_at <= now() - interval '27 days';
-    if balance < due_micro then
-      perform _notify(r.renter, 'storage_renew_low', jsonb_build_object(
-        'rental_id', r.id, 'need_micro', due_micro, 'at', first_due));
-      update rentals set storage_warned_at = now()
-       where renter = r.renter and kind = 'storage' and state in ('starting', 'active', 'failover')
-         and storage_period_at <= now() - interval '27 days' and storage_warned_at is null;
-    end if;
+  if days < 27 or (days < 30 and r.storage_warned_at is not null) or _storage_renews_at(r) is null then
+    return;
   end if;
-  if days >= 30 then
-    perform _release_holds(r.renter);  -- (credits on hold that are due count, like in create_rental)
-    update profiles set credits_micro = credits_micro - next_micro, spent_micro = spent_micro + next_micro
-     where id = r.renter and credits_micro >= next_micro;
-    if found then
-      insert into ledger (user_id, delta_micro, reason, rental_id) values (r.renter, -next_micro, 'rent', r.id);
-      update rentals set storage_period_at = r.storage_period_at + interval '30 days', storage_period_micro = next_micro,
-                         storage_host_micro = floor(next_micro * (1 - _fee()))::bigint, storage_days_paid = 0,
-                         storage_warned_at = null, charged_micro = charged_micro + next_micro
-       where id = r.id;
-    else
-      perform _end_rental(r.id, 'ended', 'storage_unpaid');
+  next_micro := _storage_once(r.prices, r.spec);
+  if next_micro = 0 then
+    if days = 30 then
+      update rentals set storage_period_at = r.storage_period_at + interval '30 days', storage_days_paid = 0,
+                         storage_warned_at = null where id = r.id;
     end if;
+    return;
+  end if;
+  perform _release_holds(r.renter);
+  select credits_micro, wallet_left_micro into balance, wallet_left from profiles where id = r.renter for no key update;
+  if days < 30 then
+    -- The same Wallet pays every copy. report_usage holds the renter lock across the warning and renewal.
+    select sum(x.storage_period_micro), min(x.storage_period_at) + interval '30 days', array_agg(x.id)
+      into due_micro, first_due, due_ids from rentals x
+     where x.renter = r.renter and x.kind = 'storage' and x.state in ('starting', 'active', 'failover')
+       and x.storage_period_micro > 0 and x.storage_period_at <= now() - interval '27 days' and _storage_renews_at(x) is not null;
+    if balance < due_micro or wallet_left < due_micro then
+      perform _notify(r.renter, 'storage_renew_low', jsonb_build_object(
+        'rental_id', r.id, 'need_micro', due_micro, 'at', first_due,
+        'wallet_limit', coalesce(wallet_left < due_micro, false)));
+      update rentals set storage_warned_at = now() where id = any(due_ids) and storage_warned_at is null;
+    end if;
+  elsif wallet_left < next_micro then
+    perform _end_rental(r.id, 'ended', 'storage_wallet_limit');
+  elsif balance < next_micro then
+    perform _end_rental(r.id, 'ended', 'storage_unpaid');
+  else
+    if next_micro > 0 and _debit_rent(r.renter, r.id, next_micro) then
+      perform _stop_at_limit(r.renter, null);
+    end if;
+    update rentals set storage_period_at = r.storage_period_at + interval '30 days', storage_period_micro = next_micro,
+                       storage_host_micro = floor(next_micro * (1 - _fee()))::bigint, storage_days_paid = 0,
+                       storage_warned_at = null, charged_micro = charged_micro + next_micro
+     where id = r.id;
   end if;
 end $$;
 
@@ -2187,7 +3095,7 @@ begin
   days := r.storage_days_paid;
   if host_on then
     days := greatest(days, least(floor(extract(epoch from now() - r.storage_period_at) / 86400)::int, 30));
-    if p_reason = 'renter_stopped' then
+    if p_reason in ('renter_stopped', 'stop_timer') then
       days := 30;
     end if;
   end if;
@@ -2208,20 +3116,71 @@ declare
   r rentals;
   host_owner uuid;
   served boolean;
+  search boolean;
+  t_end timestamptz := now();
+  cutoff timestamptz;
 begin
-  select * into r from rentals where id = p_rental for update;
+  select * into r from rentals where id = p_rental for no key update;
   if not found or r.state in ('ended', 'out_of_credit', 'denied') then
+    if r.gpu_match is not null and p_reason in ('renter_stopped', 'stop_timer', 'computer_stopped', 'wallet_limit', 'computer_limit',
+                                               'moderator_stopped', 'account_banned') then
+      update rentals set gpu_match = null where id = r.id;
+    end if;
     return;
   end if;
+  -- A late heartbeat must not extend the final bill, even when a manual stop races the timer.
+  cutoff := _rental_stop_at(r);
+  if cutoff <= now() then
+    t_end := cutoff;
+    p_state := 'ended';
+    p_reason := 'stop_timer';
+  end if;
+  perform _lock_people(_rental_people(r.id));  -- v17: see _rent_queue
+  perform 1 from offers where id in (select unnest(array[x.host_offer, x.standby_offer]) from _with_parts(r.id) x)
+   order by id for no key update;
   update offers set used = _spec_add(used, r.spec, -1) where id = r.host_offer;
   if r.standby_offer is not null then
     update offers set used = _spec_add(used, r.spec, -1) where id = r.standby_offer;
   end if;
-  update rentals set state = p_state, ended_at = now(), end_reason = p_reason where id = r.id;
+  search := r.gpu_match is not null and p_reason in ('host_lost', 'host_stopped', 'host_left');
+  update rentals set state = p_state, ended_at = t_end, end_reason = p_reason,
+                     gpu_receipt_name = r.gpu_match ->> 'name',
+                     gpu_match = case when search then r.gpu_match end where id = r.id;
+  if r.kind = 'minipc' and p_reason in ('stop_timer', 'renter_stopped', 'renter_canceled', 'moderator_stopped') then
+    -- A manual Stop must not depend on the app staying open to stop the remaining parts.
+    perform _end_rental(x.id, 'ended', case when p_reason in ('stop_timer', 'moderator_stopped') then p_reason
+                                           when x.state = 'requested' then 'renter_canceled'
+                                           when x.budget_pc is not null then 'computer_stopped'
+                                           else 'renter_stopped' end) from rentals x
+     where x.stop_with_pc = r.id and x.renter = r.renter
+       and (x.state in ('requested', 'starting', 'active', 'failover') or x.gpu_match is not null);
+  elsif r.stop_at is not null and r.kind = 'minipc' then
+    -- If the PC ends early (e.g. a spending cap), don't delete prepaid copies early or let them renew past the timer.
+    update rentals set stop_at = r.stop_at where stop_with_pc = r.id and renter = r.renter
+       and state in ('requested', 'starting', 'active', 'failover');
+  end if;
+  if r.computer_limit_micro is not null and p_reason <> 'stop_timer' then
+    perform _end_rental(g.id, 'ended', case when p_reason in ('wallet_limit', 'computer_limit') then p_reason else 'computer_stopped' end)
+      from rentals g where g.budget_pc = r.id and g.renter = r.renter
+        and (g.state in ('starting', 'active', 'failover') or g.gpu_match is not null);
+  end if;
+  if r.kind = 'minipc' then
+    perform _end_rental(g.id, 'ended', 'computer_stopped') from rentals g
+     where g.stop_with_pc = r.id and g.renter = r.renter and (g.gpu_match is not null or g.card_pc = r.id);
+  end if;
   perform _storage_settle(r, p_reason);  -- v15: storage paid for 30 days: the host's last days, or money back
   delete from relay_signals where rental_id = r.id;  -- v14: no more connection setup for it
-  perform _notify(r.renter, 'rental_ended', jsonb_build_object('rental_id', r.id, 'reason', p_reason));
-  perform _notify(_device_owner(r.host_device), 'rental_ended', jsonb_build_object('rental_id', r.id, 'reason', p_reason));
+  if r.card_pc is not null and p_reason <> 'moderator_stopped' then
+    null;  -- v17: the card in a rented PC ends with that PC or is rented again with it: only the PC tells people
+  elsif r.kind = 'gpu' and p_reason in ('host_lost', 'host_stopped', 'host_left')
+     and _app_new_enough((select d.info ->> 'app' from devices d where d.id = r.renter_device), '0.0.3.0') then
+    perform _notify(r.renter, 'gpu_left', jsonb_build_object('rental_id', r.id, 'searching', search) || _gpu_notice(r));
+  elsif p_reason <> 'gpu_upgraded' then
+    perform _notify(r.renter, 'rental_ended', jsonb_build_object('rental_id', r.id, 'reason', p_reason));
+  end if;
+  if r.card_pc is null or p_reason = 'moderator_stopped' then
+    perform _notify(_device_owner(r.host_device), 'rental_ended', jsonb_build_object('rental_id', r.id, 'reason', p_reason));
+  end if;
   if r.standby_device is not null then
     perform _notify(_device_owner(r.standby_device), 'rental_ended', jsonb_build_object('rental_id', r.id, 'reason', p_reason));
   end if;
@@ -2229,9 +3188,12 @@ begin
   -- Trust Score. Only rentals that really ran for 10+ minutes count, so nobody can farm points.
   -- v10: a storage host being offline costs nothing (the files wait until it is back).
   host_owner := _device_owner(r.host_device);
-  served := r.state <> 'requested' and r.started_at is not null and r.started_at < now() - interval '10 minutes'
+  served := r.state <> 'requested' and r.started_at is not null and r.started_at < t_end - interval '10 minutes'
             and (r.kind <> 'minipc' or r.ready_at is not null);  -- v15 (review 3): a mini-PC that was never ready doesn't
-  if r.state <> 'requested' and r.started_at is not null then
+  -- Free shares have no earnings, trust rewards or account-age progress. Early departures still incur penalties.
+  if r.pay_with = 'platform' and _free_offer(r.kind, r.prices) then
+    served := false;
+  elsif r.state <> 'requested' and r.started_at is not null then
     perform _note_use_day(r.renter);  -- v15: a rental that really ran is a day of use for both
     perform _note_use_day(host_owner);
   end if;
@@ -2241,7 +3203,7 @@ begin
     end if;
   elsif p_reason in ('host_stopped', 'host_left') then
     perform _quit_trust(r);
-  elsif served and p_reason in ('renter_stopped', 'out_of_credit') then
+  elsif served and p_reason in ('renter_stopped', 'stop_timer', 'out_of_credit', 'wallet_limit', 'computer_limit') then
     -- v15: points only come from someone else (see _trust_fair), so fake renters or hosts can't farm them.
     if _trust_fair(host_owner, r.renter) then
       perform _trust(host_owner, r.kind, 1, 'stayed_online', r.id);
@@ -2249,19 +3211,41 @@ begin
         perform _trust(host_owner, r.kind, 2, 'served_cash_hours', r.id);
       end if;
     end if;
-    if p_reason = 'renter_stopped' and _trust_fair(r.renter, host_owner) then
+    if p_reason in ('renter_stopped', 'stop_timer') and _trust_fair(r.renter, host_owner) then
       perform _trust(r.renter, 'renter', 1, 'finished_job', r.id);
     end if;
   end if;
 end $$;
 
--- A Cash-hours request the host said no to (or did not answer in time): frees the space it held.
+-- Lock and recheck before ending a PC: the renter may have just removed or moved the timer.
+-- p_pc: this PC and its parts (the caller is in the renter's queue). Without it all that are due: part of the clean-up.
+create or replace function public._expire_timers(p_pc uuid default null) returns void
+language plpgsql volatile set search_path = public, pg_temp as $$
+declare
+  due uuid;
+begin
+  if p_pc is not null then
+    for due in select id from rentals where stop_at <= now() and state in ('requested', 'starting', 'active', 'failover')
+               and (id = p_pc or stop_with_pc = p_pc) order by id for no key update loop
+      perform _end_rental(due, 'ended', 'stop_timer');
+    end loop;
+    return;
+  end if;
+  for due in select id from rentals where stop_at <= now() and state in ('requested', 'starting', 'active', 'failover')
+             order by id for no key update skip locked loop
+    if _lock_free(due) then
+      perform _end_rental(due, 'ended', 'stop_timer');
+    end if;
+  end loop;
+end $$;
+
+-- A request the host said no to (or did not answer in time): frees the space it held.
 create or replace function public._deny_request(p_rental uuid, p_reason text) returns void
 language plpgsql volatile set search_path = public, pg_temp as $$
 declare
   r rentals;
 begin
-  select * into r from rentals where id = p_rental for update;
+  select * into r from rentals where id = p_rental for no key update;
   if not found or r.state <> 'requested' then
     return;
   end if;
@@ -2272,9 +3256,15 @@ end $$;
 
 create or replace function public._expire_requests() returns void
 language plpgsql volatile set search_path = public, pg_temp as $$
+declare
+  due uuid;
 begin
-  perform _deny_request(r.id, 'request_expired')
-  from rentals r where r.state = 'requested' and r.request_expires_at < now();
+  for due in select id from rentals where state = 'requested' and request_expires_at <= now()
+             order by id for no key update skip locked loop
+    if _lock_free(due) then
+      perform _deny_request(due, 'request_expired');
+    end if;
+  end loop;
 end $$;
 
 -- Deletes what the Privacy page (docs/privacy.html) promises to keep only for a while: ad-reward IP addresses and old
@@ -2284,6 +3274,7 @@ end $$;
 create or replace function public._delete_old_records() returns void
 language plpgsql volatile set search_path = public, pg_temp as $$
 begin
+  if not pg_try_advisory_xact_lock(hashtext('fastcompute-old-records')) then return; end if;  -- v17: one at a time
   delete from ad_claims where created_at < now() - interval '90 days';
   delete from public_name_log where created_at < now() - interval '90 days';
   delete from inbox where created_at < now() - interval '7 days';
@@ -2291,21 +3282,60 @@ begin
   delete from renter_reports where created_at < now() - interval '7 days';  -- v14
   delete from relay_signals where created_at < now() - interval '10 minutes';  -- v14
   delete from relay_tickets where expires_at < now() - interval '2 days';  -- v14
-  update rentals set use_reason = null where use_reason is not null and created_at < now() - interval '90 days';  -- v15
+  update rentals set use_reason = null where id in (select x.id from rentals x where x.use_reason is not null
+     and x.created_at < now() - interval '90 days' for no key update skip locked);  -- v15
   delete from ip_gifts where given_at < now() - interval '30 days';  -- v15: the free-credit addresses, 30 days at most
+  delete from backup_leaves where state <> 'waiting' and noticed_at < now() - interval '90 days';  -- v17
+  delete from backup_pairs where picked_at < now() - interval '1 day';  -- v17
 end $$;
 
 -- Moves a rental to its standby host. Returns false if there is no online standby.
+-- v17: from now on the rental has the backup PC's own price, as it was when the PC was picked. Above the limit
+-- (_backup_price_limit) nothing costs anything until the renter says yes to exactly that price (accept_price); every
+-- move asks again. The spending limits and the stop timer belong to the rental and stay as they are.
 create or replace function public._failover(p_rental uuid, p_reason text) returns boolean
 language plpgsql volatile set search_path = public, pg_temp as $$
 declare
   r rentals;
+  old_owner uuid;
+  new_owner uuid;
+  agreed jsonb;
+  new_prices jsonb;
+  before_micro bigint;
+  after_micro bigint;
+  ask boolean;
 begin
-  select * into r from rentals where id = p_rental for update;
-  if not found or r.state in ('ended', 'out_of_credit') or r.standby_device is null then
+  select * into r from rentals where id = p_rental for no key update;
+  if not found or r.state not in ('starting', 'active', 'failover') or r.standby_device is null then
     return false;
   end if;
-  perform 1 from devices where id = r.standby_device and last_seen > now() - interval '90 seconds';
+  if r.stop_at <= now() then
+    perform _end_rental(r.id, 'ended', 'stop_timer');
+    return false;
+  end if;
+  old_owner := _device_owner(r.host_device);
+  new_owner := _device_owner(r.standby_device);
+  perform _lock_people(_rental_people(r.id));
+  -- v17: accounts that turned out to belong together after the pick never take over from each other
+  if _linked(new_owner, r.renter) or _linked(new_owner, old_owner) then
+    perform _release_standby(r);
+    return _failover(p_rental, p_reason);  -- (the next one was just checked, or there is none)
+  end if;
+  agreed := coalesce(r.agreed_prices, r.prices);
+  new_prices := coalesce(r.standby_prices, r.prices);
+  ask := r.pay_with = 'platform' and not coalesce(_backup_price_ok(r.kind, agreed, new_prices, r.spec), false);
+  if ask and not _app_new_enough((select d.info ->> 'app' from devices d where d.id = r.renter_device), '0.0.3.0') then
+    return false;  -- (the renter's app went back to an older version, which can't ask)
+  end if;
+  if r.pay_with = 'platform' then
+    before_micro := coalesce(r.price_before_micro, round(_est_price(r.kind, r.prices, r.spec)));
+    after_micro := round(_est_price(r.kind, new_prices, r.spec));
+  end if;
+  -- The current standby already reserved this renter's place. Admission rules affect new reservations only.
+  perform 1 from devices d join offers o on o.device_id = d.id
+   where d.id = r.standby_device and o.id = r.standby_offer and d.last_seen > now() - interval '90 seconds'
+     and not r.friend_only and not o.friend_only and _gpu_unit_ok(d.info, o.gpu_unit)
+   for share of o;
   if not found then
     return false;
   end if;
@@ -2315,11 +3345,18 @@ begin
      set host_device = r.standby_device, host_offer = r.standby_offer,
          standby_device = null, standby_offer = null, standby_since = null,
          quit_notice_at = null, quit_at = null,
-         epoch = epoch + 1, state = 'failover', last_report = now(),
+         epoch = epoch + 1, state = 'failover', last_report = greatest(last_report, now()),
          -- v15: the mini-PC costs nothing on the new host until the renter's app says it is ready there, and (like a
          -- new one) it ends after 45 minutes if it never is (_process_quits)
-         ready_at = null, moved_at = now(), host_up_at = null
+         ready_at = null, first_ready_at = coalesce(first_ready_at, ready_at), moved_at = now(), host_up_at = null,
+         prices = new_prices, agreed_prices = agreed,
+         price_ask_micro = case when ask then after_micro end, price_before_micro = case when ask then before_micro end,
+         standby_prices = null, standby_turn_at = null, backup_ok_at = null, backup_copy_at = null, backup_sent = null, backup_got = null
    where id = r.id;
+  insert into rental_switches (rental_id, from_device, to_device, from_owner, reason, before_micro, after_micro, copy_at)
+  values (r.id, r.host_device, r.standby_device, old_owner, p_reason, before_micro, after_micro,
+          case when r.backup_ok_at is not null then coalesce(r.backup_copy_at, r.backup_ok_at) end);
+  update profiles set backup_strikes = 0 where id = new_owner and backup_strikes > 0;  -- it stepped in
   if p_reason = 'host_lost' then
     if r.kind <> 'storage' then
       perform _trust(_device_owner(r.host_device), r.kind, -5, 'went_offline', r.id);
@@ -2327,8 +3364,10 @@ begin
   elsif p_reason in ('host_stopped', 'host_moved') then
     perform _quit_trust(r);
   end if;
-  perform _notify(r.renter, 'failover', jsonb_build_object('rental_id', r.id, 'reason', p_reason));
-  perform _notify(_device_owner(r.standby_device), 'promoted', jsonb_build_object('rental_id', r.id, 'reason', p_reason));
+  perform _notify(r.renter, 'failover', jsonb_build_object('rental_id', r.id, 'reason', p_reason,
+                  'price_before_micro', before_micro, 'price_after_micro', after_micro, 'ask', ask));
+  perform _notify(_device_owner(r.standby_device), 'promoted',
+                  jsonb_build_object('rental_id', r.id, 'reason', p_reason, 'ask', ask));
   perform _notify(_device_owner(r.host_device), 'rental_moved', jsonb_build_object('rental_id', r.id, 'reason', p_reason));
   if r.backup then
     -- (a host that only took over for a move keeps no new backup: that rental did not pay for one)
@@ -2345,7 +3384,7 @@ declare
   r rentals;
   noticed boolean;
 begin
-  select * into r from rentals where id = p_rental for update;
+  select * into r from rentals where id = p_rental for no key update;
   if not found or r.state in ('ended', 'out_of_credit', 'denied') then
     return;
   end if;
@@ -2363,25 +3402,46 @@ begin
 end $$;
 
 -- Hosts that gave notice leave when their time is up (runs on every device sync).
+-- v17: one clean-up at a time. Each rental is checked again when it is locked (it may have become ready just now), and a
+-- busy one waits for the next clean-up (_lock_free).
 create or replace function public._process_quits() returns void
 language plpgsql volatile set search_path = public, pg_temp as $$
+declare
+  due uuid;
 begin
-  perform _host_leave(r.id, true)
-  from rentals r
-  where r.quit_at is not null and r.quit_at <= now() and r.state in ('starting', 'active', 'failover');
+  if not pg_try_advisory_xact_lock(hashtext('fastcompute-cleanup')) then
+    return;
+  end if;
+  perform _expire_timers();
+  for due in select id from rentals where quit_at <= now() and state in ('starting', 'active', 'failover')
+             order by id for no key update skip locked loop
+    if _lock_free(due) then
+      perform _host_leave(due, true);
+    end if;
+  end loop;
   -- v15: a mini-PC the renter's app never said is ready ends 45 minutes after it started, for free (it never cost
   -- anything, see report_usage), so nobody can hold a host's place without paying. After a move to another host the
   -- 45 minutes start again (moved_at).
-  perform _end_rental(r.id, 'ended', 'never_ready')
-  from rentals r
-  where r.kind = 'minipc' and r.ready_at is null and r.state in ('starting', 'active', 'failover')
-    and coalesce(r.moved_at, r.started_at, r.created_at) < now() - interval '45 minutes';
+  for due in select id from rentals where kind = 'minipc' and ready_at is null and state in ('starting', 'active', 'failover')
+               and coalesce(moved_at, started_at, created_at) < now() - interval '45 minutes'
+             order by id for no key update skip locked loop
+    if _lock_free(due) then
+      perform _end_rental(due, 'ended', 'never_ready');
+    end if;
+  end loop;
   -- v15: storage paid for 30 days at a time: a host that has been away for 7 days lost its copy. The rental ends and
-  -- the days not paid go back to the renter (_storage_settle).
-  perform _end_rental(r.id, 'ended', 'host_lost')
-  from rentals r join devices d on d.id = r.host_device
-  where r.kind = 'storage' and r.storage_period_at is not null and r.state in ('starting', 'active', 'failover')
-    and coalesce(d.last_seen, 'epoch'::timestamptz) < now() - interval '7 days';
+  -- the days not paid go back to the renter (_storage_settle). v17: not right after the hub itself was away.
+  if _hub_up_since() > now() - interval '3 minutes' then
+    return;
+  end if;
+  for due in select r.id from rentals r join devices d on d.id = r.host_device
+              where r.kind = 'storage' and r.storage_period_at is not null and r.state in ('starting', 'active', 'failover')
+                and coalesce(d.last_seen, 'epoch'::timestamptz) < now() - interval '7 days'
+              order by r.id for no key update of r skip locked for share of d skip locked loop
+    if _lock_free(due) then
+      perform _end_rental(due, 'ended', 'host_lost');
+    end if;
+  end loop;
 end $$;
 
 create or replace function public._inbox_notify() returns trigger
@@ -2460,6 +3520,32 @@ begin
   return _profile_json(p);
 end $$;
 
+-- v16: changing only the warning must not refill a running budget (even from another device).
+create or replace function public.set_credit_limits(p_warning_micro bigint, p_action text, p_limit_micro bigint default null)
+returns jsonb language plpgsql volatile security definer set search_path = public, pg_temp as $$
+declare
+  uid uuid := _me();
+  p profiles;
+begin
+  if p_warning_micro is null or p_warning_micro not between 1000000 and 1000000000000 or p_warning_micro % 1000000 <> 0 then
+    raise exception 'Pick a warning between 1 and 1,000,000 whole credits.';
+  end if;
+  if p_action is null or p_action not in ('keep', 'start', 'remove')
+     or (p_action = 'start') <> (p_limit_micro is not null)
+     or p_limit_micro not between 1000000 and 1000000000000 or p_limit_micro % 1000000 <> 0 then
+    raise exception 'Pick a Wallet limit between 1 and 1,000,000 whole credits, or turn it off.';
+  end if;
+  perform pg_advisory_xact_lock(hashtext('fastcompute-rent:' || uid::text));
+  update profiles set warning_micro = p_warning_micro,
+                      wallet_limit_micro = case when p_action = 'keep' then wallet_limit_micro else p_limit_micro end,
+                      wallet_left_micro = case when p_action = 'keep' then wallet_left_micro else p_limit_micro end
+   where id = uid returning * into p;
+  if not found then
+    raise exception 'call ensure_profile first';
+  end if;
+  return _profile_json(p);
+end $$;
+
 -- v10: the username other people see instead of this account's ID ("Host #A7F3", "Renter #9C2B"): 3 to 20 letters,
 -- numbers or _, and nobody else's (not even with other capital letters). '' or null turns it off (the ID shows again).
 -- Returns the profile, like ensure_profile. At most 5 new usernames an hour; turning it off always works.
@@ -2470,7 +3556,7 @@ declare
   n text := nullif(trim(coalesce(p_name, '')), '');
   p profiles;
 begin
-  select * into p from profiles where id = uid for update;
+  select * into p from profiles where id = uid for no key update;
   if not found then
     raise exception 'call ensure_profile first';
   end if;
@@ -2538,6 +3624,7 @@ begin
     raise exception 'call ensure_profile first';
   end if;
 
+  perform pg_advisory_xact_lock(hashtext('fastcompute-device:' || p_pubkey));
   select * into d from devices where pubkey = p_pubkey;
   if found then
     if d.owner <> uid then
@@ -2562,6 +3649,7 @@ language plpgsql volatile security definer set search_path = public, pg_temp as 
 declare
   uid uuid := _me();
   d devices;
+  g rentals;
 begin
   if p_address is not null and (jsonb_typeof(p_address) <> 'object' or length(p_address::text) > 1000) then
     raise exception 'bad address';
@@ -2570,6 +3658,9 @@ begin
   if p_info is not null and (jsonb_typeof(p_info) <> 'object' or length(p_info::text) > 4000) then
     raise exception 'bad device info';
   end if;
+  -- v17: the hub is there (see hub_beat; one call every 20 s writes it, the others don't wait)
+  update hub_beat b set at = now(), up_since = case when b.at < now() - interval '60 seconds' then now() else b.up_since end
+   where b.id = (select h.id from hub_beat h where h.id = 1 and h.at < now() - interval '20 seconds' for no key update skip locked);
   if p_device is not null then
     update devices
        set last_seen = now(), address = coalesce(p_address, address),
@@ -2585,17 +3676,46 @@ begin
   if random() < 0.02 then
     perform _delete_old_records();
   end if;
+  perform _settle_backup_leaves(d.id);  -- v17
+  -- v17: from here on nothing waits for a busy rental (see _rent_queue): the next sync does it.
   perform _expire_requests();
   perform _process_quits();
+
+  -- Only announce a successor on the first heartbeat that gives its host the new rental.
+  for g in update rentals r set host_up_at = now()
+    from offers o where r.host_device = d.id and r.host_offer = o.id and r.kind = 'gpu'
+      and r.id <> r.gpu_root and r.gpu_match is not null and r.host_up_at is null
+      and r.state in ('starting', 'active') and _gpu_present(r, o, d.info)
+      and r.id in (select x.id from rentals x where x.host_device = d.id and x.kind = 'gpu' and x.gpu_match is not null
+                      and x.host_up_at is null and x.state in ('starting', 'active') for no key update skip locked)
+    returning r.*
+  loop
+    perform _notify(g.renter, 'gpu_replaced', jsonb_build_object('rental_id', g.id, 'host', d.alias,
+      'name', g.gpu_match ->> 'name', 'gpu_min', g.prices -> 'gpu_min',
+      'temporary', (g.gpu_match ->> 'rank')::int < 5, 'upgrade', g.gpu_match #> '{previous,upgrade}'));
+  end loop;
 
   return jsonb_build_object(
     'now', now(),
     'profile', (select _profile_json(p) from profiles p where p.id = uid),
+    'rented', _rented_json(uid),  -- v17
+    'discord_invite', (select discord_invite from hub_meta where id = 1),
     'device', case when d.id is null then null else jsonb_build_object('id', d.id, 'alias', d.alias) end,
+    -- A recent, eligible PC counts even if it has no offers. Return only the number of accounts.
+    'users_online', (
+      select count(distinct dev.owner)
+      from devices dev join profiles p on p.id = dev.owner
+      where dev.last_seen > now() - interval '90 seconds' and _app_active(dev.info ->> 'app')
+        and p.banned_at is null and (p.ban_until is null or p.ban_until <= now())),
     'offers', coalesce((
       select jsonb_agg(jsonb_build_object('id', o.id, 'kind', o.kind, 'share_as', o.share_as, 'active', o.active,
                                           'cap', o.cap, 'used', o.used, 'prices', o.prices, 'internet', o.internet,
-                                          'accept_cash_hours', o.accept_cash_hours))
+                                          'accept_cash_hours', o.accept_cash_hours) || _host_gpu_json(o)
+                          || case when o.mod_stop is not null then jsonb_build_object('mod_stop', o.mod_stop) else '{}'::jsonb end
+                          || case when o.daily_window is not null then jsonb_build_object('window_open', _pc_window_open(o.daily_window, now()))
+                                  else '{}'::jsonb end
+                          || case when o.friend_only then jsonb_build_object('friend_only', true, 'friend_name', _public_name(o.friend_id))
+                                  else '{}'::jsonb end)
       from offers o where o.device_id = p_device), '[]'::jsonb),
     'hosting', coalesce((
       select jsonb_agg(_hosting_json(r, p_device) order by r.created_at)
@@ -2606,7 +3726,10 @@ begin
       select jsonb_agg(_renting_json(r) order by r.created_at)
       from rentals r
       where r.renter = uid
-        and (r.state not in ('ended', 'out_of_credit', 'denied') or r.ended_at > now() - interval '1 day')), '[]'::jsonb),
+        and (r.gpu_match is not null or r.state not in ('ended', 'out_of_credit', 'denied') or r.ended_at > now() - interval '1 day'
+             -- v17: the cards a rented PC had show as long as that PC: they are part of what it costs
+             or (r.card_pc is not null and exists (select 1 from rentals p where p.id = r.card_pc
+                   and (p.state not in ('ended', 'out_of_credit', 'denied') or p.ended_at > now() - interval '1 day'))))), '[]'::jsonb),
     'inbox', coalesce((
       select jsonb_agg(jsonb_build_object('id', i.id, 'kind', i.kind, 'payload', i.payload, 'at', i.created_at) order by i.id)
       from inbox i where i.user_id = uid and i.id > coalesce(p_inbox_after, 0)), '[]'::jsonb),
@@ -2623,15 +3746,25 @@ end $$;
 -- needs that promise at least once. Older apps leave it out (new parameters always get a default).
 -- v11: p_slots splits a whole-PC share into 1 to 4 equal places ("People at the same time", see offers.slots); only for
 -- minipc 'pc' shares. Left out (older apps), the share keeps the places it has (a new share: not split, like before).
+-- v16: a GPU 'pc' share can name an extra card in p_cap.gpu_unit and p_cap.gpu_name alongside slots.
+-- p_share_mode: paid (normal public prices), free (public), friend (private and free).
+-- Resolve a username only when explicitly selected. A refresh uses the stored account, never a recycled name.
+-- p_host_controls: omitted by older clients, which must not clear a PC's saved admission rules.
+-- p_resume: the stop seen by this host before it turns this share back on.
 drop function if exists public.upsert_offer(uuid, text, boolean, jsonb, jsonb, boolean);
 drop function if exists public.upsert_offer(uuid, text, boolean, jsonb, jsonb, boolean, text);
 drop function if exists public.upsert_offer(uuid, text, boolean, jsonb, jsonb, boolean, text, jsonb, boolean);
 drop function if exists public.upsert_offer(uuid, text, boolean, jsonb, jsonb, boolean, text, jsonb, boolean, text);
 drop function if exists public.upsert_offer(uuid, text, boolean, jsonb, jsonb, boolean, boolean, text);
 drop function if exists public.upsert_offer(uuid, text, boolean, jsonb, jsonb, boolean, boolean, text, text);
+drop function if exists public.upsert_offer(uuid, text, boolean, jsonb, jsonb, boolean, boolean, text, text, int);
+drop function if exists public.upsert_offer(uuid, text, boolean, jsonb, jsonb, boolean, boolean, text, text, int, text, text);
+drop function if exists public.upsert_offer(uuid, text, boolean, jsonb, jsonb, boolean, boolean, text, text, int, text, text, jsonb);
 create or replace function public.upsert_offer(p_device uuid, p_kind text, p_active boolean, p_cap jsonb, p_prices jsonb, p_internet boolean,
                                                p_accept_cash_hours boolean default false, p_share_as text default 'pc',
-                                               p_agreed_host text default null, p_slots int default null)
+                                               p_agreed_host text default null, p_slots int default null,
+                                               p_share_mode text default null, p_friend_name text default null,
+                                               p_host_controls jsonb default null, p_resume uuid default null)
 returns jsonb
 language plpgsql volatile security definer set search_path = public, pg_temp as $$
 declare
@@ -2639,8 +3772,19 @@ declare
   o offers;
   share text := coalesce(p_share_as, 'pc');
   places int;
+  v_unit text := coalesce(p_cap ->> 'gpu_unit', '');
+  v_name text;
+  v_cap jsonb;
+  v_info jsonb;
+  v_mode text := coalesce(p_share_mode, case when p_friend_name is not null then 'friend' end);
+  v_friend uuid;
+  v_prices jsonb;
+  v_limited jsonb;
+  v_max bigint;
+  v_window jsonb;
+  v_approval boolean;
 begin
-  perform 1 from devices where id = p_device and owner = uid;
+  select info into v_info from devices where id = p_device and owner = uid for no key update;
   if not found then
     raise exception 'unknown device';
   end if;
@@ -2649,6 +3793,14 @@ begin
   end if;
   if not _share_as_ok(p_kind, share) then
     raise exception 'bad share type';
+  end if;
+  if v_mode not in ('paid', 'free', 'friend') or (v_mode = 'friend' and share <> 'pc')
+     or (p_friend_name is not null and v_mode <> 'friend') then
+    raise exception 'Choose public, free or friend sharing.';
+  end if;
+  if (p_cap ? 'gpu_unit' and jsonb_typeof(p_cap -> 'gpu_unit') <> 'string')
+     or (v_unit <> '' and (p_kind <> 'gpu' or share <> 'pc' or v_unit !~ '^a[0-9a-f]{16}$')) then
+    raise exception 'bad GPU unit';
   end if;
   if p_kind = 'minipc' and share = 'pc' then
     places := p_slots;
@@ -2664,19 +3816,110 @@ begin
     end if;
     perform _require_host_rules(uid);
   end if;
-  insert into offers (device_id, kind, share_as, active, cap, used, prices, internet, accept_cash_hours, slots, updated_at)
-  values (p_device, p_kind, share, coalesce(p_active, true), _clean_spec(p_kind, p_cap, true), _zero_spec(p_kind),
-          -- (v10: a price above the limit can't stop a share being turned off: it is lowered instead)
-          _clean_prices(p_kind, case when coalesce(p_active, true) then p_prices else _lower_to_caps(p_prices) end),
-          coalesce(p_internet, true), coalesce(p_accept_cash_hours, false), places, now())
-  on conflict (device_id, kind, share_as) do update
+  v_cap := _clean_spec(p_kind, p_cap, true);
+  if v_unit <> '' then
+    if (v_cap ->> 'slots')::int > 1 then
+      raise exception 'Only one slot per extra graphics card.';
+    end if;
+    if jsonb_typeof(p_cap -> 'gpu_name') not in ('string', 'null') then
+      raise exception 'bad GPU name';
+    end if;
+    v_name := left(nullif(trim(p_cap ->> 'gpu_name'), ''), 80);
+  end if;
+  select * into o from offers where device_id = p_device and kind = p_kind and share_as = share and gpu_unit = v_unit for no key update;
+  if coalesce(p_active, true) and o.mod_stop is not null and p_resume is distinct from o.mod_stop then
+    raise exception 'A moderator stopped this share. Turn it on again in the latest app to restart it.';
+  end if;
+  v_window := o.daily_window;
+  v_approval := coalesce(o.require_approval, false);
+  if p_host_controls is not null then
+    if p_kind <> 'minipc' or share <> 'pc' or jsonb_typeof(p_host_controls -> 'require_approval') is distinct from 'boolean'
+       or not (p_host_controls ? 'daily_window') then
+      raise exception 'Choose the hours and approval setting for a whole PC.';
+    end if;
+    v_approval := (p_host_controls ->> 'require_approval')::boolean;
+    v_window := nullif(p_host_controls -> 'daily_window', 'null'::jsonb);
+    if v_window is not null then
+      if coalesce(v_window ->> 'start', '') !~ '^([01][0-9]|2[0-3]):[0-5][0-9]$'
+         or coalesce(v_window ->> 'end', '') !~ '^([01][0-9]|2[0-3]):[0-5][0-9]$'
+         or v_window ->> 'start' = v_window ->> 'end' then
+        raise exception 'Pick different start and end times for new rentals.';
+      end if;
+      if (v_window ->> 'zone' is distinct from o.daily_window ->> 'zone' or o.daily_window is null)
+         and not exists (select 1 from pg_catalog.pg_timezone_names where name = v_window ->> 'zone') then
+        raise exception 'This PC needs a valid time zone for sharing hours.';
+      end if;
+      v_window := jsonb_build_object('start', v_window ->> 'start', 'end', v_window ->> 'end', 'zone', v_window ->> 'zone');
+    end if;
+  end if;
+  if o.friend_only and v_mode is null then
+    -- Older apps can stop a private share, but must never republish it as public.
+    if coalesce(p_active, true) then raise exception 'Update FastCompute to change this private share.'; end if;
+    v_mode := 'friend';
+  end if;
+  if v_mode = 'friend' then
+    if p_friend_name is not null then
+      perform _require_active_app();
+      perform _require_terms(uid);
+      if trim(p_friend_name) !~ '^[A-Za-z0-9_]{3,20}$' then
+        raise exception 'Enter a FastCompute username (3 to 20 letters, numbers or _).';
+      end if;
+      select id into v_friend from profiles where lower(public_name) = lower(trim(p_friend_name)) and banned_at is null;
+    elsif v_unit <> '' and coalesce(p_active, true) then
+      -- Extra cards follow the primary card, including when the friend's username has changed.
+      select friend_id into v_friend from offers
+       where device_id = p_device and kind = 'gpu' and share_as = 'pc' and gpu_unit = '' and friend_only;
+    else
+      v_friend := o.friend_id;
+    end if;
+    if (coalesce(p_active, true) or p_friend_name is not null)
+       and (v_friend is null or v_friend = uid or _linked(uid, v_friend)) then
+      raise exception 'Choose another FastCompute username. This account is not available for sharing.';
+    end if;
+  end if;
+  if (coalesce(p_active, true) or p_friend_name is not null)
+     and (v_friend is distinct from o.friend_id or coalesce(v_mode = 'friend', false) <> o.friend_only)
+     and (o.active or exists (
+       select 1 from rentals x where (x.host_offer = o.id or x.standby_offer = o.id)
+         and x.state in ('requested', 'starting', 'active', 'failover'))) then
+    raise exception 'Stop sharing and finish existing rentals before changing friends.';
+  end if;
+  if v_mode in ('free', 'friend') then
+    v_prices := _clean_prices(p_kind, '{"cpu_core_h":0,"ram_gb_h":0,"disk_gb_day":0,"net_gb":0,"gb":0,"gpu_min":0}'::jsonb);
+  else
+    v_prices := _clean_prices(p_kind, case when coalesce(p_active, true) then p_prices else _lower_to_caps(p_prices) end);
+    v_limited := _offer_prices(v_prices, uid, v_info,
+                              case when v_unit <> '' then coalesce(v_name, o.gpu_name) else v_info ->> 'gpu_name' end);
+    if v_limited <> v_prices and coalesce(p_active, true) and _ver(_client_version()) >= _ver('0.0.3.0') then
+      if p_kind = 'gpu' then
+        raise exception 'That price is too high. The most is % credits per GPU-hour.',
+          case when (v_limited ->> 'gpu_min')::bigint = 500000000 / 60 then 500 else 250 end using hint = 'price_too_high';
+      end if;
+      v_max := case when v_limited -> 'cpu_core_h' <> v_prices -> 'cpu_core_h' then (v_limited ->> 'cpu_core_h')::bigint
+                    else (v_limited ->> 'ram_gb_h')::bigint end;
+      raise exception 'That price is too high. The most is %.', _credits_text(v_max) using hint = 'price_too_high';
+    end if;
+    v_prices := v_limited;
+  end if;
+  insert into offers (device_id, kind, share_as, gpu_unit, gpu_name, active, cap, used, prices, internet, accept_cash_hours, slots, updated_at,
+                      friend_only, friend_id, daily_window, require_approval)
+  values (p_device, p_kind, share, v_unit, v_name, coalesce(p_active, true), v_cap, _zero_spec(p_kind), v_prices,
+          coalesce(p_internet, true), coalesce(p_accept_cash_hours, false) and not _free_offer(p_kind, v_prices), places, now(),
+          coalesce(v_mode = 'friend', false), v_friend, v_window, v_approval)
+  on conflict (device_id, kind, share_as, gpu_unit) do update
     set active = excluded.active, cap = excluded.cap, prices = excluded.prices,
+        mod_stop = case when not excluded.active then offers.mod_stop end,
+        gpu_name = coalesce(excluded.gpu_name, offers.gpu_name),
+        friend_only = excluded.friend_only, friend_id = excluded.friend_id,
+        daily_window = excluded.daily_window, require_approval = excluded.require_approval,
         internet = excluded.internet, accept_cash_hours = excluded.accept_cash_hours,
         slots = coalesce(excluded.slots, offers.slots), updated_at = now()
   returning * into o;
   return jsonb_build_object('id', o.id, 'kind', o.kind, 'share_as', o.share_as, 'active', o.active, 'cap', o.cap, 'used', o.used,
                             'prices', o.prices, 'internet', o.internet, 'accept_cash_hours', o.accept_cash_hours,
-                            'slots', o.slots);
+                            'slots', o.slots) || _host_gpu_json(o)
+         || case when o.friend_only then jsonb_build_object('friend_only', true, 'friend_name', _public_name(o.friend_id))
+                 else '{}'::jsonb end;
 end $$;
 
 -- Online offers that can fit the request, most trusted hosts first, then cheapest. Never shows your own devices.
@@ -2691,6 +3934,8 @@ end $$;
 -- 26.04 / 26.10; desktop_ready/state/pct above stay Ubuntu 24.04). Only the ones that PC said something valid about.
 -- v15: servers: the Ubuntu Servers (no desktop) on that PC, { "ubuntu": { state, pct }, "ubuntu2604": ...,
 -- "ubuntu2610": ... } (see _servers). Empty for older hosts: they can't make a Server.
+-- v17: card: the graphics card offer of a public PC ({ offer, prices, name }), for renting the PC with the card in it
+-- (create_rental's in_pc). Missing: it has none for everyone.
 drop function if exists public.list_offers(text, jsonb, int);
 create or replace function public.list_offers(p_kind text, p_need jsonb, p_limit int, p_share_as text default 'pc') returns jsonb
 language plpgsql stable security definer set search_path = public, pg_temp as $$
@@ -2710,7 +3955,8 @@ begin
             when 'storage' then '{"gb": 1}'::jsonb
             else '{}'::jsonb end), false);
   return coalesce((
-    select jsonb_agg(x order by (x ->> 'trust')::int desc, (x ->> 'est_per_hour')::numeric, x ->> 'host')
+    select jsonb_agg(x order by (x ->> 'friend_only')::boolean desc, (x ->> 'trust')::int desc,
+                       (x ->> 'est_per_hour')::numeric, x ->> 'host')
     from (
       select jsonb_build_object(
         'offer_id', o.id, 'kind', o.kind, 'share_as', o.share_as, 'host', d.alias, 'online', true,
@@ -2728,9 +3974,9 @@ begin
         'slots_free', case when o.slots is not null then greatest(0, o.slots - _slots_used(o.id)) end,
         'slot_cap', _slot_cap(o.cap, o.slots),
         'prices', o.prices,
-        'accept_cash_hours', o.accept_cash_hours,
+        'free', _free_offer(o.kind, o.prices), 'friend_only', o.friend_only,
+        'accept_cash_hours', o.accept_cash_hours and not _free_offer(o.kind, o.prices),
         'internet', o.internet,
-        'gpu_name', d.info ->> 'gpu_name',
         'cpu_model', left(d.info ->> 'cpu', 80),
         'desktop_ready', coalesce(d.info ->> 'ubuntu_ready', '') = 'true',
         'desktop_state', case when d.info ->> 'ubuntu_state' in ('idle', 'building', 'ready', 'error', 'unsupported')
@@ -2743,39 +3989,55 @@ begin
         'est_per_hour', _est_price(o.kind, o.prices, need),
         'reliability', _reliability(d.id),
         'trust', _host_trust(d.owner, o.kind),
-        'trust_all', (select trust_renter + trust_minipc + trust_gpu + trust_storage from profiles where id = d.owner)) as x
+        'trust_all', (select trust_renter + trust_minipc + trust_gpu + trust_storage from profiles where id = d.owner))
+        || _renter_gpu_json(o, d.info, o.kind = 'gpu')
+        || case when o.require_approval then jsonb_build_object('require_approval', true) else '{}'::jsonb end
+        || case when o.kind = 'gpu' then jsonb_build_object(
+             'gpu_replaceable', _gpu_card(_renter_gpu_json(o, d.info, true)) is not null) else '{}'::jsonb end
+        || case when o.kind = 'minipc' and share = 'pc' and not o.friend_only then coalesce((
+             select jsonb_build_object('card', jsonb_build_object('offer', g.id, 'prices', g.prices,
+                                                                  'name', _renter_gpu_json(g, d.info, true) ->> 'gpu_name'))
+               from offers g where g.device_id = o.device_id and g.kind = 'gpu' and g.share_as = 'pc' and g.gpu_unit = ''
+                and g.active and not g.friend_only and not g.require_approval), '{}'::jsonb) else '{}'::jsonb end as x
       from offers o join devices d on d.id = o.device_id
       where o.kind = p_kind and o.share_as = share and o.active and d.owner <> uid
+        and _offer_available(o, d.info, uid)
+        and _gpu_unit_ok(d.info, o.gpu_unit)
         and not _linked(d.owner, uid)  -- v14: nor of accounts that used the same PC or phone
         and _app_active(d.info ->> 'app')  -- v15: nor of PCs whose app is too old to share (see hub_meta.active_min_app)
         and d.last_seen > now() - interval '90 seconds'
         and _fits(o.cap, o.used, need)
         and (o.slots is null or (_slots_used(o.id) < o.slots and _fits(_slot_cap(o.cap, o.slots), '{}'::jsonb, need)))
         and (o.kind <> 'minipc' or _host_max_cores(d.info) is null or coalesce((need ->> 'cores')::int, 1) <= _host_max_cores(d.info))
-      order by _host_trust(d.owner, o.kind) desc, _est_price(o.kind, o.prices, need), d.alias
+      order by o.friend_only desc, _host_trust(d.owner, o.kind) desc, _est_price(o.kind, o.prices, need), d.alias
       limit least(greatest(coalesce(p_limit, 10), 1), 50)
     ) s), '[]'::jsonb);
 end $$;
 
--- Rents from an offer, paid in credits or Cash hours (Cash hours wait up to 10 minutes for the host to say yes).
--- p_backup reserves a standby host too (whole mini-PCs paid with credits only; +25% of the usage cost).
+-- Bonus hours and approval-only whole PCs wait up to 10 minutes for the host to say yes.
+-- p_backup reserves a standby host too (whole mini-PCs paid with credits only; +15% of the usage cost, _backup_extra).
 -- p_purpose 'ram' makes an "Add to My Computer" RAM part: the memory plus 1 free CPU core and the smallest disk.
 -- p_agreed_rules: the rules version the renter agreed to just before ("I will not run anything illegal, AI deepfakes or
 -- crypto-mining..."), needed for every mini-PC (whole PCs and RAM/CPU parts) and every storage rental.
--- v10: storage is paid with credits once, right here: GB x the host's price per GB (the host gets its share at once,
--- like report_usage pays for the other kinds).
+-- v15: storage is prepaid for 30 days, then renewed at the same price. Pre-v15 purchases do not renew.
 -- v15: whole PCs (apps from V0.0.2.1) also say p_edition ('desktop' | 'server': Ubuntu with or without a desktop; null
 -- for Terminal and Alpine) and p_use_reason (why: 'ai' | 'gaming' | 'render' | 'general'; null = skipped). A Server
 -- only starts on a host that says it can make Ubuntu Server (_servers): older hosts would start the desktop.
+-- v16: only a whole PC can start a computer budget. GPUs join by its rental ID, not a client-generated label.
 drop function if exists public.create_rental(uuid, uuid, jsonb, boolean);
 drop function if exists public.create_rental(uuid, uuid, jsonb, boolean, text);
 drop function if exists public.create_rental(uuid, uuid, jsonb, boolean, text, text);
 drop function if exists public.create_rental(uuid, uuid, jsonb, boolean, text, text, text);
 drop function if exists public.create_rental(uuid, uuid, jsonb, boolean, text, text, text, text, text);
+drop function if exists public.create_rental(uuid, uuid, jsonb, boolean, text, text, text, text, text, jsonb);
+drop function if exists public.create_rental(uuid, uuid, jsonb, boolean, text, text, text, text, text, bigint, uuid);
+drop function if exists public.create_rental(uuid, uuid, jsonb, boolean, text, text, text, text, text, bigint, uuid, jsonb);
 create or replace function public.create_rental(p_offer uuid, p_renter_device uuid, p_spec jsonb, p_backup boolean,
                                                 p_pay_with text default 'platform', p_purpose text default null,
                                                 p_agreed_rules text default null, p_edition text default null,
-                                                p_use_reason text default null, p_expected_prices jsonb default null)
+                                                p_use_reason text default null, p_computer_limit_micro bigint default null,
+                                                p_budget_pc uuid default null, p_expected_prices jsonb default null,
+                                                p_stop_with_pc uuid default null)
 returns jsonb
 language plpgsql volatile security definer set search_path = public, pg_temp as $$
 declare
@@ -2788,13 +4050,18 @@ declare
   pay text := coalesce(p_pay_with, 'platform');
   purpose text;
   waiting boolean;
+  is_free boolean;
   once bigint := 0;
   v_wait timestamptz;  -- v15: no new mini-PC before this (2 never_ready endings)
   v_mins int;
   v_kind text;         -- v15 (review 3): the offer's kind, for the 24-hour limits
   v_when text;
+  v_many boolean := false;  -- v17: too much GPU time not confirmed in all
   v_edition text := nullif(trim(coalesce(p_edition, '')), '');   -- v15
   v_reason text := nullif(trim(coalesce(p_use_reason, '')), ''); -- v15
+  card jsonb;
+  v_card_pc uuid;      -- v17: the renter's PC this graphics card goes into
+  v_in_pc boolean := coalesce(p_spec -> 'in_pc' = 'true'::jsonb, false);
 begin
   perform 1 from devices where id = p_renter_device and owner = uid;
   if not found then
@@ -2813,23 +4080,18 @@ begin
   perform _require_active_app();  -- v15: apps older than hub_meta.active_min_app can't rent (they can still update)
   -- v15: one rental at a time per account from here, so parallel calls can't all slip under the limits below
   perform pg_advisory_xact_lock(hashtext('fastcompute-rent:' || uid::text));
-  v_kind := coalesce((select kind from offers where id = p_offer), '');
+  select kind into v_kind from offers where id = p_offer and (not friend_only or friend_id = uid);
+  if not found then raise exception 'that offer is not available any more'; end if;
   -- v15: at most 3 rentals still starting (waiting for the host's yes, or a mini-PC not ready yet) and at most 8 at the
-  -- same time per account, so nobody can hold many places without paying. Storage is paid in full when it starts, so
-  -- it neither counts nor is held back (a computer's two storage copies come after its PC and graphics cards).
+  -- same time per account, so nobody can hold many places without paying. Only prepaid storage is exempt from the 8
+  -- (a computer's two storage copies come after its PC and graphics cards).
   -- Graphics cards neither count in the 3 nor are held back by it: a computer's cards come after its PC (rent-many
   -- s186: a PC with 4 cards stopped at the 3rd card), and a card costs nothing until it runs a job anyway. They do
   -- count in the 8.
-  if v_kind <> 'storage' then
-    if v_kind <> 'gpu' and (select count(*) from rentals x where x.renter = uid and x.kind <> 'gpu'
-          and (x.state = 'requested'
-               or (x.kind = 'minipc' and x.ready_at is null and x.state in ('starting', 'active', 'failover')))) >= 3 then
-      raise exception 'You have 3 rentals that are still starting. Wait until one is ready, then try again.';
-    end if;
-    if (select count(*) from rentals x where x.renter = uid and x.kind <> 'storage'
-          and x.state in ('requested', 'starting', 'active', 'failover')) >= 8 then
-      raise exception 'You can have at most 8 rentals at the same time. Stop one first.';
-    end if;
+  if v_kind = 'minipc' and (select count(*) from rentals x where x.renter = uid and x.kind <> 'gpu'
+        and (x.state = 'requested'
+             or (x.kind = 'minipc' and x.ready_at is null and x.state in ('starting', 'active', 'failover')))) >= 3 then
+    raise exception 'You have 3 rentals that are still starting. Wait until one is ready, then try again.';
   end if;
   -- v15 (review): a mini-PC that never gets ready is free (it ends after 45 minutes, never_ready), so after 2 of them in
   -- 24 hours no new mini-PC (whole PC or RAM/CPU part) for this account until 24 hours after the older one. Review 3:
@@ -2839,7 +4101,8 @@ begin
   -- does not count against the renter.
   -- Graphics cards: after 2 rentals in 24 hours whose GPU time the renter's app did not confirm (gpu_not_confirmed, or
   -- stopped by the renter with the host's time more than 3 minutes ahead), no new graphics card until 24 hours after
-  -- the older one.
+  -- the older one. v17: a card in a rented PC is rented again when the renter's app or internet comes back, so those have
+  -- their own limit: 6 in 24 hours. They don't count for the other cards.
   if v_kind = 'minipc' then
     select x.ended_at + interval '24 hours' into v_wait from rentals x
      where x.renter = uid and x.kind = 'minipc' and x.ready_at is null and x.ended_at > now() - interval '24 hours'
@@ -2847,35 +4110,98 @@ begin
      order by x.ended_at desc offset 1 limit 1;
   elsif v_kind = 'gpu' then
     select x.ended_at + interval '24 hours' into v_wait from rentals x
-     where x.renter = uid and x.kind = 'gpu' and x.ended_at > now() - interval '24 hours'
+     where x.renter = uid and x.kind = 'gpu' and x.ended_at > now() - interval '24 hours' and (x.card_pc is not null) = v_in_pc
        and (x.end_reason = 'gpu_not_confirmed'
-            or (x.end_reason = 'renter_stopped' and x.gpu_host_s - (coalesce(x.gpu_renter_s, 0) * 1.05 + 2) > 180))
-     order by x.ended_at desc offset 1 limit 1;
+            or (x.end_reason in ('renter_stopped', 'stop_timer') and x.gpu_host_s - (coalesce(x.gpu_renter_s, 0) * 1.05 + 2) > 180))
+     order by x.ended_at desc offset case when v_in_pc then 5 else 1 end limit 1;
+    v_many := v_in_pc and v_wait is not null;
+    if v_wait is null and not v_in_pc then
+      -- v17: many short ones count too, also the ones still running, whatever ended them and for all accounts of this
+      -- person: more than 6 minutes in all from at least 3 rentals (a PC that crashes once or twice never gets there).
+      select max(y.at) + interval '24 hours' into v_wait from (
+        select z.at, sum(z.gap) over (order by z.at desc, z.id) as total, row_number() over (order by z.at desc, z.id) as n
+          from (select x.id, x.renter, coalesce(x.ended_at, now()) as at,
+                       x.gpu_host_s - (coalesce(x.gpu_renter_s, 0) * 1.05 + 2) as gap
+                  from rentals x
+                 where x.kind = 'gpu' and x.card_pc is null and (x.ended_at is null or x.ended_at > now() - interval '24 hours')) z
+         where z.gap > 0 and (z.renter = uid or _linked(z.renter, uid))) y
+       where y.total > 360 and y.n >= 3;
+      v_many := v_wait is not null;
+    end if;
   end if;
   if v_wait is not null then
     v_mins := greatest(ceil(extract(epoch from v_wait - now()) / 60), 1)::int;
     v_when := case when v_mins >= 90 then 'about ' || round(v_mins / 60.0) || ' hours'
                    when v_mins >= 60 then 'about 1 hour'
                    when v_mins = 1 then '1 minute' else v_mins || ' minutes' end;
-    if v_kind = 'gpu' then
+    if v_many then
+      raise exception 'Your app did not say how long your last graphics cards worked. You can rent a new one in %.', v_when;
+    elsif v_kind = 'gpu' then
       raise exception 'Your app did not say how long your last 2 graphics cards worked. You can rent a new one in %.', v_when;
     end if;
     raise exception 'Your last 2 computers never started. You can rent a new one in %.', v_when;
   end if;
+  if p_budget_pc is not null then
+    perform 1 from rentals x where x.id = p_budget_pc and x.renter = uid and x.renter_device = p_renter_device
+      and x.purpose = 'minipc' and x.pay_with = 'platform' and x.computer_left_micro > 0
+      and (x.stop_at is null or x.stop_at > now())
+      and x.state in ('starting', 'active', 'failover') for no key update;
+    if not found or pay <> 'platform' or v_kind <> 'gpu' or (p_stop_with_pc is not null and p_stop_with_pc <> p_budget_pc) then
+      raise exception 'A graphics card needs your running computer with a spending limit on this device.';
+    end if;
+  elsif p_stop_with_pc is not null then
+    perform 1 from rentals x where x.id = p_stop_with_pc and x.renter = uid and x.renter_device = p_renter_device
+      and x.purpose = 'minipc' and x.state in ('starting', 'active', 'failover')
+      and (x.stop_at is null or x.stop_at > now())
+      and (v_kind = 'storage' or (v_kind = 'gpu' and x.pay_with = pay and x.computer_limit_micro is null)) for no key update;
+    if not found then
+      raise exception 'This part needs your running computer on this device.';
+    end if;
+  end if;
+  if v_kind = 'storage' then
+    -- This payment can use up the Wallet limit, and that ends the renter's other rentals too (_limit_people).
+    perform _lock_people(_limit_people(uid) || array[uid, (select _device_owner(x.device_id) from offers x where x.id = p_offer)]);
+  else
+    perform _lock_people(array[uid]);
+  end if;
   perform _release_holds(uid);  -- v14: credits on hold that are due count before paying
-  select * into me from profiles where id = uid;
-
-  select * into o from offers where id = p_offer for update;
+  select * into o from offers where id = p_offer for no key update;
   if not found or not o.active then
     raise exception 'that offer is not available any more';
   end if;
+  select * into d from devices where id = o.device_id;
+  if not _offer_available(o, d.info, uid) then
+    raise exception 'that offer is not available any more';
+  end if;
+  -- A free offer can switch from private to public without changing its price.
+  if p_spec -> 'expected_friend_only' = 'true'::jsonb and not o.friend_only then
+    raise exception 'This offer is no longer private. Review the offer before renting.';
+  end if;
+  if o.kind = 'minipc' and p_spec ? 'expected_approval'
+     and p_spec -> 'expected_approval' is distinct from to_jsonb(o.require_approval) then
+    raise exception 'Host approval changed. Review this PC on the Rent page before renting.';
+  end if;
+  -- v17: the card in a rented PC keeps its first price for as long as that PC runs, like the PC itself
+  if v_in_pc and o.kind = 'gpu' then
+    o.prices := coalesce((select x.prices from rentals x where x.card_pc = coalesce(p_budget_pc, p_stop_with_pc) and x.renter = uid
+                             and x.host_offer = o.id order by x.created_at desc limit 1), o.prices);
+  end if;
+  is_free := _free_offer(o.kind, o.prices);
+  if (o.kind <> 'storage' or is_free) and (select count(*) from rentals x where x.renter = uid
+        and (x.kind <> 'storage' or _free_offer(x.kind, x.prices))
+        and x.state in ('requested', 'starting', 'active', 'failover')) >= 8 then
+    raise exception 'You can have at most 8 rentals at the same time. Stop one first.';
+  end if;
+  select * into me from profiles where id = uid;
+  if pay = 'platform' and not is_free and me.wallet_left_micro = 0 then
+    raise exception 'Wallet limit reached. Start a new limit or turn it off in Wallet.';
+  end if;
   if p_expected_prices is not null and o.prices is distinct from p_expected_prices then
-    raise exception 'The price changed. Review this offer again.';
+    raise exception 'The price changed. Review the offer again before renting.';
   end if;
   if o.kind in ('minipc', 'storage') and length(trim(coalesce(p_agreed_rules, ''))) = 0 then
     raise exception 'please agree to the FastCompute rules first';
   end if;
-  select * into d from devices where id = o.device_id;
   if d.owner = uid then
     raise exception 'you cannot rent from yourself';
   end if;
@@ -2890,18 +4216,34 @@ begin
   if d.last_seen is null or d.last_seen < now() - interval '90 seconds' then
     raise exception 'that host is offline';
   end if;
-  if not _app_active(d.info ->> 'app') then  -- v15: nor from a host whose app is too old to share (see hub_meta)
+  if not _app_active(d.info ->> 'app') or not _gpu_unit_ok(d.info, o.gpu_unit) then
     raise exception 'that offer is not available any more';
+  end if;
+  if o.kind = 'gpu' and p_spec ? 'expected_gpu_name'
+     and p_spec ->> 'expected_gpu_name' is distinct from _renter_gpu_json(o, d.info, true) ->> 'gpu_name' then
+    raise exception 'The graphics card changed. Review the offer again before renting.';
   end if;
   if o.kind = 'storage' and pay <> 'platform' then
     raise exception 'Storage is paid with credits only.';
   end if;
-  if pay = 'cash_hours' and not o.accept_cash_hours then
+  -- v17: the card goes inside the renter's PC on this host (checked above: their own, running, on this device)
+  if o.kind = 'gpu' and p_spec -> 'in_pc' = 'true'::jsonb then
+    select x.id into v_card_pc from rentals x
+     where x.id = coalesce(p_budget_pc, p_stop_with_pc) and x.host_device = d.id and x.edition = 'desktop'
+       and x.pay_with = 'platform' and pay = 'platform' and not x.friend_only and not x.backup and x.standby_device is null
+       and x.quit_at is null and o.share_as = 'pc' and o.gpu_unit = '' and not o.friend_only and not o.require_approval
+       and not exists (select 1 from rentals g where g.card_pc = x.id and g.state in ('starting', 'active', 'failover'));
+    if v_card_pc is null then
+      raise exception 'This PC can''t give you its graphics card right now.';
+    end if;
+  end if;
+  if pay = 'cash_hours' and (is_free or not o.accept_cash_hours) then
     raise exception 'this host does not take Bonus hours';
   end if;
-  -- v15: a Bonus-hours request holds a place for up to 10 minutes: one waiting request per host, and at most 3 to the
+  -- A request holds a place for up to 10 minutes: one waiting request per host, and at most 3 to the
   -- same host in 24 hours that it did not say yes to
-  if pay = 'cash_hours' then
+  waiting := pay = 'cash_hours' or o.require_approval;
+  if waiting then
     if exists (select 1 from rentals x where x.renter = uid and x.host_device = d.id and x.state = 'requested') then
       raise exception 'You already asked this host. Wait for their answer.';
     end if;
@@ -2910,13 +4252,17 @@ begin
       raise exception 'You asked this host 3 times today. Try another host, or try again tomorrow.';
     end if;
   end if;
-  if pay = 'platform' and coalesce(me.credits_micro, 0) < 1000000 then
-    raise exception 'not enough credits (you need at least 1)';
+  if pay = 'platform' and not is_free and coalesce(me.credits_micro, 0) < 1000000 then
+    raise exception 'You need at least 1 credit to rent this. To get more, share your PC or watch ads in the phone app.';
   elsif pay = 'cash_hours' and coalesce(me.cash_hours_milli, 0) < 250 then
     raise exception 'not enough Bonus hours (you need at least 15 minutes)';
   end if;
 
   purpose := coalesce(p_purpose, case when o.share_as in ('ram', 'cpu') then o.share_as else o.kind end);
+  if p_computer_limit_micro is not null and (pay <> 'platform' or purpose <> 'minipc'
+     or p_computer_limit_micro not between 1000000 and 1000000000000 or p_computer_limit_micro % 1000000 <> 0) then
+    raise exception 'A computer limit needs a whole PC paid in credits and 1 to 1,000,000 whole credits.';
+  end if;
   -- Whole-PC shares rent whole mini-PCs; RAM and CPU shares rent only that part (a RAM part's one core is free).
   if not ((o.kind = 'minipc' and purpose = case when o.share_as = 'pc' then 'minipc' else o.share_as end)
           or (o.kind <> 'minipc' and purpose = o.kind)) then
@@ -2958,34 +4304,46 @@ begin
   end if;
   if o.kind = 'storage' then
     once := _storage_once(o.prices, spec);
+    if me.wallet_left_micro < once then
+      raise exception 'Not enough Wallet limit left. This storage copy costs % for 30 days.', _credits_text(once);
+    end if;
     if coalesce(me.credits_micro, 0) < once then
       raise exception 'not enough credits (storing % GB costs %)', spec ->> 'gb', _credits_text(once);
     end if;
   end if;
 
-  waiting := pay = 'cash_hours';
   update offers set used = _spec_add(used, spec, 1) where id = o.id;
-  insert into rentals (kind, renter, renter_device, host_device, host_offer, spec, prices, backup, state,
-                       pay_with, purpose, started_at, request_expires_at, agreed_rules, edition, use_reason, renter_app)
-  values (o.kind, uid, p_renter_device, d.id, o.id, spec, o.prices,
-          coalesce(p_backup, false) and purpose = 'minipc' and not waiting,
+  insert into rentals (kind, renter, renter_device, host_device, host_offer, spec, prices, agreed_prices, friend_only, backup, state,
+                       pay_with, purpose, started_at, request_expires_at, agreed_rules, edition, use_reason, renter_app,
+                       computer_limit_micro, computer_left_micro, budget_pc, stop_with_pc, timer_available, backup_extra, card_pc)
+  values (o.kind, uid, p_renter_device, d.id, o.id, spec, o.prices, o.prices, o.friend_only,
+          -- A backup preference, not a reservation. A waiting PC only gets a standby after approval. A free PC has none.
+          coalesce(p_backup, false) and purpose = 'minipc' and pay = 'platform' and not o.friend_only and not is_free,
           case when waiting then 'requested' else 'starting' end,
           pay, purpose,
           case when waiting then null else now() end,
           case when waiting then now() + interval '10 minutes' end,
           nullif(left(trim(coalesce(p_agreed_rules, '')), 20), ''),
-          v_edition, v_reason, _client_version())  -- v15 (review 3): renter_app decides the GPU rule
+          v_edition, v_reason, _client_version(), p_computer_limit_micro, p_computer_limit_micro, p_budget_pc,
+          coalesce(p_budget_pc, p_stop_with_pc), purpose = 'minipc' and _ver(_client_version()) >= _ver('0.0.3.0'), _backup_extra(),
+          v_card_pc)
   returning * into r;
+  -- Older apps never opt in. A client cannot supply its own target, rank or price ceiling.
+  if o.kind = 'gpu' and o.share_as = 'pc' and not waiting and v_card_pc is null and p_spec -> 'auto_replace' = 'true'::jsonb then
+    card := _gpu_card(_renter_gpu_json(o, d.info, true));
+    if card is not null then
+      update rentals set gpu_root = r.id, gpu_match = jsonb_build_object(
+        'target', card, 'max', o.prices -> 'gpu_min', 'name', card ->> 'name', 'rank', 5)
+       where id = r.id;
+    end if;
+  end if;
   if r.agreed_rules is not null then
     insert into consents (user_id, kind, version, rental_id) values (uid, 'rules', r.agreed_rules, r.id);
   end if;
-  if once > 0 then
-    update profiles set credits_micro = credits_micro - once, spent_micro = spent_micro + once
-     where id = uid and credits_micro >= once;
-    if not found then
-      raise exception 'not enough credits (storing % GB costs %)', spec ->> 'gb', _credits_text(once);
+  if o.kind = 'storage' then
+    if once > 0 and _debit_rent(uid, r.id, once) then
+      perform _stop_at_limit(uid, null);
     end if;
-    insert into ledger (user_id, delta_micro, reason, rental_id) values (uid, -once, 'rent', r.id);
     -- v15: this pays for 30 days. The host gets its part day by day while it keeps the copy (_storage_days); days it
     -- does not keep it go back to the renter (_storage_settle).
     update rentals set charged_micro = once, storage_period_at = now(), storage_period_micro = once,
@@ -2993,9 +4351,10 @@ begin
      where id = r.id;
   end if;
   if waiting then
-    perform _notify(d.owner, 'rental_request', jsonb_build_object('rental_id', r.id, 'kind', r.kind));
-  else
-    perform _notify(d.owner, 'rental_new', jsonb_build_object('rental_id', r.id, 'role', 'main'));
+    perform _notify(d.owner, 'rental_request', jsonb_build_object('rental_id', r.id, 'kind', r.kind, 'pay_with', pay));
+  elsif v_card_pc is null then  -- (a card in a rented PC: the host heard of that PC already)
+    perform _notify(d.owner, 'rental_new', jsonb_build_object('rental_id', r.id, 'role', 'main', 'pay_with', r.pay_with,
+                                                              'free', _free_offer(r.kind, r.prices)));
     if r.backup then
       perform _pick_standby(r.id);
     end if;
@@ -3004,15 +4363,18 @@ begin
   return _renting_json(r);
 end $$;
 
--- Buy all the reviewed storage copies in one transaction, including when several cart rows use the same host.
+-- Buy the exact storage copies the renter saw, in one transaction. A changed price, full host or
+-- insufficient funds for even the last copy must leave no earlier payment or reservation behind.
+drop function if exists public.create_storage_rentals(uuid, jsonb, text, uuid);
 create or replace function public.create_storage_rentals(p_renter_device uuid, p_copies jsonb, p_agreed_rules text,
-                                                         p_pc uuid default null)
+                                                         p_pc uuid default null, p_keep_files boolean default true)
 returns jsonb language plpgsql volatile security definer set search_path = public, pg_temp as $$
 declare
   uid uuid := _me();
   item jsonb;
   part jsonb;
   ids jsonb := '[]'::jsonb;
+  paid_gpu boolean;
 begin
   if jsonb_typeof(p_copies) is distinct from 'array' or jsonb_array_length(p_copies) not between 1 and 100 then
     raise exception 'Review the storage copies and their prices before renting.';
@@ -3020,20 +4382,30 @@ begin
   perform pg_advisory_xact_lock(hashtext('fastcompute-rent:' || uid::text));
   if p_pc is not null then
     perform 1 from rentals where id = p_pc and renter = uid and renter_device = p_renter_device
-      and purpose = 'minipc' and state in ('starting', 'active', 'failover', 'requested') for update;
+      and (stop_at is null or stop_at > now())
+      and purpose = 'minipc' and (state in ('starting', 'active', 'failover')
+        or (state = 'requested' and not _app_new_enough(_client_version(), '0.0.3.0'))) for no key update;
     if not found then
       raise exception 'The computer is no longer available. No storage was charged.';
     end if;
+    -- A free PC can still have paid cards. Check before a debit could stop them at the Wallet limit.
+    select exists (select 1 from rentals x where x.stop_with_pc = p_pc and x.renter = uid and x.kind = 'gpu'
+                    and x.pay_with = 'platform' and not _free_offer(x.kind, x.prices)
+                    and x.state in ('starting', 'active', 'failover')) into paid_gpu;
   end if;
-  -- Renters can choose the same offers in opposite order.
+  -- Different renters can choose the same two offers in opposite order. People come before offers (_rent_queue).
+  perform _lock_people(_limit_people(uid) || uid || array(select _device_owner(x.device_id) from offers x
+    where x.id in (select (value ->> 'offer_id')::uuid from jsonb_array_elements(p_copies))));
   perform 1 from offers where id in (select (value ->> 'offer_id')::uuid from jsonb_array_elements(p_copies))
-    order by id for update;
+   order by id for no key update;
   for item in select value from jsonb_array_elements(p_copies) loop
     if jsonb_typeof(item -> 'cost_micro') is distinct from 'number' then
       raise exception 'Review the storage copies and their prices before renting.';
     end if;
-    part := create_rental((item ->> 'offer_id')::uuid, p_renter_device, jsonb_build_object('gb', item -> 'gb'),
-                          false, p_agreed_rules => p_agreed_rules);
+    part := create_rental((item ->> 'offer_id')::uuid, p_renter_device,
+                          jsonb_build_object('gb', item -> 'gb', 'expected_friend_only', item -> 'expected_friend_only'),
+                          false, p_agreed_rules => p_agreed_rules,
+                          p_stop_with_pc => case when p_keep_files is false then p_pc end);
     if (part ->> 'kind') is distinct from 'storage' or (part -> 'charged_micro') is distinct from (item -> 'cost_micro') then
       raise exception 'The storage price changed. Review the copies and price again.';
     end if;
@@ -3041,34 +4413,65 @@ begin
   end loop;
   if p_pc is not null and not exists (
     select 1 from rentals x join profiles p on p.id = x.renter
-     where x.id = p_pc and (x.pay_with = 'cash_hours' or p.credits_micro > 0)
+     where x.id = p_pc and x.renter = uid and x.renter_device = p_renter_device and x.kind = 'minipc'
+       and (x.state in ('starting', 'active', 'failover')
+            or (x.state = 'requested' and not _app_new_enough(_client_version(), '0.0.3.0')))
+       and (x.pay_with = 'cash_hours' or (_free_offer(x.kind, x.prices) and not paid_gpu)
+            or (p.credits_micro > 0 and coalesce(p.wallet_left_micro, 1) > 0))
   ) then
-    raise exception 'Leave some credits for the PC. No storage was charged.';
+    raise exception 'Paid computer parts need credits and Wallet limit left over. No storage was charged.';
   end if;
   return ids;
 end $$;
 
--- The host answers a Cash-hours request (they earn Trust Score instead of credits for it).
+-- The host answers a whole-PC or Bonus-hours request. The request already holds its place.
 create or replace function public.answer_rental_request(p_rental uuid, p_accept boolean) returns jsonb
 language plpgsql volatile security definer set search_path = public, pg_temp as $$
 declare
   uid uuid := _me();
   r rentals;
 begin
-  select * into r from rentals where id = p_rental for update;
+  perform _rent_queue(p_rental);
+  select * into r from rentals where id = p_rental for no key update;
   if not found or _device_owner(r.host_device) is distinct from uid then
     raise exception 'not your rental';
   end if;
   if r.state <> 'requested' then
     raise exception 'that request was already answered';
   end if;
-  if r.request_expires_at < now() then
+  if r.request_expires_at <= now() then
     perform _deny_request(r.id, 'request_expired');
+  elsif p_accept and r.kind = 'gpu' and exists (
+    select 1 from offers o join devices d on d.id = o.device_id
+    where o.id = r.host_offer and (not o.active or not _gpu_unit_ok(d.info, o.gpu_unit))
+  ) then
+    perform _deny_request(r.id, 'host_denied');
   elsif coalesce(p_accept, false) then
     perform _require_active_app();  -- v15: a host app too old to share can't take a new rental (saying no always works)
+    if r.purpose = 'minipc' then
+      perform 1 from offers o join devices d on d.id = o.device_id
+       where o.id = r.host_offer and d.id = r.host_device and o.active and _offer_available(o, d.info, r.renter)
+         and d.last_seen > now() - interval '90 seconds' and _app_active(d.info ->> 'app')
+         and (r.pay_with <> 'platform' or (_supports_host_controls(d.info) and _app_active(r.renter_app)))
+         and not _linked(d.owner, r.renter) and _fits(o.cap, '{}'::jsonb, o.used)
+         and (o.slots is null or (_slots_used(o.id) <= o.slots and _fits(_slot_cap(o.cap, o.slots), '{}'::jsonb, r.spec)))
+         and (r.edition is distinct from 'server' or _servers(d.info) <> '{}'::jsonb)
+         and o.prices = r.prices and (r.pay_with <> 'cash_hours' or o.accept_cash_hours)
+       for share of o;
+      if not found or not exists (
+        select 1 from profiles where id = r.renter and banned_at is null and (ban_until is null or ban_until <= now())
+          and case when r.pay_with = 'cash_hours' then cash_hours_milli >= 250
+                   else _free_offer(r.kind, r.prices) or (credits_micro >= 1000000 and coalesce(wallet_left_micro, 1) > 0) end
+      ) then
+        perform _deny_request(r.id, 'request_unavailable');
+        return jsonb_build_object('state', 'denied', 'reason', 'request_unavailable');
+      end if;
+    end if;
     update rentals set state = 'starting', started_at = now(), last_report = now(), request_expires_at = null where id = r.id;
-    perform _notify(r.renter, 'request_accepted', jsonb_build_object('rental_id', r.id));
-    perform _notify(uid, 'rental_new', jsonb_build_object('rental_id', r.id, 'role', 'main'));
+    if r.backup then perform _pick_standby(r.id); end if;
+    perform _notify(r.renter, 'request_accepted', jsonb_build_object('rental_id', r.id, 'pay_with', r.pay_with));
+    perform _notify(uid, 'rental_new', jsonb_build_object('rental_id', r.id, 'role', 'main', 'pay_with', r.pay_with,
+                                                       'free', _free_offer(r.kind, r.prices)));
   else
     perform _deny_request(r.id, 'host_denied');
   end if;
@@ -3077,7 +4480,7 @@ begin
 end $$;
 
 -- Called by the main host about once a minute with measured usage since the last report.
--- Charges the renter and pays the host (and the standby its +25%) after the platform fee (50%).
+-- Charges the renter and pays the host after the platform fee (50%), and the standby (_backup_pay).
 -- Cash hours pay for time instead: 1 Cash hour = 1 hour of the rental, and the host earns Trust Score.
 -- v10: storage reports still keep the rental going but cost nothing (storage is paid once, in create_rental).
 -- Rotates the standby every 30 minutes.
@@ -3097,20 +4500,24 @@ declare
   total bigint;
   balance bigint;
   charge bigint := 0;
+  hours_s numeric;                -- v17: all seconds paid with Bonus hours, this report included
   host_gross bigint := 0;
   host_part bigint := 0;
   sb_part bigint := 0;
   fee numeric;
   left_after bigint;
+  wallet_left bigint;
+  computer_left bigint;
+  pc uuid;
   gpu_gap boolean := false;
   bill_from timestamptz;          -- v15: a mini-PC is billed from here
+  gone text;                      -- v17: why the backup PC is not there (_backup_gone)
+  away boolean;                   -- v17: the backup PC went silent just before its change
   renter_gone boolean := false;   -- v15: an old renter app's GPU rental whose PC went silent ends
 begin
-  -- Lock the renter before a copy: one warning may mark several copies on simultaneous reports.
-  perform pg_advisory_xact_lock(hashtext('fastcompute-rent:' || x.renter::text))
-    from rentals x where x.id = p_rental and x.kind = 'storage' and x.host_device = p_device
-      and _device_owner(p_device) = uid;
-  select * into r from rentals where id = p_rental for update;
+  -- Serialize with starts and all sibling charges BEFORE locking any part. The last charge may stop them all.
+  select x.renter, x.budget_pc, x.stop_with_pc, x.host_device
+    into r.renter, r.budget_pc, r.stop_with_pc, r.host_device from rentals x where x.id = p_rental;
   if not found then
     raise exception 'unknown rental';
   end if;
@@ -3118,16 +4525,32 @@ begin
   if host_owner is distinct from uid or r.host_device <> p_device then
     raise exception 'not the host of this rental';
   end if;
+  perform pg_advisory_xact_lock(hashtext('fastcompute-rent:' || r.renter::text));
+  -- A part may report before the next sync. Settle only through the PC deadline, never renew past it.
+  perform _expire_timers(coalesce(r.stop_with_pc, p_rental));
+  if r.budget_pc is not null then
+    -- _end_rental locks the PC before its cards too.
+    perform 1 from rentals where id = r.budget_pc for no key update;
+  end if;
+  select * into r from rentals where id = p_rental for no key update;
+  if not found then
+    raise exception 'unknown rental';
+  end if;
+  if r.host_device <> p_device then  -- it may have moved while waiting
+    raise exception 'not the host of this rental';
+  end if;
   if jsonb_typeof(u) <> 'object' then
     raise exception 'bad usage';
   end if;
-  if r.state in ('requested', 'denied') then
+  if r.state in ('requested', 'denied') or r.end_reason = 'renter_canceled' then
     return jsonb_build_object('state', r.state, 'epoch', r.epoch, 'earned_micro', 0);
   end if;
 
   if r.state in ('ended', 'out_of_credit') then
     -- final settlement allowed for 5 minutes after the end, up to the end time
-    if r.ended_at < now() - interval '5 minutes' or r.last_report >= r.ended_at then
+    -- (v17: a mini-PC whose host went silent for too long costs nothing for that time, also when the host comes back)
+    if r.end_reason in ('wallet_limit', 'computer_limit') or (r.kind = 'minipc' and r.end_reason = 'host_lost')
+       or r.ended_at < now() - interval '5 minutes' or r.last_report >= r.ended_at then
       return jsonb_build_object('state', r.state, 'epoch', r.epoch, 'earned_micro', 0);
     end if;
     t_end := r.ended_at;
@@ -3138,7 +4561,9 @@ begin
   -- v15: a mini-PC costs nothing while it starts: billing starts when the renter's app says it is ready (rental_ready),
   -- or at the latest 15 minutes after the host first said it runs (review 3: its first usage report since it started
   -- or moved; hosts report only while it runs), so a changed renter app can't hide its use by never saying "ready".
-  if r.kind = 'minipc' then
+  if r.price_ask_micro is not null then
+    period := 0;  -- v17: the renter has not said yes to this PC's price yet, so not even the 15 minutes begin
+  elsif r.kind = 'minipc' then
     if r.host_up_at is null and r.state in ('starting', 'active', 'failover') then
       r.host_up_at := now();
       update rentals set host_up_at = r.host_up_at where id = r.id;
@@ -3181,7 +4606,8 @@ begin
       update rentals set gpu_billed_s = gpu_billed_s + v_gpu where id = r.id;
     elsif not exists (select 1 from devices d where d.id = r.renter_device and d.last_seen > now() - interval '3 minutes') then
       v_gpu := 0;
-      renter_gone := r.state in ('starting', 'active', 'failover');
+      -- (v17: not right after the hub itself was away)
+      renter_gone := r.state in ('starting', 'active', 'failover') and _hub_up_since() <= now() - interval '3 minutes';
     end if;
   end if;
 
@@ -3195,9 +4621,18 @@ begin
   else
     cost := v_gpu / 60 * (r.prices ->> 'gpu_min')::numeric;
   end if;
-  -- v15: only once the backup host really has a copy (_backup_ok); before that the renter pays no +25% either
-  if r.backup and r.standby_device is not null and _backup_ok(r) then
-    premium := cost * 0.25;
+  -- v17: after a move the same use never costs more than the limit allows, so a PC with cheap cores and very dear memory
+  -- can't get around it. After accept_price the agreed prices are this PC's own.
+  if r.kind = 'minipc' and r.epoch > 1 and r.agreed_prices is not null and _backup_price_limit() is not null then
+    cost := least(cost, _backup_price_limit() * (v_cpu / 3600 * (r.agreed_prices ->> 'cpu_core_h')::numeric
+                                                 + v_ram / 3600 * (r.agreed_prices ->> 'ram_gb_h')::numeric
+                                                 + v_disk / 86400 * (r.agreed_prices ->> 'disk_gb_day')::numeric));
+  end if;
+  -- v17: from here on several people's credits change, and this report can end the rental with its parts, or all rentals
+  perform _lock_people(_rental_people(r.id) || _limit_people(r.renter));
+  -- v15: only once the backup host really has a copy (_backup_ok); before that the renter pays nothing extra either
+  if _backup_charging(r) then
+    premium := cost * _backup_rate(r);
     standby_owner := _device_owner(r.standby_device);
   end if;
 
@@ -3205,40 +4640,54 @@ begin
     -- time-based: hours are spent in thousandths; the host is paid in Trust Score when the rental ends well.
     -- run_s = seconds the mini-PC really ran since the last report (the host measures it), so time it was not
     -- running (the renter's app was closed, a restart) is never charged. Older host apps don't send it.
-    total := ceil(least(period, case when u ? 'run_s' then greatest(coalesce((u ->> 'run_s')::numeric, 0), 0) else period end)
-                  * 1000 / 3600)::bigint;
+    -- v17: always counted from all seconds so far, so many small reports never cost more than one big one.
+    hours_s := coalesce(r.hours_used_s, r.hours_used_milli * 3.6)
+             + least(period, case when u ? 'run_s' then greatest(coalesce((u ->> 'run_s')::numeric, 0), 0) else period end);
+    total := greatest(floor(hours_s * 1000 / 3600)::bigint - r.hours_used_milli, 0);
     if r.kind = 'storage' then
       total := 0;  -- v10: storage is never charged per hour
     end if;
-    select cash_hours_milli into balance from profiles where id = r.renter for update;
+    select cash_hours_milli into balance from profiles where id = r.renter for no key update;
     charge := least(total, balance);
     if charge > 0 then
       update profiles set cash_hours_milli = cash_hours_milli - charge where id = r.renter;
       insert into ledger (user_id, delta_micro, reason, rental_id, currency) values (r.renter, -charge, 'rent', r.id, 'cash_hours');
     end if;
-    update rentals set hours_used_milli = hours_used_milli + charge where id = r.id;
-  else
+    update rentals set hours_used_milli = hours_used_milli + charge, hours_used_s = hours_s where id = r.id;
+  elsif not _free_offer(r.kind, r.prices) then
+    -- A free lease still reports measured use and obeys the timer/confirmation checks. It neither
+    -- consumes a budget nor ends because its renter has no credits or remaining Wallet allowance.
     total := floor(cost + premium)::bigint;
-    select credits_micro into balance from profiles where id = r.renter for update;
-    charge := least(total, balance);
+    pc := coalesce(r.budget_pc, case when r.computer_limit_micro is not null then r.id end);
+    if pc is not null then
+      select computer_left_micro into computer_left from rentals where id = pc and renter = r.renter for no key update;
+      computer_left := coalesce(computer_left, 0);
+    end if;
+    select credits_micro, wallet_left_micro into balance, wallet_left from profiles where id = r.renter for no key update;
+    -- PostgreSQL LEAST ignores nulls (no limit). Split only the actual payment, including the backup premium.
+    charge := least(total, balance, wallet_left, computer_left);
     if charge > 0 then
-      fee := _fee_for(r.kind, r.host_device);  -- v15: lower for graphics cards on Windows 11 Pro-class hosts
+      -- A replacement keeps its own full metered charge, even on a final report after the next handover. It pays the
+      -- normal fee too, so two accounts can't make Bonus hours by swapping a card.
+      fee := _fee_for(r.kind, r.host_device);
       host_gross := floor(charge * cost / (cost + premium))::bigint;
       host_part := floor(host_gross * (1 - fee))::bigint;
-      sb_part := floor((charge - host_gross) * (1 - fee))::bigint;
-      update profiles set credits_micro = credits_micro - charge, spent_micro = spent_micro + charge where id = r.renter;
-      insert into ledger (user_id, delta_micro, reason, rental_id) values (r.renter, -charge, 'rent', r.id);
+      sb_part := floor((charge - host_gross) * _backup_pay() / _backup_rate(r))::bigint;
+      perform _debit_rent(r.renter, r.id, charge);
+      if pc is not null then
+        update rentals set computer_left_micro = computer_left_micro - charge where id = pc;
+      end if;
       perform _pay(host_owner, host_part, 'earn', r.id);
       perform _pay(standby_owner, sb_part, 'earn_backup', r.id);
     end if;
   end if;
   left_after := balance - charge;
 
-  -- The backup host's Bonus-hours time: only for rentals that really cost something (Bonus hours, or at least
-  -- 0.1 credit per hour), so free rentals between friends can't make Bonus hours out of nothing.
+  -- The backup host's Bonus-hours time: only for credits the renter really paid (_standby_bonus). Free rentals and
+  -- rentals paid with Bonus hours give none.
   if r.standby_device is not null and _backup_ok(r) and r.state not in ('ended', 'out_of_credit') and charge > 0
-     and (r.pay_with = 'cash_hours' or charge * 3600 >= 100000 * period) then
-    perform _standby_bonus(r.standby_device, r.id, period);
+     and r.pay_with = 'platform' then
+    perform _standby_bonus(r.standby_device, r.id, period, charge);
   end if;
 
   insert into usage_reports (rental_id, device_id, period_s, usage, cost_micro)
@@ -3247,12 +4696,17 @@ begin
                              'stored_gb_s', v_store, 'gpu_s', v_gpu),
           case when r.pay_with = 'cash_hours' then 0 else charge end);
   update rentals
-     set last_report = t_end,
+     set last_report = greatest(last_report, t_end),
          charged_micro = charged_micro + case when r.pay_with = 'cash_hours' then 0 else charge end,
-         state = case when state in ('starting', 'failover') then 'active' else state end
+         state = case when state in ('starting', 'failover') and price_ask_micro is null then 'active' else state end
    where id = r.id;
 
-  if r.state not in ('ended', 'out_of_credit') then
+  gone := _backup_gone(r);
+  if r.kind <> 'storage' and wallet_left = charge then
+    perform _stop_at_limit(r.renter, null);
+  elsif computer_left = charge then
+    perform _stop_at_limit(r.renter, pc);
+  elsif r.state not in ('ended', 'out_of_credit') then
     if left_after <= 0 and r.kind <> 'storage' then  -- (storage is already paid for)
       perform _end_rental(r.id, 'out_of_credit', 'out_of_credit');
     elsif gpu_gap then
@@ -3261,10 +4715,31 @@ begin
       perform _end_rental(r.id, 'ended', 'renter_gone');  -- v15 (review 3), see above
     elsif r.kind = 'storage' then
       perform _storage_days(r.id);  -- v15: the host's part day by day, and the next 30 days
-    elsif r.backup and r.quit_at is null and (r.standby_device is null or r.standby_since < now() - interval '30 minutes') then
-      if not _pick_standby(r.id) and r.standby_device is not null then
+    elsif gone is not null then
+      -- v17: the backup PC left: the next one comes at once. A PC that is only silent stays when nobody else is free: it
+      -- may come back with its copy.
+      if gone <> 'stopped' then
+        perform _note_backup_leave(r, gone);
+      end if;
+      if gone = 'offline' then
+        perform _pick_standby(r.id, r.standby_device);
+      else
+        perform _release_standby(r);
+      end if;
+    elsif r.backup and r.quit_at is null and (r.standby_device is null or r.standby_since < now() - _backup_turn()) then
+      -- v17: a finished turn sets the count of left backup jobs back to 0. Going silent just before the change doesn't.
+      away := (select d.last_seen < now() - interval '45 seconds' from devices d where d.id = r.standby_device)
+              and _hub_up_since() <= now() - interval '3 minutes';
+      if not away then
+        update profiles set backup_strikes = 0 where id = _device_owner(r.standby_device) and backup_strikes > 0;
+      end if;
+      if _pick_standby(r.id) then
+        if away then
+          perform _note_backup_leave(r, 'offline');
+        end if;
+      elsif r.standby_device is not null then
         -- no other standby available right now: keep this one, try again in about 5 minutes
-        update rentals set standby_since = now() - interval '25 minutes' where id = r.id;
+        update rentals set standby_since = now() - _backup_turn() + interval '5 minutes' where id = r.id;
       end if;
     end if;
   end if;
@@ -3306,7 +4781,11 @@ begin
   -- v15: apps before V0.0.2.1 don't call rental_ready: their first use check (about 5 minutes after the mini-PC was
   -- ready) says it instead
   if r.ready_at is null then
-    update rentals set ready_at = now() where id = r.id and ready_at is null;
+    -- (v17: right after a move the app still reports about the old PC)
+    period := least(greatest(coalesce((u ->> 'period_s')::numeric, 0), 60), 3600);
+    update rentals set ready_at = now() where id = r.id and ready_at is null and state in ('starting', 'active', 'failover')
+       and (moved_at is null or moved_at <= now() - make_interval(secs => period::double precision))
+       and price_ask_micro is null;  -- v17: see accept_price
   end if;
   cores := coalesce((r.spec ->> 'cores')::numeric, 0);
   period := least(greatest(coalesce((u ->> 'period_s')::numeric, 0), 0), 3600);
@@ -3338,15 +4817,50 @@ declare
   uid uuid := _me();
   r rentals;
 begin
-  select * into r from rentals where id = p_rental for update;
+  select * into r from rentals where id = p_rental for no key update;
   if not found or r.renter is distinct from uid then
     raise exception 'not your rental';
+  end if;
+  if r.price_ask_micro is not null and r.state in ('starting', 'active', 'failover') then
+    -- v17: "ready" starts the bill, and this PC's price needs a yes first
+    return jsonb_build_object('ok', false, 'price_ok', false, 'price_before_micro', r.price_before_micro,
+                              'price_after_micro', r.price_ask_micro);
   end if;
   if r.kind = 'minipc' and r.state in ('starting', 'active', 'failover') and r.ready_at is null
      and (p_epoch is null or p_epoch = r.epoch) then
     update rentals set ready_at = now() where id = r.id;
   end if;
   return jsonb_build_object('ok', true);
+end $$;
+
+-- v17: the renter says yes to the price of the dearer backup PC that took over (price_ask_micro). It counts only for
+-- exactly the price they saw (p_price_micro) and only for this move (p_epoch): the next one asks again. From now on it
+-- is the price they agreed to. Saying no is a normal stop (end_rental): it cost nothing since the move and nobody loses
+-- Trust Score. No answer for 45 minutes ends the rental the same way (never ready, _process_quits).
+create or replace function public.accept_price(p_rental uuid, p_price_micro bigint, p_epoch int default null) returns jsonb
+language plpgsql volatile security definer set search_path = public, pg_temp as $$
+declare
+  uid uuid := _me();
+  r rentals;
+begin
+  select * into r from rentals where id = p_rental for no key update;
+  if not found or r.renter is distinct from uid then
+    raise exception 'not your rental';
+  end if;
+  if r.state not in ('starting', 'active', 'failover') then
+    raise exception 'This rental has already ended.';
+  end if;
+  if r.price_ask_micro is null then
+    return jsonb_build_object('ok', true, 'price_ok', true);  -- a second tap: nothing to answer any more
+  end if;
+  if p_price_micro is distinct from r.price_ask_micro or (p_epoch is not null and p_epoch <> r.epoch) then
+    raise exception 'The price is different now. Look at the new price first.';
+  end if;
+  update rentals set price_ask_micro = null, price_before_micro = null, agreed_prices = prices,
+                     ready_at = null, host_up_at = null, moved_at = now(), last_report = greatest(last_report, now())
+   where id = r.id;
+  perform _notify(_device_owner(r.host_device), 'price_accepted', jsonb_build_object('rental_id', r.id));
+  return jsonb_build_object('ok', true, 'price_ok', true);
 end $$;
 
 -- v15: the renter's app (V0.0.2.1+) says how long one GPU job took as it saw it (p_gpu_s, at most 300 seconds: the
@@ -3358,7 +4872,7 @@ declare
   uid uuid := _me();
   r rentals;
 begin
-  select * into r from rentals where id = p_rental for update;
+  select * into r from rentals where id = p_rental for no key update;
   if not found or r.renter is distinct from uid then
     raise exception 'not your rental';
   end if;
@@ -3371,27 +4885,196 @@ begin
 end $$;
 
 -- v15: the main host's app (V0.0.2.1+) says its backup host (p_standby_key: that PC's key; null: the current one)
--- answered that it saved its copy of the mini-PC. Only from then on the backup host earns its +25% and Bonus hours
+-- answered that it saved its copy of the mini-PC. Only from then on the backup host earns credits and Bonus hours
 -- (_backup_ok). A copy for a backup host that was replaced meanwhile counts for nothing.
-create or replace function public.backup_received(p_rental uuid, p_standby_key text default null) returns jsonb
+-- v17: a backup PC with V0.0.3.0+ says it too, and a copy counts only when both named the same one (p_copy:
+-- '<sha256>:<bytes>'), in any order and once each, so a main host can't claim a copy it never sent. A main host before
+-- V0.0.3.0 doesn't name it: then the backup PC's own word decides. For an older backup PC the main host's word is enough.
+-- A main host with V0.0.3.0+ asks for its copy again some minutes later, with a random salt, before it says anything here.
+-- p_copy 'lost' (from the main host) = the backup PC could not show it: the copy counts for nothing and another PC gets
+-- the job. That costs no Trust Score (only the main host says so), and a main host can send away 3 PCs per rental. When
+-- no other PC is there, or it can't know the question (before V0.0.3.0), it keeps the job without pay.
+drop function if exists public.backup_received(uuid, text);
+create or replace function public.backup_received(p_rental uuid, p_standby_key text default null, p_copy text default null) returns jsonb
+language plpgsql volatile security definer set search_path = public, pg_temp as $$
+declare
+  uid uuid := _me();
+  r rentals;
+  from_main boolean;
+  counts boolean;
+begin
+  if p_copy = 'lost' then
+    perform _rent_queue(p_rental);  -- (another PC gets picked: see LOCK ORDER)
+  end if;
+  select * into r from rentals where id = p_rental for no key update;
+  if not found then
+    raise exception 'not the host of this rental';
+  end if;
+  from_main := coalesce(_device_owner(r.host_device) = uid, false);
+  if not from_main and (p_copy is null or _device_owner(r.standby_device) is distinct from uid) then
+    raise exception 'not the host of this rental';
+  end if;
+  if r.standby_device is null or r.state not in ('starting', 'active', 'failover')
+     or (p_standby_key is not null
+         and p_standby_key is distinct from (select d.pubkey from devices d where d.id = r.standby_device))
+     or (p_copy !~ '^[0-9a-f]{64}:[0-9]{1,15}$' and not (from_main and p_copy = 'lost'))
+     -- v17: a PC that is not there can't have answered
+     or _backup_gone(r) is not null then
+    return jsonb_build_object('ok', false);
+  end if;
+  if p_copy = 'lost' then
+    update rentals set backup_ok_at = null, backup_copy_at = null, backup_sent = null, backup_got = null where id = r.id;
+    if _backup_app_new(r) and r.backup_lost < 3 then
+      if _pick_standby(r.id, r.standby_device) then
+        update rentals set backup_lost = backup_lost + 1 where id = r.id;
+      end if;
+    end if;
+    return jsonb_build_object('ok', true, 'counts', false);
+  end if;
+  if from_main and not _backup_app_new(r) then
+    counts := true;
+  else
+    if from_main then
+      r.backup_sent := coalesce(p_copy, '');
+    else
+      r.backup_got := p_copy;
+    end if;
+    counts := coalesce(r.backup_got is not null
+      and (r.backup_sent in ('', r.backup_got) or (r.backup_sent is null and _ver(r.backup_host_app) < _ver('0.0.2.1'))), false);
+  end if;
+  update rentals
+     set backup_ok_at = case when counts then coalesce(backup_ok_at, now()) else backup_ok_at end,
+         backup_copy_at = case when counts then now() else backup_copy_at end,
+         backup_sent = case when not counts then r.backup_sent end,
+         backup_got = case when not counts then r.backup_got end
+   where id = r.id;
+  return jsonb_build_object('ok', true, 'counts', counts);
+end $$;
+
+-- V0.0.3.0 records the PC's parts at checkout. Older rentals lack those links, so cannot promise a group stop.
+create or replace function public.set_rental_timer(p_rental uuid, p_device uuid, p_stop_at timestamptz) returns jsonb
 language plpgsql volatile security definer set search_path = public, pg_temp as $$
 declare
   uid uuid := _me();
   r rentals;
 begin
-  select * into r from rentals where id = p_rental for update;
-  if not found or _device_owner(r.host_device) is distinct from uid then
-    raise exception 'not the host of this rental';
+  select * into r from rentals where id = p_rental and renter = uid and renter_device = p_device
+    and purpose = 'minipc' and timer_available for no key update;
+  if not found or r.state not in ('starting', 'active', 'failover') or r.stop_at <= clock_timestamp() then
+    raise exception 'Choose a running PC rented here. Its timer may already have ended.';
   end if;
-  if r.standby_device is null or r.state not in ('starting', 'active', 'failover')
-     or (p_standby_key is not null
-         and p_standby_key is distinct from (select d.pubkey from devices d where d.id = r.standby_device)) then
-    return jsonb_build_object('ok', false);
+  if p_stop_at is not null and (not isfinite(p_stop_at) or p_stop_at <= clock_timestamp() or p_stop_at >= '10000-01-01 UTC') then
+    raise exception 'Pick a future stop time.';
   end if;
-  if r.backup_ok_at is null then
-    update rentals set backup_ok_at = now() where id = r.id;
+  update rentals set stop_at = p_stop_at where id = r.id;
+  return jsonb_build_object('rental_id', r.id, 'stop_at', p_stop_at);
+end $$;
+
+-- The renting PC calls this between jobs, on departure and while looking for a closer match.
+-- Never retarget a lease: even a delayed usage report or tunnel still belongs to exactly one host.
+drop function if exists public.replace_gpu(uuid, uuid);
+create or replace function public.replace_gpu(p_rental uuid, p_device uuid, p_routes jsonb default null) returns jsonb
+language plpgsql volatile security definer set search_path = public, pg_temp as $$
+declare
+  uid uuid := _me();
+  r rentals;
+  route jsonb;
+  target jsonb;
+  choice record;
+  next_id uuid;
+  upgrading boolean;
+  previous jsonb;
+  silent boolean;
+  present boolean;
+begin
+  perform pg_advisory_xact_lock(hashtext('fastcompute-rent:' || uid::text));
+  select * into r from rentals where id = p_rental and renter = uid and renter_device = p_device and kind = 'gpu';
+  if not found then raise exception 'not your GPU rental on this device'; end if;
+  if r.stop_with_pc is not null then
+    perform _expire_timers(r.stop_with_pc);
+    perform 1 from rentals where id = r.stop_with_pc for no key update;
   end if;
-  return jsonb_build_object('ok', true);
+  select * into r from rentals where id = p_rental for no key update;
+  if r.gpu_match is null or r.pay_with <> 'platform' then
+    return jsonb_build_object('state', r.state);
+  end if;
+  if r.stop_with_pc is not null and not exists (
+     select 1 from rentals where id = r.stop_with_pc and renter = uid and renter_device = p_device
+       and state in ('starting', 'active', 'failover') and (computer_left_micro is null or computer_left_micro > 0)) then
+    perform _end_rental(r.id, 'ended', 'computer_stopped');
+    return jsonb_build_object('state', 'ended');
+  end if;
+  if r.state <> 'ended' then
+    select coalesce(d.last_seen, 'epoch'::timestamptz) <= now() - interval '90 seconds', _gpu_present(r, o, d.info)
+      into silent, present from devices d join offers o on o.device_id = d.id where o.id = r.host_offer;
+    if r.quit_at <= now() then
+      perform _host_leave(r.id, true);
+    elsif present and silent and _hub_up_since() > now() - interval '3 minutes' then
+      -- v17: right after the hub was away every PC looks silent. The host gets time to come back (as in check_failover).
+      return jsonb_build_object('state', r.state);
+    elsif silent is not false or present is not true then
+      perform _end_rental(r.id, 'ended', 'host_lost');
+    elsif (r.gpu_match ->> 'rank')::int >= 5 or r.quit_at is not null or r.host_up_at is null then
+      return jsonb_build_object('state', r.state);
+    end if;
+    select * into r from rentals where id = p_rental;
+    if r.gpu_match is null then return jsonb_build_object('state', r.state); end if;
+  end if;
+  perform _lock_people(_rental_people(r.id));  -- v17: before the new share is locked (see _rent_queue)
+  upgrading := r.state <> 'ended';
+  target := r.gpu_match -> 'target';
+  -- A renter who isn't sharing has no listening address. Use its current outgoing connection choices.
+  select coalesce(p_routes, address) into route from devices where id = p_device and owner = uid;
+
+  -- Same-vendor ranks (3–5) beat every cross-vendor rank (1–2) among eligible, lockable offers.
+  with online as materialized (
+    select o.id, _gpu_card(_renter_gpu_json(o, d.info, true)) as card
+    from offers o join devices d on d.id = o.device_id join profiles h on h.id = d.owner
+    where o.kind = 'gpu' and o.share_as = 'pc' and o.active and h.banned_at is null
+      and d.owner <> uid and not _linked(d.owner, uid) and _app_active(d.info ->> 'app')
+      and d.last_seen > now() - interval '90 seconds' and _gpu_unit_ok(d.info, o.gpu_unit)
+      and _offer_available(o, d.info, uid)
+      and (not upgrading or o.id <> r.host_offer)
+      and not exists (select 1 from rentals past where past.gpu_root = r.gpu_root and past.host_device = d.id
+                      and past.end_reason in ('host_stopped', 'host_left') and past.ended_at >= o.updated_at)
+  ), ranked as (
+    select id, card, _gpu_rank(target, card) as quality,
+           abs((card ->> 'tier')::int - (target ->> 'tier')::int) as gap from online
+  )
+  select o.id, o.prices, c.card, c.quality, c.gap into choice
+  from ranked c join offers o on o.id = c.id join devices d on d.id = o.device_id
+  where c.quality > 0 and (not upgrading or c.quality > (r.gpu_match ->> 'rank')::int
+    or (c.quality = (r.gpu_match ->> 'rank')::int and c.gap < (r.gpu_match ->> 'gap')::int))
+    and (o.prices ->> 'gpu_min')::bigint <= (r.gpu_match ->> 'max')::bigint
+    and o.active and _fits(o.cap, o.used, r.spec) and _gpu_unit_ok(d.info, o.gpu_unit)
+    and _offer_available(o, d.info, uid)
+    and _gpu_card(_renter_gpu_json(o, d.info, true)) = c.card
+    and (d.address ? 'onion' or (d.address ? 'tcp' and route ? 'tcp')
+      or (d.address ->> 'relay' = '1' and route ->> 'relay' = '1')
+      or (d.address ->> 'p2p' = '1' and route ->> 'p2p' = '1'))
+    and not exists (select 1 from rentals x where x.renter = uid and x.host_offer = o.id
+                    and x.state in ('requested', 'starting', 'active', 'failover'))
+  order by c.quality desc, c.gap, _host_trust(d.owner, 'gpu') desc, (o.prices ->> 'gpu_min')::bigint, o.id
+  limit 1 for no key update of o skip locked for share of d skip locked;
+  if not found then
+    return jsonb_build_object('state', case when upgrading then r.state else 'searching' end);
+  end if;
+
+  -- Reuse checkout under the same locks, including the Wallet, PC budget, timer and account limits.
+  -- A failed upgrade rolls back the release too. No elapsed time or usage moves to the new lease.
+  previous := jsonb_build_object('host', (select alias from devices where id = r.host_device),
+                                'name', r.gpu_match ->> 'name', 'upgrade', upgrading);
+  if upgrading then
+    perform _end_rental(r.id, 'ended', 'gpu_upgraded');
+  else
+    update rentals set gpu_match = null where id = r.id;
+  end if;
+  next_id := (create_rental(choice.id, p_device, '{}'::jsonb, false,
+                            p_budget_pc => r.budget_pc, p_expected_prices => choice.prices,
+                            p_stop_with_pc => r.stop_with_pc) ->> 'rental_id')::uuid;
+  update rentals set gpu_root = r.gpu_root, gpu_match = r.gpu_match || jsonb_build_object(
+    'name', choice.card ->> 'name', 'rank', choice.quality, 'gap', choice.gap, 'previous', previous) where id = next_id;
+  return jsonb_build_object('state', 'replaced', 'rental_id', next_id);
 end $$;
 
 -- Renter stops a rental, or a host gives it up (then it moves to the standby host if there is one).
@@ -3401,20 +5084,26 @@ language plpgsql volatile security definer set search_path = public, pg_temp as 
 declare
   uid uuid := _me();
   r rentals;
+  current_gpu uuid;
 begin
-  select * into r from rentals where id = p_rental for update;
+  -- A Stop clicked just before a switch must stop the successor, not just the old receipt.
+  perform _rent_queue(p_rental);
+  select * into r from rentals where id = p_rental for no key update;
   if not found then
     raise exception 'unknown rental';
   end if;
   if r.renter = uid then
-    perform _end_rental(r.id, 'ended', case when r.state = 'requested' then 'renter_canceled' else 'renter_stopped' end);
+    if r.gpu_root is not null then
+      select id into current_gpu from rentals where gpu_root = r.gpu_root and renter = uid and gpu_match is not null;
+      if current_gpu is not null then p_rental := current_gpu; end if;
+    end if;
+    perform _end_rental(p_rental, 'ended', case when r.state = 'requested' then 'renter_canceled' else 'renter_stopped' end);
   elsif _device_owner(r.host_device) = uid then
     perform _host_leave(r.id);
   elsif _device_owner(r.standby_device) = uid then
-    -- a standby that leaves just gets replaced
-    if not _pick_standby(r.id, r.standby_device) then
-      update offers set used = _spec_add(used, r.spec, -1) where id = r.standby_offer;
-      update rentals set standby_device = null, standby_offer = null, standby_since = null where id = r.id;
+    if r.state in ('starting', 'active', 'failover') then
+      perform _note_backup_leave(r, 'gave_up');  -- v17
+      perform _release_standby(r);
     end if;
   else
     raise exception 'not your rental';
@@ -3437,7 +5126,8 @@ begin
   if p_minutes is null or p_minutes not in (10, 30, 60) then
     raise exception 'pick 10, 30 or 60 minutes';
   end if;
-  select * into r from rentals where id = p_rental for update;
+  perform _rent_queue(p_rental);
+  select * into r from rentals where id = p_rental for no key update;
   if not found or _device_owner(r.host_device) is distinct from uid then
     raise exception 'not your rental';
   end if;
@@ -3458,7 +5148,9 @@ begin
   end if;
   select * into r from rentals where id = p_rental;
   moving := r.standby_device is not null;
-  perform _notify(r.renter, 'host_leaving', jsonb_build_object('rental_id', r.id, 'quit_at', r.quit_at, 'moving', moving));
+  perform _notify(r.renter, 'host_leaving', jsonb_build_object('rental_id', r.id, 'quit_at', r.quit_at, 'moving', moving,
+                  'gpu', r.kind = 'gpu', 'searching', r.gpu_match is not null)
+                  || case when r.kind = 'gpu' then _gpu_notice(r) else '{}'::jsonb end);
   return jsonb_build_object('state', r.state, 'quit_at', r.quit_at, 'moving', moving,
                             'trust_change', case when r.kind = 'storage' then 0
                                                  else _quit_penalty(extract(epoch from r.quit_at - r.quit_notice_at) / 60) end);
@@ -3471,7 +5163,8 @@ declare
   uid uuid := _me();
   r rentals;
 begin
-  select * into r from rentals where id = p_rental for update;
+  perform _rent_queue(p_rental);
+  select * into r from rentals where id = p_rental for no key update;
   if not found or _device_owner(r.host_device) is distinct from uid then
     raise exception 'not your rental';
   end if;
@@ -3481,7 +5174,9 @@ begin
   update rentals set quit_notice_at = null, quit_at = null where id = r.id;
   if not r.backup and r.standby_offer is not null then
     update offers set used = _spec_add(used, r.spec, -1) where id = r.standby_offer;
-    update rentals set standby_device = null, standby_offer = null, standby_since = null where id = r.id;
+    update rentals set standby_device = null, standby_offer = null, standby_since = null, backup_ok_at = null,
+                       standby_prices = null, standby_turn_at = null, backup_copy_at = null, backup_sent = null, backup_got = null
+     where id = r.id;
     perform _notify(_device_owner(r.standby_device), 'standby_released', jsonb_build_object('rental_id', r.id));
   end if;
   perform _notify(r.renter, 'host_staying', jsonb_build_object('rental_id', r.id));
@@ -3496,8 +5191,10 @@ declare
   uid uuid := _me();
   r rentals;
   host_seen timestamptz;
+  gone text;
 begin
-  select * into r from rentals where id = p_rental for update;
+  perform _rent_queue(p_rental);
+  select * into r from rentals where id = p_rental for no key update;
   if not found then
     raise exception 'unknown rental';
   end if;
@@ -3506,15 +5203,47 @@ begin
   end if;
   if r.state not in ('ended', 'out_of_credit', 'requested', 'denied') then
     select last_seen into host_seen from devices where id = r.host_device;
-    if coalesce(host_seen, 'epoch'::timestamptz) < now() - interval '150 seconds' then
-      if not _failover(r.id, 'host_lost')
-         and coalesce(host_seen, 'epoch'::timestamptz) < now() - interval '15 minutes' then
-        perform _end_rental(r.id, 'ended', 'host_lost');
+    if coalesce(host_seen, 'epoch'::timestamptz) < now() - interval '150 seconds'
+       -- v17: right after the hub was away every PC looks silent. The host gets time to come back: a move costs it Trust
+       -- Score, and it can cost the renter more.
+       and _hub_up_since() <= now() - interval '3 minutes' then
+      if not _failover(r.id, 'host_lost') then
+        select * into r from rentals where id = p_rental;
+        gone := _backup_gone(r);
+        if gone in ('off', 'offline') then
+          perform _lock_people(_rental_people(r.id));
+          perform _note_backup_leave(r, gone);  -- v17: it was not there when it was needed
+        end if;
+        if coalesce(host_seen, 'epoch'::timestamptz) < now() - interval '15 minutes' then
+          perform _end_rental(r.id, 'ended', 'host_lost');
+        end if;
       end if;
     end if;
   end if;
   select * into r from rentals where id = p_rental;
-  return jsonb_build_object('state', r.state, 'epoch', r.epoch, 'host', _device_contact(r.host_device));
+  return jsonb_build_object('state', r.state, 'epoch', r.epoch,
+                            'host', case when r.started_at is not null then _device_contact(r.host_device) end);
+end $$;
+
+-- v16: read the whole week only when the Wallet opens, not on every device sync.
+create or replace function public.sharing_earnings() returns jsonb
+language plpgsql stable security definer set search_path = public, pg_temp as $$
+declare
+  uid uuid := _me();
+  today date := (now() at time zone 'UTC')::date;
+begin
+  return (
+    with daily as (
+      select (l.created_at at time zone 'UTC')::date as day, sum(l.delta_micro) as earned
+      from ledger l
+      where l.user_id = uid and l.currency = 'platform' and l.reason in ('earn', 'earn_backup')
+        and l.hold_state is distinct from 'taken_back'
+        and l.created_at between ((today - 6)::timestamp at time zone 'UTC') and now()
+      group by 1
+    )
+    select jsonb_agg(jsonb_build_object('day', today - n, 'earned_micro', coalesce(d.earned, 0)) order by n desc)
+    from generate_series(0, 6) as days(n) left join daily d on d.day = today - n
+  );
 end $$;
 
 -- Recent credit history ('cash_hours' rows count thousandths of an hour).
@@ -3523,8 +5252,14 @@ language sql stable security definer set search_path = public, pg_temp as $$
   select coalesce(jsonb_agg(jsonb_build_object('delta_micro', l.delta_micro, 'reason', l.reason, 'rental_id', l.rental_id,
                                                'currency', l.currency, 'at', l.created_at,
                                                -- v14: held (on hold until hold_until) | released | taken_back | null
-                                               'hold_state', l.hold_state, 'hold_until', l.hold_until) order by l.id desc), '[]'::jsonb)
+                                               'hold_state', l.hold_state, 'hold_until', l.hold_until,
+                                               'kind', r.kind, 'name', case
+                                                 when l.reason = 'rent' then coalesce(_public_name(d.owner), 'Host #' || d.alias)
+                                                 when l.reason like 'earn%' then coalesce(_public_name(r.renter), 'Renter #' || _renter_alias(r.id))
+                                               end) order by l.id desc), '[]'::jsonb)
   from (select * from ledger where user_id = _me() order by id desc limit least(greatest(coalesce(p_limit, 50), 1), 500)) l
+  left join rentals r on r.id = l.rental_id
+  left join devices d on d.id = r.host_device
 $$;
 
 -- Phone app: one rewarded ad (watched to the end) = 50 credits, then a 5 minute wait. v9: the ad-safety rules decide
@@ -3625,7 +5360,7 @@ begin
     return v;
   end if;
   perform _me();
-  select * into p from profiles where id = uid for update;
+  select * into p from profiles where id = uid for no key update;
   if not found then
     raise exception 'call ensure_profile first';
   end if;
@@ -3712,6 +5447,10 @@ end $$;
 create or replace function public.list_trust_events(p_limit int) returns jsonb
 language sql stable security definer set search_path = public, pg_temp as $$
   select coalesce(jsonb_agg(jsonb_build_object('kind', t.kind, 'delta', t.delta, 'reason', t.reason, 'at', t.created_at)
+                            -- v17: the words too, for apps that don't know a new reason yet
+                            || case t.reason when 'left_backup' then '{"text":"Left a backup job before the 30 minutes were over"}'
+                                             when 'left_backup_again' then '{"text":"Left backup jobs early several times in a row"}'
+                                             else '{}' end::jsonb
                             order by t.id desc), '[]'::jsonb)
   from (select * from trust_events where user_id = _me() order by id desc limit least(greatest(coalesce(p_limit, 50), 1), 200)) t
 $$;
@@ -3727,6 +5466,7 @@ begin
   if random() < 0.02 then
     perform _delete_old_records();
   end if;
+  perform _settle_backup_leaves();  -- v17
   perform _expire_requests();
   perform _process_quits();
   return jsonb_build_object(
@@ -3760,7 +5500,11 @@ begin
         'host_online', coalesce(hd.last_seen > now() - interval '90 seconds', false),
         'host_trust', _host_trust(hd.owner, r.kind), 'pay_with', r.pay_with,
         'created_at', r.created_at, 'ended_at', r.ended_at, 'end_reason', r.end_reason, 'quit_at', r.quit_at,
-        'charged_micro', r.charged_micro, 'hours_used', round(r.hours_used_milli / 1000.0, 3))
+        'charged_micro', r.charged_micro, 'hours_used', round(r.hours_used_milli / 1000.0, 3),
+        'has_standby', r.standby_device is not null)
+        -- v17: like in _renting_json: a dearer backup PC waits for the renter's yes
+        || case when r.price_ask_micro is null then '{}'::jsonb else jsonb_build_object(
+             'price_ok', false, 'price_before_micro', r.price_before_micro, 'price_after_micro', r.price_ask_micro) end
         order by r.created_at desc)
       from rentals r join devices hd on hd.id = r.host_device
       where r.renter = uid
@@ -3773,7 +5517,8 @@ begin
         'cash_hours_available', (select round(cash_hours_milli / 1000.0, 3) from profiles where id = r.renter),
         'expires_at', r.request_expires_at) order by r.created_at)
       from rentals r join devices d on d.id = r.host_device
-      where d.owner = uid and r.state = 'requested'), '[]'::jsonb));
+      -- The phone's Bonus-hours inbox must not show a credit/free request or disclose a balance for it.
+      where d.owner = uid and r.state = 'requested' and r.pay_with = 'cash_hours'), '[]'::jsonb));
 end $$;
 
 -- Phone app: how busy the market is right now.
@@ -3786,8 +5531,10 @@ begin
     with live as (
       select o.* from offers o join devices d on d.id = o.device_id
       where o.active and d.last_seen > now() - interval '90 seconds'
+        and not o.friend_only and _offer_available(o, d.info, uid)
+        and _gpu_unit_ok(d.info, o.gpu_unit)
     ), busy as (
-      select * from rentals where state in ('starting', 'active', 'failover')
+      select * from rentals where not friend_only and state in ('starting', 'active', 'failover')
     )
     select jsonb_build_object(
       'now', now(),
@@ -3832,11 +5579,14 @@ begin
                'started_at', coalesce(r.started_at, r.created_at), 'ended_at', r.ended_at,
                'minutes', greatest(0, floor(extract(epoch from coalesce(r.ended_at, now()) - coalesce(r.started_at, r.created_at)) / 60))::int,
                'end_reason', r.end_reason,
-               'mine', r.renter = uid or hd.owner = uid) as x
+               'mine', r.renter = uid or hd.owner = uid)
+               -- v17: only the renter learns that a dearer backup PC waits for their yes, or that it ended while waiting
+               || case when r.renter = uid and r.price_ask_micro is not null then jsonb_build_object('price_ok', false)
+                       else '{}'::jsonb end as x
       from rentals r join devices hd on hd.id = r.host_device
       where (r.state in ('requested', 'starting', 'active', 'failover')
              or (r.state in ('ended', 'out_of_credit', 'denied') and r.ended_at > now() - interval '7 days'))
-        and (not only_mine or r.renter = uid or hd.owner = uid)
+        and ((not only_mine and not r.friend_only) or r.renter = uid or hd.owner = uid)
     )
     select jsonb_build_object(
       'now', now(),
@@ -3853,7 +5603,8 @@ end $$;
 create or replace function public.hub_info() returns jsonb
 language sql stable security definer set search_path = public, pg_temp as $$
   select jsonb_build_object('hub', m.hub_version, 'latest', m.latest_app, 'min', m.min_app, 'download', m.download_url,
-                            'support', _support_contact(), 'now', now(),
+                            'support', _support_contact(), 'now', now(), 'free_sharing', true, 'host_controls', true,
+                            'discord_invite', m.discord_invite, 'backup_extra', _backup_extra(),
                             'relay', coalesce((select c.provider <> 'off' from relay_config c where c.id = 1), false),
                             -- v15: the oldest version that may rent and share (older ones down to min are view only),
                             -- and the platform fees (gpu_pro: for graphics cards on Windows 11 Pro-class PCs, or null)
@@ -4064,7 +5815,7 @@ declare
   last_at timestamptz;
   most numeric;
 begin
-  select relay_reported_at into last_at from devices where id = p_device and owner = uid for update;
+  select relay_reported_at into last_at from devices where id = p_device and owner = uid for no key update;
   if not found then
     raise exception 'unknown device';
   end if;
@@ -4215,6 +5966,7 @@ end $$;
 --                                                            (docs/delete-account.html); answer them when it is done
 --   select * from admin_credit_cheat_report(7);           -- v14: credit cheats (use check, linked PCs, new accounts)
 --   select admin_take_back('someone@gmail.com', 120);     -- v14: take 120 credits back: a warning, the 2nd time a ban
+--   select admin_set_owner('their account ID');           -- v17: who the owner is (once; see there how to change it)
 -- An ad-farming ban also counts an offence for every IP the account claimed ads from (last 90 days). The 2nd banned
 -- account on an IP blocks that IP from FastCompute for 90 days; any later one blocks it for good.
 -- ===========================================================================
@@ -4234,8 +5986,9 @@ begin
   if uid is null then
     raise exception 'no account %', p_who;
   end if;
+  perform _lock_account(uid);
   update profiles set banned_at = coalesce(banned_at, now()), ban_reason = why where id = uid;
-  -- Their rentals end (both renting and hosting) and their shares take no new renters.
+  -- Their rentals end or move to their backup PC, and their shares take no new renters.
   perform _close_account_activity(uid);
   -- Ad farming: one offence for each internet address their ad claims came from (counted once per account).
   if why = 'ad farming' then
@@ -4287,9 +6040,10 @@ begin
 end $$;
 
 -- Deletes an account and its data when the person asks (docs/delete-account.html says what is deleted and kept).
--- Its running rentals (renting and hosting) end first. Deleting the sign-in account (auth.users) deletes the profile and
--- everything that belongs to it: devices, shares, rentals, credits and their history, Terms agreements, ad records,
--- reports and username history. Other people keep their own credit history (without the rental it came from).
+-- Its running rentals (renting and hosting) end first; only a PC that someone else rents from it moves to its backup PC, if
+-- it has one, as when a host stops. Deleting the sign-in account (auth.users) deletes the profile and everything that
+-- belongs to it: devices, shares, rentals, credits and their history, Terms agreements, ad records, reports and username
+-- history. Other people keep their own credit history (without the rental it came from).
 -- Accounts banned or blocked for breaking the rules are kept until the ban ends, so a ban can't be dodged with a new
 -- account: the answer then says deleted = false and why (p_even_if_banned => true deletes it anyway).
 create or replace function public.admin_delete_account(p_who text, p_even_if_banned boolean default false) returns jsonb
@@ -4299,22 +6053,33 @@ declare
   p profiles;
   r record;
   ended int := 0;
+  moved int := 0;
   sign_in_deleted boolean := false;
 begin
   if uid is null then
     raise exception 'no account %', p_who;
   end if;
+  perform _lock_account(uid);
   select * into p from profiles where id = uid for update;
   if not p_even_if_banned and (p.banned_at is not null or p.ban_until > now()) then
     return jsonb_build_object('deleted', false, 'account', uid,
       'reason', case when p.banned_at is not null then 'banned for good: ' || coalesce(p.ban_reason, '')
                      else 'blocked until ' || to_char(p.ban_until, 'DD Mon YYYY') end);
   end if;
-  for r in select id from rentals
+  -- nobody rents from them any more from here on, and none of their PCs becomes someone's next backup PC
+  update offers set active = false, updated_at = now()
+   where active and device_id in (select id from devices where owner = uid);
+  for r in select id, renter, quit_notice_at from rentals
             where state not in ('ended', 'out_of_credit', 'denied')
-              and (renter = uid or host_device in (select id from devices where owner = uid)) loop
-    perform _end_rental(r.id, 'ended', 'account_deleted');
-    ended := ended + 1;
+              and (renter = uid or host_device in (select id from devices where owner = uid)) order by id loop
+    -- v17: the renter keeps a PC that has a backup PC (the same reasons as in _host_leave)
+    if r.renter <> uid
+       and _failover(r.id, case when r.quit_notice_at is null then 'host_stopped' else 'host_moved' end) then
+      moved := moved + 1;
+    else
+      perform _end_rental(r.id, 'ended', 'account_deleted');
+      ended := ended + 1;
+    end if;
   end loop;
   -- v14: a scrambled code of the Google account (no e-mail, no name) stays, so joining again gives no new free 200.
   if _account_hash(uid) is not null then
@@ -4334,7 +6099,7 @@ begin
     delete from profiles where id = uid;
   end if;
   return jsonb_build_object('deleted', true, 'account', uid, 'email', p.email, 'rentals_ended', ended,
-                            'sign_in_deleted', sign_in_deleted);
+                            'rentals_moved', moved, 'sign_in_deleted', sign_in_deleted);
 end $$;
 
 -- Lifts an IP block and forgets its offences.
@@ -4426,9 +6191,9 @@ begin
   if want <= 0 then
     raise exception 'say how many credits to take back';
   end if;
-  select * into p from profiles where id = uid for update;
+  select * into p from profiles where id = uid for no key update;
   for l in select id, delta_micro, reason, rental_id from ledger
-            where user_id = uid and hold_state = 'held' order by id desc for update loop
+            where user_id = uid and hold_state = 'held' order by id desc for no key update loop
     exit when from_hold >= want;
     if l.delta_micro <= want - from_hold then
       update ledger set hold_state = 'taken_back' where id = l.id;
@@ -4488,6 +6253,415 @@ language sql stable security definer set search_path = public, pg_temp as $$
     from answers a left join counted c on c.reason = a.reason
    order by a.pos
 $$;
+
+-- ===========================================================================
+-- v17: the owner, mods and "Delete my account".
+-- The owner can do everything here and picks the mods; a mod only what the owner ticked (moderators.permissions). The
+-- rules are checked here, never only in the apps:
+--   nobody can act on their own account or on the owner, only the owner can act on a mod or change rights;
+--   every action needs a request ID from the app and counts once, and it is written to mod_log with its reason;
+--   answers never contain an email address.
+-- ===========================================================================
+
+create or replace function public._mod_rights() returns jsonb
+language sql immutable as $$ select '["ban","stop_rental","stop_share","add_credits","remove_credits"]'::jsonb $$;
+
+-- 'owner', 'mod' or null.
+create or replace function public._staff_role(p_user uuid) returns text
+language sql stable set search_path = public, pg_temp as $$
+  select case when h.owner_id = p_user then 'owner'
+              when exists (select 1 from moderators m where m.user_id = p_user and m.owner_id = h.owner_id) then 'mod' end
+    from hub_meta h where h.id = 1
+$$;
+
+-- One thing after the other for these people, always locked in the same order: a double click counts once, and nobody
+-- acts, is banned or gets other rights at the same moment. Always the first lock.
+create or replace function public._mod_lock(p_users uuid[]) returns void
+language plpgsql volatile set search_path = public, pg_temp as $$
+begin
+  perform pg_advisory_xact_lock(q.k)
+     from (select distinct hashtext('fastcompute-mod:' || u::text) as k from unnest(p_users) u where u is not null order by k) q;
+end $$;
+
+-- An error unless p_user may do this right now. p_right: one of _mod_rights(), 'owner', or null (any mod). true: the owner.
+create or replace function public._mod_need(p_user uuid, p_right text) returns boolean
+language plpgsql stable set search_path = public, pg_temp as $$
+declare
+  rights jsonb := _mod_permissions(p_user);
+begin
+  if rights is null then
+    raise exception 'Only the owner and mods can do this.';
+  end if;
+  if rights = '["owner"]'::jsonb then
+    return true;
+  end if;
+  if p_right = 'owner' then
+    raise exception 'Only the owner can do this.';
+  end if;
+  if p_right is not null and not rights ? p_right then
+    raise exception 'The owner has not given you the right to do this.';
+  end if;
+  return false;
+end $$;
+
+-- The name the owner and mods see: the username, else the Google name, else the #ID. A Google account without a name is
+-- called after its email address, so that one only shows its #ID.
+create or replace function public._mod_name(p public.profiles) returns text
+language sql stable set search_path = public, pg_temp as $$
+  select coalesce(p.public_name,
+                  case when lower(trim(p.display_name)) = lower(split_part(p.email, '@', 1)) and _google_linked(p.id) then null
+                       else nullif(trim(split_part(p.display_name, '@', 1)), '') end,
+                  '#' || p.alias)
+$$;
+
+-- "PC, 4 cores, 8 GB RAM, 50 GB disk", "RAM, 8 GB", "CPU, 4 cores", "Storage, 50 GB" or the name of the graphics card.
+create or replace function public._thing_title(p_kind text, p_part text, p_size jsonb, p_gpu text) returns text
+language sql immutable set search_path = public, pg_temp as $$
+  select case
+    when p_kind = 'gpu' then coalesce(nullif(trim(left(p_gpu, 80)), ''), 'Graphics card')
+    when p_kind = 'storage' then concat_ws(', ', 'Storage', (p_size ->> 'gb') || ' GB')
+    when p_part = 'ram' then concat_ws(', ', 'RAM', (p_size ->> 'ram_gb') || ' GB')
+    when p_part = 'cpu' then concat_ws(', ', 'CPU', c.cores)
+    else concat_ws(', ', 'PC', c.cores, (p_size ->> 'ram_gb') || ' GB RAM', (p_size ->> 'disk_gb') || ' GB disk') end
+  from (select (p_size ->> 'cores') || case when p_size ->> 'cores' = '1' then ' core' else ' cores' end as cores) c
+$$;
+
+-- Everything that ends with an account (a ban, deleting it), locked in the usual order (see _rent_queue): the renters'
+-- queues, the rentals, the people.
+create or replace function public._lock_account(p_user uuid) returns void
+language plpgsql volatile set search_path = public, pg_temp as $$
+declare
+  ids uuid[];
+begin
+  perform pg_advisory_xact_lock(q.k)
+     from (select distinct hashtext('fastcompute-rent:' || w.u::text) as k
+             from (select p_user as u
+                   union all
+                   select x.renter from rentals x join devices d on d.id in (x.host_device, x.standby_device)
+                    where d.owner = p_user
+                      and (x.state in ('requested', 'starting', 'active', 'failover') or x.gpu_match is not null)) w
+            order by k) q;
+  ids := array(select distinct y.id from rentals x cross join lateral _with_parts(x.id) y
+                where (x.state in ('requested', 'starting', 'active', 'failover') or x.gpu_match is not null)
+                  and (x.renter = p_user or exists (select 1 from devices d where d.owner = p_user
+                                                       and d.id in (x.host_device, x.standby_device))));
+  perform 1 from rentals where id = any(ids) order by coalesce(budget_pc, stop_with_pc) is not null, id for no key update;
+  perform _lock_people(array(select p_user union select unnest(_rental_people(i)) from unnest(ids) i));
+end $$;
+
+-- "Delete my account" in the apps: only ever the caller's own account, the same way as admin_delete_account. Asking again
+-- after it is gone (the first answer got lost) is fine.
+create or replace function public.delete_my_account() returns jsonb
+language plpgsql volatile security definer set search_path = public, pg_temp as $$
+declare
+  uid uuid := auth.uid();
+  done jsonb;
+begin
+  perform _mod_lock(array[uid]);
+  if exists (select 1 from profiles where id = uid and (banned_at is not null or ban_until > now())) then
+    raise exception 'A banned account can''t be deleted in the app: please write to %.', _support_contact();
+  end if;
+  uid := _me();
+  if _staff_role(uid) = 'owner' then
+    raise exception 'The owner''s account can''t be deleted in the app.';
+  end if;
+  if not exists (select 1 from profiles where id = uid) then
+    return jsonb_build_object('ok', true);
+  end if;
+  done := admin_delete_account(uid::text);
+  if (done ->> 'deleted') is distinct from 'true' or (done ->> 'account') is distinct from uid::text then
+    raise exception 'Your account could not be deleted: please write to %.', _support_contact();
+  end if;
+  return jsonb_build_object('ok', true);
+end $$;
+
+-- Finds people for the Mod page: a user ID, or at least 3 letters of the name that is shown (or a whole ID like #A7F3 of
+-- an account or a PC). At most 10. Credits only for those who may change them.
+create or replace function public.mod_find_user(p_who text) returns jsonb
+language plpgsql volatile security definer set search_path = public, pg_temp as $$
+declare
+  uid uuid := _me();
+  see_credits boolean := _mod_need(uid, null) or _mod_permissions(uid) ?| array['add_credits', 'remove_credits'];
+  q text := lower(trim(regexp_replace(left(coalesce(p_who, ''), 100), '^\s*[#@]', '')));
+  ids uuid[];
+begin
+  if q ~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' then
+    ids := array[q::uuid];
+  elsif length(q) < 3 then
+    raise exception 'Type at least 3 letters of the name, or the whole ID.';
+  else
+    ids := array(
+      select x.id
+        from (select p.id, lower(_mod_name(p)) as name,
+                     lower(p.alias) = q or exists (select 1 from devices d where d.owner = p.id and lower(d.alias) = q) as by_id
+                from profiles p) x
+       where x.by_id or strpos(x.name, q) > 0
+       order by x.by_id or x.name = q desc, strpos(x.name, q), x.name, x.id
+       limit 10);
+  end if;
+  return jsonb_build_object('users', coalesce((
+    select jsonb_agg(jsonb_build_object(
+             'id', p.id, 'name', _mod_name(p), 'avatar', p.avatar_url, 'role', s.role,
+             'rights', case s.role when 'owner' then _mod_rights()
+                                   when 'mod' then (select m.permissions from moderators m where m.user_id = p.id)
+                                   else '[]'::jsonb end,
+             'banned', p.banned_at is not null or coalesce(p.ban_until > now(), false),
+             'ban_reason', case when p.banned_at is not null then p.ban_reason
+                                when p.ban_until > now() then
+                                  concat_ws(': ', 'Blocked until ' || to_char(p.ban_until, 'DD Mon YYYY'), p.ban_reason) end,
+             'credits_micro', case when see_credits then p.credits_micro end,
+             'rentals', coalesce((
+               select jsonb_agg(jsonb_build_object('id', x.id, 'kind', x.kind, 'title', x.title, 'side', x.side,
+                                                   'state', x.state) order by x.began desc, x.id)
+                 from (select r.id, r.kind, r.state, coalesce(r.started_at, r.created_at) as began,
+                              case when r.renter = p.id then 'renter' else 'host' end as side,
+                              _thing_title(r.kind, r.purpose, r.spec, coalesce(r.gpu_match ->> 'name', nullif(o.gpu_name, ''),
+                                           d.info ->> 'gpu_name')) || ' (#' || d.alias || ')' as title
+                         from rentals r join devices d on d.id = r.host_device left join offers o on o.id = r.host_offer
+                        where r.state in ('requested', 'starting', 'active', 'failover') and (r.renter = p.id or d.owner = p.id)
+                        order by began desc limit 50) x), '[]'::jsonb),
+             'shares', coalesce((
+               select jsonb_agg(jsonb_build_object('id', x.id, 'kind', x.kind, 'title', x.title, 'state', x.state)
+                                order by x.state = 'on' desc, x.updated_at desc, x.id)
+                 from (select o.id, o.kind, o.updated_at,
+                              case when o.mod_stop is not null then 'stopped' when o.active then 'on' else 'off' end as state,
+                              _thing_title(o.kind, o.share_as, o.cap, coalesce(nullif(o.gpu_name, ''), d.info ->> 'gpu_name'))
+                              || ' (#' || d.alias || ')' as title
+                         from offers o join devices d on d.id = o.device_id
+                        where d.owner = p.id
+                        order by o.active desc, o.updated_at desc limit 50) x), '[]'::jsonb)) order by w.n)
+      from unnest(ids) with ordinality w(id, n) join profiles p on p.id = w.id
+      cross join lateral (select _staff_role(p.id) as role) s), '[]'::jsonb));
+end $$;
+
+-- One action on p_user: ban (needs a reason: the person sees it) | unban | stop_rental (p_resource: a rental they rent or
+-- host) | stop_share (p_resource: a share of theirs: it takes no new renters until they turn it on again; running rentals
+-- go on) | add_credits | remove_credits (p_amount_micro).
+-- Limits: 1,000,000 credits at once for the owner. A mod: 10,000 at once, 50,000 added and 50,000 removed in 24 hours, 100
+-- actions in 24 hours, and no unban or credits for an account that is linked to theirs (_linked).
+create or replace function public.mod_act(p_action text, p_user uuid, p_request uuid, p_reason text default null,
+                                          p_amount_micro bigint default null, p_resource uuid default null) returns jsonb
+language plpgsql volatile security definer set search_path = public, pg_temp as $$
+declare
+  uid uuid := _me();
+  why text := nullif(left(trim(regexp_replace(coalesce(p_reason, ''), '[[:space:][:cntrl:]]+', ' ', 'g')), 200), '');
+  thing uuid := case when p_action in ('stop_rental', 'stop_share') then p_resource end;
+  amount bigint;
+  most bigint;
+  is_owner boolean;
+  role text;
+  seen mod_log;
+  r rentals;
+begin
+  if p_action is null or p_user is null or p_request is null or not (_mod_rights() || '["unban"]'::jsonb) ? p_action then
+    raise exception 'Something is missing. Please try again.';
+  end if;
+  perform _mod_lock(array[uid, p_user]);
+  is_owner := _mod_need(uid, case p_action when 'unban' then 'ban' else p_action end);
+  if p_action in ('add_credits', 'remove_credits') then
+    most := case when is_owner then 1000000 else 10000 end * 1000000::bigint;
+    if p_amount_micro is null or p_amount_micro <= 0 then
+      raise exception 'Write how many credits.';
+    elsif p_amount_micro > most then
+      raise exception 'At most % at once.', _credits_text(most);
+    end if;
+    amount := case p_action when 'add_credits' then p_amount_micro else -p_amount_micro end;
+  end if;
+
+  select * into seen from mod_log where request_id = p_request;
+  if found then
+    if seen.actor = uid and seen.target = p_user and seen.action = p_action
+       and seen.resource_id is not distinct from thing and seen.delta_micro is not distinct from amount then
+      return jsonb_build_object('ok', true, 'repeated', true);
+    end if;
+    raise exception 'This request was already used for something else. Please try again.';
+  end if;
+
+  role := _staff_role(p_user);
+  if p_user = uid then
+    raise exception 'You can''t do this to your own account.';
+  elsif not exists (select 1 from profiles where id = p_user) then
+    raise exception 'There is no account with this ID.';
+  elsif role = 'owner' then
+    raise exception 'Nobody can do this to the owner.';
+  elsif role = 'mod' and not is_owner then
+    raise exception 'Only the owner can do this to a mod.';
+  end if;
+  if not is_owner then
+    if (select count(*) from mod_log where actor = uid and created_at > now() - interval '24 hours') >= 100 then
+      raise exception 'A mod can do 100 things in 24 hours. Please try again later.';
+    end if;
+    if p_action in ('unban', 'add_credits') and _linked(uid, p_user) then
+      raise exception 'This account was used on the same PC or internet connection as yours, so only the owner can do this.';
+    end if;
+  end if;
+
+  if p_action = 'ban' then
+    if why is null then
+      raise exception 'Write why. The person will see it.';
+    end if;
+    perform _lock_account(p_user);
+    -- (not admin_ban_account: its reason 'ad farming' also blocks internet addresses)
+    update profiles set banned_at = now(), ban_reason = why where id = p_user and banned_at is null;
+    if not found then
+      raise exception 'This account is already banned.';
+    end if;
+    delete from moderators where user_id = p_user;
+    perform _close_account_activity(p_user);
+
+  elsif p_action = 'unban' then
+    perform 1 from profiles where id = p_user and (banned_at is not null or ban_until > now()) for no key update;
+    if not found then
+      raise exception 'This account is not banned.';
+    end if;
+    perform admin_unban_account(p_user::text);
+
+  elsif p_action = 'stop_rental' then
+    perform _rent_queue(thing);
+    select * into r from rentals where id = thing for no key update;
+    if not found or (r.renter is distinct from p_user and _device_owner(r.host_device) is distinct from p_user) then
+      raise exception 'This person has no such rental.';
+    elsif r.state not in ('requested', 'starting', 'active', 'failover') and r.gpu_match is null then
+      raise exception 'This rental already ended.';
+    elsif not is_owner and coalesce(_staff_role(r.renter), _staff_role(_device_owner(r.host_device))) is not null then
+      raise exception 'Only the owner can stop a rental of the owner or a mod.';
+    end if;
+    perform _end_rental(r.id, 'ended', 'moderator_stopped');
+
+  elsif p_action = 'stop_share' then
+    update offers set active = false, mod_stop = gen_random_uuid(), updated_at = now()
+     where id = thing and active and device_id in (select id from devices where owner = p_user);
+    if not found then
+      raise exception 'This person has no such share, or it is already off.';
+    end if;
+
+  else
+    if not is_owner and p_amount_micro + coalesce((
+         select sum(abs(l.delta_micro)) from mod_log l
+          where l.actor = uid and l.action = p_action and l.created_at > now() - interval '24 hours'), 0) > 5 * most then
+      raise exception 'A mod can % at most % in 24 hours.', split_part(p_action, '_', 1), _credits_text(5 * most);
+    end if;
+    update profiles set credits_micro = credits_micro + amount where id = p_user and credits_micro + amount >= 0;
+    if not found then
+      raise exception 'This person only has %.', (select _credits_text(trunc(credits_micro, -4)) from profiles where id = p_user);
+    end if;
+    insert into ledger (user_id, delta_micro, reason)
+    values (p_user, amount, case p_action when 'add_credits' then 'mod_added' else 'mod_removed' end);
+  end if;
+
+  insert into mod_log (actor, target, action, resource_id, request_id, delta_micro, reason)
+  values (uid, p_user, p_action, thing, p_request, amount, why);
+  return jsonb_build_object('ok', true, 'repeated', false);
+end $$;
+
+-- The owner makes p_user a mod with these rights, changes them, or takes them all away ([]). It counts at once.
+create or replace function public.mod_set_rights(p_user uuid, p_rights jsonb, p_request uuid) returns jsonb
+language plpgsql volatile security definer set search_path = public, pg_temp as $$
+declare
+  uid uuid := _me();
+  rights jsonb;
+  seen mod_log;
+  p profiles;
+begin
+  perform _mod_lock(array[uid, p_user]);
+  perform _mod_need(uid, 'owner');
+  if p_user is null or p_request is null or jsonb_typeof(p_rights) is distinct from 'array' or not p_rights <@ _mod_rights() then
+    raise exception 'Something is missing. Please try again.';
+  end if;
+  -- always in the same order, each one once
+  select coalesce(jsonb_agg(x.v order by x.n), '[]'::jsonb) into rights
+    from jsonb_array_elements_text(_mod_rights()) with ordinality x(v, n) where p_rights ? x.v;
+
+  select * into seen from mod_log where request_id = p_request;
+  if found then
+    if seen.actor = uid and seen.target = p_user and seen.action = 'set_rights' and seen.permissions = rights then
+      return jsonb_build_object('ok', true, 'rights', rights);
+    end if;
+    raise exception 'This request was already used for something else. Please try again.';
+  end if;
+
+  if p_user = uid then
+    raise exception 'You are the owner: you can already do everything.';
+  end if;
+  select * into p from profiles where id = p_user;
+  if not found then
+    raise exception 'There is no account with this ID.';
+  end if;
+  if rights = '[]'::jsonb then
+    delete from moderators where user_id = p_user;
+  elsif p.banned_at is not null or p.ban_until > now() then
+    raise exception 'This account is banned. Unban it first.';
+  elsif not _google_linked(p_user) then
+    raise exception 'Only someone who signs in with Google can be a mod.';
+  else
+    insert into moderators (user_id, owner_id, permissions) values (p_user, uid, rights)
+    on conflict (user_id) do update set owner_id = excluded.owner_id, permissions = excluded.permissions;
+  end if;
+  insert into mod_log (actor, target, action, request_id, permissions) values (uid, p_user, 'set_rights', p_request, rights);
+  return jsonb_build_object('ok', true, 'rights', rights);
+end $$;
+
+-- The Mod page: the owner sees all mods and the whole log (newest first), a mod only what they did themselves.
+-- amount_micro is never negative: the action says whether credits were added or removed.
+create or replace function public.mod_overview(p_limit int default 50) returns jsonb
+language plpgsql volatile security definer set search_path = public, pg_temp as $$
+declare
+  uid uuid := _me();
+  is_owner boolean := _mod_need(uid, null);
+begin
+  return jsonb_build_object(
+    'mods', case when is_owner then coalesce((
+      select jsonb_agg(jsonb_build_object('id', p.id, 'name', _mod_name(p), 'avatar', p.avatar_url, 'rights', m.permissions)
+                       order by lower(_mod_name(p)), p.id)
+        from moderators m join profiles p on p.id = m.user_id where m.owner_id = uid), '[]'::jsonb) else '[]'::jsonb end,
+    'log', coalesce((
+      select jsonb_agg(jsonb_build_object(
+               'at', l.created_at, 'actor_name', coalesce(_mod_name(a), 'Deleted account'), 'action', l.action,
+               'target_id', l.target, 'target_name', coalesce(_mod_name(t), 'Deleted account'),
+               'amount_micro', abs(l.delta_micro), 'rights', l.permissions, 'reason', l.reason) order by l.id desc)
+        from (select * from mod_log where is_owner or actor = uid
+               order by id desc limit least(greatest(coalesce(p_limit, 50), 1), 200)) l
+        left join profiles a on a.id = l.actor
+        left join profiles t on t.id = l.target), '[]'::jsonb));
+end $$;
+
+-- Who the owner is. Run it once in the SQL Editor with the account ID (never write that ID into this file):
+--   select admin_set_owner('...');
+-- No app or server key can call it, and it never replaces an owner. To choose another one, first run
+--   update hub_meta set owner_id = null where id = 1;
+-- The mods of the owner before lose their rights with that.
+create or replace function public.admin_set_owner(p_user uuid) returns jsonb
+language plpgsql volatile set search_path = public, pg_temp as $$
+declare
+  p profiles;
+  now_owner uuid;
+begin
+  if auth.uid() is not null or coalesce(current_setting('request.jwt.claims', true), '') <> ''
+     or coalesce(current_setting('request.method', true), '') <> '' then
+    raise exception 'The owner can only be set in the SQL Editor.';
+  end if;
+  select owner_id into now_owner from hub_meta where id = 1 for update;
+  if not found then
+    raise exception 'Run setup.sql first.';
+  end if;
+  if now_owner <> p_user then
+    raise exception 'There is already an owner. To change it, see the comment above admin_set_owner in setup.sql.';
+  end if;
+  select * into p from profiles where id = p_user for no key update;
+  if not found then
+    raise exception 'There is no account with this ID. Sign in to the app with it first.';
+  elsif p.banned_at is not null or p.ban_until > now() then
+    raise exception 'This account is banned.';
+  elsif not _google_linked(p_user) then
+    raise exception 'The owner must sign in with Google.';
+  end if;
+  if now_owner is null then
+    delete from moderators where user_id = p_user;
+    update hub_meta set owner_id = p_user, updated_at = now() where id = 1;
+    insert into mod_log (actor, target, action) values (p_user, p_user, 'set_owner');
+  end if;
+  return jsonb_build_object('ok', true, 'name', _mod_name(p));
+end $$;
 
 -- ===========================================================================
 -- v4: Cash credits removed. Cash hours stay (earned by sharing, asked from the host).
@@ -4585,6 +6759,15 @@ update public.profiles p
    -- v15: only when coming from a hub before v14 (since v15 a new account gets last_use_day at its first real use)
    and coalesce((select m.hub_version from public.hub_meta m where m.id = 1), 0) < 14;
 
+-- Apply the new caps to future reservations only. Never rewrite the price snapshot of an existing lease.
+update public.offers o
+   set prices = public._offer_prices(o.prices, d.owner, d.info,
+                    case when o.gpu_unit <> '' then o.gpu_name else d.info ->> 'gpu_name' end),
+       updated_at = now()
+  from public.devices d
+ where o.device_id = d.id and o.prices <> public._offer_prices(o.prices, d.owner, d.info,
+                    case when o.gpu_unit <> '' then o.gpu_name else d.info ->> 'gpu_name' end);
+
 -- ===========================================================================
 -- Release: the versions this hub serves. scripts/release.js checks latest_app matches the app being released.
 -- Rules for every hub change (so the app before the newest keeps working while people update):
@@ -4592,16 +6775,20 @@ update public.profiles p
 --   new parameters always get a default; only add things; min_app = the hard block (out of support);
 --   active_min_app = the oldest version that may still rent and share (RELEASING.md "Version numbers"). V0.0.2.0
 --   started a series: V0.0.1.9 can't reach PCs on the direct line (Private mode off, no Tor address).
---   v15 (V0.0.2.1, the owner's newest-two-versions rule of 16 Dec 2026): the newest two versions (V0.0.2.1, V0.0.2.0)
---   rent and share; V0.0.1.7 to V0.0.1.9 are view only (sign-in, wallet, updates); gpu_pro_fee 0.4 = Windows 11
+--   v17: only V0.0.3.0 rents and shares (the owner's choice, 29 Dec 2026); V0.0.1.7 to V0.0.2.1 are view only
+--   (sign-in, wallet, updates, running rentals end normally); gpu_pro_fee 0.4 = Windows 11
 --   Pro-class GPU hosts keep 60% (set it to null here to end that bonus).
 -- ===========================================================================
 insert into public.hub_meta (id, hub_version, latest_app, min_app, download_url, active_min_app, gpu_pro_fee)
-values (1, 15, '0.0.2.1', '0.0.1.7', 'https://github.com/Ishaanplaysz/FastCompute/releases/latest', '0.0.2.0', 0.4)
+values (1, 17, '0.0.3.0', '0.0.1.7', 'https://github.com/Ishaanplaysz/FastCompute/releases/latest', '0.0.3.0', 0.4)
 on conflict (id) do update
   set hub_version = excluded.hub_version, latest_app = excluded.latest_app, min_app = excluded.min_app,
       download_url = excluded.download_url, active_min_app = excluded.active_min_app,
       gpu_pro_fee = excluded.gpu_pro_fee, updated_at = now();
+
+-- v17: the invite to the public Discord server (it never expires). An own one in hub_meta stays.
+update public.hub_meta set discord_invite = 'https://discord.gg/ApKMYvJSjB'
+ where id = 1 and coalesce(trim(discord_invite), '') = '';
 
 -- ===========================================================================
 -- Function permissions: only the client API is callable, and only when signed in.
@@ -4615,25 +6802,30 @@ end $$;
 grant execute on function public.ensure_profile(text) to authenticated;
 grant execute on function public.accept_terms(text, text, text) to authenticated;
 grant execute on function public.set_public_name(text) to authenticated;
+grant execute on function public.set_credit_limits(bigint, text, bigint) to authenticated;
 grant execute on function public.register_device(text, text, jsonb) to authenticated;
 grant execute on function public.device_sync(uuid, jsonb, jsonb, bigint) to authenticated;
-grant execute on function public.upsert_offer(uuid, text, boolean, jsonb, jsonb, boolean, boolean, text, text, int) to authenticated;
+grant execute on function public.upsert_offer(uuid, text, boolean, jsonb, jsonb, boolean, boolean, text, text, int, text, text, jsonb, uuid) to authenticated;
 grant execute on function public.list_offers(text, jsonb, int, text) to authenticated;
-grant execute on function public.create_rental(uuid, uuid, jsonb, boolean, text, text, text, text, text, jsonb) to authenticated;
-grant execute on function public.create_storage_rentals(uuid, jsonb, text, uuid) to authenticated;
+grant execute on function public.create_rental(uuid, uuid, jsonb, boolean, text, text, text, text, text, bigint, uuid, jsonb, uuid) to authenticated;
+grant execute on function public.create_storage_rentals(uuid, jsonb, text, uuid, boolean) to authenticated;
 grant execute on function public.answer_rental_request(uuid, boolean) to authenticated;
 grant execute on function public.report_usage(uuid, uuid, jsonb) to authenticated;
 grant execute on function public.end_rental(uuid) to authenticated;
+grant execute on function public.set_rental_timer(uuid, uuid, timestamptz) to authenticated;
 grant execute on function public.host_give_notice(uuid, int) to authenticated;
 grant execute on function public.host_cancel_notice(uuid) to authenticated;
 grant execute on function public.check_failover(uuid) to authenticated;
+grant execute on function public.replace_gpu(uuid, uuid, jsonb) to authenticated;
 grant execute on function public.list_ledger(int) to authenticated;
+grant execute on function public.sharing_earnings() to authenticated;
 grant execute on function public.claim_ad_reward() to authenticated;
 grant execute on function public.ad_status() to authenticated;
 grant execute on function public.ad_keep_going() to authenticated;
 grant execute on function public.report_renter_usage(uuid, jsonb) to authenticated;
 grant execute on function public.rental_ready(uuid, int) to authenticated;     -- v15
-grant execute on function public.backup_received(uuid, text) to authenticated;  -- v15
+grant execute on function public.accept_price(uuid, bigint, int) to authenticated;  -- v17
+grant execute on function public.backup_received(uuid, text, text) to authenticated;  -- v15
 grant execute on function public.report_gpu_use(uuid, numeric) to authenticated;  -- v15
 grant execute on function public.log_package(uuid, text, text, text, bigint, numeric) to authenticated;
 grant execute on function public.list_trust_events(int) to authenticated;
@@ -4645,12 +6837,25 @@ grant execute on function public.relay_ticket(uuid, uuid) to authenticated;
 grant execute on function public.relay_send(uuid, uuid, text, text, jsonb) to authenticated;
 grant execute on function public.relay_inbox(uuid, bigint) to authenticated;
 grant execute on function public.relay_report(uuid, bigint) to authenticated;
+grant execute on function public.delete_my_account() to authenticated;  -- v17, and the mod tools:
+grant execute on function public.mod_find_user(text) to authenticated;
+grant execute on function public.mod_act(text, uuid, uuid, text, bigint, uuid) to authenticated;
+grant execute on function public.mod_set_rights(uuid, jsonb, uuid) to authenticated;
+grant execute on function public.mod_overview(int) to authenticated;
 grant execute on function public.hub_info() to anon, authenticated;
 
 -- AdMob's verified callbacks (the admob-ssv Edge Function uses the service role; the apps can't call this).
 do $$
 begin
   execute 'grant execute on function public.ssv_ad_reward(text, uuid, text) to service_role';
+exception when undefined_object then
+  null;
+end $$;
+
+-- v17: not even Supabase's server role may choose the owner.
+do $$
+begin
+  execute 'revoke execute on function public.admin_set_owner(uuid) from service_role';
 exception when undefined_object then
   null;
 end $$;

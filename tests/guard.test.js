@@ -7,6 +7,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const vm = require('node:vm');
 const { spawnSync } = require('node:child_process');
 const { createGuard, hashTree, describe, debugSwitch } = require('../app/guard/check');
 
@@ -56,6 +57,98 @@ test('the list has every shipped file except the ones that change by themselves'
   assert.deepEqual(f.manifest.files['resources/app/engine/a.js'], [22, sha(Buffer.from("module.exports = 'a';\n"))]);
   const g = createGuard({ installDir: f.dir, manifest: f.manifest, dataDir: f.data });
   assert.deepEqual(g.checkAllSync(), []);
+});
+
+test('only the sealed engine gets frozen GPU-PV approval; the regular app keeps its own profile', async t => {
+  const f = fakeInstall(t);
+  const { buildIdentity } = require('../scripts/build-installer');
+  const id = crypto.randomUUID();
+  const flags = ['--gpu-pv', id, '1'.repeat(64), '2'.repeat(64), '3'.repeat(64)];
+  const release = buildIdentity(flags);
+  const isolated = buildIdentity(['--candidate', ...flags]);
+  const settings = { hub: { mode: 'supabase', url: 'https://hub.invalid' }, googleClientFile: 'client.json', updates: true, hotfix: true };
+  const appDir = f.file('resources/app');
+  const read = file => fs.readFileSync(path.join(__dirname, '..', 'app', file), 'utf8');
+  const guard = read('guard/guard.js'), child = read('guard/child.js'), main = read('main/main.js');
+  const check = require('../app/guard/check');
+  const app = {
+    isPackaged: true, commandLine: { hasSwitch: () => false, appendSwitch() {} }, whenReady: () => new Promise(() => {}),
+    setPath() {}, setAppUserModelId() {}, hasSingleInstanceLock: () => false, requestSingleInstanceLock: () => false, quit() {},
+  };
+  // Run the actual guard and IPC handler without registering hooks in the test
+  // process or launching Electron, the engine or a hub. No templates exist.
+  function start(identity, entry) {
+    const env = { LOCALAPPDATA: f.dir };
+    const ipc = {};
+    const modules = {
+      'node:path': path, 'node:os': os, 'node:net': {}, 'node:module': { _load() {} },
+      'node:fs': {
+        mkdirSync() {}, statSync: () => ({ size: 0 }), existsSync: () => false,
+        readFileSync: file => file === f.file('FastCompute/config.json') ? JSON.stringify(settings) : '{}',
+      },
+      './check': { ...check, createGuard: options => ({ ...createGuard(options), installHook() {} }) },
+      './manifest.json': { ...f.manifest, ...identity },
+      electron: { app, ipcMain: { handle: (key, fn) => { ipc[key] = fn; } } },
+      [path.join(appDir, 'app', 'main', 'boot.js')]: {},
+      './protocol': { registerSchemes() {} }, './os-storage': {}, './desktop-audio': { createDesktopAudio() {} },
+      './hotfix-boot': { get: () => ({ setLog() {}, status: () => ({}) }) },
+      '../shared/contract': require('../app/shared/contract'), '../../engine/defaults': { mergeConfig: config => config },
+    };
+    const exe = f.file('FastCompute.exe');
+    const argv = entry ? [exe, '--fc-entry', path.join(appDir, entry)] : [exe];
+    const context = vm.createContext({
+      __dirname: appDir, require: name => modules[name],
+      process: { execPath: exe, argv, env, stdout: {}, stderr: {}, on() {} },
+    });
+    vm.runInContext(`(function () { ${entry ? child : guard}\n})();`, context);
+    if (entry) return context.__fcGpuPv;
+    vm.runInContext(main, context);
+    const senderFrame = { url: 'fc://app/index.html' };
+    const sender = { mainFrame: senderFrame, getURL: () => senderFrame.url };
+    context.window = { webContents: sender, isVisible: () => true, isMinimized: () => false };
+    vm.runInContext('win = window; osStorage = { ready: true }; callEngine = async method => method;', context);
+    return { context, env, config: vm.runInContext('readConfig()', context), call: ipc['fc:call'], event: { sender, senderFrame } };
+  }
+  assert.throws(() => start({ ...isolated, ...release }, 'engine/main.js'), /Conflicting GPU-PV/);
+  for (const identity of [{}, buildIdentity(['--candidate'])]) {
+    assert.equal(start(identity, 'engine/main.js'), undefined);
+    const { call, event } = start(identity);
+    await assert.rejects(call(event, 'gpuPv.stop'), /main window/);
+  }
+  for (const identity of [release, isolated]) {
+    assert.equal(start(identity, 'hub-local/server.js'), undefined);
+    const approval = start(identity, 'engine/main.js');
+    assert.equal(approval.candidate.id, id);
+    assert.deepEqual(approval.candidate.gpuPv, release.gpuPvRelease.gpuPv);
+    assert.equal('release' in approval, identity === release);
+    if (identity === release) assert.equal(approval.release, true);
+    assert.ok([approval, approval.candidate, approval.candidate.gpuPv].every(Object.isFrozen));
+    const file = f.file('resources/app/engine/a.js');
+    assert.ok(approval.verify(file, fs.readFileSync(file)));
+    assert.equal(approval.verify(file, Buffer.from('changed')), false);
+    const { context, call, event, env, config } = start(identity);
+    assert.equal(env.LOCALAPPDATA, identity === release ? f.dir : path.join(f.dir, 'FastCompute-Candidates', id));
+    if (identity === release) assert.deepEqual(JSON.parse(JSON.stringify(config)), settings);
+    else {
+      assert.equal(config.hub.url, `ws://127.0.0.1:${isolated.candidate.port}`);
+      assert.equal(config.googleClientFile, undefined);
+      assert.equal(config.updates, false);
+    }
+    assert.equal(await call(event, 'gpuPv.rent'), 'gpuPv.rent');
+    await assert.rejects(call({ ...event, sender: { ...event.sender } }, 'gpuPv.rent'), /main window/);
+    await assert.rejects(call({ ...event, senderFrame: { ...event.senderFrame } }, 'gpuPv.rent'), /main window/);
+    event.senderFrame.url = 'fc://app/other.html';
+    await assert.rejects(call(event, 'gpuPv.rent'), /main window/);
+    event.senderFrame.url = 'fc://app/index.html';
+    context.window.isMinimized = () => true;
+    await assert.rejects(call(event, 'gpuPv.rent'), /main window/);
+    context.window.isMinimized = () => false;
+    context.window.isVisible = () => false;
+    await assert.rejects(call(event, 'gpuPv.open'), /main window/);
+    assert.equal(await call(event, 'gpuPv.stop'), 'gpuPv.stop');
+    vm.runInContext('quitting = true;', context);
+    await assert.rejects(call(event, 'gpuPv.stop'), /main window/);
+  }
 });
 
 test('a changed, extra or missing file is found (extra files only count in the program and in Tor/QEMU)', async (t) => {

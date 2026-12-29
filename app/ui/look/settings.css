@@ -62,7 +62,13 @@
 .dialog-settings #about-update-text:empty { margin-top: -12px; }
 .dialog-settings .settings-links .btn { flex: 1 1 auto; }
 .dialog-settings .settings-note .link-btn { font-size: inherit; text-align: left; text-decoration: underline; text-underline-offset: 2px; overflow-wrap: anywhere; }
+/* The very bottom, away from everything else: delete the account */
+.dialog-settings .settings-delete { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding-top: 16px; border-top: 1px solid var(--border-muted); }
+.dialog-settings .settings-delete .field-error { flex: 1 1 260px; min-width: 0; margin: 0; }
+.dialog-settings .settings-delete .field-error:empty { display: none; }
 @media (max-width: 720px) { .dialog-settings .settings-grid { grid-template-columns: minmax(0, 1fr); } }
+/* Small window: the username comes first, so its "Save" is in view without scrolling. */
+@media (max-height: 700px) { .dialog-settings #set-name-section { order: -1; } }
 
 /* ---------------------------------------------------------------- Terms and Privacy, the rules, the host rules.
    Long text: lines of at most ~68 characters, 1.6 line height, numbered parts set apart by a thin line. */

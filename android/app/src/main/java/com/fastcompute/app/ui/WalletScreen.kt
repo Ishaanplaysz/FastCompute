@@ -26,6 +26,8 @@ import androidx.compose.ui.unit.dp
 import com.fastcompute.app.BuildConfig
 import com.fastcompute.app.R
 import com.fastcompute.app.ads.RewardedAds
+import com.fastcompute.app.data.AdAnswer
+import com.fastcompute.app.data.AdClaim
 import com.fastcompute.app.data.AdState
 import com.fastcompute.app.data.Format
 import com.fastcompute.app.data.Profile
@@ -34,6 +36,72 @@ import com.fastcompute.app.ui.theme.Gap
 
 /** The wait between two ads (the hub's rule); the bar under "Next ad in 4:21" fills up over this time. */
 private const val AD_WAIT_MS = 5 * 60_000L
+
+internal const val UNCONFIRMED_AD = "Reward not confirmed yet. Check your Wallet history later."
+
+internal fun AdState.recordedAdMessage(before: AdState?): String? =
+    if (recordedAdSince(before)) "An ad was recorded. Check your Wallet history for credits." else null
+
+internal fun AdClaim.walletMessage(retry: Boolean, otherAccount: String?): String? = when {
+    paidMicro != null -> "+${Format.credits(paidMicro)} credits added" + if (otherAccount == null) "" else " to $otherAccount"
+    retry || state?.status == AdState.PENDING -> null
+    state != null && state.status != AdState.COOLDOWN && state.notice != null &&
+        (state.waits || state.blocksAccount || state.stillHere) -> null // The Wallet shows the hub's words.
+    else -> UNCONFIRMED_AD
+}
+
+/** One decision for both the Wallet's text and the action a tap will perform. */
+internal class WalletAd(
+    profile: Profile?,
+    answer: AdAnswer?,
+    elapsed: Long,
+    legacyWait: Long?,
+    restriction: String?,
+    busy: Boolean,
+    status: RewardedAds.Status,
+    problem: String?,
+) {
+    enum class Action { Watch, Check, Refresh, KeepGoing }
+
+    val reward = Format.credits(profile?.adRewardMicro ?: (50 * Format.MICRO))
+    private val state = answer?.state
+    private val mode = state?.serverVerificationForAd(profile?.ad)
+    val waitMs = (if (state?.waits == true) answer?.msLeft(elapsed) else legacyWait)?.takeIf { it > 0 }
+    val action = when {
+        state?.stillHere == true -> Action.KeepGoing
+        // A conflict with the profile or a missing user ID cannot be fixed by ad_status alone.
+        state?.allowed == true && state.ssv != null && (mode == null || (mode && profile?.id.isNullOrBlank())) -> Action.Refresh
+        profile != null && legacyWait == null && mode == null && waitMs == null && state?.blocksAccount != true -> Action.Check
+        else -> Action.Watch
+    }
+    val label = when (action) {
+        Action.KeepGoing -> "Keep going"
+        Action.Refresh -> "Refresh Wallet"
+        Action.Check -> "Check again"
+        Action.Watch -> "Watch an ad (+$reward credits)"
+    }
+    val enabled = profile != null && waitMs == null && state?.blocksAccount != true && restriction == null &&
+        !busy && status != RewardedAds.Status.Showing && (action != Action.Watch || status != RewardedAds.Status.Loading)
+    val line = when {
+        profile == null -> "Loading your credits..."
+        restriction != null -> restriction
+        busy -> "Checking your reward..."
+        waitMs != null -> when (state?.status) {
+            AdState.LIMIT -> "More ads in ${Format.countdown(waitMs)}"
+            AdState.BANNED_6H -> "Ads come back in ${Format.countdown(waitMs)}"
+            else -> "Next ad in ${Format.countdown(waitMs)}"
+        }
+        state?.stillHere == true -> "More ads after you tap Keep going."
+        state?.blocksAccount == true -> "Ads are off for this account."
+        state?.status == AdState.PENDING -> UNCONFIRMED_AD
+        action == Action.Refresh -> "Can't verify ad rewards right now. Refresh your Wallet and try again."
+        action == Action.Check -> "Check with the hub before watching another ad."
+        status == RewardedAds.Status.Loading || status == RewardedAds.Status.Idle -> "Getting an ad ready..."
+        status == RewardedAds.Status.Showing -> "Watch the whole ad to get your credits."
+        status == RewardedAds.Status.Failed -> problem ?: "No ad right now. Try again in a minute."
+        else -> "Watch a short ad to get free credits. Then wait 5 minutes for the next one."
+    }
+}
 
 /** Wallet: my credits, the "Watch an ad" button and my free Bonus hours. */
 @Composable
@@ -99,15 +167,9 @@ private fun CreditsBlock(vm: AppViewModel, profile: Profile?, now: Long, elapsed
     val activity = LocalActivity.current
     val claiming = vm.actions.claiming
     val checking = vm.adChecking
-    val adStatus = vm.ads.status
-    val reward = Format.credits(profile?.adRewardMicro ?: (50 * Format.MICRO))
-    // Hub v9: the hub's answer about ads decides (allowed, a timer, a pause...). Older hubs: next_ad_at only.
-    val safety = vm.adSafety
-    val state = if (safety) vm.ad?.state else null
-    val left = if (safety) vm.adMsLeft(elapsed) else null
-    val oldWait = if (safety) 0L else vm.adWaitMs(now)
-    // View only (older than the hub's active_min): the hub pays nothing for ads, so the ad button is off and says why.
-    val viewOnly = vm.tooOldToRentShare
+    val restriction = vm.adRestriction
+    val state = vm.ad?.state
+    val ad = WalletAd(profile, vm.ad, elapsed, vm.legacyAdWaitMs(now), restriction, claiming || checking, vm.ads.status, vm.ads.problem)
     FcCard(Modifier.testTag("platform_block"), wash = Fc.Accent) {
         // "Your credits 250.00 credits" is read as one item by TalkBack.
         Column(Modifier.fillMaxWidth().semantics(mergeDescendants = true) {}) {
@@ -149,73 +211,44 @@ private fun CreditsBlock(vm: AppViewModel, profile: Profile?, now: Long, elapsed
                 state.blocksAccount -> AdNote(notice, Fc.Danger, "ad_blocked")
             }
         }
-        val waiting = if (safety) state?.allowed != true else oldWait > 0
-        val canTap = profile != null && !waiting && !claiming && !checking && !viewOnly &&
-            adStatus != RewardedAds.Status.Loading && adStatus != RewardedAds.Status.Showing
-        if (state?.stillHere == true) {
-            // Hub v14: after 3 hours of ads without a break the person answers "Still here?" before more ads.
-            PrimaryButton(
-                text = "Keep going",
-                onClick = { vm.keepGoing() },
-                enabled = profile != null && !claiming && !checking && !viewOnly,
-                icon = R.drawable.ic_play,
-                modifier = Modifier.fillMaxWidth().testTag("ad_keep_going"),
-            )
-        } else {
-            PrimaryButton(
-                text = "Watch an ad (+$reward credits)",
-                onClick = { activity?.let { vm.watchAd(it) } },
-                enabled = canTap,
-                busy = claiming || checking,
-                icon = R.drawable.ic_play,
-                modifier = Modifier.fillMaxWidth().testTag("watch_ad"),
-            )
-        }
+        PrimaryButton(
+            text = ad.label,
+            onClick = {
+                when (ad.action) {
+                    WalletAd.Action.KeepGoing -> vm.keepGoing()
+                    WalletAd.Action.Refresh -> vm.refreshAccount()
+                    WalletAd.Action.Check -> vm.refreshAdStatus(reportError = true)
+                    WalletAd.Action.Watch -> activity?.let { vm.watchAd(it) }
+                }
+            },
+            enabled = ad.enabled,
+            busy = claiming || checking,
+            icon = R.drawable.ic_play,
+            modifier = Modifier.fillMaxWidth().testTag(if (ad.action == WalletAd.Action.KeepGoing) "ad_keep_going" else "watch_ad"),
+        )
         Spacer(Modifier.height(Gap.Medium))
-        if (!viewOnly) {
+        if (restriction == null) {
             Text(
-                "+$reward credits - you keep all $reward, no fee",
+                "+${ad.reward} credits - you keep all ${ad.reward}, no fee",
                 style = MaterialTheme.typography.bodyLarge,
                 color = Fc.Success,
                 modifier = Modifier.testTag("ad_no_fee"),
             )
             Spacer(Modifier.height(Gap.Tiny))
         }
-        val timer = left?.takeIf { it > 0 && state?.waits == true }
-        val line = when {
-            profile == null -> "Loading your credits..."
-            checking || state?.status == AdState.PENDING -> "Checking your reward..."
-            claiming -> "Adding your credits..."
-            viewOnly -> AppViewModel.TOO_OLD_FOR_ADS
-            state != null && timer != null -> when (state.status) {
-                AdState.LIMIT -> "More ads in ${Format.countdown(timer)}"
-                AdState.BANNED_6H -> "Ads come back in ${Format.countdown(timer)}"
-                else -> "Next ad in ${Format.countdown(timer)}"
-            }
-            // The timer ended: the hub is asked again (ads are never assumed to be allowed).
-            state != null && state.waits -> "Checking..."
-            state != null && state.stillHere -> "More ads after you tap Keep going."
-            state != null && state.blocksAccount -> "Ads are off for this account."
-            safety && state == null -> "Checking..."
-            oldWait > 0 -> "Next ad in ${Format.countdown(oldWait)}"
-            adStatus == RewardedAds.Status.Loading || adStatus == RewardedAds.Status.Idle -> "Getting an ad ready..."
-            adStatus == RewardedAds.Status.Showing -> "Watch the whole ad to get your credits."
-            adStatus == RewardedAds.Status.Failed -> vm.ads.problem ?: "No ad right now. Try again in a minute."
-            else -> "Watch a short ad to get free credits. Then wait 5 minutes for the next one."
-        }
         Text(
-            line,
+            ad.line,
             style = MaterialTheme.typography.bodyMedium.merge(com.fastcompute.app.ui.theme.Digits),
             color = when {
-                viewOnly -> Fc.AccentText
+                restriction != null -> Fc.AccentText
                 state?.status == AdState.BANNED_6H || state?.blocksAccount == true -> Fc.Danger
-                timer != null || oldWait > 0 -> Fc.Warning
+                ad.waitMs != null -> Fc.Warning
                 else -> Fc.Muted
             },
             modifier = Modifier.testTag("ad_status"),
         )
-        // A bar that fills up while the wait runs out (it only shows time; it can't be dragged). None while view only.
-        val barLeft = if (viewOnly) null else timer ?: oldWait.takeIf { it > 0 }
+        // A bar that fills up while the wait runs out (it only shows time; it can't be dragged).
+        val barLeft = if (restriction != null) null else ad.waitMs
         if (barLeft != null) {
             Spacer(Modifier.height(Gap.Small))
             val cooldown = (state?.cooldownSeconds ?: 300) * 1000L

@@ -119,7 +119,8 @@ function cleanPathCheck(qemuDir) {
   const win = process.env.SystemRoot || 'C:\\Windows';
   const env = { ...process.env, PATH: `${path.join(win, 'System32')};${win}` };
   for (const k of Object.keys(env)) if (k !== 'PATH' && k.toUpperCase() === 'PATH') delete env[k];
-  const r = spawnSync(path.join(qemuDir, 'qemu-system-x86_64.exe'), ['--version'], { env, windowsHide: true, encoding: 'utf8', timeout: 60_000 });
+  // The virus scanner reads every new file at the first start, which can take more than a minute.
+  const r = spawnSync(path.join(qemuDir, 'qemu-system-x86_64.exe'), ['--version'], { env, windowsHide: true, encoding: 'utf8', timeout: 300_000 });
   return { ok: r.status === 0, code: r.status, out: `${r.stdout || ''}${r.stderr || ''}`.trim() };
 }
 

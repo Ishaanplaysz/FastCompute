@@ -77,9 +77,6 @@ async function waitFor(fn, ms, what) {
 
 // An engine like the real app: no FASTCOMPUTE_TRANSPORT (so Tor is the backup way), Private mode off.
 async function mk(name) {
-  const dir = path.join(ROOT, 'profiles', name);
-  fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(path.join(dir, 'settings.json'), JSON.stringify({ turbo: { folderEnabled: false }, privacyVersion: 2 }));
   const logs = [];
   const e = new Engine({
     profileName: name,
@@ -111,6 +108,7 @@ test.after(async () => {
 
 test('direct mode: the share gets a backup Tor address, and turning Private mode on and off keeps it reachable', async () => {
   hank = await mk('reach-host');
+  assert.equal(hank.state().settings.privateMode, false, 'a brand-new profile starts with Hide my IP off');
   await hank.signInDev('reach-hank', AGREE);
   await waitFor(() => hank.hubHasLinks(), 5000, 'the hub version');
   // shares his PC like in the app (the share opens the listener)
@@ -124,6 +122,8 @@ test('direct mode: the share gets a backup Tor address, and turning Private mode
   const backup = await waitFor(() => hank.hostRole.address?.onion, 5000, 'the backup onion address');
   assert.match(backup, /^[a-z2-7]{56}\.onion$/);
   const pub = hank.publishedAddress();
+  assert.equal(hank.state().privacy.privateMode, false, 'a ready backup does not change the preference');
+  assert.equal(hank.state().settings.privateMode, false);
   assert.equal(pub.onion, backup);
   assert.equal(pub.p2p, 1, 'the direct line stays the first way');
   assert.equal(pub.tcp, undefined, '127.0.0.1 is never published by the real app');

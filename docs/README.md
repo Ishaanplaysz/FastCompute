@@ -4,15 +4,17 @@ This folder is the public website for FastCompute. It is plain HTML, CSS and Jav
 no frameworks, no build step, no web fonts, no trackers.
 
 - `index.html`: the home page, Windows and Android downloads, a ten-clip walkthrough, two three-step guides,
-  Blender results, updates and quick answers. The public release is Windows V0.0.2.1 with Android V0.2.0.
-  Keep the V0.0.3.0 Alpha preview separate from the downloads. A matching public PC tag marks a planned
-  release as released; a newer tag hides older plans rather than claiming skipped versions shipped.
+  Blender results, updates and quick answers. The public release is Windows V0.0.3.0 with Android V0.3.0.
+  A matching public PC tag marks a planned release as released; a newer tag hides older plans rather than
+  claiming skipped versions shipped.
 - `privacy.html`: a short, plain version of the privacy and connection rules in `legal/terms.txt` (sections 4 and 7). App stores ask
   for a privacy policy web address: use https://ishaanplaysz.github.io/FastCompute/privacy.html. When the
   Privacy Notice changes, change this page too.
-- `delete-account.html`: how to delete a FastCompute account (by email from the sign-in address), what is
-  deleted and what is kept. Google Play asks for this web address in the Data safety form, and the phone app
-  opens it from Me > Delete my account. When the hub keeps or deletes different things, change this page too.
+- `terms.html`: the full Terms, word for word the same as `legal/terms.txt`. When one of them changes, change the
+  other one too: `tests/support.test.js` fails when they are different. Bold labels and links may differ.
+- `delete-account.html`: how to delete a FastCompute account (in the app, or by email from the sign-in address),
+  what is deleted and what is kept. Google Play asks for this web address in the Data safety form, and the phone
+  app links to it in Me > Delete my account. When the hub keeps or deletes different things, change this page too.
 - `404.html`: the "page not found" page. GitHub Pages shows it for any address that does not exist. Its links
   start with `/FastCompute/` so they work from any folder.
 - `css/site.css`: native radio buttons switch guides without JavaScript. The hardware layers, reading progress,
@@ -28,7 +30,7 @@ no frameworks, no build step, no web fonts, no trackers.
 
 ## Walkthrough
 
-`#walkthrough` is the V0.0.3.0 Alpha preview, **not** a release announcement. The eight chapters are
+`#walkthrough` shows V0.0.3.0 (Alpha). The eight chapters are
 ten short clips: the Windows chapter is split into sharing, renting Ubuntu, and GPU jobs and settings.
 The footage includes sample data and a simulated GPU job, not public GPU gaming. Use only the approved
 web cuts. Keep the full master, production files and private app builds out of `docs/`.
@@ -50,10 +52,10 @@ is fetched on page load. Some browsers block local-file text tracks.
 The rented Ubuntu desktop ran Blender 5.2.6 on its CPU (47.9 s). A separate run of Blender 5.2.0 on Windows
 used only Intel Arc for path tracing via oneAPI (6.97 s). These are individual render-and-save times,
 not transfer times, a controlled benchmark or evidence of GPU access in the guest.
-The Linux note under [the Blender comparison](https://ishaanplaysz.github.io/FastCompute/#blender) describes a separate, trusted, offline Vulkan test.
-The XFCE desktop ran Blender EEVEE, Luanti and llama.cpp on Intel Arc via Venus. A same-PC test confirmed
-the game reached the renter's viewer, but motion stuttered. It was not the standard rental image, smooth
-game streaming or a Cycles GPU run. Public rentals still use separate GPU jobs.
+The Linux note under [the Blender comparison](https://ishaanplaysz.github.io/FastCompute/#blender) is about GPU PCs (new in V0.0.3.0):
+only a friend's card, only for free, in Ubuntu 26.04 or 26.10 Desktop, after the friend pressed **Set up GPU-PV for me**. It was tested
+on one PC with Windows 11 Enterprise and Intel Arc. All other rentals still use separate GPU jobs. More: "GPU PCs" in
+`DEVELOPERS.md`.
 
 ## Preview it on your PC
 
@@ -100,8 +102,8 @@ pre-release or draft are not "latest", so they do not show up here.
 
 The page sets a strict Content-Security-Policy in a `<meta>` tag: scripts, styles, images and media only from this
 site, and API requests only to `api.github.com`. Inline scripts, inline `style` attributes and files from
-other sites are blocked, so put new code in `js/site.js` and new styles in `css/site.css`. The Privacy, Delete
-your account and 404 pages run no scripts at all.
+other sites are blocked, so put new code in `js/site.js` and new styles in `css/site.css`. The Privacy, Terms,
+Delete your account and 404 pages run no scripts at all.
 
 ## The QR code and the link picture
 

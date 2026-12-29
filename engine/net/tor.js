@@ -187,7 +187,7 @@ class Tor extends EventEmitter {
     const torrc = path.join(this.dataDir, 'torrc');
     const torrcDefaults = path.join(this.dataDir, 'torrc-defaults');
     for (const f of [torrc, torrcDefaults]) if (!fs.existsSync(f)) fs.writeFileSync(f, '# settings are passed on the command line\n');
-    this.setStatus({ state: 'starting', progress: 0, message: 'Starting private mode…' });
+    this.setStatus({ state: 'starting', progress: 0, message: 'Starting Tor…' });
 
     const proc = spawn(this.paths.exe, [
       '-f', torrc,
@@ -272,7 +272,7 @@ class Tor extends EventEmitter {
       if (progress >= 100) break;
       await sleep(1000);
     }
-    this.setStatus({ state: 'ready', progress: 100, message: 'Private mode is on' });
+    this.setStatus({ state: 'ready', progress: 100, message: 'Tor is ready' });
   }
 
   // "HS_DESC <action> <address> <auth> <hsdir> <descriptor id> ..." -> upload progress of our services.

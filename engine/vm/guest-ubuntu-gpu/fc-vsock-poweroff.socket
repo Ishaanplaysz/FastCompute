@@ -1,0 +1,11 @@
+[Unit]
+Description=Clean shutdown asked for through a Hyper-V socket
+ConditionKernelCommandLine=fchv=1
+
+[Socket]
+ListenStream=vsock::50023
+Accept=yes
+MaxConnections=4
+
+[Install]
+WantedBy=sockets.target

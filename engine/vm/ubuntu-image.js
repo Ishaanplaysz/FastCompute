@@ -1,15 +1,15 @@
 'use strict';
-// Builds and verifies the Ubuntu desktop images for "Build your PC": Ubuntu 24.04 LTS (os 'ubuntu', fc-ubuntu-v4.qcow2),
-// Ubuntu 26.04 LTS (os 'ubuntu2604') and Ubuntu 26.10 (os 'ubuntu2610'), all with Ubuntu's own look, each with
+// Builds and verifies the Ubuntu desktop images for "Build your PC": Ubuntu 26.04 LTS (os 'ubuntu2604') and Ubuntu 26.10
+// (os 'ubuntu2610'), both with Ubuntu's own look, each with
 // a light desktop (XFCE), Firefox and a private screen (VNC inside the mini-PC only); and (V0.0.2.1) each as an Ubuntu
-// Server without any desktop ('ubuntu-server', 'ubuntu2604-server', 'ubuntu2610-server'). systemFor() maps a renter's
+// Server without any desktop ('ubuntu2604-server', 'ubuntu2610-server'). systemFor() maps a renter's
 // pick (os + edition) to one of them. Same mini-PC rules as the Alpine
 // terminal image (engine/vm/base-image.js): the renter's encrypted data disk, encrypted swap, the SSH users fc and
 // fcnet, and no network except the pipe to the renter's own internet.
 //
 // The official Ubuntu cloud image is downloaded once (checked against Ubuntu's SHA256SUMS over HTTPS), booted once
 // with normal QEMU networking to install the packages (guest-ubuntu/provision.sh via cloud-init NoCloud), and
-// compressed. Only hosts build it; renters never download it.
+// compressed. Preparation starts after the first-launch storage choice, even before sharing.
 
 const fs = require('node:fs');
 const path = require('node:path');
@@ -21,41 +21,42 @@ const { runBuilder, hashFile } = require('./base-image');
 
 const fsp = fs.promises;
 // Bump a VERSION whenever its guest changes: existing mini-PCs' root disks are overlays on the old file, so an image is
-// never replaced in place. (v3 / 2604-v1 / 2610-v1, 9 Dec 2026: the renter's password for sudo, fc-setpass.
-// v4 / 2604-v2 / 2610-v2, 10 Dec 2026: Ubuntu's own look on every version, no compositing.)
+// never replaced in place. (v1, 9 Dec 2026: the renter's password for sudo, fc-setpass. v2: Ubuntu's own look.
+// v3: GDebi. v4: desktop audio.)
 const VARIANTS = {
-  ubuntu: {
-    os: 'ubuntu', VERSION: 'fc-ubuntu-v4', name: 'Ubuntu 24.04', match: /^Ubuntu 24\.04/,
-    file: 'ubuntu-24.04-server-cloudimg-amd64.img', base: 'https://cloud-images.ubuntu.com/releases/noble/release',
-  },
   ubuntu2604: {
-    os: 'ubuntu2604', VERSION: 'fc-ubuntu2604-v2', name: 'Ubuntu 26.04', match: /^Ubuntu 26\.04/, newLook: true,
+    os: 'ubuntu2604', VERSION: 'fc-ubuntu2604-v4', name: 'Ubuntu 26.04', match: /^Ubuntu 26\.04/, newLook: true,
     file: 'ubuntu-26.04-server-cloudimg-amd64.img', base: 'https://cloud-images.ubuntu.com/releases/resolute/release',
   },
   ubuntu2610: {
-    os: 'ubuntu2610', VERSION: 'fc-ubuntu2610-v2', name: 'Ubuntu 26.10', match: /^Ubuntu 26\.10/, newLook: true,
+    os: 'ubuntu2610', VERSION: 'fc-ubuntu2610-v4', name: 'Ubuntu 26.10', match: /^Ubuntu 26\.10/, newLook: true,
     file: 'ubuntu-26.10-server-cloudimg-amd64.img', base: 'https://cloud-images.ubuntu.com/releases/stonking/release',
   },
 };
-/** The desktop systems a renter can pick ('ubuntu' = Ubuntu 24.04, 'ubuntu2604' = 26.04 LTS, 'ubuntu2610' = 26.10). */
+/** The desktop systems a renter can pick ('ubuntu2604' = Ubuntu 26.04 LTS, 'ubuntu2610' = 26.10). */
 const DESKTOP_OSES = Object.keys(VARIANTS);
 // V0.0.2.1 "Desktop or Server?": every Ubuntu also as a Server ('<os>-server'): the same official cloud image (one
 // download for both) and the same mini-PC parts (users fc and fcnet, the encrypted data disk and swap, the renter's
 // password, the pipe to the renter's own internet), but no desktop: no XFCE, Firefox or private screen. Light and
 // quick to make. Bump these too when provision.sh changes for Servers. (Named -srv-: engine/vm/ubuntu-desktop-iso.js
 // has its own fc-ubuntu2604-server-v1.)
-const SERVER_VERSIONS = { ubuntu: 'fc-ubuntu-srv-v1', ubuntu2604: 'fc-ubuntu2604-srv-v1', ubuntu2610: 'fc-ubuntu2610-srv-v1' };
+const SERVER_VERSIONS = { ubuntu2604: 'fc-ubuntu2604-srv-v1', ubuntu2610: 'fc-ubuntu2610-srv-v1' };
 for (const os of DESKTOP_OSES) {
   const v = VARIANTS[os];
   VARIANTS[`${os}-server`] = {
     ...v, os: `${os}-server`, desktopOs: os, server: true, newLook: false, VERSION: SERVER_VERSIONS[os], name: `${v.name} Server`,
   };
 }
-/** The Ubuntu Servers ('ubuntu-server' = 24.04, 'ubuntu2604-server', 'ubuntu2610-server'). */
+/** The Ubuntu Servers ('ubuntu2604-server', 'ubuntu2610-server'). */
 const SERVER_OSES = DESKTOP_OSES.map((os) => `${os}-server`);
-const VERSION = VARIANTS.ubuntu.VERSION;
-const variantOf = (os = 'ubuntu') => {
-  const v = VARIANTS[os || 'ubuntu'];
+// Ubuntu 24.04 left the app in V0.0.3.0. A mini-PC rented before that still starts from its old image until that rental
+// ends (then its files go: oldUbuntuFiles); nobody can pick it, and it is never made again.
+const OLD = {
+  ubuntu: { os: 'ubuntu', old: true, VERSION: 'fc-ubuntu-v6', name: 'Ubuntu 24.04' },
+  'ubuntu-server': { os: 'ubuntu-server', desktopOs: 'ubuntu', server: true, old: true, VERSION: 'fc-ubuntu-srv-v1', name: 'Ubuntu 24.04 Server' },
+};
+const variantOf = (os = 'ubuntu2604') => {
+  const v = VARIANTS[os || 'ubuntu2604'] || OLD[os];
   if (!v) throw new Error(`no Ubuntu image for "${os}"`);
   return v;
 };
@@ -153,7 +154,7 @@ function download(url, file, onProgress) {
   });
 }
 
-// The official cloud image, checked against Ubuntu's published SHA256SUMS. Kept in vendor\downloads.
+// The official cloud image, checked against Ubuntu's published SHA256SUMS.
 async function ensureSource(v, log, progress) {
   const file = sourcePath(v.os);
   await fsp.mkdir(path.dirname(file), { recursive: true });
@@ -286,15 +287,18 @@ async function build(v, log, onProgress) {
 const inflight = new Map(); // os -> promise
 
 /**
- * Path of a verified Ubuntu image (os 'ubuntu' = 24.04, 'ubuntu2604' = 26.04, ..., '<os>-server' = its Server),
+ * Path of a verified Ubuntu image (os 'ubuntu2604' = 26.04, 'ubuntu2610' = 26.10, '<os>-server' = its Server),
  * building it first if needed (one build per image at a time in this process; engine/roles/host.js makes sure only
  * one is built at a time).
  */
-function ensureUbuntuImage({ log = () => {}, onProgress = () => {}, os = 'ubuntu' } = {}) {
+function ensureUbuntuImage({ log = () => {}, onProgress = () => {}, os = 'ubuntu2604' } = {}) {
   const v = variantOf(os);
   if (!inflight.has(v.os)) {
     inflight.set(v.os, (async () => {
       if (await verifyExisting(v, log)) return imagePath(v.os);
+      // The old image is gone, or only an older one is here: a disk that still has its own image goes on with that
+      // (minipc.js), else the mini-PC gets Ubuntu 26.04 and keeps its files.
+      if (v.old) return ensureUbuntuImage({ os: v.server ? 'ubuntu2604-server' : 'ubuntu2604', log, onProgress });
       await build(v, log, onProgress);
       return imagePath(v.os);
     })().finally(() => { inflight.delete(v.os); }));
@@ -302,18 +306,37 @@ function ensureUbuntuImage({ log = () => {}, onProgress = () => {}, os = 'ubuntu
   return inflight.get(v.os);
 }
 
-function ubuntuImageReady(os = 'ubuntu') {
+function ubuntuImageReady(os = 'ubuntu2604') {
   return fs.existsSync(imagePath(os)) && !!(readJson(metaPath(os)) || {}).sha256;
+}
+
+// Every Ubuntu 24.04 file FastCompute ever made (all its versions) and its download.
+const OLD_IMAGE_FILES = /^fc-ubuntu-(?:srv-)?v\d+\.(?:qcow2|json|verified\.json|build\.log|qcow2\.tmp|json\.tmp|build)$/;
+const OLD_DOWNLOADS = /^ubuntu-24\.04-server-cloudimg-amd64\.img(?:\.part|\.sha256\.json)?$/;
+
+const isOldUbuntu = (file) => OLD_IMAGE_FILES.test(path.basename(String(file || '')));
+
+/** The full paths of those on this PC (engine/roles/host.js dropOldUbuntu deletes them once no mini-PC needs them). */
+function oldUbuntuFiles() {
+  const found = (dir, ours) => {
+    try {
+      return fs.readdirSync(dir).filter((name) => ours.test(name)).map((name) => path.join(dir, name));
+    } catch {
+      return []; // no such folder
+    }
+  };
+  return [...found(paths.imagesDir(), OLD_IMAGE_FILES), ...found(paths.downloadsDir(), OLD_DOWNLOADS)];
 }
 
 /**
  * THE one place that maps Ubuntu systems to images and builders. Every Ubuntu a host can make, by id (the key in
  * engine/roles/host.js desktops and in the device info):
- *   'ubuntu', 'ubuntu2604', 'ubuntu2610'                         the light desktops (XFCE, this file)
- *   'ubuntu-server', 'ubuntu2604-server', 'ubuntu2610-server'    the Ubuntu Servers, no desktop (this file, V0.0.2.1)
- *   'ubuntu2604-desktop', 'ubuntu2610-desktop'                   the REAL Ubuntu Desktop (GNOME), installed from the
+ *   'ubuntu2604', 'ubuntu2610'                         the light desktops (XFCE, this file)
+ *   'ubuntu2604-server', 'ubuntu2610-server'           the Ubuntu Servers, no desktop (this file, V0.0.2.1)
+ *   'ubuntu2604-desktop', 'ubuntu2610-desktop'         the REAL Ubuntu Desktop (GNOME), installed from the
  *       official ISO by engine/vm/ubuntu-desktop-iso.js. The owner chose (15 Dec 2026): 26.04 and 26.10 only, every
  *       host makes both ready in the background; until a host has one ready, "Desktop" there is the light desktop.
+ *   'ubuntu', 'ubuntu-server'                          Ubuntu 24.04, only for mini-PCs that were rented with it (OLD)
  * Returns { id, os, edition, real, name, minRamGb, minFreeBytes, ensure({ log, onProgress }) -> image path,
  * ready() -> boolean, workDir() } or null (unknown id, or the ISO builder does not make it).
  */
@@ -331,7 +354,7 @@ function systemById(id) {
       workDir: () => iso.workDir(id),
     };
   }
-  const v = VARIANTS[id];
+  const v = VARIANTS[id] || OLD[id];
   if (!v) return null;
   return {
     id: v.os, os: v.desktopOs || v.os, edition: v.server ? 'server' : 'desktop', real: false, name: v.name,
@@ -345,7 +368,7 @@ function systemById(id) {
 }
 
 /**
- * The system a NEW mini-PC gets from what the renter picked: os 'ubuntu' (24.04), 'ubuntu2604' or 'ubuntu2610' with
+ * The system a NEW mini-PC gets from what the renter picked: os 'ubuntu2604' or 'ubuntu2610' with
  * edition 'desktop' (default) or 'server' ("Desktop or Server?", V0.0.2.1), and its memory. A Desktop is the real Ubuntu
  * Desktop when this PC has it ready and the mini-PC has the memory it needs, else the light desktop ("Light desktop for
  * now"). A mini-PC keeps that system for good (its root disk is an overlay on that image): engine/roles/host.js stores
@@ -359,6 +382,6 @@ function systemFor(os, edition = 'desktop', { ramGb = Infinity } = {}) {
 }
 
 module.exports = {
-  ensureUbuntuImage, ubuntuImageReady, imagePath, workDir, VERSION, VARIANTS, DESKTOP_OSES, SERVER_OSES, variantOf, BUILD_STEPS, mapSetup,
-  systemFor, systemById, REAL_DESKTOPS,
+  ensureUbuntuImage, ubuntuImageReady, oldUbuntuFiles, isOldUbuntu, imagePath, workDir, VARIANTS, DESKTOP_OSES, SERVER_OSES,
+  variantOf, BUILD_STEPS, mapSetup, systemFor, systemById, REAL_DESKTOPS,
 };

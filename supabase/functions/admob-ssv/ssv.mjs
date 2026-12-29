@@ -10,16 +10,15 @@
 
 export const KEYS_URL = 'https://www.gstatic.com/admob/reward/verifier-keys.json';
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-// Our rewarded ad unit (ca-app-pub-5413014537901773/3943036744) and its reward in the AdMob console (50 "credits").
-// Google signs callbacks for EVERY app's ad units, so anyone could point their own ad unit's callback here: only ours pays.
-export const AD_UNITS = ['3943036744'];
+// Keep the previous unit while supported Android installs still request it.
+export const AD_UNITS = ['8055587869', '3943036744'];
 export const REWARD = { amount: 50, item: 'credits' };
 
 /** Why a signed callback is not for our ad (null when it is): another ad unit, or another reward. */
 export function wrongAd(params, { adUnits = AD_UNITS, reward = REWARD } = {}) {
-  // Google sends the ad unit's number (the part after the "/"); the full id is accepted too.
-  const unit = String(params.ad_unit ?? '').trim().split('/').pop();
-  if (!unit || !adUnits.includes(unit)) return 'not our ad unit';
+  // Google normally sends the number. For a full ID, the publisher must match too.
+  const unit = String(params.ad_unit ?? '').trim();
+  if (!adUnits.some(id => unit === id || unit === `ca-app-pub-5413014537901773/${id}`)) return 'not our ad unit';
   if (Number(params.reward_amount) !== Number(reward.amount)) return 'wrong reward';
   if (String(params.reward_item ?? '').trim().toLowerCase() !== String(reward.item).toLowerCase()) return 'wrong reward';
   return null;

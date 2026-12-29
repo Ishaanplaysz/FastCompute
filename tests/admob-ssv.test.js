@@ -17,7 +17,7 @@ test.before(async () => {
 
 // A callback like Google sends it: parameters in alphabetical order, then signature and key_id.
 function callback({ user = crypto.randomUUID(), tx = crypto.randomBytes(16).toString('hex'), keyId = KEY_ID, key = privateKey, extra = '',
-  unit = '3943036744', amount = 50, item = 'credits' } = {}) {
+  unit = '8055587869', amount = 50, item = 'credits' } = {}) {
   const query = `ad_network=5450213213286189855&ad_unit=${encodeURIComponent(unit)}&custom_data=hello%20there&reward_amount=${amount}`
     + `&reward_item=${item}&timestamp=1765100000000&transaction_id=${tx}${user ? `&user_id=${user}` : ''}${extra}`;
   const sig = b64url(crypto.sign('sha256', Buffer.from(query), key));
@@ -45,14 +45,18 @@ function fakeRpc(result = { status: 'allowed' }) {
 
 const get = (url) => new Request(url);
 
-test('a Google-signed callback is passed to the hub once, with the transaction and the user', async () => {
-  const { fetchFn } = fakeKeys();
-  const { rpc, calls } = fakeRpc();
-  const cb = callback();
-  const res = await ssv.handle(get(cb.url), { keys: ssv.keyStore(fetchFn), rpc });
-  assert.equal(res.status, 200);
-  assert.deepEqual(await res.json(), { status: 'allowed' });
-  assert.deepEqual(calls, [{ fn: 'ssv_ad_reward', args: { p_transaction: cb.tx, p_user: cb.user, p_ad_unit: '3943036744' } }]);
+test('signed callbacks from the current and previous Android units reach the hub once with the original IDs', async () => {
+  const keys = ssv.keyStore(fakeKeys().fetchFn);
+  for (const id of ['8055587869', '3943036744']) {
+    for (const unit of [id, `ca-app-pub-5413014537901773/${id}`]) {
+      const { rpc, calls } = fakeRpc();
+      const cb = callback({ unit, item: 'Credits' });
+      const res = await ssv.handle(get(cb.url), { keys, rpc });
+      assert.equal(res.status, 200, unit);
+      assert.deepEqual(await res.json(), { status: 'allowed' });
+      assert.deepEqual(calls, [{ fn: 'ssv_ad_reward', args: { p_transaction: cb.tx, p_user: cb.user, p_ad_unit: unit } }]);
+    }
+  }
 });
 
 test("Google-signed callbacks for someone else's ad unit or another reward are refused and pay nothing", async () => {
@@ -60,12 +64,13 @@ test("Google-signed callbacks for someone else's ad unit or another reward are r
   const { rpc, calls } = fakeRpc();
   const status = async (opts) => (await ssv.handle(get(callback(opts).url), { keys, rpc })).status;
   assert.equal(await status({ unit: '1234567890' }), 400, 'another ad unit (anyone can point theirs here)');
-  assert.equal(await status({ unit: 'ca-app-pub-1111111111111111/3943036744x' }), 400);
+  assert.equal(await status({ unit: 'ca-app-pub-1111111111111111/8055587869' }), 400, 'another publisher');
+  assert.equal(await status({ unit: 'ca-app-pub-5413014537901773/3943036744x' }), 400);
+  assert.equal(await status({ unit: '5224354917' }), 400, 'Google debug unit');
+  assert.equal(await status({ unit: '7181132074' }), 400, 'app number, not a rewarded unit');
   assert.equal(await status({ amount: 5000 }), 400, 'another reward amount');
   assert.equal(await status({ item: 'coins' }), 400, 'another reward item');
   assert.equal(calls.length, 0);
-  assert.equal(await status({ unit: 'ca-app-pub-5413014537901773/3943036744', item: 'Credits' }), 200, 'our full ad unit id');
-  assert.equal(calls.length, 1);
 });
 
 test('changed, unsigned or wrongly signed callbacks are refused and pay nothing', async () => {

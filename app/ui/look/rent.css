@@ -39,10 +39,19 @@
 #rent-filters .filter-field { gap: var(--space-1); min-width: 0; }
 #rent-filters .filter-label { font-weight: 600; }
 #rent-filters .filter-num { width: 100%; }
+#rent-filters .filter-num[aria-invalid="true"] { border-color: var(--danger); }
 
 /* Private mode note: a calm blue info strip with a bar on the left. */
 #rent-private-note.market-note { gap: var(--space-1) var(--space-2); padding: 10px 14px; border-color: var(--accent-muted); background: var(--accent-subtle); color: var(--fg); box-shadow: inset 3px 0 0 var(--accent); line-height: 1.45; }
 #rent-private-note .link-btn { font-size: var(--text-sm); font-weight: 600; }
+#pv-desktop { gap: var(--space-3); padding: var(--space-3) var(--space-4); border-color: var(--accent-muted); background: var(--accent-subtle); }
+#pv-desktop > div { flex: 1 1 280px; line-height: 1.5; }
+#pv-desktop strong { display: block; color: var(--fg); font-size: var(--text-md); }
+#pv-start-percent { color: var(--accent); font-size: var(--text-lg); }
+#pv-start-progress { width: 100%; height: 10px; appearance: none; }
+#pv-start-progress::-webkit-progress-bar { background: var(--inset); border-radius: 999px; }
+#pv-start-progress::-webkit-progress-value { background: var(--accent); border-radius: 999px; }
+#pv-start-message { min-height: 3.1em; }
 
 /* A small coloured tile with a picture of what is offered: blue = PC (CPU + RAM), green = GPU, amber = storage. */
 #rent-pane-market .kind-icon { flex: none; display: inline-grid; place-items: center; width: 28px; height: 28px; border-radius: var(--radius); background: var(--accent-subtle); color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent-muted); }
@@ -70,7 +79,10 @@
 #rent-pane-market .market-row { padding-top: 12px; padding-bottom: 12px; transition: background-color .12s var(--ease); }
 #rent-pane-market .market-row:hover { background: var(--surface-2); }
 #rent-pane-market .market-row.is-offline { opacity: .7; }
-#rent-pane-market .market-cell-host { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; column-gap: var(--space-2); row-gap: 6px; }
+#rent-pane-market .market-cell-host { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; column-gap: var(--space-2); row-gap: 6px; }
+#rent-pane-market .host-favorite { flex: none; border-color: transparent; background: transparent; }
+#rent-pane-market .host-favorite:hover, #rent-pane-market .host-favorite[aria-pressed="true"] { background: var(--accent-subtle); color: var(--accent); }
+#rent-pane-market .host-favorite[aria-pressed="true"] svg { fill: currentColor; }
 #rent-pane-market .market-cell-host .kind-icon { width: 24px; height: 24px; }
 #rent-pane-market .market-cell-host .market-line { grid-column: 1 / -1; }
 #rent-pane-market .market-host { min-width: 0; line-height: 1.35; white-space: normal; overflow-wrap: anywhere; }

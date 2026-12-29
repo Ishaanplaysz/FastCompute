@@ -37,10 +37,9 @@
 /* Desktop: the screen fills the window. While it connects (or can't), a calm message with a big icon covers it:
    blue while busy, red with Reconnect, grey when the PC stopped. */
 .desktop-stage { background: #0b0f14; }
-/* Full screen gives Ubuntu every row. The top-center handle and keyboard focus reveal the controls
-   without resizing the guest a second time. */
+/* Reveal controls at the top center without taking rows away from Ubuntu. */
 .desktop-layer:fullscreen .term-bar {
-  position: absolute; top: 0; left: 50%; z-index: 1; width: min(680px, 100%);
+  position: absolute; top: 0; left: 50%; z-index: 1; width: min(1160px, 100%); flex-wrap: wrap;
   transform: translate(-50%, -100%); transition: transform .15s ease-out;
   border-radius: 0 0 var(--radius-md) var(--radius-md); box-shadow: var(--shadow-md);
 }
@@ -48,7 +47,40 @@
   content: ""; position: absolute; left: 50%; top: 100%; transform: translateX(-50%);
   width: 104px; height: 6px; border-radius: 0 0 6px 6px; background: var(--accent-muted);
 }
+.desktop-layer:fullscreen .term-bar:has(#desktop-mic[aria-pressed="true"])::after {
+  content: "Mic live"; height: auto; padding: 3px 0; text-align: center; color: var(--danger); background: var(--surface);
+}
 .desktop-layer:fullscreen .term-bar:is(:hover, :focus-within) { transform: translate(-50%, 0); }
+.desktop-layer:fullscreen .term-bar:has(#desktop-hide:not([hidden])) {
+  position: relative; left: 0; transform: none; width: 100%; transition: none;
+}
+.desktop-layer:fullscreen .term-bar:has(#desktop-hide:not([hidden]))::after { display: none; }
+.desktop-layer:fullscreen #desktop-audio-note { position: absolute; z-index: 1; bottom: 0; align-self: center; }
+.desktop-layer .term-bar .btn[aria-pressed="true"] { color: var(--accent); background: var(--accent-subtle); border-color: var(--accent); }
+#desktop-audio { display: flex; flex: none; gap: 6px; }
+#desktop-mic[aria-pressed="true"] { color: var(--danger); background: var(--danger-subtle); border-color: var(--danger); }
+#desktop-audio-note { padding: 6px 16px; font-size: 12px; color: var(--warning); background: var(--surface); }
+#desktop-audio-note:empty { display: none; }
+.desktop-layer .term-bar:has(#desktop-audio) { flex-wrap: wrap; gap: 6px 8px; }
+@media (max-width: 1130px) {
+  .desktop-layer:not(:fullscreen) .term-bar:has(#desktop-audio) .term-titles { flex-basis: calc(100% - 350px); }
+}
+.desktop-clipboard { display: grid; gap: 8px; }
+.desktop-clipboard .btn { justify-self: end; }
+.desktop-clipboard .text-area { min-height: 76px; font-family: var(--mono); }
+.desktop-clipboard .dialog-note:empty, .desktop-files .dialog-note:empty { display: none; }
+.desktop-clipboard [role="status"], .desktop-files [role="status"] { color: var(--fg); }
+.desktop-files .file-name { white-space: normal; overflow-wrap: anywhere; unicode-bidi: isolate; }
+.desktop-files .file-list { max-height: 184px; overflow-y: auto; }
+.desktop-files .file, .desktop-files .btn { flex: none; }
+.desktop-files .file-list[inert] { opacity: .65; }
+.desktop-files progress { width: 100%; accent-color: var(--accent); }
+#desktop-file-cancel { align-self: flex-start; }
+@media (max-width: 980px) {
+  .desktop-layer .term-bar { gap: 8px; }
+  .desktop-layer .term-icon { display: none; }
+}
+.desktop-layer > .dialog-backdrop { z-index: 1; }
 .desktop-cover { gap: 16px; background: radial-gradient(ellipse at 50% 42%, rgba(22, 27, 34, 0.97), rgba(1, 4, 9, 0.97)); }
 .desktop-cover-icon { flex: none; display: grid; place-items: center; width: 64px; height: 64px; border-radius: 50%; background: var(--accent-subtle); color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent-muted); }
 .desktop-cover-icon:empty { display: none; }
@@ -68,8 +100,32 @@
 .dropzone.is-over { border-color: var(--accent); background: var(--accent-subtle); }
 .file .list-row-icon { color: var(--accent); background: var(--accent-subtle); border-color: var(--accent-muted); }
 .file-actions { flex: none; align-items: center; gap: 6px; }
+.file-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+#files-list .file { user-select: none; }
+.is-picking .file { cursor: pointer; }
+.is-picking .file-tools { position: sticky; top: 0; z-index: 1; padding: 8px 0; margin: -8px 0; background: var(--surface); } /* in view on a long list too */
+.file[aria-checked="true"] { background: var(--accent-subtle); }
+.file .check-box { margin-top: 0; }
+.file[aria-checked="true"] .check-box { background: var(--accent-emphasis); border-color: var(--accent-emphasis); }
+.file[aria-checked="true"] .check-box::after { transform: rotate(-45deg) scale(1); }
 .gpu-actions { flex-wrap: wrap; }
 .gpu-result { background: radial-gradient(ellipse at 50% 35%, rgba(56, 139, 253, 0.08), rgba(56, 139, 253, 0) 70%) var(--inset); }
 .gpu-result[data-mode="error"] { border-color: var(--danger-muted); }
 .gpu-result[data-mode="error"] .gpu-placeholder { color: var(--fg); }
 .gpu-text { font-family: var(--font-display); font-size: 18px; line-height: 1.4; }
+
+/* Blender render farm (My stuff) */
+#panel-mystuff > .section-title:has(#farm-open:not([hidden])) { flex-wrap: wrap; }
+#farm-open { order: 1; }
+.dialog.dialog-farm { width: min(640px, 100%); }
+.dialog-farm .form { flex: none; gap: 10px; overflow-wrap: anywhere; }
+.farm-range, .farm-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 8px; }
+.farm-range { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: end; }
+.farm-grid .check-row, .farm-frame { padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--canvas); }
+.farm-grid .check-row:has(:checked) { border-color: var(--accent-muted); background: var(--accent-subtle); }
+.dialog-farm .estimate, .farm-frame { font-variant-numeric: tabular-nums; }
+.dialog-farm .estimate.field-error { border-color: var(--danger-muted); background: var(--danger-subtle); }
+#farm-results .farm-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 168px), 1fr)); }
+.farm-frame { display: flex; flex-direction: column; gap: 4px; text-align: center; }
+.farm-frame .blender-image { width: min(100%, 512px); margin-bottom: 4px; object-fit: contain; background: var(--inset); }
+.farm-frame .btn { margin-top: auto; text-decoration: none; }

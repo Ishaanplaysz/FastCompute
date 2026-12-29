@@ -26,8 +26,8 @@ bridging() { pgrep -u "$ME" -f "fc-desktop bridge$" >/dev/null 2>&1; }
 answers() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
 say() { printf '%s %s\n' "$(date '+%F %T')" "$*" >>"$LOG"; }
 
-# Do not start ss, grep and sleep in two loops five times a second while GNOME is starting.
-# Watch the guest's own listening or connected endpoint without making a throwaway RDP login.
+# Watch the guest's listening or connected endpoint without making throwaway RDP logins
+# or starting several processes per poll during a cold boot.
 wait_rdp() {
 	perl - "$XSOCK" "$RDP" "$1" "$2" <<'PERL'
 use strict;
@@ -119,16 +119,53 @@ unless (flock($lock, LOCK_EX | LOCK_NB)) {
 my $x = X11::Protocol->new(ScreenSocket->open('unix', substr($ENV{DISPLAY}, 1)));
 $x->choose_screen(0);
 my $root = $x->root;
-$x->{event_handler} = 'queue';
 $x->ChangeWindowAttributes($root, event_mask => $x->pack_event_mask('StructureNotify', 'SubstructureNotify'));
 my $class = $x->atom('WM_CLASS');
 my $string = $x->atom('STRING');
+
+# FreeRDP can receive the previous pointer position from Xvnc. Window motion
+# notifications stop during a button grab, but XI2 raw motion on :59 does not.
+# X11::Protocol 0.56 has no XI2 module. Register just the two requests we use.
+my ($xi) = $x->QueryExtension('XInputExtension');
+die "Xvnc has no XInput extension" unless $xi;
+use constant XI_RAW_MOTION => 17;
+$x->{ext_request_num}{XIQueryVersion} = [$xi, 47];
+$x->{ext_request}{$xi}[47] = ['XIQueryVersion', sub { pack('SS', 2, 2) },
+    sub { unpack('x8SS', $_[1]) }];
+$x->{ext_request_num}{XISelectEvents} = [$xi, 46];
+$x->{ext_request}{$xi}[46] = ['XISelectEvents', sub {
+    # One four-byte event mask for XIAllMasterDevices.
+    pack('LSxxSSL', $root, 1, 1, 1, 1 << XI_RAW_MOTION)
+}];
+my ($major, $minor) = $x->req('XIQueryVersion');
+die "Xvnc needs XInput 2.2 for FreeRDP" unless $major == 2 && $minor >= 2;
+
+my $resize = 1;
+$x->{ext_const}{Events}[35] = 'GenericEvent';
+$x->{ext_events}[35] = ['xCxxLS', 'extension', 'length', 'event_type'];
+$x->{event_handler} = sub {
+    my %e = @_;
+    if ($e{name} eq 'GenericEvent') {
+        # Consume the variable-length payload before the next X reply or event.
+        $x->get(4 * $e{length}) if $e{length};
+        return unless $e{extension} == $xi && $e{event_type} == XI_RAW_MOTION;
+        # A zero relative warp reports the current position without replaying
+        # stale coordinates. Xvnc generates no raw motion for a warp.
+        $x->WarpPointer('None', 'None', 0, 0, 0, 0, 0, 0);
+        $x->flush();
+    } elsif ($e{name} eq 'MapNotify' || $e{name} eq 'ConfigureNotify') {
+        $resize = 1;
+    }
+};
+$x->req('XISelectEvents');
 $x->GetInputFocus();  # confirm the subscription before returning to the renter
 my $pid = fork() // die "fork viewer: $!";
 exit 0 if $pid;
 setsid() or die "detach viewer: $!";
 
 while (1) {
+    $x->handle_input() until $resize;
+    $resize = 0;
     my %screen = $x->GetGeometry($root);
     my (undef, undef, @windows) = $x->QueryTree($root);
     for my $win (@windows) {
@@ -143,8 +180,6 @@ while (1) {
                                   width => $screen{width}, height => $screen{height});
         warn "resize viewer: $ok\n" unless ref($ok) || $ok eq 'Window';
     }
-    my %event;
-    do { %event = $x->next_event() } until $event{name} eq 'MapNotify' || $event{name} eq 'ConfigureNotify';
 }
 PERL
 }
@@ -199,15 +234,15 @@ start)
 	flock -w 75 9 || exit 1
 	if ! running; then
 		pkill -u "$ME" -f "fc-desktop bridge$" 2>/dev/null
-		# Start the login without blocking: generate the local key while GDM brings up the session bus.
+		# Generate the local key while GDM brings up the session bus.
 		say "requesting GNOME session"
 		sudo -n /usr/local/sbin/fc-gnome-session start >>"$LOG" 2>&1 || { echo "fc-desktop: the GNOME session did not start (see $LOG)" >&2; exit 1; }
 		rdp_setup || { echo "fc-desktop: GNOME Remote Desktop could not be set up (see $LOG)" >&2; exit 1; }
-		# Start the service alongside Xvnc rather than waiting for the viewer to be ready.
 		systemctl --user start --no-block gnome-remote-desktop-headless.service >>"$LOG" 2>&1 || say "GNOME Remote Desktop will retry in the bridge"
 		say "starting the screen ($size)"
+		# FreeRDP already waits for GNOME's frames. Avoid another full 60 Hz interval at the bridge.
 		setsid -f Xvnc "$DISP" -localhost -rfbport "$PORT" -SecurityTypes None -geometry "$size" -depth 24 \
-			-AlwaysShared -desktop "FastCompute PC" -nolisten tcp >>"$LOG" 2>&1 </dev/null 9>&-
+			-FrameRate 120 -AlwaysShared -desktop "FastCompute PC" -nolisten tcp >>"$LOG" 2>&1 </dev/null 9>&-
 		for _ in $(seq 1 100); do answers "$PORT" && break; sleep 0.1; done
 	fi
 	fit_viewer >>"$LOG" 2>&1 9>&- || { echo "fc-desktop: could not follow screen size (see $LOG)" >&2; exit 1; }

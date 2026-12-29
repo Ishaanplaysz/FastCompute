@@ -13,6 +13,7 @@ import com.fastcompute.app.data.HubOfflineException
 import com.fastcompute.app.data.HubStatus
 import com.fastcompute.app.data.OutOfSupportException
 import com.fastcompute.app.data.TooOldToRentShareException
+import com.fastcompute.app.ui.AppViewModel
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.After
@@ -32,7 +33,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 
 /** A hub that answers each function with a set status and body, and keeps every request it got. */
-private class ScriptedHub : Closeable {
+internal class ScriptedHub : Closeable {
     class Req(val path: String, val headers: Map<String, String>, val body: String)
 
     private val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
@@ -241,6 +242,34 @@ class HubSignalsTest {
     }
 
     @Test
+    fun deletingMyAccountForgetsItOnlyAfterTheHubsOk() = runBlocking {
+        val bob = store.upsert(Account(hub.url, "bob", "acc-bob", "ref-bob", System.currentTimeMillis() + 3_600_000, name = "Bob"), makeCurrent = false)
+        suspend fun refused(): HubException = try {
+            client.deleteMyAccount(alice)
+            fail("expected the hub to refuse")
+            throw IllegalStateException()
+        } catch (e: HubException) {
+            e
+        }
+        // A hub without the function, the hub's own "no" and an answer without its OK change nothing on the phone.
+        val tooOldHub = refused()
+        assertTrue(tooOldHub is HubNeedsUpdateException)
+        assertEquals("This needs an online update first, so nothing was deleted.", AppViewModel.deleteAccountError(tooOldHub))
+        val words = "A banned account can't be deleted in the app: please write to Support.FastCompute@gmail.com."
+        hub.answers["/rest/v1/rpc/delete_my_account"] = 400 to JSONObject().put("code", "P0001").put("message", words).toString()
+        assertEquals(words, AppViewModel.deleteAccountError(refused()))
+        hub.answers["/rest/v1/rpc/delete_my_account"] = 200 to """{"ok":false}"""
+        refused()
+        assertEquals(setOf(alice.key, bob.key), client.accounts().map { it.key }.toSet())
+        hub.answers["/rest/v1/rpc/delete_my_account"] = 200 to """{"ok":true}"""
+        client.deleteMyAccount(alice)
+        val sent = hub.requests.last()
+        assertEquals("Bearer acc-alice", sent.headers["authorization"])
+        assertEquals("{}", sent.body)
+        assertEquals(listOf(bob.key), client.accounts().map { it.key })
+    }
+
+    @Test
     fun aV9AdAnswerComesThroughTheHubIntact() = runBlocking {
         hub.answers["/rest/v1/rpc/ad_status"] = 200 to """{"status":"limit_reached","ok":false,"reward_micro":0,"credits_micro":250000000,
             "next_ad_at":"2026-12-07T12:00:00+00:00","retry_after_seconds":9000,"ban_expires_at":null,
@@ -251,6 +280,6 @@ class HubSignalsTest {
         assertTrue(s.waits)
         assertEquals(9000L, s.retryAfterSeconds)
         assertTrue(s.notice!!.startsWith("You watched 35 ads"))
-        assertFalse(s.ssv)
+        assertEquals(false, s.ssv)
     }
 }
